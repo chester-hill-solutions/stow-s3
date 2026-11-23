@@ -289,6 +289,11 @@ jobs:
             site/package-lock.json
       - name: Run standards gate
         run: make standards
+      - name: Verify Cloudflare site deployment
+        working-directory: site
+        run: |
+          npm run build:cloudflare
+          npm exec -- cf deploy --dry-run
 
   # macOS is a first-class release platform: release.yml cross-compiles
   # darwin/amd64 and darwin/arm64. Before this job existed, every job here ran on
