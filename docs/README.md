@@ -21,10 +21,12 @@ Choose a guide for your application. The [full reference](../README.md) covers t
 ## Getting started
 
 - [Getting started](guides/getting-started.md): install from npm or native downloads and choose an API.
+- [v0.4.4 release notes](releases/v0.4.4.md) cover the browser and copy fixes in the current native and Go release.
+- [v0.4.3 release notes](releases/v0.4.3.md) cover the file-save journal, persistence adapter and CRC64NVME multipart checksums.
 - [v0.4.2 release notes](releases/v0.4.2.md): dependency maintenance and download-recovery qualification.
 - [v0.4.1 release notes](releases/v0.4.1.md): policy-mode correction and retained-transfer conformance.
 - [v0.4.0 release notes](releases/v0.4.0.md): native MCP workspace resources, managed saves and saved-file reads.
-- [v0.3.7 release notes](releases/v0.3.7.md): the current public npm packages.
+- [v0.3.7 release notes](releases/v0.3.7.md) cover the earlier npm release.
 - [Running a native server](running-and-probing.md): startup, credentials and probes.
 - [TypeScript client](../packages/stow-s3/README.md) and
   [Python client](../packages/stow-s3-py/README.md).
@@ -70,7 +72,7 @@ Choose a guide for your application. The [full reference](../README.md) covers t
 - [Contributing](../CONTRIBUTING.md) and [code standards](CODE_STANDARDS.md).
 - [Release verification](history/releases/release-verification-2026-10-14.md) records the downloads-only release; it is a dated checkpoint,
   not evidence that a later candidate was published.
-- [npm publication record](development/npm-publishing.md) records the verified 0.3.7 release and remaining automated-publishing requirements.
+- [npm publication record](development/npm-publishing.md) records the verified 0.4.4 release and remaining automated-publishing requirements.
 
 ## Evidence and history
 

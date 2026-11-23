@@ -2,35 +2,51 @@
 
 ## Unreleased
 
-- A settled workspace file-save journal no longer blocks its workspace. Opening
-  classifies the journal by the barrier's rule — matching identity and no pending
-  record — so `workspace resume`, `workspace serve` and `workspace destroy` work
-  after an MCP editing session, and a second editing session adopts the journal it
-  finds. A pending or unverifiable journal still refuses every one of those
-  surfaces and is resolved with `mcp --workspace-edit --recover-file-saves`. See
-  [ADR 0022](docs/adr/0022-a-file-save-journal-is-a-state.md).
+## 0.4.4 — 2026-11-23
 
-- Refuse `Cache-Control`, `Content-Disposition`, `Content-Encoding`,
-  `Content-Language` and `Expires` on object writes with `501 NotImplemented`
-  before any mutation. The record has no field for them, so accepting the write
-  acknowledged metadata the next `HEAD` could not return. `Content-Type` and
-  `x-amz-meta-*` are unchanged, and reads carrying those header names are not
-  refused. See the [compatibility contract](docs/contracts/compat-contract.md).
+- Keep IndexedDB listings within the requested prefix, including Unicode and
+  delimiter continuations, and hash the same byte snapshot that is stored.
+- Honor HTTP date and ETag source preconditions before an adapter-backed copy
+  writes its destination.
+
+## 0.4.3 — 2026-11-21
+
+- A settled workspace file-save journal no longer blocks its workspace; opening
+  classifies it by the barrier's rule, and a pending or unverifiable journal
+  still refuses. See [ADR 0022](docs/adr/0022-a-file-save-journal-is-a-state.md).
+- Add the five-operation persistence adapter contract, `stow.OpenAdapter`, the
+  directory reference, the shared `adaptertest` suite, an IndexedDB adapter and
+  a corpus with per-case `requires`. See
+  [ADR 0023](docs/adr/0023-a-persistence-adapter-is-five-operations.md).
+- Multipart uploads accept CRC64NVME with full-object completion verified before
+  publication; composite checksums remain refused. See
+  [ADR 0024](docs/adr/0024-multipart-checksums-are-object-state.md).
+- Workspace editing refusals report `not_committed` and a machine-readable
+  `next` step; zero timestamps no longer appear as year-one values, and a
+  repeated checkpoint import returns the existing checkpoint.
+- Workspace editing accepts `--max-file-bytes` up to 1 MiB, and preparing a
+  workspace skips credential paths and reports them in
+  `excluded_sensitive_paths` instead of aborting.
+- A streaming SigV4 request is refused by name, a committed save is proven to
+  survive `SIGKILL`, and object writes refuse property headers the record cannot
+  return with `501 NotImplemented` before mutating.
 - Clear the remaining npm audit findings without changing shipped behaviour:
-  patch the MCP SDK in the extension, which moves its transitive `hono` to the
-  fixed release; update the site's `wrangler` toolchain, which carries a fixed
-  `undici`; and update the TypeScript package's ESLint chain. Lint, escape and
-  DRY ratchets stay at zero.
-- The extension bundle never contained `hono`; it is a dependency of the MCP
-  SDK's Node server, and the extension ships only the bundled browser HTML and
-  plugin metadata.
+  patch the MCP SDK in the extension, the site's `wrangler` toolchain and the
+  TypeScript package's ESLint chain. Lint, escape and DRY ratchets stay at zero.
+- Ship a Claude Code plugin and marketplace manifest, an agent host setup guide
+  for five hosts, and a balanced 20-case conversion eval with a host-neutral
+  runner. Install docs are gated against the npm publication receipt.
+
+See the [release notes](docs/releases/v0.4.3.md) for distribution and
+compatibility limits. npm remains at 0.3.7; automated npm and PyPI publication
+remain disabled.
 
 ## 0.4.2 — 2026-11-15
 
 - Update Go and JavaScript AWS SDK dependencies and synchronize benchmark checksums.
 - Update ESLint and typescript-eslint while preserving the existing standards gates.
 - Add download-recovery conformance, bounded transfer-cost tooling and dated continuation evidence.
-- Package the native workspace resources, managed saves and checkpoint reads for the npm update from 0.3.7.
+- Prepare the native workspace resources, managed saves and checkpoint reads for a future npm update; npm remains at 0.3.7.
 
 See the [release notes](docs/releases/v0.4.2.md) for distribution and compatibility limits.
 Automated npm and PyPI publication remain disabled.

@@ -7,20 +7,18 @@ TypeScript APIs for native S3 sessions, workspaces and embedded browser storage.
 Install the public npm package:
 
 ```sh
-npm install @chester-hill-solutions/stow-s3@0.4.2
+npm install @chester-hill-solutions/stow-s3
 ```
 
-[Version 0.4.2](../../docs/releases/v0.4.2.md) includes the native MCP workspace
-resources, managed saves and checkpoint reads introduced in v0.4.0.
-Its matching carrier supports these profiles on Linux and macOS, x64 and ARM64.
+The package installs a matching native carrier with MCP workspace resources,
+managed saves, and checkpoint reads.
 
 Node.js 20 or newer is required. Linux and macOS on x64 or ARM64 receive their native carrier automatically.
 Native process APIs need no Go installation or `STOW_BIN` override.
 Embedded and browser APIs use the included WASM assets.
 Remove any old scope override to `npm.pkg.github.com`; this package is published on npmjs.
 
-Standalone v0.4.2 binaries are available as
-[GitHub downloads](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.2).
+Standalone binaries and checksums are available on [GitHub Releases](https://github.com/chester-hill-solutions/stow-s3/releases).
 Use WSL on Windows.
 
 For local development, build a source checkout:
@@ -36,7 +34,7 @@ export STOW_BIN="$PWD/bin/stow-s3"
 
 Use `STOW_BIN` to select the source-built native binary during development.
 <!-- repo-only:start -->
-See the [npm publication record](../../docs/development/npm-publishing.md#published-037) for release verification.
+See the [npm publication record](../../docs/development/npm-publishing.md) for release verification.
 <!-- repo-only:end -->
 
 ## Usage

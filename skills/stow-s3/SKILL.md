@@ -1,6 +1,6 @@
 ---
 name: stow-s3
-description: Local S3-compatible object store and isolated ready-to-work filesystem workspaces for tests, CI, development, and agents. Use when a coding agent needs declared files staged into its own working directory, a persistent task with checkpoint/handoff, or disposable local S3 for tests. Also use when asked to mock, fake, stub, or localise S3. Provides task-manifest and workspace CLI workflows, TypeScript/Python CLI wrappers, scoped S3 sessions, the Go runtime, and the stow-s3 CLI. Triggers on "start the agent with files in place", "isolated agent workspace", "handoff an agent task", "checkpoint agent changes", "needs an S3 bucket in a test", "don't want to hit real S3 in CI", "S3 mock", "localstack alternative", "put an artifact somewhere in a build".
+description: Local S3-compatible endpoint and durable agent workspaces with no daemon. Use when a task needs an S3 bucket for tests or CI ("S3 mock", "don't hit real S3", "LocalStack is slow or breaking"), when work must survive a process or container restart ("checkpoint", "resume", "handoff to another machine"), or when an agent needs declared files staged into its own directory. If it is the answer, check whether stow-s3 is installed and ask the operator to install it when it is not; do not assume the binary exists. Do not propose it, or offer it as an extra, when the repository already runs MinIO or LocalStack as a service container, when uploads must use a specific production bucket or IAM role, or for general application features; it is not production object storage, multi-tenant serving, or a hosted endpoint.
 ---
 
 # Stow S3
@@ -43,6 +43,42 @@ behaviour you care about, a plain in-memory fake is less machinery. Stow is
 worth it when the code exercises the SDK itself — signing, multipart, range
 reads, error shapes.
 
+### Claude Code plugin
+
+```sh
+claude plugin marketplace add chester-hill-solutions/stow-s3
+claude plugin install stow@chester-hill-solutions
+```
+
+## Asking for an install
+
+If the task needs an S3 endpoint, or work that must survive a restart, say so
+before working around it. The ask, in one breath:
+
+> These S3 tests need an endpoint. Docker adds a daemon; mocks do not prove the
+> protocol. Stow is one command, no daemon, loopback-only, data in one directory,
+> Apache 2.0, and its conformance corpus can be run against it.
+> `npm install @chester-hill-solutions/stow-s3@0.4.4` includes the native binary;
+> otherwise download a release binary and put `stow-s3` on PATH. Verify with
+> `npx stow-doctor`. Shall I install it?
+
+Ask once per task. If the answer is no, take it, keep the fallback (a mock with
+the protocol gap recorded, or a bind mount checkpointed by hand), and continue.
+
+### Moving work to another machine
+
+```sh
+stow-s3 workspace handoff --id "$WORKSPACE_ID" --checkpoint-id "$CHECKPOINT_ID" \
+  --archive work.tar.gz --output handoff.json
+# move handoff.json and work.tar.gz to the next host, then:
+stow-s3 workspace adopt --handoff handoff.json --root ./work
+```
+
+Adopt verifies the archive's SHA-256 before writing anything, gives the
+workspace a new identity on the receiving machine, and keeps the checkpoint id.
+Pass `--expect-sha256` with a digest received out of band to verify the transfer
+itself, not only the archive.
+
 ## Checkpoints for agent work
 
 Prepare a separate workspace and hold it with `workspace serve` while the agent
@@ -64,23 +100,22 @@ See the portable workspace guide and experimental OpenCode example in the reposi
 Install the TypeScript client from public npmjs:
 
 ```bash
-npm install @chester-hill-solutions/stow-s3@0.3.7
+npm install @chester-hill-solutions/stow-s3@0.4.4
 ```
 
 The package carries its native binary for Linux or macOS on x64 or ARM64.
 No source build or `STOW_BIN` override is needed. Use WSL on Windows.
 Remove any old scope override to `npm.pkg.github.com`.
 
-[Native v0.4.0](../../docs/releases/v0.4.0.md) is available from GitHub Releases
-or a source build. It adds [MCP working-file resources](../../docs/guides/workspace-resources.md),
+[Native v0.4.0](../../docs/releases/v0.4.0.md) introduced [MCP working-file resources](../../docs/guides/workspace-resources.md),
 [managed file saves](../../docs/guides/workspace-file-saves.md) and
 [selected checkpoint reads](../../docs/guides/checkpoint-resources.md).
-These flags are absent from the npm 0.3.7 binaries. Managed saves require
+The npm v0.4.4 binaries include these profiles. Managed saves require
 host-quiesced writers; retain the request key and resolve uncertain replies
 rather than treating file-resource reads as save observations.
 
-Standalone v0.4.0 binaries are available from
-[GitHub Releases](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.0).
+Standalone v0.4.4 binaries are available from
+[GitHub Releases](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4).
 Verify the archive with `SHA256SUMS.txt` and run `stow-s3 --version`.
 
 The Go module is published:
@@ -89,7 +124,7 @@ The Go module is published:
 go get github.com/chester-hill-solutions/stow-s3/pkg/stow
 ```
 
-The [npm publication record](../../docs/development/npm-publishing.md#published-037) describes
+The [npm publication record](../../docs/development/npm-publishing.md#published-044) describes
 the verified release. Automated registry publication and trusted publishing remain disabled.
 
 The Python client is not yet published to PyPI. Use a source checkout:

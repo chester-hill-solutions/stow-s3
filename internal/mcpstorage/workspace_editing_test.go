@@ -17,6 +17,10 @@ import (
 )
 
 func workspaceEditingFixture(t *testing.T, roots []string) (*WorkspaceFiles, *mcp.ClientSession, Config) {
+	return workspaceEditingFixtureWithBound(t, roots, 0)
+}
+
+func workspaceEditingFixtureWithBound(t *testing.T, roots []string, maxFileBytes int64) (*WorkspaceFiles, *mcp.ClientSession, Config) {
 	t.Helper()
 	registry := filepath.Join(t.TempDir(), "registry")
 	root := filepath.Join(t.TempDir(), "work")
@@ -37,8 +41,8 @@ func workspaceEditingFixture(t *testing.T, roots []string) (*WorkspaceFiles, *mc
 	if err := owner.Close(); err != nil {
 		t.Fatal(err)
 	}
-	config := Config{RegistryDir: registry, WorkspaceID: owner.ID(), ReadRoots: roots, MaxBytes: 1 << 20, MaxFiles: 100, Timeout: 5 * time.Second}
-	host, err := NewWorkspaceEditing(config, stow.WorkspaceEditOptions{Coordination: "host_quiesced", WriteRoots: []string{"docs"}}, false)
+	config := Config{RegistryDir: registry, WorkspaceID: owner.ID(), ReadRoots: roots, MaxBytes: 1 << 20, MaxFiles: 100, MaxFileBytes: maxFileBytes, Timeout: 5 * time.Second}
+	host, err := NewWorkspaceEditing(config, stow.WorkspaceEditOptions{Coordination: "host_quiesced", WriteRoots: []string{"docs"}, MaxFileBytes: maxFileBytes}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +63,7 @@ func invokeWorkspaceFile(t *testing.T, session *mcp.ClientSession, name string, 
 		t.Fatal(err)
 	}
 	wire, err := json.Marshal(response)
-	if err != nil || len(wire) > maxResponseBytes {
+	if err != nil || len(wire) > maxWorkspaceFileResponseBytes {
 		t.Fatalf("response bytes=%d error=%v", len(wire), err)
 	}
 	body, err := json.Marshal(response.StructuredContent)
@@ -211,7 +215,7 @@ func TestWorkspaceEditingPayloadBoundsAndScopes(t *testing.T) {
 	if invalid.Error == nil || invalid.Error.Code != "invalid" || invalid.Outcome != string(stow.SaveNotCommitted) {
 		t.Fatalf("invalid base64=%+v", invalid)
 	}
-	large := invokeWorkspaceFile(t, session, "stow_workspace_file_save", workspaceFileSaveInput{Path: "docs/new.txt", Text: stringPointer(strings.Repeat("x", maxObjectPayload+1)), RequestKey: "large", Replace: true})
+	large := invokeWorkspaceFile(t, session, "stow_workspace_file_save", workspaceFileSaveInput{Path: "docs/new.txt", Text: stringPointer(strings.Repeat("x", maxWorkspaceFilePayloadBytes+1)), RequestKey: "large", Replace: true})
 	if large.Error == nil || large.Error.Code != "payload_too_large" || large.Outcome != string(stow.SaveNotCommitted) {
 		t.Fatalf("large save=%+v", large)
 	}
@@ -359,7 +363,7 @@ func TestWorkspaceEditingRawArgumentBounds(t *testing.T) {
 
 func assertWorkspaceEditingRawArgumentRefused(t *testing.T, session *mcp.ClientSession) {
 	t.Helper()
-	oversized, _ := json.Marshal(map[string]string{"path": strings.Repeat("x", maxResponseBytes)})
+	oversized, _ := json.Marshal(map[string]string{"path": strings.Repeat("x", maxWorkspaceFileResponseBytes)})
 	response, err := session.CallTool(t.Context(), &mcp.CallToolParams{Name: "stow_workspace_file_save", Arguments: json.RawMessage(oversized)})
 	if err != nil || response == nil || !response.IsError {
 		t.Fatalf("raw argument response=%v err=%v", response, err)
@@ -385,7 +389,7 @@ func assertWorkspaceEditingSDKErrorSanitized(t *testing.T, session *mcp.ClientSe
 }
 
 func TestWorkspaceEditingTerminalResponseBounds(t *testing.T) {
-	large := strings.Repeat("x", maxResponseBytes)
+	large := strings.Repeat("x", maxWorkspaceFileResponseBytes)
 	data := large
 	value := workspaceFileToolResult{Outcome: "committed", Replayed: true, Committed: true, Generation: "generation-1", DataBase64: &data}
 	original, err := encodeWorkspaceFileTool(value)
@@ -476,5 +480,17 @@ func assertWorkspaceFilesEqual(t *testing.T, paths []string, expected [][]byte) 
 		if err != nil || !bytes.Equal(actual, expected[index]) {
 			t.Fatalf("workspace file changed at %s: err=%v", filepath.Base(path), err)
 		}
+	}
+}
+
+func TestWorkspaceInspectReportsTheEffectiveFileBound(t *testing.T) {
+	_, session, config := workspaceEditingFixtureWithBound(t, nil, 262144)
+	args, err := json.Marshal(workspaceInput{WorkspaceID: config.WorkspaceID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inspected := invoke(t, session, "stow_workspace_inspect", args)
+	if inspected.Workspace == nil || inspected.Workspace.MaxFileBytes != 262144 {
+		t.Fatalf("inspect did not report the configured bound: %+v", inspected.Workspace)
 	}
 }

@@ -1,4 +1,4 @@
-.PHONY: test-browser browser-editor test-agent test-agent-real test-benchmark build build-wasm test test-race check-density test-conformance test-node test-python test-wasm test-all lint format-check check-go-quality check-ts-quality check-type-escapes check-dry check-file-size check-coverage check-version check-install-surface check-doc-commands check-adr-index check-doc-links check-site check-scripts standards check-generated check-mcp-browser benchmark
+.PHONY: check-eval-cases conversion-eval check-install-claims test-browser browser-editor test-agent test-agent-real test-benchmark build build-wasm test test-race check-density test-conformance test-node test-python test-wasm test-all lint format-check check-go-quality check-ts-quality check-type-escapes check-dry check-file-size check-coverage check-version check-install-surface check-eval-cases check-doc-commands check-adr-index check-doc-links check-site check-scripts standards check-generated check-mcp-browser benchmark
 
 BINARY := bin/stow-s3
 GO_TOOLCHAIN := $(shell tr -d '\r\n' < .go-version)
@@ -27,6 +27,10 @@ test-conformance:
 	STOW_CONFORMANCE_BACKEND=filesystem $(PINNED_GO) test ./conformance/... -count=1 -v
 	STOW_CONFORMANCE_BACKEND=runtime STOW_CONFORMANCE_RUNTIME_BACKEND=memory $(PINNED_GO) test ./conformance/... -count=1 -v
 	STOW_CONFORMANCE_BACKEND=runtime STOW_CONFORMANCE_RUNTIME_BACKEND=filesystem $(PINNED_GO) test ./conformance/... -count=1 -v
+	# The adapter contract has no multipart operation, so this lane runs the shared
+	# corpus and its own package rather than the protocol tests that require one.
+	STOW_CONFORMANCE_BACKEND=adapter $(PINNED_GO) test ./conformance -run TestSharedCorpus -count=1 -v
+	STOW_CONFORMANCE_BACKEND=adapter $(PINNED_GO) test ./conformance/corpus -count=1 -v
 
 # NPM_INSTALL installs everything, then removes exactly the thing that breaks
 # the tests: the four bundled carrier binaries.
@@ -173,6 +177,9 @@ check-version:
 check-site-claims:
 	node scripts/check-site-claims.mjs
 
+check-install-claims:
+	node scripts/check-install-claims.mjs
+
 check-install-surface:
 	node scripts/check-install-surface.mjs
 
@@ -180,6 +187,12 @@ check-install-surface:
 # binary, so this target builds it rather than trusting whatever is in bin/. A
 # gate that checked prose against a stale binary would pass on a flag that no
 # longer exists and fail on one that does.
+check-eval-cases:
+	node scripts/check-eval-cases.mjs
+
+conversion-eval:
+	node scripts/conversion-eval.mjs $(ARGS)
+
 check-doc-commands:
 	node scripts/check-doc-commands.mjs
 
@@ -217,4 +230,4 @@ check-mcp-browser: build mcp-test-deps
 	npm test --prefix extensions/stow
 	node extensions/stow/build.mjs --check
 
-standards: format-check lint test-race check-go-quality check-state-machines check-file-size check-coverage check-version check-site-claims check-install-surface check-doc-commands check-adr-index check-doc-links check-api-reference check-scripts check-ts-quality check-generated check-mcp-browser
+standards: format-check lint test-race check-go-quality check-state-machines check-file-size check-coverage check-version check-site-claims check-install-surface check-install-claims check-eval-cases check-doc-commands check-adr-index check-doc-links check-api-reference check-scripts check-ts-quality check-generated check-mcp-browser

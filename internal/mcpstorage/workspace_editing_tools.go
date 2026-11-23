@@ -6,9 +6,13 @@ import (
 	"encoding/json"
 	"unicode/utf8"
 
+	"github.com/chester-hill-solutions/stow-s3/internal/storage"
 	"github.com/chester-hill-solutions/stow-s3/pkg/stow"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+const maxWorkspaceFilePayloadBytes = storage.MaxWorkspaceFileBytes
+const maxWorkspaceFileTextBytes = 64 << 10
 
 type workspaceFileReadInput struct {
 	Path string `json:"path"`
@@ -33,10 +37,18 @@ type workspaceFileReleaseInput struct {
 }
 
 func (host *WorkspaceFiles) addWorkspaceEditingTools() {
-	mcp.AddTool(host.Server, &mcp.Tool{Name: "stow_workspace_file_read_for_save", Description: "Read one bounded workspace file and receive a volatile observation token for a guarded save."}, host.readWorkspaceFileForSave)
-	mcp.AddTool(host.Server, &mcp.Tool{Name: "stow_workspace_file_save", Description: "Save bounded text or base64 bytes using the observed token or deliberate replacement and a persistent request key."}, host.saveWorkspaceFile)
-	mcp.AddTool(host.Server, &mcp.Tool{Name: "stow_workspace_file_resolve_save", Description: "Resolve the retained result for the original workspace file save request."}, host.resolveWorkspaceFileSave)
-	mcp.AddTool(host.Server, &mcp.Tool{Name: "stow_workspace_file_release_observation", Description: "Release a volatile workspace file observation; saved receipts remain retained."}, host.releaseWorkspaceFileObservation)
+	mcp.AddTool(host.Server, &mcp.Tool{Name: "stow_workspace_file_read_for_save", Title: "Read a workspace file for saving",
+		Description: "Read one file in the configured workspace and return its bytes, digest, mode and a short-lived observation token. Use it before a guarded save, or to see what a tracked file contains; do not use it as a general filesystem reader outside the configured read roots. The token expires, so save promptly and read again if it has. Returns outcome observed with data_base64, text below 64 KiB, sha256 and observation_token; refusals carry a next step.",
+		Annotations: readOnlyTool("Read a workspace file for saving")}, host.readWorkspaceFileForSave)
+	mcp.AddTool(host.Server, &mcp.Tool{Name: "stow_workspace_file_save", Title: "Save a workspace file",
+		Description: "Save exactly one file using the observation token from stow_workspace_file_read_for_save, or replace true to overwrite deliberately. Use it for edits inside the configured write roots; do not use it outside them, and do not retry an uncertain save with a new request key. Persist request_key before calling: retrying with the same key returns the original receipt and never writes twice. Returns outcome committed, not_committed or unknown, the object metadata, and a next step on refusal.",
+		Annotations: writeTool("Save a workspace file", true)}, host.saveWorkspaceFile)
+	mcp.AddTool(host.Server, &mcp.Tool{Name: "stow_workspace_file_resolve_save", Title: "Resolve a workspace file save",
+		Description: "Return the retained result of an earlier workspace save by path and request key, without writing anything. Use it after a timeout, a dropped reply or outcome unknown; do not use it to start a new save or to test whether some other request happened. It is safe to call repeatedly. Returns the same receipt with replayed true.",
+		Annotations: readOnlyTool("Resolve a workspace file save")}, host.resolveWorkspaceFileSave)
+	mcp.AddTool(host.Server, &mcp.Tool{Name: "stow_workspace_file_release_observation", Title: "Release a workspace file observation",
+		Description: "Release a live observation token so it cannot be used for a save and stops counting against the observation limit. Use it when the edit will not happen; do not release a token you are about to save with. Releasing an unknown or expired token is an error, not a no-op. Returns released true; saved receipts are unaffected.",
+		Annotations: writeTool("Release a workspace file observation", false)}, host.releaseWorkspaceFileObservation)
 }
 
 func (host *WorkspaceFiles) readWorkspaceFileForSave(ctx context.Context, _ *mcp.CallToolRequest, input workspaceFileReadInput) (*mcp.CallToolResult, workspaceFileToolResult, error) {
@@ -54,7 +66,7 @@ func (host *WorkspaceFiles) readWorkspaceFileForSave(ctx context.Context, _ *mcp
 	result := workspaceFileToolResult{Outcome: "observed", Available: true, Path: file.Path, Absent: file.Absent,
 		DataBase64: &dataBase64, SHA256: file.SHA256, Mode: &mode,
 		Modified: file.Modified, Generation: file.Generation, ObservationToken: file.ObservationToken, ExpiresAt: file.ExpiresAt}
-	if utf8.Valid(file.Data) {
+	if utf8.Valid(file.Data) && len(file.Data) < maxWorkspaceFileTextBytes {
 		text := string(file.Data)
 		result.Text = &text
 	}
@@ -85,16 +97,16 @@ func workspaceFileInputBytes(input workspaceFileSaveInput) ([]byte, error) {
 		return nil, workspaceToolError{"invalid"}
 	}
 	if input.Text != nil {
-		if len(*input.Text) > maxObjectPayload {
+		if len(*input.Text) > maxWorkspaceFilePayloadBytes {
 			return nil, workspaceToolError{"payload_too_large"}
 		}
 		return []byte(*input.Text), nil
 	}
-	if len(*input.DataBase64) > base64.StdEncoding.EncodedLen(maxObjectPayload) {
+	if len(*input.DataBase64) > base64.StdEncoding.EncodedLen(maxWorkspaceFilePayloadBytes) {
 		return nil, workspaceToolError{"payload_too_large"}
 	}
 	data, err := base64.StdEncoding.Strict().DecodeString(*input.DataBase64)
-	if err != nil || len(data) > maxObjectPayload {
+	if err != nil || len(data) > maxWorkspaceFilePayloadBytes {
 		return nil, workspaceToolError{"invalid"}
 	}
 	return data, nil
@@ -156,7 +168,7 @@ func workspaceFileCallName(method string, request mcp.Request) string {
 
 func workspaceEditArgumentsTooLarge(request mcp.Request) bool {
 	call := request.(*mcp.CallToolRequest)
-	return len(call.Params.Arguments) > maxResponseBytes || len(call.Params.Name) > 128
+	return len(call.Params.Arguments) > maxWorkspaceFileResponseBytes || len(call.Params.Name) > 128
 }
 
 func workspaceEditErrorResult(code string) (mcp.Result, error) {
@@ -179,7 +191,7 @@ func boundWorkspaceEditResult(result mcp.Result) (mcp.Result, error) {
 		return workspaceEditErrorResult("invalid")
 	}
 	wire, err := json.Marshal(tool)
-	if err == nil && len(wire) <= maxResponseBytes {
+	if err == nil && len(wire) <= maxWorkspaceFileResponseBytes {
 		return result, nil
 	}
 	value := workspaceFileToolResult{Outcome: "unknown"}

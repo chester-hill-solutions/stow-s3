@@ -1,13 +1,19 @@
 # npmjs publishing
 
-The five public Stow packages are published at 0.3.7:
+The five public Stow packages are published at 0.4.4:
 `@chester-hill-solutions/stow-s3` and its `-darwin-arm64`, `-darwin-x64`,
 `-linux-arm64` and `-linux-x64` carriers. Public installation is verified.
 Historical GitHub Packages receipts describe a separate registry.
 
 `scripts/release-policy.json` still selects `publishPackages: false`.
-The 0.3.7 update used a separately authorized interactive publication.
+The 0.4.4 and 0.3.7 updates used separately authorized interactive publications.
 Future automated publication, PyPI publication and trusted publishing remain disabled.
+
+## Published 0.4.4
+
+The [tagged release](https://github.com/chester-hill-solutions/stow-s3/actions/runs/45219627571) and [push CI](https://github.com/chester-hill-solutions/stow-s3/actions/runs/45216626768) passed for the same source. The four platform packages carry the exact released executables. The core npm tarball differs from the tagged core artifact only in its README.
+
+The [publication receipt](../history/releases/npm-0.4.4.json) records all five SHA-512 integrities. Anonymous downloads matched the published bytes and the macOS ARM64 install passed the native session, persistent workspace and MCP checkpoint smoke tests.
 
 ## Published 0.3.7
 

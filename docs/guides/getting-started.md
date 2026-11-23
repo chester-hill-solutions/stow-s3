@@ -6,12 +6,11 @@ Choose the API that matches your application.
 
 ## Use MCP workspace files
 
-[Stow v0.4.0](../releases/v0.4.0.md) adds opt-in
+[Stow v0.4.0](../releases/v0.4.0.md) introduced opt-in
 [MCP workspace file resources](workspace-resources.md),
 [managed file saves](workspace-file-saves.md) and
-[selected checkpoint reads](checkpoint-resources.md). Use the v0.4.0 native
-binary for Linux or macOS on x64 or ARM64, or build from source. The npm
-packages remain at 0.3.7 and do not include these new native profiles.
+[selected checkpoint reads](checkpoint-resources.md). The v0.4.4 GitHub
+downloads and npm packages include these profiles on Linux and macOS, x64 and ARM64.
 
 Follow the native installation steps below, run `stow-s3 --version`, then use
 the guide for your chosen MCP profile. Existing object-store format and upgrade
@@ -20,7 +19,7 @@ requirements still apply when opening persistent data.
 ## Install the TypeScript client
 
 ```sh
-npm install @chester-hill-solutions/stow-s3@0.3.7
+npm install @chester-hill-solutions/stow-s3@0.4.4
 ```
 
 The package includes the native carrier for your Linux or macOS host on x64 or ARM64.
@@ -31,13 +30,13 @@ Remove any old `@chester-hill-solutions` registry override to `npm.pkg.github.co
 ## Install the native server
 
 Download the matching Linux or macOS archive from
-[Stow v0.4.0](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.0).
+[Stow v0.4.4](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4).
 Both x86_64 (`amd64`) and ARM64 (`arm64`) are supported. Check the archive against
 `SHA256SUMS.txt` from that release, extract it and put `stow-s3` on your PATH.
 Then run `stow-s3 --version`.
 
 The Python client is not yet published to PyPI. Use the source steps below for Python
-or to run the repository's development examples. Read the [release notes](../releases/v0.3.7.md) before
+or to run the repository's development examples. Read the [release notes](../releases/v0.4.4.md) before
 upgrading a persistent filesystem object store: older versions cannot read new
 version-2 object records.
 
@@ -65,7 +64,7 @@ go get github.com/chester-hill-solutions/stow-s3/pkg/stow
 
 Python installation still requires a source checkout. TypeScript applications can use the npm package above.
 <!-- repo-only:start -->
-See the [npm publication record](../development/npm-publishing.md#published-037) for exact release verification.
+See the [npm publication record](../development/npm-publishing.md#published-044) for exact release verification.
 <!-- repo-only:end -->
 
 ## Choose your storage surface
