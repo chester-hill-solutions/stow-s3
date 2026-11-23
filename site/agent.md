@@ -92,16 +92,14 @@ Use the [workspace guide](/docs/workspaces/) for capture and recovery options.
 
 ## Version scope
 
-These notes describe the **0.4.4 native build**. npm 0.3.7 predates the
-SIGKILL-safe save, the configurable edit bound and CRC64NVME multipart
-completion.
+These notes describe the **0.4.4 native build**, available on GitHub and npm.
 
 ## v0.4.0: MCP workspace files
 
 These profiles were introduced in v0.4.0. Use the current native binary from
 [GitHub Releases](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4)
 or build from source.
-The v0.4.4 native binaries include these profiles; the npm packages remain at 0.3.7.
+The GitHub and npm v0.4.4 binaries include these profiles.
 Native release checks cover Linux and macOS on x64 and ARM64. Named model
 providers and live App hosts need separate compatibility evidence.
 
@@ -123,7 +121,7 @@ writers quiescent, chooses read/write roots and owns execution and network acces
 completed save no longer blocks the workspace, add the five-operation persistence
 adapter with a directory and IndexedDB implementation, accept CRC64NVME
 multipart checksums, and make workspace edit refusals say what to do next.
-npm remains at 0.3.7; the native binaries are the GitHub release download.
+The v0.4.3 native binaries shipped through GitHub Releases.
 
 ## v0.4.2: dependency maintenance
 
@@ -146,11 +144,11 @@ receipt API or resumable-transfer SDK.
 Install the TypeScript client from public npmjs:
 
 ```bash
-npm install @chester-hill-solutions/stow-s3@0.3.7
+npm install @chester-hill-solutions/stow-s3@0.4.4
 ```
 
 The package carries its native binary for Linux or macOS on x64 or ARM64. npm
-currently serves 0.3.7. The v0.4.4 native binaries are available on GitHub.
+serves 0.4.4. The v0.4.4 native binaries are available on GitHub.
 No source build or `STOW_BIN` override is needed. Use WSL on Windows.
 Remove any old scope override to `npm.pkg.github.com`.
 

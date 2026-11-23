@@ -12,9 +12,8 @@ orders now live under [history](../history/README.md).
    disposition map. Supporting documents below are design, contract, usage or
    dated evidence references; they do not create work or dispatch instructions.
 2. [Portable workspace usage](../guides/portable-workspace-usage.md): actual APIs, commands
-   and limits. See the [release notes](../releases/v0.4.0.md) and [npm publication
-   record](npm-publishing.md#published-037) for artifact/version facts: native/Go
-   v0.4.0, npm v0.3.7; Python remains source-only.
+   and limits. See the [release notes](../releases/v0.4.4.md) for native and Go releases and the
+   [npm publication record](npm-publishing.md#published-044) for npm. Python is available from source.
 3. [ADR index](../adr/README.md): decisions in force; the custom-store conflict in
    ADR 0010 was resolved by W01; its remaining promotion-symbol documentation
    conflict is tracked in the canonical queue.

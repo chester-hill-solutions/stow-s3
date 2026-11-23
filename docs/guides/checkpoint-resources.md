@@ -1,15 +1,15 @@
 # Read saved checkpoint files
 
-This native development profile exposes one selected checkpoint through MCP
+This native profile exposes one selected checkpoint through MCP
 resources. It serves captured filesystem files from v1 and v2 checkpoints.
 The [workspace resource guide](workspace-resources.md) covers current working files.
 
-**Availability:** use a v0.4.0 native binary from
-[GitHub Releases](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.0)
-or build from source. The npm 0.3.7 binaries do not include these flags or
-resources. See the [release notes](../releases/v0.4.0.md).
+**Availability:** Stow v0.4.4 includes this profile. Install the matching
+native binary from [GitHub Releases](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4),
+install the [npm package](getting-started.md#install-the-typescript-client),
+or build from source.
 
-Use the downloaded binary or build this checkout with `make build`. Pause writers and use the existing
+Pause writers and use the
 `workspace checkpoint` command to capture saved work, then select the returned
 checkpoint ID:
 

@@ -18,7 +18,7 @@ Browser APIs add local editing history and remote sync.
 Your application runs the code and controls network access. Stow manages storage.
 
 ```sh
-npm install @chester-hill-solutions/stow-s3@0.3.7
+npm install @chester-hill-solutions/stow-s3@0.4.4
 ```
 
 [Stow v0.4.4](docs/releases/v0.4.4.md) fixes browser adapter pagination,
@@ -30,7 +30,7 @@ handling, and [v0.4.0](docs/releases/v0.4.0.md) introduced scoped MCP workspace
 file resources, managed file saves and immutable checkpoint reads.
 Native binaries are distributed through the
 [v0.4.4 GitHub release](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4).
-npm serves **0.3.7** with its matching native binary. Download the v0.4.4
+npm serves **0.4.4** with its matching native binary. Download the v0.4.4
 native binaries from GitHub. Python remains source-only. PyPI and automated
 registry publication are disabled.
 
@@ -363,7 +363,7 @@ Removal coordinates with active storage operations.
 Install the TypeScript client and its native binary from public npmjs:
 
 ```bash
-npm install @chester-hill-solutions/stow-s3@0.3.7
+npm install @chester-hill-solutions/stow-s3@0.4.4
 ```
 
 The package includes a platform carrier for Linux or macOS on x64 or ARM64.
@@ -384,7 +384,7 @@ Run `stow-s3 --version` to check the installed version.
 See the [v0.4.4 release notes](docs/releases/v0.4.4.md) for upgrade compatibility.
 
 **The Python client is not yet published to PyPI.** Use a source checkout for Python.
-The [npm publication record](docs/development/npm-publishing.md#published-037) describes the
+The [npm publication record](docs/development/npm-publishing.md#published-044) describes the
 verified release. Future automated registry publication remains disabled.
 
 The Go module is published:
@@ -419,7 +419,7 @@ Closing the session stops the server and removes its data directory.
 TypeScript:
 
 ```bash
-npm install @chester-hill-solutions/stow-s3@0.3.7
+npm install @chester-hill-solutions/stow-s3@0.4.4
 ```
 
 ```ts
@@ -550,7 +550,7 @@ For a temporary in-memory server:
 Install the client, then start a managed server:
 
 ```bash
-npm install @chester-hill-solutions/stow-s3@0.3.7 @aws-sdk/client-s3
+npm install @chester-hill-solutions/stow-s3@0.4.4 @aws-sdk/client-s3
 ```
 
 ```ts
