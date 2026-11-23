@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.4.4
+
 - Keep IndexedDB listings within the requested prefix, including Unicode and
   delimiter continuations, and hash the same byte snapshot that is stored.
 - Honor HTTP date and ETag source preconditions before an adapter-backed copy

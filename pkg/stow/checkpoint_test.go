@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -227,30 +228,51 @@ func TestConcurrentDuplicateImportsPublishOnlyOneCheckpoint(t *testing.T) {
 	}
 	archive := makeCheckpointArchive(t, manifest, content)
 	registry := registryDir(t)
-	var group sync.WaitGroup
-	results := make(chan error, 2)
-	for range 2 {
-		group.Add(1)
-		go func() {
-			defer group.Done()
-			_, err := stow.ImportCheckpoint(context.Background(), registry, bytes.NewReader(archive), stow.CheckpointArchiveOptions{})
-			results <- err
-		}()
+	// Start a second import while the first is still reading the archive.
+	reader, writer := io.Pipe()
+	defer writer.Close()
+	type importResult struct {
+		info stow.CheckpointInfo
+		err  error
 	}
-	group.Wait()
-	close(results)
-	var succeeded int
-	for err := range results {
-		if err == nil {
-			succeeded++
-		}
+	replay := make(chan importResult, 1)
+	go func() {
+		defer reader.Close()
+		info, err := stow.ImportCheckpoint(context.Background(), registry, reader, stow.CheckpointArchiveOptions{})
+		replay <- importResult{info, err}
+	}()
+	if _, err := writer.Write(archive[:1]); err != nil {
+		t.Fatal(err)
 	}
-	if succeeded != 1 {
-		t.Fatalf("successful concurrent imports = %d, want exactly one", succeeded)
+	published, err := stow.ImportCheckpoint(context.Background(), registry, bytes.NewReader(archive), stow.CheckpointArchiveOptions{})
+	if err != nil || published.ID != manifest.ID {
+		t.Fatalf("published checkpoint = %+v, %v", published, err)
 	}
-	if _, err := stow.LoadCheckpoint(registry, manifest.ID); err != nil {
-		t.Fatalf("published checkpoint is invalid: %v", err)
+	checkpointRoot := filepath.Join(registry, "checkpoints", manifest.ID)
+	manifestPath := filepath.Join(checkpointRoot, "manifest.json")
+	before, err := os.Stat(manifestPath)
+	if err != nil {
+		t.Fatal(err)
 	}
+
+	if _, err := writer.Write(archive[1:]); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	replayed := <-replay
+	if replayed.err != nil || replayed.info.ID != published.ID {
+		t.Fatalf("concurrent replay = %+v, %v", replayed.info, replayed.err)
+	}
+	after, err := os.Stat(manifestPath)
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatalf("replay replaced the published manifest: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(checkpointRoot, "files", "result.txt")); err != nil || !bytes.Equal(data, content) {
+		t.Fatalf("published checkpoint bytes = %q, %v", data, err)
+	}
+	assertNoImportStagingDirs(t, registry)
 }
 
 func TestCheckpointArchiveRoundTripsToAnotherRegistryAndRestores(t *testing.T) {
