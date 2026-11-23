@@ -21,14 +21,16 @@ Your application runs the code and controls network access. Stow manages storage
 npm install @chester-hill-solutions/stow-s3@0.3.7
 ```
 
-[Stow v0.4.3](docs/releases/v0.4.3.md) settles the file-save journal, adds the
+[Stow v0.4.4](docs/releases/v0.4.4.md) fixes browser adapter pagination,
+byte identity, and S3 copy-source preconditions.
+[v0.4.3](docs/releases/v0.4.3.md) settles the file-save journal, adds the
 persistence adapter contract and accepts CRC64NVME multipart checksums.
 [v0.4.1](docs/releases/v0.4.1.md) hardened receipt-backed checkpoint policy
 handling, and [v0.4.0](docs/releases/v0.4.0.md) introduced scoped MCP workspace
 file resources, managed file saves and immutable checkpoint reads.
 Native binaries are distributed through the
-[v0.4.3 GitHub release](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.3).
-npm serves **0.3.7** with its matching native binary. Download the v0.4.3
+[v0.4.4 GitHub release](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4).
+npm serves **0.3.7** with its matching native binary. Download the v0.4.4
 native binaries from GitHub. Python remains source-only. PyPI and automated
 registry publication are disabled.
 
@@ -37,7 +39,7 @@ Node.js 20 or newer is required. Python uses a source checkout.
 
 [Documentation](https://stow.chesterhillsolutions.ca/docs/) ·
 [Getting started](docs/guides/getting-started.md) ·
-[v0.4.3 release notes](docs/releases/v0.4.3.md) ·
+[v0.4.4 release notes](docs/releases/v0.4.4.md) ·
 [Examples](examples/stow-recipes/README.md)
 
 <!-- repo-only:start -->
@@ -373,13 +375,13 @@ No daemon, no root, loopback-only, one data directory. Verify an install with
 the fallback.
 Remove any old scope override to `npm.pkg.github.com`; these packages use npmjs.
 
-Standalone v0.4.3 native binaries are listed on the
-[v0.4.3 GitHub release](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.3).
+Standalone v0.4.4 native binaries are listed on the
+[v0.4.4 GitHub release](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4).
 Verify the archive against its
-[SHA256SUMS.txt](https://github.com/chester-hill-solutions/stow-s3/releases/download/v0.4.3/SHA256SUMS.txt),
+[SHA256SUMS.txt](https://github.com/chester-hill-solutions/stow-s3/releases/download/v0.4.4/SHA256SUMS.txt),
 extract it and put `stow-s3` on your PATH.
 Run `stow-s3 --version` to check the installed version.
-See the [v0.4.3 release notes](docs/releases/v0.4.3.md) for upgrade compatibility.
+See the [v0.4.4 release notes](docs/releases/v0.4.4.md) for upgrade compatibility.
 
 **The Python client is not yet published to PyPI.** Use a source checkout for Python.
 The [npm publication record](docs/development/npm-publishing.md#published-037) describes the
