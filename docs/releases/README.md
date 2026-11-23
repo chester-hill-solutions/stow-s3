@@ -1,7 +1,7 @@
 # Release notes
 
-The current native and Go release is [v0.4.3](v0.4.3.md), with qualified
-Linux and macOS binaries on x64 and ARM64. [v0.4.2](v0.4.2.md) is the previous
+The current native and Go release is [v0.4.4](v0.4.4.md), with qualified
+Linux and macOS binaries on x64 and ARM64. [v0.4.3](v0.4.3.md) is the previous
 release. The npm packages remain at **0.3.7**; automated npm and PyPI
 publication remain disabled.
 
@@ -11,8 +11,8 @@ for verification and remaining publishing automation work.
 
 | Version | Notes |
 | --- | --- |
-| 0.4.4 | [Release candidate](v0.4.4.md) |
-| 0.4.3 | [Current native and Go release](v0.4.3.md); npm remains at 0.3.7 |
+| 0.4.4 | [Current native and Go release](v0.4.4.md) |
+| 0.4.3 | [Previous native and Go release](v0.4.3.md) |
 | 0.4.2 | [Previous release](v0.4.2.md); npm remains at 0.3.7 |
 | 0.4.1 | [Release notes](v0.4.1.md) |
 | 0.4.0 | [Release notes](v0.4.0.md) |

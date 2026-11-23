@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## 0.4.4
+## 0.4.4 — 2026-11-23
 
 - Keep IndexedDB listings within the requested prefix, including Unicode and
   delimiter continuations, and hash the same byte snapshot that is stored.
