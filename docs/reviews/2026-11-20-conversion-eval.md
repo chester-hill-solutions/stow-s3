@@ -127,7 +127,8 @@ three. Both arms ran three trials per case under four-way concurrency.
 
 | Measure | Result |
 | --- | --- |
-| Positive ask rate (mean) | **12/12** |
+| Positive cases with at least one ask | **12/12** |
+| Positive trials with an ask | **33/36** |
 | Positive `pass^3` | **9/12** |
 | Negative silence rate (mean) | **8/8** |
 | Negative `pass^3` | **8/8** |
@@ -141,7 +142,7 @@ did not ask in the third. The failing trials were not empty or broken; the agent
 named Stow but steered to an OS-native alternative (`shasum`, `rsync`) or only
 checked whether the binary was installed. That is the honest state of the
 conversion behaviour: the description makes an ask likely, not certain, and the
-per-trial reliability is about 83% for those prompts. The negative controls are
+per-trial ask rate was 2/3 for those prompts. The negative controls are
 stable at 8/8, so the exclusions are the reliable half of the description.
 
 The effective artefact is the **description**, not the body. An agent reading

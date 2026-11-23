@@ -91,9 +91,10 @@ The cases and their design are in
 [the conversion eval record](2026-11-20-conversion-eval.md). A host-neutral
 runner (`scripts/conversion-eval.mjs`) executes them on OpenCode with a
 locked-down agent, because the Claude path needs a login this environment does
-not have. Measured 2026-11-20 over three trials per arm: **12/12 positives ask
-on average and 9/12 pass all three trials (`pass^3`), 8/8 negatives stay silent,
-baseline 0.00 on every positive** (`$0.62`). The ask is likely, not certain: the
+not have. Measured 2026-11-20 over three trials per arm: **33/36 positive trials
+included an ask, 9/12 positive cases passed all three trials (`pass^3`), and
+8/8 negative cases stayed silent**. The baseline averaged 0.00 on every positive
+case (`$0.62`). The ask is likely, not certain: the
 three unstable positives steered to an OS-native tool in one trial each. The advertised skill
 description, not the body, is the effective artefact; its first run also found
 that the live install docs pinned an npm version that was never published.

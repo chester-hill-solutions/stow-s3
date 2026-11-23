@@ -28,10 +28,9 @@ handling, and [v0.4.0](docs/releases/v0.4.0.md) introduced scoped MCP workspace
 file resources, managed file saves and immutable checkpoint reads.
 Native binaries are distributed through the
 [v0.4.3 GitHub release](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.3).
-npm publishes **0.3.7** with its matching native binary; the v0.4.3 native
-profiles are a GitHub release download until 0.4.3 is published to npm. Python
-remains source-only;
-PyPI and automated registry publication are disabled.
+npm serves **0.3.7** with its matching native binary. Download the v0.4.3
+native binaries from GitHub. Python remains source-only. PyPI and automated
+registry publication are disabled.
 
 The TypeScript package includes its native binary for Linux and macOS on x64 and ARM64.
 Node.js 20 or newer is required. Python uses a source checkout.

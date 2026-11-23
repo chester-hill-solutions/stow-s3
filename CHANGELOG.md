@@ -2,7 +2,12 @@
 
 ## Unreleased
 
-## 0.4.3 — 2026-11-20
+- Keep IndexedDB listings within the requested prefix, including Unicode and
+  delimiter continuations, and hash the same byte snapshot that is stored.
+- Honor HTTP date and ETag source preconditions before an adapter-backed copy
+  writes its destination.
+
+## 0.4.3 — 2026-11-21
 
 - A settled workspace file-save journal no longer blocks its workspace; opening
   classifies it by the barrier's rule, and a pending or unverifiable journal
