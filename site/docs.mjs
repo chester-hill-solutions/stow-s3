@@ -1,6 +1,7 @@
 export const pages = [
   { route: "/docs/", title: "Documentation", source: "docs/README.md", group: "Start here" },
   { route: "/docs/getting-started/", title: "Getting started", source: "docs/guides/getting-started.md", group: "Start here" },
+  { route: "/docs/releases/v0.4.3/", title: "v0.4.3 release notes", source: "docs/releases/v0.4.3.md", group: "Start here" },
   { route: "/docs/releases/v0.4.2/", title: "v0.4.2 release notes", source: "docs/releases/v0.4.2.md", group: "Start here" },
   { route: "/docs/releases/v0.4.1/", title: "v0.4.1 release notes", source: "docs/releases/v0.4.1.md", group: "Start here" },
   { route: "/docs/releases/v0.4.0/", title: "v0.4.0 release notes", source: "docs/releases/v0.4.0.md", group: "Start here" },
@@ -14,6 +15,8 @@ export const pages = [
   { route: "/docs/workspaces/", title: "Workspace guide", source: "docs/guides/portable-workspace-usage.md", group: "Native storage" },
   { route: "/docs/task-manifests/", title: "Task manifests", source: "docs/contracts/task-manifest.md", group: "Native storage" },
   { route: "/docs/run-through/", title: "Run-through cache", source: "docs/guides/run-through.md", group: "Native storage" },
+  { route: "/docs/persistence-adapter/", title: "Persistence adapter", source: "docs/contracts/persistence-adapter.md", group: "Native storage" },
+  { route: "/docs/agent-hosts/", title: "Agent host setup", source: "docs/guides/agent-hosts.md", group: "Native storage" },
   { route: "/docs/outbox/", title: "Durable outbox", source: "docs/guides/outbox.md", group: "Native storage" },
   { route: "/docs/server/", title: "Running a server", source: "docs/running-and-probing.md", group: "Native storage" },
   { route: "/docs/mcp/", title: "Native object MCP", source: "docs/contracts/object-mcp-contract.md", group: "Native storage" },

@@ -89,12 +89,19 @@ big-endian NVMe CRC64 value; known vectors and the installed AWS CLI default-upl
 profile cover its variant. A mismatching value fails with `400 BadDigest`.
 Partial (`206`) and unchanged (`304`) responses omit whole-object checksum headers.
 
-CRC64NVME multipart initiation returns `501 NotImplemented`; completion requests
-carrying CRC64NVME or an explicit checksum type are also refused. Multipart
-full-object/composite checksum completion is not implemented. A part checksum may
-be checked independently, but that does not establish a completed-object checksum.
-Upstream composite checksums are not relabeled as full-object checksums in the
-local cache. Existing multipart ETag behavior remains supported.
+CRC64NVME multipart is supported for full-object completion. The algorithm is
+fixed at initiation; a completion claim is verified against the assembled object
+before publication. The complete response reports `x-amz-checksum-crc64nvme`
+with `x-amz-checksum-type: FULL_OBJECT`; `HEAD` and `GET` report the value. A mismatching
+value fails with `400 BadDigest`. A completion that omits `x-amz-checksum-type` is
+treated as full-object and reported as `FULL_OBJECT`. Composite checksums are refused with
+`501 NotImplemented` rather than relabelled, and run-through mode does not yet forward a
+completion claim, so it refuses one rather than verifying it. Existing multipart ETag behavior
+is unchanged.
+
+<!-- repo-only:start -->
+[ADR 0024](../adr/0024-multipart-checksums-are-object-state.md) records the decision.
+<!-- repo-only:end -->
 
 Conditional writes and reads return different statuses:
 
