@@ -157,6 +157,9 @@ export class IndexedDbAdapter {
     const delimiter = options.delimiter ?? "";
     const limit = options.maxKeys && options.maxKeys > 0 ? options.maxKeys : MAX_KEYS_DEFAULT;
     const range = listRange(bucket, prefix, options);
+    if (range === undefined) {
+      return { objects: [], commonPrefixes: [], isTruncated: false, nextContinuationToken: "" };
+    }
     return new Promise<AdapterListResult>((resolve, reject) => {
       const transaction = this.database.transaction(OBJECT_STORE, "readonly");
       const store = transaction.objectStore(OBJECT_STORE);
@@ -179,7 +182,8 @@ export class IndexedDbAdapter {
           if (!prefixes.includes(group)) prefixes.push(group);
           lastGroup = group;
           lastKey = "";
-          cursor.continue([bucket, group + "\uffff"]);
+          const next = prefixEnd(group);
+          if (next !== undefined) cursor.continue([bucket, next]);
           return;
         }
         objects.push(metadataOf(record));
@@ -224,12 +228,14 @@ export class IndexedDbAdapter {
     condition: AdapterCondition | undefined,
   ): Promise<AdapterObjectMetadata> {
     this.assertOpen();
-    return digest(data).then((etag) => new Promise<AdapterObjectMetadata>((resolve, reject) => {
+    const bytes = new Uint8Array(data).buffer;
+    const contentType = options.contentType ?? "";
+    const metadata = { ...options.metadata };
+    return digest(bytes).then((etag) => new Promise<AdapterObjectMetadata>((resolve, reject) => {
       const transaction = this.database.transaction(OBJECT_STORE, "readwrite");
       const store = transaction.objectStore(OBJECT_STORE);
       const record: ObjectRecord = {
-        bucket, key, data: data.slice().buffer, etag, size: data.byteLength, modified: this.now(),
-        contentType: options.contentType ?? "", metadata: { ...(options.metadata ?? {}) },
+        bucket, key, data: bytes, etag, size: bytes.byteLength, modified: this.now(), contentType, metadata,
       };
       let refusal: IndexedDbAdapterError | undefined;
       const publish = () => {
@@ -289,25 +295,38 @@ function groupOf(key: string, prefix: string, delimiter: string): string {
   return index === -1 ? "" : prefix + relative.slice(0, index + delimiter.length);
 }
 
-function listRange(bucket: string, prefix: string, options: AdapterListOptions): IDBKeyRange {
-  // Every range carries the prefix's upper bound. A continuation used to drop
-  // it, so page two of a prefixed listing walked past the prefix and returned
-  // keys the caller never asked for. The group skip keeps the same bound.
-  const upper = [bucket, prefix + "\uffff"];
+function listRange(bucket: string, prefix: string, options: AdapterListOptions): IDBKeyRange | undefined {
   const continuation = decodeContinuation(options.continuationToken);
-  const after = continuation.after ?? options.startAfter;
+  const after = continuation.after ?? (options.startAfter || undefined);
+  let lower = prefix;
+  let lowerOpen = false;
   if (continuation.group !== undefined) {
-    return IDBKeyRange.bound([bucket, continuation.group + "\uffff"], upper, true);
+    const next = prefixEnd(continuation.group);
+    if (next === undefined) return undefined;
+    if (next > lower) lower = next;
+  } else if (after !== undefined && after >= lower) {
+    lower = after;
+    lowerOpen = true;
   }
-  if (after !== undefined && after !== "") {
-    return IDBKeyRange.bound([bucket, after], upper, true);
+  const end = prefixEnd(prefix);
+  if (end !== undefined && lower >= end) return undefined;
+  // An array key sorts after every string and keeps an open-ended range in this bucket.
+  return IDBKeyRange.bound([bucket, lower], [bucket, end ?? []], lowerOpen, true);
+}
+
+function prefixEnd(prefix: string): string | undefined {
+  for (let index = prefix.length - 1; index >= 0; index--) {
+    const code = prefix.charCodeAt(index);
+    if (code < 0xffff) return prefix.slice(0, index) + String.fromCharCode(code + 1);
   }
-  return IDBKeyRange.bound([bucket, prefix], upper);
+  return undefined;
 }
 
 function encodeContinuation(after: string, group: string): string {
   const value: Continuation = group !== "" ? { group } : { after };
-  return btoa(JSON.stringify(value)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  // Keep the existing Latin-1 token format and escape code units outside btoa's range.
+  const json = JSON.stringify(value).replace(/[\u0100-\uffff]/g, (unit) => "\\u" + unit.charCodeAt(0).toString(16).padStart(4, "0"));
+  return btoa(json).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
 function decodeContinuation(token: string | undefined): Continuation {
@@ -324,11 +343,11 @@ function decodeContinuation(token: string | undefined): Continuation {
   }
 }
 
-async function digest(data: Uint8Array): Promise<string> {
+async function digest(data: ArrayBuffer): Promise<string> {
   const subtle = globalThis.crypto?.subtle;
   if (subtle === undefined) {
     throw new IndexedDbAdapterError("unsupported", "SHA-256 is not available in this host");
   }
-  const buffer = await subtle.digest("SHA-256", data.slice().buffer);
+  const buffer = await subtle.digest("SHA-256", data);
   return [...new Uint8Array(buffer)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }

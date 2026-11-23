@@ -192,7 +192,8 @@ func (s *Store) CopyObjectCond(ctx context.Context, request storage.CopyRequest)
 		return nil, translate(err)
 	}
 	defer source.Body.Close()
-	if err := checkSource(source.Meta, request.Options); err != nil {
+	sourceVersion := &storage.ObjectMeta{ETag: source.Meta.ETag, LastModified: source.Meta.Modified}
+	if err := storage.CheckCopySourceConditions(request.Options, sourceVersion); err != nil {
 		return nil, err
 	}
 	body, err := io.ReadAll(source.Body)
@@ -284,16 +285,6 @@ func (s *Store) mapMeta(bucket, key string, meta *persistence.Meta) (*storage.Ob
 		out.Key = key
 	}
 	return out, nil
-}
-
-func checkSource(meta persistence.Meta, options storage.CopyOptions) error {
-	if options.SourceIfMatch != "" && options.SourceIfMatch != "*" && options.SourceIfMatch != meta.ETag {
-		return storage.ErrPreconditionFailed
-	}
-	if options.SourceIfNoneMatch == "*" || options.SourceIfNoneMatch != "" && options.SourceIfNoneMatch == meta.ETag {
-		return storage.ErrPreconditionFailed
-	}
-	return nil
 }
 
 func translate(err error) error {

@@ -137,3 +137,60 @@ test("persistence adapter keeps the prefix on the second page", async ({ page })
   });
   expect(outcome).toEqual({ first: ["a/1.txt"], second: ["a/2.txt"], truncated: false });
 });
+
+test("persistence adapter paginates Unicode keys and skips whole delimiter groups", async ({ page }) => {
+  await page.goto("/");
+  const outcome = await page.evaluate(async () => {
+    const { IndexedDbAdapter } = await import("/runtime/browser.js");
+    const adapter = await IndexedDbAdapter.open({ databaseName: `adapter-unicode-${crypto.randomUUID()}` });
+    try {
+      const keys = ["before", "p/東京", "p/東京/one", "p/東京/\ufffftail", "p/\ufffftail", "q/after", "\ufffftail"];
+      for (const key of keys) await adapter.put("alpha", key, new Uint8Array([1]));
+      await adapter.put("bravo", "\ufffftail", new Uint8Array([2]));
+
+      const first = await adapter.list("alpha", { prefix: "p/", startAfter: "before", delimiter: "/", maxKeys: 1 });
+      const group = await adapter.list("alpha", {
+        prefix: "p/", delimiter: "/", maxKeys: 1, continuationToken: first.nextContinuationToken,
+      });
+      const last = await adapter.list("alpha", {
+        prefix: "p/", delimiter: "/", maxKeys: 1, continuationToken: group.nextContinuationToken,
+      });
+      const outside = await adapter.list("alpha", { prefix: "p/", startAfter: "q/after" });
+      const highest = await adapter.list("alpha", { prefix: "\uffff" });
+      return {
+        first: first.objects.map(({ key }) => key),
+        group: group.commonPrefixes,
+        last: last.objects.map(({ key }) => key),
+        truncated: last.isTruncated,
+        outside: outside.objects,
+        highest: highest.objects.map(({ key }) => key),
+      };
+    } finally {
+      adapter.close();
+    }
+  });
+  expect(outcome).toEqual({
+    first: ["p/東京"], group: ["p/東京/"], last: ["p/\ufffftail"], truncated: false, outside: [], highest: ["\ufffftail"],
+  });
+});
+
+test("persistence adapter hashes and publishes the same byte snapshot", async ({ page }) => {
+  await page.goto("/");
+  const outcome = await page.evaluate(async () => {
+    const { IndexedDbAdapter } = await import("/runtime/browser.js");
+    const adapter = await IndexedDbAdapter.open({ databaseName: `adapter-bytes-${crypto.randomUUID()}` });
+    try {
+      const bytes = new Uint8Array([1]);
+      const pending = adapter.put("alpha", "snapshot", bytes);
+      bytes[0] = 2;
+
+      const written = await pending;
+      const stored = await adapter.get("alpha", "snapshot");
+      return { written: written.etag, stored: stored.metadata.etag, bytes: [...stored.data] };
+    } finally {
+      adapter.close();
+    }
+  });
+  const etag = "4bf5122f344554c53bde2ebb8cd2b7e3d1600ad631c385a5d7cce23c7785459a";
+  expect(outcome).toEqual({ written: etag, stored: etag, bytes: [1] });
+});
