@@ -11,6 +11,7 @@ for verification and remaining publishing automation work.
 
 | Version | Notes |
 | --- | --- |
+| 0.4.4 | [Release candidate](v0.4.4.md) |
 | 0.4.3 | [Current native and Go release](v0.4.3.md); npm remains at 0.3.7 |
 | 0.4.2 | [Previous release](v0.4.2.md); npm remains at 0.3.7 |
 | 0.4.1 | [Release notes](v0.4.1.md) |
