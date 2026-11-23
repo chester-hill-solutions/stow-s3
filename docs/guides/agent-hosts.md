@@ -97,9 +97,7 @@ captures it.
 
 ## Version scope
 
-These notes describe the **0.4.4 native build**. npm 0.3.7 predates the
-SIGKILL-safe save, the configurable edit bound and CRC64NVME multipart
-completion.
+These notes describe the **0.4.4 native build**, available on GitHub and npm.
 
 ## Limits to know before promising anything
 

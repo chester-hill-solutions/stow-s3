@@ -4,7 +4,7 @@ Use native workspaces for file editing, checkpoints, capture recovery, S3 access
 Native workspace APIs were introduced in the v0.4.0 release and remain available
 in native downloads and the Go module. See the [v0.4.1 patch notes](../releases/v0.4.1.md)
 for the checkpoint policy-mode correction.
-The TypeScript client is published as `@chester-hill-solutions/stow-s3@0.3.7` on npmjs.
+The TypeScript client is published as `@chester-hill-solutions/stow-s3@0.4.4` on npmjs.
 The Python client is not yet published to PyPI; use a source checkout for Python.
 Native package targets are macOS and Linux on arm64/x64.
 Windows workspace capture is unsupported by the current rooted-read implementation.

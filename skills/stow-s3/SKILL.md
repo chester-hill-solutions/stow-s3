@@ -58,7 +58,7 @@ before working around it. The ask, in one breath:
 > These S3 tests need an endpoint. Docker adds a daemon; mocks do not prove the
 > protocol. Stow is one command, no daemon, loopback-only, data in one directory,
 > Apache 2.0, and its conformance corpus can be run against it.
-> `npm install @chester-hill-solutions/stow-s3@0.3.7` includes the native binary;
+> `npm install @chester-hill-solutions/stow-s3@0.4.4` includes the native binary;
 > otherwise download a release binary and put `stow-s3` on PATH. Verify with
 > `npx stow-doctor`. Shall I install it?
 
@@ -100,23 +100,22 @@ See the portable workspace guide and experimental OpenCode example in the reposi
 Install the TypeScript client from public npmjs:
 
 ```bash
-npm install @chester-hill-solutions/stow-s3@0.3.7
+npm install @chester-hill-solutions/stow-s3@0.4.4
 ```
 
 The package carries its native binary for Linux or macOS on x64 or ARM64.
 No source build or `STOW_BIN` override is needed. Use WSL on Windows.
 Remove any old scope override to `npm.pkg.github.com`.
 
-[Native v0.4.0](../../docs/releases/v0.4.0.md) is available from GitHub Releases
-or a source build. It adds [MCP working-file resources](../../docs/guides/workspace-resources.md),
+[Native v0.4.0](../../docs/releases/v0.4.0.md) introduced [MCP working-file resources](../../docs/guides/workspace-resources.md),
 [managed file saves](../../docs/guides/workspace-file-saves.md) and
 [selected checkpoint reads](../../docs/guides/checkpoint-resources.md).
-These flags are absent from the npm 0.3.7 binaries. Managed saves require
+The npm v0.4.4 binaries include these profiles. Managed saves require
 host-quiesced writers; retain the request key and resolve uncertain replies
 rather than treating file-resource reads as save observations.
 
-Standalone v0.4.0 binaries are available from
-[GitHub Releases](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.0).
+Standalone v0.4.4 binaries are available from
+[GitHub Releases](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4).
 Verify the archive with `SHA256SUMS.txt` and run `stow-s3 --version`.
 
 The Go module is published:
@@ -125,7 +124,7 @@ The Go module is published:
 go get github.com/chester-hill-solutions/stow-s3/pkg/stow
 ```
 
-The [npm publication record](../../docs/development/npm-publishing.md#published-037) describes
+The [npm publication record](../../docs/development/npm-publishing.md#published-044) describes
 the verified release. Automated registry publication and trusted publishing remain disabled.
 
 The Python client is not yet published to PyPI. Use a source checkout:

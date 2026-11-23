@@ -6,10 +6,10 @@ checkpoint reads. The [release notes](../releases/v0.4.0.md) link the exact
 release checks. Host-quiesced coordination is required; native protocol checks
 do not qualify every model provider or external host.
 
-**Availability:** the editing flags and tools require a v0.4.0 native binary
-from [GitHub Releases](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.0)
-or a source build. The npm 0.3.7 binaries do not include them. See the
-[release notes](../releases/v0.4.0.md).
+**Availability:** Stow v0.4.4 includes this profile. Install the matching
+native binary from [GitHub Releases](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4),
+install the [npm package](getting-started.md#install-the-typescript-client),
+or build from source.
 
 Use the managed file tools when a host needs comparison before replacement and
 a retained result after a lost reply. The host prepares the workspace, supplies

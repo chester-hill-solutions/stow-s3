@@ -1,14 +1,13 @@
 # Connect a host to workspace files
 
-This development profile lets an MCP host read the ordinary files of an existing
-registered workspace. Use a v0.4.0 native executable, or build this checkout with
-`make build`. The connection needs the registry directory and workspace ID from
+This profile lets an MCP host read the ordinary files of an existing
+registered workspace. The connection needs the registry directory and workspace ID from
 workspace preparation; it does not adopt an arbitrary directory as an object store.
 
-**Availability:** use a v0.4.0 native binary from
-[GitHub Releases](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.0)
-or build from source. The npm 0.3.7 binaries do not include these flags or
-resources. See the [release notes](../releases/v0.4.0.md).
+**Availability:** Stow v0.4.4 includes this profile. Install the matching
+native binary from [GitHub Releases](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4),
+install the [npm package](getting-started.md#install-the-typescript-client),
+or build from source.
 
 ```sh
 /absolute/path/to/stow-s3 mcp \
