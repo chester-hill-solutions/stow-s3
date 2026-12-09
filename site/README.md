@@ -7,12 +7,11 @@ pages. Local preview scripts, build tools and package metadata are excluded from
 uploads. Markdown guides are rendered from the repository sources with the
 route manifest in `docs.mjs`.
 
-After reviewing site changes, deploy with Node.js 22.18 or later. The
-`cloudflare.config.ts` file is the source of truth for the Worker name,
-compatibility date, and custom domain. `wrangler.config.ts` contains only the
-`.build` asset directory required by the Wrangler bundler. The
-`build:cloudflare` script builds the static site before packaging it; the pinned
-assets-only builder does not execute Wrangler custom build commands.
+Use Node.js 24.22 or a later 24.x release for the Cloudflare deployment commands.
+The `cloudflare.config.ts` file defines the Worker name, compatibility date and
+custom domain. The `wrangler.config.ts` file points Wrangler at `.build`.
+The `build:cloudflare` script generates the static site before packaging it as
+Cloudflare Build Output v1.
 
 ```sh
 npm ci --ignore-scripts --prefix site
