@@ -76,5 +76,5 @@ func finish(value result, err error) (*mcp.CallToolResult, result, error) {
 	if len(encoded) > maxResponseBytes {
 		return finish(result{}, fmt.Errorf("response exceeds byte limit; request a smaller page"))
 	}
-	return &mcp.CallToolResult{IsError: value.Error != nil, Content: []mcp.Content{&mcp.TextContent{Text: string(encoded)}}}, value, nil
+	return &mcp.CallToolResult{IsError: value.Error != nil, StructuredContent: json.RawMessage(encoded), Content: []mcp.Content{&mcp.TextContent{Text: string(encoded)}}}, value, nil
 }
