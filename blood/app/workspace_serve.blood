@@ -1,7 +1,7 @@
 /// `workspace serve`: announce the workspace readiness record and wait for signals.
 namespace stow_blood;
 
-pub fn ws_serve_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Signals, std.sys.Net, std.sys.Clock, std.sys.Random } {
+pub fn ws_serve_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Signals, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let id: str = ws_flag(args, start, "id")
     if id == "" { std.sys.Stdio.eprintln("workspace serve requires --id"); return false }
     let team: str = ws_flag(args, start, "team")
@@ -40,20 +40,41 @@ pub fn ws_serve_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Stdio, s
     result.push(",\"secret_access_key\":")
     result.push(json_string(secret_key))
     result.push("}\n")
+    let watcher: std.sys.SignalWatcher = try { std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])? }
+        catch { std.sys.IoError { .. } => { std.sys.Net.close_quiet(move listener); return false } }
     let ready_fd: i32 = parse_i32(ws_flag(args, start, "ready-fd"), -1i32)
     if ready_fd >= 0i32 {
         if !write_ready_fd(ready_fd, result) {
             std.sys.Stdio.eprintln("workspace serve: failed to write readiness")
+            std.sys.SignalWatcher.close(move watcher) ?? ()
             std.sys.Net.close_quiet(move listener)
             return false
         }
     } else {
         print_out(result)
     }
-    let watcher: std.sys.SignalWatcher = try { std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])? }
-        catch { std.sys.IoError { .. } => { std.sys.Net.close_quiet(move listener); return false } }
-    let _ = try { std.sys.Signals.wait(watcher, Option<u64>.None)?; true } catch { std.sys.IoError { .. } => false }
+    let created: str = if ws_field(record, "created") != "" { ws_field(record, "created") } else { std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() }) }
+    let serve_creds: Credentials = Credentials { access_key: access_key.clone(), secret_key: secret_key.clone(), signing_region: "us-east-1" }
+    let options: http.ServeOptions = http.ServeOptions {
+        addr: http.LOOPBACK,
+        config: http.Config { max_body: max_request_bytes.to_u64() },
+        max_conns: max_concurrent.to_u64(),
+        tick_ms: Option<u64>.None,
+        drain_ms: 5000u64,
+    }
+    let outcome: Result<(), str> = provide { WorkspaceServeApp(root.clone(), bucket.clone(), serve_creds, created) } {
+        try {
+            http.serve_on_signals(listener, watcher, options, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
+            Result<(), str>.Ok(())
+        } catch {
+            std.sys.IoError { .. } => Result<(), str>.Err("workspace serve: server i/o error"),
+            _ => Result<(), str>.Err("workspace serve: route conflict"),
+        }
+    }
     std.sys.SignalWatcher.close(move watcher) ?? ()
     std.sys.Net.close_quiet(move listener)
-    true
+    match outcome {
+        .Ok(_) => true,
+        .Err(message) => { std.sys.Stdio.eprintln(message); false },
+    }
 }

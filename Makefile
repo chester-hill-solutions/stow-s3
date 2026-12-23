@@ -53,7 +53,7 @@ test-blood: blood-check blood-lint blood-test blood-build blood-app-dev blood-ap
 	STOW_CONFORMANCE_BACKEND=runtime STOW_CONFORMANCE_RUNTIME_BACKEND=blood $(PINNED_GO) test ./conformance -count=1
 	STOW_CONFORMANCE_EXTERNAL=blood $(PINNED_GO) test ./conformance -count=1
 	STOW_CONFORMANCE_EXTERNAL=blood STOW_BLOOD_APP=$(CURDIR)/bin/stow-blood-plain $(PINNED_GO) test ./conformance -count=1
-	STOW_BLOOD_APP=$(CURDIR)/bin/stow-blood $(PINNED_GO) test ./cmd/stow-s3 -run TestBloodMCP -count=1
+	STOW_BLOOD_APP=$(CURDIR)/bin/stow-blood $(PINNED_GO) test ./cmd/stow-s3 -run 'TestBlood(MCP|WorkspaceServe)' -count=1
 	STOW_CONTRACT_BINARY=$(CURDIR)/bin/stow-blood $(PINNED_GO) test ./conformance -run TestWorkspaceContractHoldsInTheCLI -count=1
 
 # -trimpath matches the native build and is what makes the artifact reproducible

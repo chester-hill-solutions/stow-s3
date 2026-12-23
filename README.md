@@ -559,11 +559,17 @@ splits storage (`stow_core`), the HTTP app (`stow_app`), the C ABI library
 caching and offline reads, CORS preflight, `--read-only`, quotas and
 request limits (`--max-bytes`, `--max-objects`, `--max-request-bytes`,
 `--max-concurrent-requests`), the local `/_stow/*` admin routes (`health`,
-`status`, `inspect`, `metrics`) and `mcp` with the object profile
-(`--object-dir`, `--bucket`). The Go server still carries `workspace`, the MCP
-workspace/HTTP/browser profiles, run-through outbox/live-write semantics parity and parent-death features. See
-[blood/README.md](blood/README.md) for the architecture, wire protocol and test
-commands.
+`status`, `inspect`, `metrics`), the full `workspace` verb set (matching the Go
+workspace CLI contract), and `mcp` object/workspace profiles over stdio and
+streamable HTTP with resources, guarded edits, browser UI and handoff bundles.
+Workspace registries, checkpoints, tar.gz archives, handoff references and delta
+documents are Go-compatible in both directions, and `workspace serve` exposes an
+authenticated loopback S3 endpoint over the workspace directory. Live-write
+outboxes use the durable journal, per-key ordering, retry/discard routes and
+lost-reply reconciliation. The remaining parity gaps are narrow: Go protobuf
+outbox journal reading, portable object checkpoints, capture request-key/timeout
+and policy/retention edge semantics. See [blood/README.md](blood/README.md) for
+the architecture, wire protocol and test commands.
 
 ## Quick start: TypeScript
 

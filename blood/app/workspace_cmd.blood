@@ -69,7 +69,7 @@ priv fn workspace_verb_help(verb: str) needs { std.sys.Stdio } {
     }
 }
 
-pub fn run_workspace_cmd(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.os.Libc, std.sys.Signals, std.sys.Net } {
+pub fn run_workspace_cmd(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.os.Libc, std.sys.Signals, std.sys.Net, std.sys.Poll } {
     if args.len() <= start {
         std.sys.Stdio.eprintln(workspace_usage())
         return 1u8
