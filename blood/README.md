@@ -200,7 +200,7 @@ object and workspace profiles over stdio and streamable HTTP (`--object-dir`,
 `--workspace-edit`, `--browser`, `--export-root`, `--adopt-root`), and all 17
 `workspace` verbs. The workspace registry, `.stow` identity, checkpoint manifests, tar.gz archives, handoff references/bundles and delta documents are Go-compatible in both directions, and the CLI contract in `conformance/workspace/cases.json` passes against the Blood binary. The remaining parity gaps are:
 
-- Workspace contract edge semantics: portable object checkpoints, capture request keys/timeout/resolve, retention/policy/authorization decisions, live session locks and recovery holds
+- Workspace contract edge semantics: portable object checkpoints, capture deadline cancellation, policy/authorization decisions, live session locks and recovery holds
 - Run-through completion: native protobuf outbox journal reading and remaining cache-aware details
 
 Until those are finished, use the Go server (`go build ./cmd/stow-s3`) where exact Go-format interop is required.
