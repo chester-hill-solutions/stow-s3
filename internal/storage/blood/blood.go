@@ -1,9 +1,5 @@
 //go:build cgo && (darwin || linux)
 
-// Package blood is the cgo bridge to the Blood implementation of stow's storage
-// backend in blood/. The Blood library owns the object model, validation,
-// checksums, multipart assembly and persistence; this package only marshals
-// requests and maps the Blood error vocabulary onto internal/storage sentinels.
 package blood
 
 /*
@@ -63,7 +59,6 @@ import (
 	"github.com/chester-hill-solutions/stow-s3/internal/storage"
 )
 
-// Store is a storage.Store backed by the Blood library.
 type Store struct {
 	mu           sync.Mutex
 	handle       uint64
@@ -82,26 +77,21 @@ var (
 	_ storage.StagedWriteStore       = (*Store)(nil)
 )
 
-// Available reports whether this build links the Blood backend.
 func Available() bool { return true }
 
-// IsStore reports whether store is a Blood-backed store.
-func IsStore(store any) bool {
+func IsStore(store interface{}) bool {
 	_, ok := store.(*Store)
 	return ok
 }
 
-// NewMemoryStore opens an in-memory Blood store.
 func NewMemoryStore() (*Store, error) {
 	return New("memory", "")
 }
 
-// NewFilesystemStore opens a filesystem-backed Blood store rooted at dir.
 func NewFilesystemStore(dir string) (*Store, error) {
 	return New("filesystem", dir)
 }
 
-// New opens a Blood store of the given kind ("memory" or "filesystem").
 func New(kind, dir string) (*Store, error) {
 	kindBytes := []byte(kind)
 	dirBytes := []byte(dir)
@@ -166,67 +156,37 @@ func (e *bloodError) Is(target error) bool {
 	return target == sentinelFor(e.code)
 }
 
-func sentinelFor(code string) error {
-	switch code {
-	case "BucketNotFound":
-		return storage.ErrBucketNotFound
-	case "InvalidBucketName":
-		return storage.ErrInvalidBucketName
-	case "BucketExists":
-		return storage.ErrBucketExists
-	case "ObjectNotFound":
-		return storage.ErrObjectNotFound
-	case "InvalidKey":
-		return storage.ErrInvalidKey
-	case "InvalidUpload":
-		return storage.ErrInvalidUpload
-	case "InvalidPart":
-		return storage.ErrInvalidPart
-	case "ObjectUncertain":
-		return storage.ErrObjectUncertain
-	case "EntityTooSmall":
-		return storage.ErrEntityTooSmall
-	case "UploadNotFound":
-		return storage.ErrUploadNotFound
-	case "NoSuchUpload":
-		return storage.ErrNoSuchUpload
-	case "PreconditionFailed":
-		return storage.ErrPreconditionFailed
-	case "ChecksumMismatch":
-		return storage.ErrChecksumMismatch
-	case "MD5Mismatch":
-		return storage.ErrMD5Mismatch
-	case "BucketNotEmpty":
-		return storage.ErrBucketNotEmpty
-	case "MultipartUnsupported":
-		return storage.ErrMultipartUnsupported
-	case "WorkspaceFileUnsupported":
-		return storage.ErrWorkspaceFileUnsupported
-	case "WorkspaceFileTooLarge":
-		return storage.ErrWorkspaceFileTooLarge
-	case "ChecksumTypeUnsupported":
-		return storage.ErrChecksumTypeUnsupported
-	case "SaveConflict":
-		return storage.ErrSaveConflict
-	case "InvalidSaveRequest":
-		return storage.ErrInvalidSaveRequest
-	case "SaveRequestConflict":
-		return storage.ErrSaveRequestConflict
-	case "SaveRequestNotFound":
-		return storage.ErrSaveRequestNotFound
-	case "SaveRequestNotCommitted":
-		return storage.ErrSaveRequestNotCommitted
-	case "SaveRequestUnknown":
-		return storage.ErrSaveRequestUnknown
-	case "SaveRequestFull":
-		return storage.ErrSaveRequestFull
-	case "SaveRequestsUnsupported":
-		return storage.ErrSaveRequestsUnsupported
-	default:
-		return nil
-	}
+var storageSentinels = map[string]error{
+	"BucketNotFound":           storage.ErrBucketNotFound,
+	"InvalidBucketName":        storage.ErrInvalidBucketName,
+	"BucketExists":             storage.ErrBucketExists,
+	"ObjectNotFound":           storage.ErrObjectNotFound,
+	"InvalidKey":               storage.ErrInvalidKey,
+	"InvalidUpload":            storage.ErrInvalidUpload,
+	"InvalidPart":              storage.ErrInvalidPart,
+	"ObjectUncertain":          storage.ErrObjectUncertain,
+	"EntityTooSmall":           storage.ErrEntityTooSmall,
+	"UploadNotFound":           storage.ErrUploadNotFound,
+	"NoSuchUpload":             storage.ErrNoSuchUpload,
+	"PreconditionFailed":       storage.ErrPreconditionFailed,
+	"ChecksumMismatch":         storage.ErrChecksumMismatch,
+	"MD5Mismatch":              storage.ErrMD5Mismatch,
+	"BucketNotEmpty":           storage.ErrBucketNotEmpty,
+	"MultipartUnsupported":     storage.ErrMultipartUnsupported,
+	"WorkspaceFileUnsupported": storage.ErrWorkspaceFileUnsupported,
+	"WorkspaceFileTooLarge":    storage.ErrWorkspaceFileTooLarge,
+	"ChecksumTypeUnsupported":  storage.ErrChecksumTypeUnsupported,
+	"SaveConflict":             storage.ErrSaveConflict,
+	"InvalidSaveRequest":       storage.ErrInvalidSaveRequest,
+	"SaveRequestConflict":      storage.ErrSaveRequestConflict,
+	"SaveRequestNotFound":      storage.ErrSaveRequestNotFound,
+	"SaveRequestNotCommitted":  storage.ErrSaveRequestNotCommitted,
+	"SaveRequestUnknown":       storage.ErrSaveRequestUnknown,
+	"SaveRequestFull":          storage.ErrSaveRequestFull,
+	"SaveRequestsUnsupported":  storage.ErrSaveRequestsUnsupported,
 }
 
+func sentinelFor(code string) error { return storageSentinels[code] }
 func decodeEnvelope(response []byte) (json.RawMessage, error) {
 	var env envelope
 	if err := json.Unmarshal(response, &env); err != nil {
@@ -236,8 +196,6 @@ func decodeEnvelope(response []byte) (json.RawMessage, error) {
 		if env.Error == "" {
 			return nil, errors.New("blood: backend error")
 		}
-		// Return the exact sentinel when no extra payload rides along: some
-		// handlers compare the error by identity rather than errors.Is.
 		if sentinel := sentinelFor(env.Error); sentinel != nil && env.Deleted == nil {
 			return nil, sentinel
 		}
@@ -246,7 +204,7 @@ func decodeEnvelope(response []byte) (json.RawMessage, error) {
 	return env.Data, nil
 }
 
-func (s *Store) invokeLocked(req map[string]any, body []byte) (json.RawMessage, error) {
+func (s *Store) invokeLocked(req map[string]interface{}, body []byte) (json.RawMessage, error) {
 	if s.closed {
 		return nil, errors.New("blood: store is closed")
 	}
@@ -288,17 +246,17 @@ func (s *Store) invokeLocked(req map[string]any, body []byte) (json.RawMessage, 
 	}
 }
 
-func (s *Store) callLocked(req map[string]any) (json.RawMessage, error) {
+func (s *Store) callLocked(req map[string]interface{}) (json.RawMessage, error) {
 	return s.invokeLocked(req, nil)
 }
 
-func (s *Store) call(req map[string]any) (json.RawMessage, error) {
+func (s *Store) call(req map[string]interface{}) (json.RawMessage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.callLocked(req)
 }
 
-func (s *Store) callBody(req map[string]any, body []byte) (json.RawMessage, error) {
+func (s *Store) callBody(req map[string]interface{}, body []byte) (json.RawMessage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.invokeLocked(req, body)
@@ -306,9 +264,6 @@ func (s *Store) callBody(req map[string]any, body []byte) (json.RawMessage, erro
 
 type sizeHinter interface{ ReadSize() int64 }
 
-// readBody reads a request body, using an exact allocation when the caller
-// advertises its size. This keeps streaming writes within a bounded multiple of
-// the payload size instead of growing through io.ReadAll.
 func readBody(body io.Reader) ([]byte, error) {
 	if body == nil {
 		return []byte{}, nil
@@ -344,7 +299,6 @@ type bytesReadCloser struct {
 
 func (*bytesReadCloser) Close() error { return nil }
 
-// TakeBytes hands the already-allocated body to the runtime without a second copy.
 func (r *bytesReadCloser) TakeBytes() ([]byte, error) { return r.data, nil }
 
 func encodeMeta(metadata map[string]string) [][]string {
@@ -470,17 +424,17 @@ func b64Keys(keys []string) []string {
 }
 
 func (s *Store) CreateBucket(_ context.Context, name string) error {
-	_, err := s.call(map[string]any{"op": "create_bucket", "bucket": name})
+	_, err := s.call(map[string]interface{}{"op": "create_bucket", "bucket": name})
 	return err
 }
 
 func (s *Store) DeleteBucket(_ context.Context, name string) error {
-	_, err := s.call(map[string]any{"op": "delete_bucket", "bucket": name})
+	_, err := s.call(map[string]interface{}{"op": "delete_bucket", "bucket": name})
 	return err
 }
 
 func (s *Store) HeadBucket(_ context.Context, name string) (*storage.BucketInfo, error) {
-	data, err := s.call(map[string]any{"op": "head_bucket", "bucket": name})
+	data, err := s.call(map[string]interface{}{"op": "head_bucket", "bucket": name})
 	if err != nil {
 		return nil, err
 	}
@@ -495,7 +449,7 @@ func (s *Store) HeadBucket(_ context.Context, name string) (*storage.BucketInfo,
 }
 
 func (s *Store) ListBuckets(_ context.Context) ([]storage.BucketInfo, error) {
-	data, err := s.call(map[string]any{"op": "list_buckets"})
+	data, err := s.call(map[string]interface{}{"op": "list_buckets"})
 	if err != nil {
 		return nil, err
 	}
@@ -515,7 +469,7 @@ func (s *Store) ListBuckets(_ context.Context) ([]storage.BucketInfo, error) {
 	return out, nil
 }
 
-func (s *Store) requestRawLocked(req map[string]any, ranged bool) (*storage.ObjectMeta, []byte, error) {
+func (s *Store) requestRawLocked(req map[string]interface{}, ranged bool) (*storage.ObjectMeta, []byte, error) {
 	if s.closed {
 		return nil, nil, errors.New("blood: store is closed")
 	}
@@ -574,20 +528,19 @@ func (s *Store) requestRawLocked(req map[string]any, ranged bool) (*storage.Obje
 }
 
 func (s *Store) getRawLocked(bucket, key string) (*storage.ObjectMeta, []byte, error) {
-	return s.requestRawLocked(map[string]any{"op": "get_object", "bucket": bucket, "key_b64": b64Key(key)}, false)
+	return s.requestRawLocked(map[string]interface{}{"op": "get_object", "bucket": bucket, "key_b64": b64Key(key)}, false)
 }
 
 func (s *Store) getRawRangeLocked(bucket, key string, offset, length int64) (*storage.ObjectMeta, []byte, error) {
 	if offset < 0 || length < 0 {
 		return nil, nil, fmt.Errorf("blood: negative object range")
 	}
-	return s.requestRawLocked(map[string]any{
+	return s.requestRawLocked(map[string]interface{}{
 		"op": "get_object_range", "bucket": bucket, "key_b64": b64Key(key),
 		"offset": uint64(offset), "length": uint64(length),
 	}, true)
 }
 
-// OpenObjectRange reads only the requested byte span from the Blood store.
 func (s *Store) OpenObjectRange(_ context.Context, bucket, key string, span storage.ObjectRange) (io.ReadCloser, *storage.ObjectMeta, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -599,9 +552,7 @@ func (s *Store) OpenObjectRange(_ context.Context, bucket, key string, span stor
 }
 
 func (s *Store) PutObject(_ context.Context, bucket, key string, body io.Reader, opts storage.PutOptions) (*storage.ObjectMeta, error) {
-	// Refuse an impossible request before consuming its body, matching the
-	// storage contract that a missing bucket is knowable from the request alone.
-	if _, err := s.call(map[string]any{"op": "put_precheck", "bucket": bucket, "key_b64": b64Key(key)}); err != nil {
+	if _, err := s.call(map[string]interface{}{"op": "put_precheck", "bucket": bucket, "key_b64": b64Key(key)}); err != nil {
 		return nil, err
 	}
 	if body == nil {
@@ -614,10 +565,6 @@ func (s *Store) PutObject(_ context.Context, bucket, key string, body io.Reader,
 	return s.putData(bucket, key, data, opts)
 }
 
-// stagedObject is an object whose body has been read and whose publication is
-// deferred until Commit. Implementing StagedWriteStore lets the runtime release
-// its lock while a streaming body (which may itself be a runtime object stream) is
-// read, avoiding a lock inversion on copies with metadata replacement.
 type stagedObject struct {
 	store  *Store
 	bucket string
@@ -632,10 +579,8 @@ func (p *stagedObject) Commit(_ context.Context) (*storage.ObjectMeta, error) {
 
 func (p *stagedObject) Abort(context.Context) error { return nil }
 
-// StageObject validates the target and reads the body before publication, outside
-// any runtime lock held for streaming writes.
 func (s *Store) StageObject(_ context.Context, bucket, key string, body io.Reader, opts storage.PutOptions) (storage.StagedObject, error) {
-	if _, err := s.call(map[string]any{"op": "put_precheck", "bucket": bucket, "key_b64": b64Key(key)}); err != nil {
+	if _, err := s.call(map[string]interface{}{"op": "put_precheck", "bucket": bucket, "key_b64": b64Key(key)}); err != nil {
 		return nil, err
 	}
 	if body == nil {
@@ -648,7 +593,7 @@ func (s *Store) StageObject(_ context.Context, bucket, key string, body io.Reade
 	return &stagedObject{store: s, bucket: bucket, key: key, data: data, opts: opts}, nil
 }
 
-func putRequest(op, bucket, key string, opts storage.PutOptions) map[string]any {
+func putRequest(op, bucket, key string, opts storage.PutOptions) map[string]interface{} {
 	guardPresent := opts.Guard != nil
 	guardAbsent := false
 	guardFingerprint := ""
@@ -656,7 +601,7 @@ func putRequest(op, bucket, key string, opts storage.PutOptions) map[string]any 
 		guardAbsent = opts.Guard.Absent
 		guardFingerprint = hex.EncodeToString(opts.Guard.Fingerprint[:])
 	}
-	return map[string]any{
+	return map[string]interface{}{
 		"op":                 op,
 		"bucket":             bucket,
 		"key_b64":            b64Key(key),
@@ -700,7 +645,7 @@ func (s *Store) GetObject(_ context.Context, bucket, key string) (io.ReadCloser,
 }
 
 func (s *Store) HeadObject(_ context.Context, bucket, key string) (*storage.ObjectMeta, error) {
-	data, err := s.call(map[string]any{"op": "head_object", "bucket": bucket, "key_b64": b64Key(key)})
+	data, err := s.call(map[string]interface{}{"op": "head_object", "bucket": bucket, "key_b64": b64Key(key)})
 	if err != nil {
 		return nil, err
 	}
@@ -713,7 +658,7 @@ func (s *Store) HeadObject(_ context.Context, bucket, key string) (*storage.Obje
 }
 
 func (s *Store) DeleteObject(_ context.Context, bucket, key string) error {
-	_, err := s.call(map[string]any{"op": "delete_object", "bucket": bucket, "key_b64": b64Key(key)})
+	_, err := s.call(map[string]interface{}{"op": "delete_object", "bucket": bucket, "key_b64": b64Key(key)})
 	return err
 }
 
@@ -722,7 +667,7 @@ func (s *Store) DeleteObjects(_ context.Context, bucket string, keys []string) (
 }
 
 func (s *Store) deleteObjectsRaw(bucket string, keys []string) ([]string, error) {
-	data, err := s.call(map[string]any{"op": "delete_objects", "bucket": bucket, "keys_b64": b64Keys(keys)})
+	data, err := s.call(map[string]interface{}{"op": "delete_objects", "bucket": bucket, "keys_b64": b64Keys(keys)})
 	if err != nil {
 		var be *bloodError
 		if errors.As(err, &be) && be.deleted != nil {
@@ -749,7 +694,7 @@ func (s *Store) CopyObject(_ context.Context, srcBucket, srcKey, dstBucket, dstK
 }
 
 func (s *Store) CopyObjectCond(_ context.Context, req storage.CopyRequest) (*storage.ObjectMeta, error) {
-	data, err := s.call(map[string]any{
+	data, err := s.call(map[string]interface{}{
 		"op":                         "copy_object",
 		"source_bucket":              req.SourceBucket,
 		"source_key_b64":             b64Key(req.SourceKey),
@@ -772,7 +717,7 @@ func (s *Store) CopyObjectCond(_ context.Context, req storage.CopyRequest) (*sto
 }
 
 func (s *Store) ListObjectsV2(_ context.Context, bucket string, opts storage.ListOptions) (*storage.ListResult, error) {
-	data, err := s.call(map[string]any{
+	data, err := s.call(map[string]interface{}{
 		"op":                 "list_objects_v2",
 		"bucket":             bucket,
 		"prefix":             opts.Prefix,
@@ -810,7 +755,7 @@ func (s *Store) ListObjectsV2(_ context.Context, bucket string, opts storage.Lis
 }
 
 func (s *Store) CreateMultipartUpload(_ context.Context, bucket, key string, opts storage.MultipartOptions) (*storage.MultipartUpload, error) {
-	data, err := s.call(map[string]any{
+	data, err := s.call(map[string]interface{}{
 		"op":                 "create_multipart",
 		"bucket":             bucket,
 		"key_b64":            b64Key(key),
@@ -831,7 +776,7 @@ func (s *Store) CreateMultipartUpload(_ context.Context, bucket, key string, opt
 }
 
 func (s *Store) GetMultipartUpload(_ context.Context, uploadID string) (*storage.MultipartUpload, error) {
-	data, err := s.call(map[string]any{"op": "get_multipart", "upload_id": uploadID})
+	data, err := s.call(map[string]interface{}{"op": "get_multipart", "upload_id": uploadID})
 	if err != nil {
 		return nil, err
 	}
@@ -851,7 +796,7 @@ func (s *Store) UploadPart(_ context.Context, uploadID string, partNumber int, b
 	if err != nil {
 		return nil, err
 	}
-	data, err := s.callBody(map[string]any{
+	data, err := s.callBody(map[string]interface{}{
 		"op":          "upload_part",
 		"upload_id":   uploadID,
 		"part_number": partNumber,
@@ -876,14 +821,14 @@ func (s *Store) CompleteMultipartUploadWithChecksum(_ context.Context, uploadID 
 }
 
 func (s *Store) completeMultipart(uploadID string, parts []storage.PartInfo, claim storage.CompletionClaim) (*storage.ObjectMeta, error) {
-	wireParts := make([]map[string]any, 0, len(parts))
+	wireParts := make([]map[string]interface{}, 0, len(parts))
 	for _, part := range parts {
-		wireParts = append(wireParts, map[string]any{
+		wireParts = append(wireParts, map[string]interface{}{
 			"part_number": part.PartNumber,
 			"etag":        part.ETag,
 		})
 	}
-	data, err := s.call(map[string]any{
+	data, err := s.call(map[string]interface{}{
 		"op":              "complete_multipart",
 		"upload_id":       uploadID,
 		"parts":           wireParts,
@@ -903,12 +848,12 @@ func (s *Store) completeMultipart(uploadID string, parts []storage.PartInfo, cla
 }
 
 func (s *Store) AbortMultipartUpload(_ context.Context, uploadID string) error {
-	_, err := s.call(map[string]any{"op": "abort_multipart", "upload_id": uploadID})
+	_, err := s.call(map[string]interface{}{"op": "abort_multipart", "upload_id": uploadID})
 	return err
 }
 
 func (s *Store) ListParts(_ context.Context, uploadID string) ([]storage.PartInfo, error) {
-	data, err := s.call(map[string]any{"op": "list_parts", "upload_id": uploadID})
+	data, err := s.call(map[string]interface{}{"op": "list_parts", "upload_id": uploadID})
 	if err != nil {
 		return nil, err
 	}
@@ -925,10 +870,8 @@ func (s *Store) ListParts(_ context.Context, uploadID string) ([]storage.PartInf
 	return out, nil
 }
 
-// ListPartsPage is the paginated ListParts extension the runtime and S3 surface
-// type-assert for.
 func (s *Store) ListPartsPage(_ context.Context, uploadID string, opts storage.ListPartsOptions) (*storage.ListPartsResult, error) {
-	data, err := s.call(map[string]any{
+	data, err := s.call(map[string]interface{}{
 		"op":                 "list_parts_page",
 		"upload_id":          uploadID,
 		"part_number_marker": opts.PartNumberMarker,
@@ -961,7 +904,7 @@ func (s *Store) ListPartsPage(_ context.Context, uploadID string, opts storage.L
 }
 
 func (s *Store) ValidateMultipartUpload(_ context.Context, uploadID, bucket, key string) error {
-	_, err := s.call(map[string]any{
+	_, err := s.call(map[string]interface{}{
 		"op":        "validate_multipart",
 		"upload_id": uploadID,
 		"bucket":    bucket,
@@ -971,7 +914,7 @@ func (s *Store) ValidateMultipartUpload(_ context.Context, uploadID, bucket, key
 }
 
 func (s *Store) ListMultipartUploads(_ context.Context, bucket string, opts storage.MultipartListOptions) (*storage.MultipartListResult, error) {
-	data, err := s.call(map[string]any{
+	data, err := s.call(map[string]interface{}{
 		"op":               "list_multipart_uploads",
 		"bucket":           bucket,
 		"prefix":           opts.Prefix,
@@ -1015,7 +958,7 @@ func (s *Store) ListMultipartUploads(_ context.Context, bucket string, opts stor
 }
 
 func (s *Store) UsageRevision(_ context.Context) (uint64, error) {
-	data, err := s.call(map[string]any{"op": "usage_revision"})
+	data, err := s.call(map[string]interface{}{"op": "usage_revision"})
 	if err != nil {
 		return 0, err
 	}
@@ -1029,7 +972,7 @@ func (s *Store) UsageRevision(_ context.Context) (uint64, error) {
 }
 
 func (s *Store) ScanObjectUsage(_ context.Context, bucket string) (storage.ObjectUsage, error) {
-	data, err := s.call(map[string]any{"op": "scan_object_usage", "bucket": bucket})
+	data, err := s.call(map[string]interface{}{"op": "scan_object_usage", "bucket": bucket})
 	if err != nil {
 		return storage.ObjectUsage{}, err
 	}
@@ -1043,9 +986,6 @@ func (s *Store) ScanObjectUsage(_ context.Context, bucket string) (storage.Objec
 	return storage.ObjectUsage{Bytes: resp.Bytes, Objects: resp.Objects}, nil
 }
 
-// SupportsDurableSaveRequests reports whether this store keeps durable save
-// request receipts. The volatile memory store keeps an in-process journal but
-// does not promise durability across processes.
 func (s *Store) SupportsDurableSaveRequests() bool { return s.durableSaves }
 
 type wireReceipt struct {
@@ -1073,8 +1013,6 @@ func (r wireReceipt) toStorage() (storage.SaveReceipt, error) {
 	return receipt, err
 }
 
-// ReplaySaveRequest reports whether the Blood store already holds a receipt for
-// this request key and meaning.
 func (s *Store) ReplaySaveRequest(_ context.Context, bucket, key string, data []byte, opts storage.PutOptions) (storage.SaveReceipt, bool, error) {
 	response, err := s.callBody(putRequest("replay_save_request", bucket, key, opts), data)
 	if err != nil {
@@ -1088,9 +1026,8 @@ func (s *Store) ReplaySaveRequest(_ context.Context, bucket, key string, data []
 	return converted, receipt.Found, receiptErr
 }
 
-// ResolveSaveRequest looks up a retained save request by request key.
 func (s *Store) ResolveSaveRequest(_ context.Context, bucket, key, requestKey string) (storage.SaveReceipt, error) {
-	response, err := s.call(map[string]any{
+	response, err := s.call(map[string]interface{}{
 		"op":          "resolve_save_request",
 		"bucket":      bucket,
 		"key_b64":     b64Key(key),

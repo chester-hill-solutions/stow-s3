@@ -209,6 +209,46 @@ func newTestEnv(t *testing.T) *testEnv {
 	}
 }
 
+func parseBloodReadyLine(line string) (string, string, string) {
+	var endpoint, accessKey, secretKey string
+	for _, field := range strings.Fields(line) {
+		switch {
+		case strings.HasPrefix(field, "endpoint="):
+			endpoint = strings.TrimPrefix(field, "endpoint=")
+		case strings.HasPrefix(field, "access_key="):
+			accessKey = strings.TrimPrefix(field, "access_key=")
+		case strings.HasPrefix(field, "secret_key="):
+			secretKey = strings.TrimPrefix(field, "secret_key=")
+		}
+	}
+	return endpoint, accessKey, secretKey
+}
+
+func waitBloodReady(t *testing.T, cmd *exec.Cmd, stdout interface{ Read([]byte) (int, error) }) string {
+	t.Helper()
+	readyCh := make(chan string, 1)
+	go func() {
+		scanner := bufio.NewScanner(stdout)
+		for scanner.Scan() {
+			line := scanner.Text()
+			if strings.HasPrefix(line, "STOW_READY ") {
+				select {
+				case readyCh <- line:
+				default:
+				}
+			}
+		}
+	}()
+	select {
+	case line := <-readyCh:
+		return line
+	case <-time.After(10 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatalf("blood app did not print STOW_READY")
+		return ""
+	}
+}
+
 func newBloodAppTestEnv(t *testing.T) *testEnv {
 	t.Helper()
 	binary := os.Getenv("STOW_BLOOD_APP")
@@ -223,37 +263,8 @@ func newBloodAppTestEnv(t *testing.T) *testEnv {
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start blood app %s: %v", binary, err)
 	}
-	readyCh := make(chan string, 1)
-	go func() {
-		scanner := bufio.NewScanner(stdout)
-		for scanner.Scan() {
-			line := scanner.Text()
-			if strings.HasPrefix(line, "STOW_READY ") {
-				select {
-				case readyCh <- line:
-				default:
-				}
-			}
-		}
-	}()
-	var line string
-	select {
-	case line = <-readyCh:
-	case <-time.After(10 * time.Second):
-		_ = cmd.Process.Kill()
-		t.Fatalf("blood app did not print STOW_READY")
-	}
-	var endpoint, accessKey, secretKey string
-	for _, field := range strings.Fields(line) {
-		switch {
-		case strings.HasPrefix(field, "endpoint="):
-			endpoint = strings.TrimPrefix(field, "endpoint=")
-		case strings.HasPrefix(field, "access_key="):
-			accessKey = strings.TrimPrefix(field, "access_key=")
-		case strings.HasPrefix(field, "secret_key="):
-			secretKey = strings.TrimPrefix(field, "secret_key=")
-		}
-	}
+	line := waitBloodReady(t, cmd, stdout)
+	endpoint, accessKey, secretKey := parseBloodReadyLine(line)
 	if endpoint == "" {
 		_ = cmd.Process.Kill()
 		t.Fatalf("blood app ready line missing endpoint: %q", line)

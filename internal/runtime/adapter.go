@@ -10,8 +10,6 @@ import (
 	"github.com/chester-hill-solutions/stow-s3/internal/storage"
 )
 
-// StoreAdapter exposes an Instance through the storage.Store compatibility
-// contract. All operations pass through the instance so runtime lifecycle,
 // quotas, and usage accounting remain authoritative.
 type StoreAdapter struct {
 	instance *Instance

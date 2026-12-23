@@ -296,6 +296,30 @@ func TestBloodRejectsInvalidUTF8Key(t *testing.T) {
 	}
 }
 
+func assertBloodSaveReplayConflicts(t *testing.T, store *Store, ctx context.Context, opts storage.PutOptions) {
+	t.Helper()
+	if _, _, err := store.ReplaySaveRequest(ctx, "saved", "report", []byte("different"), opts); !errors.Is(err, storage.ErrSaveRequestConflict) {
+		t.Fatalf("conflicting replay = %v, want ErrSaveRequestConflict", err)
+	}
+	if _, err := store.ResolveSaveRequest(ctx, "saved", "different", opts.RequestKey); !errors.Is(err, storage.ErrSaveRequestConflict) {
+		t.Fatalf("resolve for another key = %v, want ErrSaveRequestConflict", err)
+	}
+	if _, _, err := store.ReplaySaveRequest(ctx, "saved", "report", []byte("first"), storage.PutOptions{RequestKey: "", Guard: &storage.WriteGuard{Absent: true}}); !errors.Is(err, storage.ErrInvalidSaveRequest) {
+		t.Fatalf("replay with empty request key = %v, want ErrInvalidSaveRequest", err)
+	}
+}
+
+func assertBloodSaveResolveAfterReopen(t *testing.T, reopened *Store, ctx context.Context, opts storage.PutOptions, original *storage.ObjectMeta) {
+	t.Helper()
+	receipt, err := reopened.ResolveSaveRequest(ctx, "saved", "report", opts.RequestKey)
+	if err != nil || receipt.Meta == nil || receipt.Meta.VersionID != original.VersionID {
+		t.Fatalf("resolve after reopen = %+v err=%v", receipt, err)
+	}
+	if _, err := reopened.ResolveSaveRequest(ctx, "saved", "report", "never-written"); !errors.Is(err, storage.ErrSaveRequestNotFound) {
+		t.Fatalf("resolve missing = %v, want ErrSaveRequestNotFound", err)
+	}
+}
+
 func TestBloodSaveRequestReplayAndResolve(t *testing.T) {
 	dir := t.TempDir()
 	store, err := NewFilesystemStore(dir)
@@ -323,15 +347,7 @@ func TestBloodSaveRequestReplayAndResolve(t *testing.T) {
 	if err != nil || !found || receipt.Meta == nil || receipt.Meta.VersionID != original.VersionID {
 		t.Fatalf("replay = %+v found=%v err=%v", receipt, found, err)
 	}
-	if _, _, err := store.ReplaySaveRequest(ctx, "saved", "report", []byte("different"), opts); !errors.Is(err, storage.ErrSaveRequestConflict) {
-		t.Fatalf("conflicting replay = %v, want ErrSaveRequestConflict", err)
-	}
-	if _, err := store.ResolveSaveRequest(ctx, "saved", "different", opts.RequestKey); !errors.Is(err, storage.ErrSaveRequestConflict) {
-		t.Fatalf("resolve for another key = %v, want ErrSaveRequestConflict", err)
-	}
-	if _, _, err := store.ReplaySaveRequest(ctx, "saved", "report", []byte("first"), storage.PutOptions{RequestKey: "", Guard: &storage.WriteGuard{Absent: true}}); !errors.Is(err, storage.ErrInvalidSaveRequest) {
-		t.Fatalf("replay with empty request key = %v, want ErrInvalidSaveRequest", err)
-	}
+	assertBloodSaveReplayConflicts(t, store, ctx, opts)
 	if err := store.Close(); err != nil {
 		t.Fatalf("close: %v", err)
 	}
@@ -340,12 +356,32 @@ func TestBloodSaveRequestReplayAndResolve(t *testing.T) {
 		t.Fatalf("reopen: %v", err)
 	}
 	defer reopened.Close()
-	receipt, err = reopened.ResolveSaveRequest(ctx, "saved", "report", opts.RequestKey)
-	if err != nil || receipt.Meta == nil || receipt.Meta.VersionID != original.VersionID {
-		t.Fatalf("resolve after reopen = %+v err=%v", receipt, err)
+	assertBloodSaveResolveAfterReopen(t, reopened, ctx, opts, original)
+}
+
+func assertBloodRangeReads(t *testing.T, reopened *Store, ctx context.Context) {
+	t.Helper()
+	ranged, ok := interface{}(reopened).(storage.RangeStore)
+	if !ok {
+		t.Fatal("blood store does not implement storage.RangeStore")
 	}
-	if _, err := reopened.ResolveSaveRequest(ctx, "saved", "report", "never-written"); !errors.Is(err, storage.ErrSaveRequestNotFound) {
-		t.Fatalf("resolve missing = %v, want ErrSaveRequestNotFound", err)
+	rc, meta, err := ranged.OpenObjectRange(ctx, "ranges", "key", storage.ObjectRange{Offset: 2, Length: 4})
+	if err != nil {
+		t.Fatalf("open range: %v", err)
+	}
+	body, _ := io.ReadAll(rc)
+	rc.Close()
+	if string(body) != "2345" || meta.Size != 10 {
+		t.Fatalf("range body=%q meta=%+v; want 2345 and full size 10", body, meta)
+	}
+	rc2, _, err := reopened.GetObject(ctx, "ranges", "key")
+	if err != nil {
+		t.Fatalf("get after reopen: %v", err)
+	}
+	full, _ := io.ReadAll(rc2)
+	rc2.Close()
+	if string(full) != "0123456789" {
+		t.Fatalf("full body = %q", full)
 	}
 }
 
@@ -381,26 +417,5 @@ func TestBloodRangeReadAndRawFilesystemState(t *testing.T) {
 		t.Fatalf("reopen: %v", err)
 	}
 	defer reopened.Close()
-	ranged, ok := interface{}(reopened).(storage.RangeStore)
-	if !ok {
-		t.Fatal("blood store does not implement storage.RangeStore")
-	}
-	rc, meta, err := ranged.OpenObjectRange(ctx, "ranges", "key", storage.ObjectRange{Offset: 2, Length: 4})
-	if err != nil {
-		t.Fatalf("open range: %v", err)
-	}
-	body, _ := io.ReadAll(rc)
-	rc.Close()
-	if string(body) != "2345" || meta.Size != 10 {
-		t.Fatalf("range body=%q meta=%+v; want 2345 and full size 10", body, meta)
-	}
-	rc2, _, err := reopened.GetObject(ctx, "ranges", "key")
-	if err != nil {
-		t.Fatalf("get after reopen: %v", err)
-	}
-	full, _ := io.ReadAll(rc2)
-	rc2.Close()
-	if string(full) != "0123456789" {
-		t.Fatalf("full body = %q", full)
-	}
+	assertBloodRangeReads(t, reopened, ctx)
 }

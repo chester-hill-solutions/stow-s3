@@ -1,6 +1,3 @@
-// Command bloodperf compares the standalone Blood S3 application against the
-// Go server (built with CGO_ENABLED=0, so it uses the legacy Go store) over
-// real signed HTTP requests made with the AWS SDK v2.
 package main
 
 import (
@@ -27,6 +24,21 @@ type server struct {
 	endpoint string
 	access   string
 	secret   string
+}
+
+func parseReadyLine(line string) (string, string, string) {
+	var endpoint, access, secret string
+	for _, field := range strings.Fields(line) {
+		switch {
+		case strings.HasPrefix(field, "endpoint="):
+			endpoint = strings.TrimPrefix(field, "endpoint=")
+		case strings.HasPrefix(field, "access_key="):
+			access = strings.TrimPrefix(field, "access_key=")
+		case strings.HasPrefix(field, "secret_key="):
+			secret = strings.TrimPrefix(field, "secret_key=")
+		}
+	}
+	return endpoint, access, secret
 }
 
 func startServer(name, binary string, args []string) (*server, error) {
@@ -70,16 +82,7 @@ func startServer(name, binary string, args []string) (*server, error) {
 		return nil, fmt.Errorf("%s: timed out waiting for STOW_READY", name)
 	}
 	s := &server{name: name, cmd: cmd, tempDir: tempDir}
-	for _, field := range strings.Fields(line) {
-		switch {
-		case strings.HasPrefix(field, "endpoint="):
-			s.endpoint = strings.TrimPrefix(field, "endpoint=")
-		case strings.HasPrefix(field, "access_key="):
-			s.access = strings.TrimPrefix(field, "access_key=")
-		case strings.HasPrefix(field, "secret_key="):
-			s.secret = strings.TrimPrefix(field, "secret_key=")
-		}
-	}
+	s.endpoint, s.access, s.secret = parseReadyLine(line)
 	if s.endpoint == "" || s.access == "" || s.secret == "" {
 		s.stop()
 		return nil, fmt.Errorf("%s: incomplete STOW_READY line %q", name, line)
@@ -105,7 +108,8 @@ func measure(name string, ops int, fn func() error) result {
 	start := time.Now()
 	for i := 0; i < ops; i++ {
 		if err := fn(); err != nil {
-			panic(fmt.Sprintf("%s failed at op %d: %v", name, i, err))
+			fmt.Fprintf(os.Stderr, "%s failed at op %d: %v\n", name, i, err)
+			os.Exit(1)
 		}
 	}
 	return result{op: name, duration: time.Since(start), count: ops}

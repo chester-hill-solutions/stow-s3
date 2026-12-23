@@ -37,8 +37,6 @@ func (i *Instance) GetObject(ctx context.Context, bucket, key string) (Object, e
 
 func readOpenedObject(reader io.ReadCloser, object *Object) error {
 	defer reader.Close()
-	// A store reader that already owns a Go byte slice can hand it over
-	// instead of paying for a second copy into the buffer below.
 	if owned, ok := reader.(interface {
 		TryTakeBytes() ([]byte, bool, error)
 	}); ok {

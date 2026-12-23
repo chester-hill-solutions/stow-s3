@@ -8,7 +8,6 @@ import (
 
 var errOwnedBodyTaken = errors.New("owned request body was already transferred")
 
-// OwnedBody transfers an internally owned buffer once; ordinary readers stay borrowed.
 type OwnedBody struct {
 	mu     sync.Mutex
 	data   []byte
@@ -16,7 +15,6 @@ type OwnedBody struct {
 	taken  bool
 }
 
-// NewOwnedBody relinquishes the caller's buffer. Its aliases must never be mutated again.
 func NewOwnedBody(data []byte) *OwnedBody { return &OwnedBody{data: data} }
 
 func (b *OwnedBody) Len() int {
@@ -39,8 +37,6 @@ func (b *OwnedBody) Read(buffer []byte) (int, error) {
 	return n, nil
 }
 
-// TakeBytes transfers the owned buffer to a backend that can retain it without
-// copying, such as the Blood bridge's raw-body call. A second call fails.
 func (b *OwnedBody) TakeBytes() ([]byte, error) { return b.take() }
 
 func (b *OwnedBody) take() ([]byte, error) {
