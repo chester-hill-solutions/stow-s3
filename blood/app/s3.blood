@@ -285,7 +285,7 @@ priv fn with_checksum_header(move resp: http.Response, meta: ObjectMeta) -> http
     resp.with_header("x-amz-checksum-${alg}", meta.checksum_value)
 }
 
-priv fn meta_headers(status: u16, move body: Vec<u8>, meta: ObjectMeta, is_head: bool) -> http.Response {
+priv fn meta_headers(status: u16, move body: Vec<u8>, meta: ObjectMeta, is_head: bool, include_checksum: bool) -> http.Response {
     let resp: http.Response = if is_head {
         // The app HTTP layer drops HEAD bodies but derives Content-Length from the
         // body length, so a placeholder of the object's size keeps HEAD honest.
@@ -304,7 +304,10 @@ priv fn meta_headers(status: u16, move body: Vec<u8>, meta: ObjectMeta, is_head:
         let header_name: str = if name.starts_with("x-amz-meta-") { name.clone() } else { "x-amz-meta-${name}" }
         resp = resp.with_header(header_name, meta.metadata[i].value.clone())
     }
-    with_checksum_header(move resp, meta)
+    if include_checksum {
+        resp = with_checksum_header(move resp, meta)
+    }
+    resp
 }
 
 priv fn list_display(value: str, encode_url: bool) -> str {
@@ -619,7 +622,13 @@ priv fn op_create_bucket(mut s: StoreState, bucket: str) -> http.Response needs 
                 },
             }
         },
-        .Err(e) => store_error_response(e, resource_of(bucket, "")),
+        .Err(e) => {
+            if e.code == "BucketExists" {
+                http.Response.empty(200u16).with_header("Location", "/${bucket.clone()}")
+            } else {
+                store_error_response(e, resource_of(bucket, ""))
+            }
+        },
     }
 }
 
@@ -794,14 +803,14 @@ priv fn op_get_object(s: StoreState, info: S3Request) -> http.Response needs { s
                 if parse_range(info.range_header, total) is .Some(range) {
                     let (start, end) = range
                     let body: Vec<u8> = entry.data.slice(start, end)
-                    let resp: http.Response = meta_headers(206u16, move body, entry.meta, false)
+                    let resp: http.Response = meta_headers(206u16, move body, entry.meta, false, false)
                     let content_range: str = "bytes ${start}-${end - 1u64}/${total}"
                     return resp.with_header("Content-Range", content_range)
                 }
                 let out_of_range: http.Response = error_response(416u16, "InvalidRange", "The requested range is not satisfiable", resource_of(info.bucket, info.key))
                 return out_of_range.with_header("Content-Range", "bytes */${total}")
             }
-            meta_headers(200u16, move entry.data, entry.meta, false)
+            meta_headers(200u16, move entry.data, entry.meta, false, true)
         },
         .Err(e) => store_error_response(e, resource_of(info.bucket, info.key)),
     }
@@ -812,7 +821,7 @@ priv fn op_head_object(s: StoreState, info: S3Request) -> http.Response {
         .Ok(meta) => {
             match check_read_preconditions(info, meta, resource_of(info.bucket, info.key)) {
                 .Some(cond_resp) => cond_resp,
-                .None => meta_headers(200u16, Vec.new<u8>(), meta, true),
+                .None => meta_headers(200u16, Vec.new<u8>(), meta, true, true),
             }
         },
         .Err(e) => http.Response.empty(error_status(e.code)),
@@ -1188,7 +1197,7 @@ pub fn handle_stow_http(state: std.sync.Shared<std.sync.Mutex<StoreState>>, cred
                                 .None => return with_cors(error_response(416u16, "InvalidRange", "The requested range is not satisfiable", resource_of(bucket, key)), config, origin),
                             }
                         }
-                        let response: http.Response = meta_headers(status, move body_bytes, meta, method_id == METHOD_HEAD)
+                        let response: http.Response = meta_headers(status, move body_bytes, meta, method_id == METHOD_HEAD, status != 206u16)
                         if status == 206u16 {
                             match parse_range(range_spec, entry.meta.size) {
                                 .Some(bounds) => {

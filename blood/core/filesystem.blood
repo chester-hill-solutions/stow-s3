@@ -221,6 +221,14 @@ pub fn persist_state(mut s: StoreState) -> Result<(), StoreError> needs { std.sy
     Result<(), StoreError>.Ok(())
 }
 
+priv fn write_owner_marker(dir: str) needs { std.sys.Fs } {
+    let path: str = std.path.join(dir, ".stow-owner")
+    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+    if exists { return }
+    let _ = try { std.sys.Fs.write_atomic(path, std.bytes.of_str("{\"owner\":\"stow\",\"version\":1}\n"))?; true }
+        catch { std.sys.IoError { .. } => false }
+}
+
 pub fn load_state(kind: str, dir: str) -> Result<StoreState, StoreError> needs { std.sys.Fs, std.sys.Random } {
     if kind != "filesystem" && kind != "memory" {
         return Result<StoreState, StoreError>.Err(StoreError { code: "InvalidBackend", message: "unknown storage backend kind" })
@@ -239,8 +247,10 @@ pub fn load_state(kind: str, dir: str) -> Result<StoreState, StoreError> needs {
         catch { std.sys.IoError { .. } => return Result<StoreState, StoreError>.Err(StoreError { code: "IoError", message: "failed to create data directory" }) }
         state.store_id = random_hex_32()
         let _ = persist_state(mut state)
+        write_owner_marker(dir)
         return Result<StoreState, StoreError>.Ok(state)
     }
+    write_owner_marker(dir)
     let text: str = try { std.sys.Fs.read_text(path)? }
     catch { std.sys.IoError { .. } => return Result<StoreState, StoreError>.Err(StoreError { code: "IoError", message: "failed to read store state" }), std.Malformed { .. } => return Result<StoreState, StoreError>.Err(StoreError { code: "CorruptState", message: "store state is not UTF-8" }) }
     let document: PersistState = try { std.json.decode<PersistState>(text)? }

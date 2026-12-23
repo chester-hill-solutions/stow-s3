@@ -275,13 +275,13 @@ pub layer WorkspaceServeApp(root: str, bucket: str, creds: Credentials, created:
                             .Some(bounds) => {
                                 let (start, end) = bounds
                                 let sliced: Vec<u8> = data[start..end].to_vec()
-                                let resp: http.Response = meta_headers(206u16, move sliced, clone_meta(meta), false)
+                                let resp: http.Response = meta_headers(206u16, move sliced, clone_meta(meta), false, false)
                                 return resp.with_header("Content-Range", "bytes ${start}-${end - 1u64}/${meta.size}")
                             },
                             .None => return error_response(416u16, "InvalidRange", "The requested range is not satisfiable", "/${bucket}/${key}"),
                         }
                     }
-                    return meta_headers(200u16, move data, meta, method is http.Method.Head)
+                    return meta_headers(200u16, move data, meta, method is http.Method.Head, true)
                 },
             }
         }
