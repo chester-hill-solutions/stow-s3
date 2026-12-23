@@ -39,6 +39,10 @@ func (b *OwnedBody) Read(buffer []byte) (int, error) {
 	return n, nil
 }
 
+// TakeBytes transfers the owned buffer to a backend that can retain it without
+// copying, such as the Blood bridge's raw-body call. A second call fails.
+func (b *OwnedBody) TakeBytes() ([]byte, error) { return b.take() }
+
 func (b *OwnedBody) take() ([]byte, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()

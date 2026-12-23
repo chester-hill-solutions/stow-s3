@@ -313,6 +313,9 @@ func readBody(body io.Reader) ([]byte, error) {
 	if body == nil {
 		return []byte{}, nil
 	}
+	if owned, ok := body.(interface{ TakeBytes() ([]byte, error) }); ok {
+		return owned.TakeBytes()
+	}
 	if hint, ok := body.(sizeHinter); ok {
 		n := hint.ReadSize()
 		if n >= 0 {
