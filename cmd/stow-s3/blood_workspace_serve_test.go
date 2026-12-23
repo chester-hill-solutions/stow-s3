@@ -17,11 +17,15 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
-func TestBloodWorkspaceServeS3(t *testing.T) {
-	binary := os.Getenv("STOW_BLOOD_APP")
-	if binary == "" {
-		t.Skip("STOW_BLOOD_APP not set")
-	}
+type bloodWorkspaceServeFixture struct {
+	root      string
+	registry  string
+	workspace string
+	bucket    string
+}
+
+func prepareBloodWorkspaceServe(t *testing.T, binary string) bloodWorkspaceServeFixture {
+	t.Helper()
 	base := t.TempDir()
 	input := filepath.Join(base, "input.txt")
 	if err := os.WriteFile(input, []byte("seed"), 0o600); err != nil {
@@ -49,9 +53,12 @@ func TestBloodWorkspaceServeS3(t *testing.T) {
 	if err := json.Unmarshal(prepared, &prep); err != nil {
 		t.Fatalf("prepare json: %v", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	cmd := exec.Command(binary, "workspace", "serve", "--id", prep.WorkspaceID, "--registry-dir", registry)
+	return bloodWorkspaceServeFixture{root: root, registry: registry, workspace: prep.WorkspaceID, bucket: prep.Bucket}
+}
+
+func startBloodWorkspaceServe(t *testing.T, binary string, fixture bloodWorkspaceServeFixture) (map[string]any, *exec.Cmd) {
+	t.Helper()
+	cmd := exec.Command(binary, "workspace", "serve", "--id", fixture.workspace, "--registry-dir", fixture.registry)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -77,33 +84,27 @@ func TestBloodWorkspaceServeS3(t *testing.T) {
 			readyCh <- ready
 		}
 	}()
-	var ready map[string]any
 	select {
-	case ready = <-readyCh:
+	case ready := <-readyCh:
 		if ready == nil {
 			t.Fatal("serve exited before readiness")
 		}
+		return ready, cmd
 	case <-time.After(10 * time.Second):
 		t.Fatal("serve did not report readiness")
+		return nil, nil
 	}
-	endpoint, _ := ready["endpoint"].(string)
-	access, _ := ready["access_key_id"].(string)
-	secret, _ := ready["secret_access_key"].(string)
-	if endpoint == "" || access == "" || secret == "" {
-		t.Fatalf("incomplete readiness: %+v", ready)
-	}
-	cfg := aws.Config{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider(access, secret, "")}
-	client := s3.NewFromConfig(cfg, func(o *s3.Options) {
-		o.BaseEndpoint = aws.String(endpoint)
-		o.UsePathStyle = true
-	})
-	if _, err := client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(prep.Bucket), Key: aws.String("data/hello.txt"), Body: strings.NewReader("hello"), ContentType: aws.String("text/plain")}); err != nil {
+}
+
+func verifyBloodWorkspaceServeS3(t *testing.T, ctx context.Context, client *s3.Client, fixture bloodWorkspaceServeFixture) {
+	t.Helper()
+	if _, err := client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(fixture.bucket), Key: aws.String("data/hello.txt"), Body: strings.NewReader("hello"), ContentType: aws.String("text/plain")}); err != nil {
 		t.Fatalf("put: %v", err)
 	}
-	if body, err := os.ReadFile(filepath.Join(root, "data", "hello.txt")); err != nil || string(body) != "hello" {
+	if body, err := os.ReadFile(filepath.Join(fixture.root, "data", "hello.txt")); err != nil || string(body) != "hello" {
 		t.Fatalf("disk body=%q err=%v", body, err)
 	}
-	got, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(prep.Bucket), Key: aws.String("data/hello.txt")})
+	got, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(fixture.bucket), Key: aws.String("data/hello.txt")})
 	if err != nil {
 		t.Fatalf("get: %v", err)
 	}
@@ -112,7 +113,7 @@ func TestBloodWorkspaceServeS3(t *testing.T) {
 	if string(body) != "hello" {
 		t.Fatalf("get body=%q", body)
 	}
-	listed, err := client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: aws.String(prep.Bucket)})
+	listed, err := client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: aws.String(fixture.bucket)})
 	if err != nil {
 		t.Fatalf("list: %v", err)
 	}
@@ -125,13 +126,36 @@ func TestBloodWorkspaceServeS3(t *testing.T) {
 	if !found {
 		t.Fatalf("list missing key: %+v", listed.Contents)
 	}
-	if _, err := client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(prep.Bucket), Key: aws.String("data/hello.txt")}); err != nil {
+	if _, err := client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(fixture.bucket), Key: aws.String("data/hello.txt")}); err != nil {
 		t.Fatalf("delete: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(root, "data", "hello.txt")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(fixture.root, "data", "hello.txt")); !os.IsNotExist(err) {
 		t.Fatalf("disk file still exists: %v", err)
 	}
-	if _, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(prep.Bucket), Key: aws.String("data/hello.txt")}); err == nil {
+	if _, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(fixture.bucket), Key: aws.String("data/hello.txt")}); err == nil {
 		t.Fatal("get after delete succeeded")
 	}
+}
+
+func TestBloodWorkspaceServeS3(t *testing.T) {
+	binary := os.Getenv("STOW_BLOOD_APP")
+	if binary == "" {
+		t.Skip("STOW_BLOOD_APP not set")
+	}
+	fixture := prepareBloodWorkspaceServe(t, binary)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	ready, _ := startBloodWorkspaceServe(t, binary, fixture)
+	endpoint, _ := ready["endpoint"].(string)
+	access, _ := ready["access_key_id"].(string)
+	secret, _ := ready["secret_access_key"].(string)
+	if endpoint == "" || access == "" || secret == "" {
+		t.Fatalf("incomplete readiness: %+v", ready)
+	}
+	cfg := aws.Config{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider(access, secret, "")}
+	client := s3.NewFromConfig(cfg, func(o *s3.Options) {
+		o.BaseEndpoint = aws.String(endpoint)
+		o.UsePathStyle = true
+	})
+	verifyBloodWorkspaceServeS3(t, ctx, client, fixture)
 }

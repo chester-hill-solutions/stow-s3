@@ -162,7 +162,12 @@ priv fn announce_ready(cli: CliOptions, kind: str, port: u16, scheme: str) -> bo
     true
 }
 
-priv fn parse_args() -> CliOptions needs { std.sys.Env } {
+priv fn random_credentials_key(byte_count: u64) -> str needs { std.sys.Random } {
+    let raw: Vec<u8> = std.sys.Random.bytes(byte_count) ?? Vec.new<u8>()
+    std.enc.hex_str(raw)
+}
+
+priv fn parse_args() -> CliOptions needs { std.sys.Env, std.sys.Random } {
     let cli: CliOptions = CliOptions {
         port: 9000u16,
         data_dir: ".stow",
@@ -442,6 +447,12 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env } {
             .None => {},
         }
     }
+    if !cli.access_key_set {
+        cli.access_key = random_credentials_key(10u64)
+    }
+    if !cli.secret_key_set {
+        cli.secret_key = random_credentials_key(20u64)
+    }
     if !cli.allow_live_writes {
         match std.sys.Env.var("STOW_ALLOW_LIVE_WRITES") {
             .Some(raw) => {
@@ -573,7 +584,7 @@ priv fn run_tls(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreSta
     } }
     let tls_bind_addr: u32 = parse_ipv4_bits(cli.host) ?? http.LOOPBACK
     let tls_tick: Option<u64> = if cli.parent_pid > 0i32 { Option<u64>.Some(500u64) } else { Option<u64>.None }
-    let (server, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { addr: tls_bind_addr, port: cli.port, config: http.Config { max_body: cli.max_request_bytes.to_u64() }, max_conns: cli.max_concurrent_requests.to_u64(), tick_ms: tls_tick })?
+    let (server, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { addr: tls_bind_addr, port: cli.port, config: http.Config { max_body: cli.max_request_bytes.to_u64() + 1u64 }, max_conns: cli.max_concurrent_requests.to_u64(), tick_ms: tls_tick })?
     let names: Vec<str> = ["localhost"]
     let identity: tls.ServerIdentity = try { tls.ServerIdentity.from_pem(chain, key_pem, names)? }
     catch {
@@ -708,7 +719,7 @@ priv fn serve_plain(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<Stor
     let tick_setting: Option<u64> = if cli.parent_pid > 0i32 { Option<u64>.Some(500u64) } else { Option<u64>.None }
     let options: http.ServeOptions = http.ServeOptions {
         addr: bind_addr,
-        config: http.Config { max_body: cli.max_request_bytes.to_u64() },
+        config: http.Config { max_body: cli.max_request_bytes.to_u64() + 1u64 },
         max_conns: cli.max_concurrent_requests.to_u64(),
         tick_ms: tick_setting,
     }

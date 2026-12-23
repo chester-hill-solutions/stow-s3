@@ -204,7 +204,7 @@ priv fn mcp_parse_flags(args: Vec<str>, start: u64) -> McpFlags {
             || arg == "--read-root" || arg == "--workspace-edit" || arg == "--write-root"
             || arg == "--coordination" || arg == "--recover-file-saves" || arg == "--max-file-bytes" {
             flags.visited_any_workspace = true
-            if i + 1u64 < args.len() && !arg.starts_with("--") {
+            if i + 1u64 < args.len() && !args[i + 1u64].starts_with("--") {
                 if arg == "--registry-dir" || arg == "--workspace-id" || arg == "--checkpoint-id"
                     || arg == "--max-files" || arg == "--export-root" || arg == "--adopt-root"
                     || arg == "--timeout" || arg == "--read-root" || arg == "--write-root"

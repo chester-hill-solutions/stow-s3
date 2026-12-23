@@ -7,6 +7,8 @@ priv struct McpWorkspaceFlags {
     registry_dir: str,
     workspace_id: str,
     timeout: str,
+    checkpoint_id: str,
+    checkpoint_selected: bool,
     workspace_files: bool,
     workspace_edit: bool,
     export_root: str,
@@ -33,7 +35,7 @@ priv fn mcpw_i64(raw: str, fallback: i64) -> i64 {
 }
 
 priv fn mcpw_parse_flags(args: Vec<str>, start: u64) -> McpWorkspaceFlags {
-    let flags: McpWorkspaceFlags = McpWorkspaceFlags { registry_dir: "", workspace_id: "", timeout: "", workspace_files: false, workspace_edit: false, export_root: "", adopt_root: "", max_bytes: 1073741824i64, max_files: 100000i64, max_file_bytes: 0i64, resources_only: false, recover_file_saves: false, read_roots: Vec.new<str>(), write_roots: Vec.new<str>(), coordination: "", browser: false, http_addr: "", mcp_token: "", allow_insecure_remote: false, help: false, version: false, error: "" }
+    let flags: McpWorkspaceFlags = McpWorkspaceFlags { registry_dir: "", workspace_id: "", timeout: "", checkpoint_id: "", checkpoint_selected: false, workspace_files: false, workspace_edit: false, export_root: "", adopt_root: "", max_bytes: 1073741824i64, max_files: 100000i64, max_file_bytes: 0i64, resources_only: false, recover_file_saves: false, read_roots: Vec.new<str>(), write_roots: Vec.new<str>(), coordination: "", browser: false, http_addr: "", mcp_token: "", allow_insecure_remote: false, help: false, version: false, error: "" }
     let i: u64 = start
     while i < args.len() {
         let arg: str = args[i]
@@ -55,10 +57,27 @@ priv fn mcpw_parse_flags(args: Vec<str>, start: u64) -> McpWorkspaceFlags {
         else if arg.starts_with("--export-root=") { flags.export_root = arg[14u64..arg.len()].clone() }
         else if arg == "--adopt-root" && i + 1u64 < args.len() { flags.adopt_root = args[i + 1u64].clone(); i += 1u64 }
         else if arg.starts_with("--adopt-root=") { flags.adopt_root = arg[13u64..arg.len()].clone() }
+        else if arg == "--checkpoint-id" {
+            flags.checkpoint_selected = true
+            if i + 1u64 < args.len() && !args[i + 1u64].starts_with("--") {
+                flags.checkpoint_id = args[i + 1u64].clone()
+                i += 1u64
+            } else {
+                flags.error = "flag needs an argument: --checkpoint-id"
+            }
+        }
+        else if arg.starts_with("--checkpoint-id=") {
+            flags.checkpoint_selected = true
+            flags.checkpoint_id = arg[16u64..arg.len()].clone()
+        }
         else if arg == "--workspace-files" { flags.workspace_files = true }
-        else if arg == "--browser" { flags.browser = true; flags.workspace_files = true }
-        else if arg == "--workspace-edit" { flags.workspace_edit = true; flags.workspace_files = true }
+        else if arg == "--workspace-files=false" {}
+        else if arg == "--browser" { flags.browser = true }
+        else if arg == "--browser=false" {}
+        else if arg == "--workspace-edit" { flags.workspace_edit = true }
+        else if arg == "--workspace-edit=false" {}
         else if arg == "--resources-only" { flags.resources_only = true }
+        else if arg == "--resources-only=false" {}
         else if arg == "--recover-file-saves" { flags.recover_file_saves = true }
         else if arg == "--read-root" && i + 1u64 < args.len() { flags.read_roots.push(args[i + 1u64].clone()); i += 1u64 }
         else if arg.starts_with("--read-root=") { flags.read_roots.push(arg[12u64..arg.len()].clone()) }
@@ -71,13 +90,13 @@ priv fn mcpw_parse_flags(args: Vec<str>, start: u64) -> McpWorkspaceFlags {
         else if arg == "--mcp-token" && i + 1u64 < args.len() { flags.mcp_token = args[i + 1u64].clone(); i += 1u64 }
         else if arg.starts_with("--mcp-token=") { flags.mcp_token = arg[12u64..arg.len()].clone() }
         else if arg == "--allow-insecure-remote" { flags.allow_insecure_remote = true }
-        else if arg == "--resources-only" || arg == "--checkpoint-id" || arg == "--read-root" || arg == "--write-root" || arg == "--coordination" || arg == "--recover-file-saves" || arg == "--max-file-bytes" {
-            if i + 1u64 < args.len() && !args[i + 1u64].starts_with("--") && arg != "--workspace-files" && arg != "--resources-only" && arg != "--workspace-edit" && arg != "--recover-file-saves" {
-                i += 1u64
-            }
-        } else if arg.starts_with("--object-dir=") || arg == "--object-dir" || arg == "--bucket" || arg.starts_with("--bucket=") || arg.starts_with("--browser=") {
-            flags.error = "object MCP flags are not compatible with workspace mode"
-        } else {
+        else if arg == "--object-dir" || arg == "--bucket" {
+            flags.error = "object MCP flags are incompatible with workspace mode"
+            if i + 1u64 < args.len() && !args[i + 1u64].starts_with("--") { i += 1u64 }
+        }
+        else if arg.starts_with("--object-dir=") || arg.starts_with("--bucket=") || arg.starts_with("--browser=") {
+            flags.error = "object MCP flags are incompatible with workspace mode"
+        } else if flags.error == "" {
             flags.error = "mcp takes supported flags only"
         }
         i += 1u64
@@ -87,14 +106,33 @@ priv fn mcpw_parse_flags(args: Vec<str>, start: u64) -> McpWorkspaceFlags {
 
 pub fn mcp_args_are_workspace(args: Vec<str>, start: u64) -> bool {
     let i: u64 = start
+    let has_object: bool = false
+    let has_workspace: bool = false
+    let has_browser: bool = false
     while i < args.len() {
         let arg: str = args[i]
-        if arg == "--registry-dir" || arg.starts_with("--registry-dir=") || arg == "--workspace-id" || arg.starts_with("--workspace-id=") || arg == "--workspace-files" || arg == "--workspace-edit" || arg == "--checkpoint-id" || arg.starts_with("--checkpoint-id=") {
-            return true
+        if arg == "--object-dir" || arg.starts_with("--object-dir=") || arg == "--bucket" || arg.starts_with("--bucket=") {
+            has_object = true
+        }
+        if arg == "--registry-dir" || arg.starts_with("--registry-dir=") || arg == "--workspace-id" || arg.starts_with("--workspace-id=")
+            || arg == "--workspace-files" || arg.starts_with("--workspace-files=")
+            || arg == "--workspace-edit" || arg.starts_with("--workspace-edit=")
+            || arg == "--checkpoint-id" || arg.starts_with("--checkpoint-id=")
+            || arg == "--resources-only" || arg.starts_with("--resources-only=")
+            || arg == "--read-root" || arg.starts_with("--read-root=")
+            || arg == "--write-root" || arg.starts_with("--write-root=")
+            || arg == "--coordination" || arg.starts_with("--coordination=")
+            || arg == "--recover-file-saves" || arg.starts_with("--recover-file-saves=")
+            || arg == "--max-file-bytes" || arg.starts_with("--max-file-bytes=") {
+            has_workspace = true
+        }
+        if arg == "--browser" || arg.starts_with("--browser=") {
+            has_browser = true
         }
         i += 1u64
     }
-    false
+    if has_object && !has_workspace { return false }
+    has_workspace || has_browser
 }
 
 priv fn mcpw_tools_json(edit: bool, browser: bool, export_root: str, adopt_root: str) -> str {
@@ -173,7 +211,7 @@ priv fn mcpw_tool_call(registry: str, wid: str, export_root: str, adopt_root: st
     mcpw_error_result("invalid_request", "unknown workspace tool")
 }
 
-priv fn mcpw_handle_line(registry: str, wid: str, edit: bool, files: bool, browser: bool, export_root: str, adopt_root: str, resources_only: bool, max_bytes_cfg: i64, max_files_cfg: i64, max_file_bytes_cfg: i64, read_roots: Vec<str>, write_roots: Vec<str>, line: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn mcpw_handle_line(registry: str, wid: str, edit: bool, files: bool, browser: bool, export_root: str, adopt_root: str, resources_only: bool, max_bytes_cfg: i64, max_files_cfg: i64, max_file_bytes_cfg: i64, read_roots: Vec<str>, write_roots: Vec<str>, cp: McpCheckpointConfig, line: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let root: std.json.Cursor = std.json.Cursor.new(line)
     let id_field: Option<std.json.Cursor> = try { root.opt_field("id")? } catch { std.json.Bad { .. } => return Option<str>.Some(mcp_json_error_response("null", -32700i64, "parse error")) }
     let id_raw: str = match id_field {
@@ -207,14 +245,24 @@ priv fn mcpw_handle_line(registry: str, wid: str, edit: bool, files: bool, brows
         return Option<str>.Some(mcp_simple_result(id_raw, mcpw_tools_json(edit, browser, export_root, adopt_root)))
     }
     if method == "resources/list" {
+        let checkpoint_overview_uri: str = "stow://workspaces/${wid}/checkpoints/${cp.checkpoint_id}/v1"
         if resources_only {
             let only: str = "{\"resources\":[{\"uri\":"
-            only.push(json_string("stow://workspaces/${wid}/v1"))
-            only.push(",\"name\":\"Workspace overview\",\"mimeType\":\"application/json\"}]}")
+            if cp.active {
+                only.push(json_string(checkpoint_overview_uri))
+                only.push(",\"name\":\"Checkpoint overview\",\"mimeType\":\"application/json\"}]}")
+            } else {
+                only.push(json_string("stow://workspaces/${wid}/v1"))
+                only.push(",\"name\":\"Workspace overview\",\"mimeType\":\"application/json\"}]}")
+            }
             return Option<str>.Some(mcp_simple_result(id_raw, only))
         }
         let out: str = "{\"resources\":[{\"uri\":\"stow://guides/checkpoints/v1\",\"name\":\"Checkpoint workflow\",\"mimeType\":\"text/plain\"}"
-        if files {
+        if cp.active {
+            out.push(",{\"uri\":")
+            out.push(json_string(checkpoint_overview_uri))
+            out.push(",\"name\":\"Checkpoint overview\",\"mimeType\":\"application/json\"}")
+        } else if files {
             out.push(",{\"uri\":")
             out.push(json_string("stow://workspaces/${wid}/v1"))
             out.push(",\"name\":\"Workspace overview\",\"mimeType\":\"application/json\"}")
@@ -232,6 +280,26 @@ priv fn mcpw_handle_line(registry: str, wid: str, edit: bool, files: bool, brows
         }
         if uri == "ui://stow/workspace-browser-v1" {
             let result: str = "{\"contents\":[{\"uri\":\"ui://stow/workspace-browser-v1\",\"mimeType\":\"text/html; profile=mcp-app\",\"text\":\"<!doctype html><title>Stow workspace browser</title><h1>Stow workspace browser</h1>\"}]}"
+            return Option<str>.Some(mcp_simple_result(id_raw, result))
+        }
+        if cp.active && uri.starts_with("stow://workspaces/") {
+            let content_opt: Option<McpCheckpointContent> = mcpwcp_resource_read(registry, wid, cp, uri.clone())
+            let content: McpCheckpointContent = match content_opt {
+                .Some(v) => v,
+                .None => return Option<str>.Some(mcp_json_error_response(id_raw, -32602i64, "resource not found")),
+            }
+            let result: str = "{\"contents\":[{\"uri\":"
+            result.push(json_string(uri))
+            result.push(",\"mimeType\":")
+            result.push(json_string(content.mime_type.clone()))
+            if content.is_blob {
+                result.push(",\"blob\":")
+                result.push(json_string(content.blob_b64.clone()))
+            } else {
+                result.push(",\"text\":")
+                result.push(json_string(content.text.clone()))
+            }
+            result.push("}]}")
             return Option<str>.Some(mcp_simple_result(id_raw, result))
         }
         if uri.starts_with("stow://workspaces/") {
@@ -269,8 +337,8 @@ priv fn mcpw_handle_line(registry: str, wid: str, edit: bool, files: bool, brows
     Option<str>.Some(mcp_json_error_response(id_raw, -32601i64, "method not found"))
 }
 
-pub fn mcpw_handle_body(registry: str, wid: str, edit: bool, files: bool, browser: bool, export_root: str, adopt_root: str, body: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    mcpw_handle_line(registry, wid, edit, files, browser, export_root, adopt_root, false, 1073741824i64, 100000i64, 65536i64, Vec.new<str>(), Vec.new<str>(), body)
+pub fn mcpw_handle_body(registry: str, wid: str, edit: bool, files: bool, browser: bool, export_root: str, adopt_root: str, cp: McpCheckpointConfig, body: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    mcpw_handle_line(registry, wid, edit, files, browser, export_root, adopt_root, false, 1073741824i64, 100000i64, 65536i64, Vec.new<str>(), Vec.new<str>(), cp, body)
 }
 
 pub fn run_mcp_workspace(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Poll } {
@@ -293,6 +361,58 @@ pub fn run_mcp_workspace(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio
             .None => {},
         }
     }
+    if flags.resources_only && !flags.workspace_files {
+        std.sys.Stdio.eprintln("--resources-only requires --workspace-files")
+        return 1u8
+    }
+    if flags.checkpoint_selected && !flags.workspace_files {
+        std.sys.Stdio.eprintln("--checkpoint-id requires --workspace-files")
+        return 1u8
+    }
+    if flags.checkpoint_selected && flags.checkpoint_id == "" {
+        std.sys.Stdio.eprintln("--checkpoint-id requires a non-empty checkpoint ID")
+        return 1u8
+    }
+    if flags.read_roots.len() > 0u64 && !flags.workspace_files {
+        std.sys.Stdio.eprintln("--read-root requires --workspace-files")
+        return 1u8
+    }
+    if flags.browser && !flags.workspace_files {
+        std.sys.Stdio.eprintln("--browser requires --workspace-files outside object mode")
+        return 1u8
+    }
+    if flags.browser && flags.resources_only {
+        std.sys.Stdio.eprintln("--browser is incompatible with --resources-only")
+        return 1u8
+    }
+    if flags.browser && flags.checkpoint_selected {
+        std.sys.Stdio.eprintln("--browser is incompatible with --checkpoint-id")
+        return 1u8
+    }
+    if flags.workspace_edit && (!flags.workspace_files || flags.resources_only || flags.checkpoint_selected || flags.browser) {
+        std.sys.Stdio.eprintln("--workspace-edit requires mutable workspace file mode without browser or checkpoint selection")
+        return 1u8
+    }
+    if flags.workspace_edit && (flags.write_roots.len() == 0u64 || flags.coordination != "host_quiesced") {
+        std.sys.Stdio.eprintln("--workspace-edit requires --write-root and --coordination host_quiesced")
+        return 1u8
+    }
+    if !flags.workspace_edit && flags.write_roots.len() > 0u64 {
+        std.sys.Stdio.eprintln("--write-root requires --workspace-edit")
+        return 1u8
+    }
+    if !flags.workspace_edit && flags.coordination != "" {
+        std.sys.Stdio.eprintln("--coordination requires --workspace-edit")
+        return 1u8
+    }
+    if !flags.workspace_edit && flags.recover_file_saves {
+        std.sys.Stdio.eprintln("--recover-file-saves requires --workspace-edit")
+        return 1u8
+    }
+    if !flags.workspace_edit && flags.max_file_bytes != 0i64 {
+        std.sys.Stdio.eprintln("--max-file-bytes requires --workspace-edit")
+        return 1u8
+    }
     if flags.registry_dir == "" || flags.workspace_id == "" || flags.timeout == "" {
         std.sys.Stdio.eprintln("MCP requires an explicit registry, workspace ID and timeout")
         return 1u8
@@ -306,24 +426,24 @@ pub fn run_mcp_workspace(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio
         return 1u8
     }
     let max_file_bytes_cfg: i64 = if flags.max_file_bytes == 0i64 { 65536i64 } else { flags.max_file_bytes }
-    if flags.resources_only && !flags.workspace_files {
-        std.sys.Stdio.eprintln("--resources-only requires --workspace-files")
-        return 1u8
-    }
-    if flags.recover_file_saves && !flags.workspace_edit {
-        std.sys.Stdio.eprintln("--recover-file-saves requires --workspace-edit")
-        return 1u8
-    }
-    if flags.workspace_edit && flags.coordination != "host_quiesced" {
-        std.sys.Stdio.eprintln("workspace editing requires --coordination host_quiesced")
-        return 1u8
-    }
     if !ws_read_text(ws_record_path(flags.registry_dir, flags.workspace_id)).is_some() {
         std.sys.Stdio.eprintln("mcp: workspace not found: ${flags.workspace_id}")
         return 1u8
     }
+    let checkpoint_cfg: McpCheckpointConfig = if flags.checkpoint_selected {
+        let cp_roots: Vec<str> = flags.read_roots.clone()
+        match mcpwcp_prepare(flags.registry_dir.clone(), flags.workspace_id.clone(), flags.checkpoint_id.clone(), cp_roots) {
+            .Ok(v) => v,
+            .Err(_) => {
+                std.sys.Stdio.eprintln("mcp: checkpoint resources unavailable")
+                return 1u8
+            },
+        }
+    } else {
+        mcpwcp_inactive()
+    }
     if flags.http_addr != "" {
-        return run_mcp_workspace_http(flags.registry_dir, flags.workspace_id, flags.workspace_edit, flags.workspace_files, flags.browser, flags.export_root, flags.adopt_root, flags.http_addr, token, flags.allow_insecure_remote)
+        return run_mcp_workspace_http(flags.registry_dir, flags.workspace_id, flags.workspace_edit, flags.workspace_files, flags.browser, flags.export_root, flags.adopt_root, checkpoint_cfg, flags.http_addr, token, flags.allow_insecure_remote)
     }
     let buffer: std.bytes.Bytes = std.bytes.Bytes.new()
     loop {
@@ -341,7 +461,7 @@ pub fn run_mcp_workspace(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio
                     let line: Vec<u8> = view[0..nl].to_vec()
                     buffer.consume(nl + 1u64)
                     if line.len() > 0u64 {
-                        match mcpw_handle_line(flags.registry_dir, flags.workspace_id, flags.workspace_edit, flags.workspace_files, flags.browser, flags.export_root, flags.adopt_root, flags.resources_only, flags.max_bytes, flags.max_files, max_file_bytes_cfg, flags.read_roots, flags.write_roots, line) {
+                        match mcpw_handle_line(flags.registry_dir, flags.workspace_id, flags.workspace_edit, flags.workspace_files, flags.browser, flags.export_root, flags.adopt_root, flags.resources_only, flags.max_bytes, flags.max_files, max_file_bytes_cfg, flags.read_roots, flags.write_roots, checkpoint_cfg, line) {
                             .Some(response) => {
                                 let wire: str = response.clone()
                                 wire.push("\n")

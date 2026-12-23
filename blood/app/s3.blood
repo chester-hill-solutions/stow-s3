@@ -1112,6 +1112,10 @@ pub fn handle_stow_http(state: std.sync.Shared<std.sync.Mutex<StoreState>>, cred
         },
         .None => {},
     }
+    if body.len() > config.max_request_bytes {
+        let message: str = "Your proposed upload exceeds the maximum allowed object size of ${config.max_request_bytes} bytes"
+        return with_cors(error_response(400u16, "EntityTooLarge", message, resource_of(bucket, key)), config, origin)
+    }
     let upload_id_query: str = query_str(query_text, "uploadId")
     // Run-through listing merges local objects with upstream (or cache) objects.
     if config.mode == "run-through" && method_id == METHOD_GET && key == "" && !query_present(query_text, "uploads") {

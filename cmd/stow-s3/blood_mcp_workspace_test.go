@@ -14,7 +14,19 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+type bloodWorkspaceMCPFixture struct {
+	process  *bloodMCPSession
+	wid      string
+	registry string
+}
+
 func startBloodWorkspaceMCP(t *testing.T, extra ...string) (*bloodMCPSession, string) {
+	t.Helper()
+	fixture := startBloodWorkspaceMCPFixture(t, extra...)
+	return fixture.process, fixture.wid
+}
+
+func startBloodWorkspaceMCPFixture(t *testing.T, extra ...string) bloodWorkspaceMCPFixture {
 	t.Helper()
 	binary := os.Getenv("STOW_BLOOD_APP")
 	if binary == "" {
@@ -28,12 +40,26 @@ func startBloodWorkspaceMCP(t *testing.T, extra ...string) (*bloodMCPSession, st
 	if err := os.WriteFile(filepath.Join(input, "docs", "note.txt"), []byte("before"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	large := make([]byte, 90_000)
+	for index := range large {
+		large[index] = byte(index * 17)
+	}
+	if err := os.WriteFile(filepath.Join(input, "docs", "large.bin"), large, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(input, "docs", "empty.txt"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	root := filepath.Join(base, "work")
 	registry := filepath.Join(base, "registry")
 	manifest := filepath.Join(base, "task.json")
 	doc := map[string]any{
 		"version": 1, "root": root, "registry_dir": registry, "bucket": "workspace",
-		"inputs": []map[string]any{{"source": filepath.Join(input, "docs", "note.txt"), "destination": "docs/note.txt"}},
+		"inputs": []map[string]any{
+			{"source": filepath.Join(input, "docs", "note.txt"), "destination": "docs/note.txt"},
+			{"source": filepath.Join(input, "docs", "large.bin"), "destination": "docs/large.bin"},
+			{"source": filepath.Join(input, "docs", "empty.txt"), "destination": "docs/empty.txt"},
+		},
 	}
 	encoded, _ := json.Marshal(doc)
 	if err := os.WriteFile(manifest, encoded, 0o600); err != nil {
@@ -49,16 +75,26 @@ func startBloodWorkspaceMCP(t *testing.T, extra ...string) (*bloodMCPSession, st
 	if err := json.Unmarshal(prepared, &prep); err != nil {
 		t.Fatalf("prepare json: %v", err)
 	}
+	process := connectBloodWorkspaceMCP(t, registry, prep.WorkspaceID, extra...)
+	return bloodWorkspaceMCPFixture{process: process, wid: prep.WorkspaceID, registry: registry}
+}
+
+func connectBloodWorkspaceMCP(t *testing.T, registry, wid string, extra ...string) *bloodMCPSession {
+	t.Helper()
+	binary := os.Getenv("STOW_BLOOD_APP")
+	if binary == "" {
+		t.Skip("STOW_BLOOD_APP not set")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	t.Cleanup(cancel)
-	args := append([]string{"mcp", "--registry-dir", registry, "--workspace-id", prep.WorkspaceID, "--timeout", "10s"}, extra...)
+	args := append([]string{"mcp", "--registry-dir", registry, "--workspace-id", wid, "--timeout", "10s"}, extra...)
 	cmd := exec.Command(binary, args...)
 	client := mcp.NewClient(&mcp.Implementation{Name: "blood-workspace-test", Version: "1"}, nil)
 	session, err := client.Connect(ctx, &mcp.CommandTransport{Command: cmd}, &mcp.ClientSessionOptions{ProtocolVersion: "2026-07-28"})
 	if err != nil {
 		t.Fatalf("connect blood workspace mcp: %v", err)
 	}
-	return &bloodMCPSession{ctx: ctx, session: session, cmd: cmd}, prep.WorkspaceID
+	return &bloodMCPSession{ctx: ctx, session: session, cmd: cmd}
 }
 
 func workspaceToolView(t *testing.T, result *mcp.CallToolResult) map[string]any {
@@ -79,14 +115,9 @@ func workspaceToolView(t *testing.T, result *mcp.CallToolResult) map[string]any 
 	return nil
 }
 
-func TestBloodMCPWorkspaceResourcesAndEditing(t *testing.T) {
-	process, wid := startBloodWorkspaceMCP(t, "--workspace-edit", "--read-root", "docs", "--write-root", "docs", "--coordination", "host_quiesced")
-	defer process.close(t)
-	listed, err := process.session.ListTools(process.ctx, nil)
-	if err != nil || len(listed.Tools) != 9 {
-		t.Fatalf("tools=%d err=%v", len(listed.Tools), err)
-	}
-	created, err := process.session.CallTool(process.ctx, &mcp.CallToolParams{Name: "stow_checkpoint_create", Arguments: map[string]any{"workspace_id": wid, "request_key": "sdk-request-one"}})
+func bloodMCPCreateCheckpoint(t *testing.T, process *bloodMCPSession, wid, key string) string {
+	t.Helper()
+	created, err := process.session.CallTool(process.ctx, &mcp.CallToolParams{Name: "stow_checkpoint_create", Arguments: map[string]any{"workspace_id": wid, "request_key": key}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,18 +126,33 @@ func TestBloodMCPWorkspaceResourcesAndEditing(t *testing.T) {
 	if createView["outcome"] != "committed" || capture["replayed"] != false {
 		t.Fatalf("create=%+v", createView)
 	}
-	checkpoint := capture["checkpoint"].(map[string]any)
-	cpID := checkpoint["id"].(string)
-	resolved, err := process.session.CallTool(process.ctx, &mcp.CallToolParams{Name: "stow_checkpoint_resolve", Arguments: map[string]any{"workspace_id": wid, "request_key": "sdk-request-one"}})
+	return capture["checkpoint"].(map[string]any)["id"].(string)
+}
+
+func bloodMCPResolveCheckpoint(t *testing.T, process *bloodMCPSession, wid, key, checkpointID string) {
+	t.Helper()
+	resolved, err := process.session.CallTool(process.ctx, &mcp.CallToolParams{Name: "stow_checkpoint_resolve", Arguments: map[string]any{"workspace_id": wid, "request_key": key}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	resolveCapture := workspaceToolView(t, resolved)["capture"].(map[string]any)
-	if resolveCapture["replayed"] != true || resolveCapture["checkpoint"].(map[string]any)["id"] != cpID {
+	if resolveCapture["replayed"] != true || resolveCapture["checkpoint"].(map[string]any)["id"] != checkpointID {
 		t.Fatalf("resolve=%+v", resolveCapture)
 	}
-	overviewURI := "stow://workspaces/" + wid + "/v1"
-	overview, err := process.session.ReadResource(process.ctx, &mcp.ReadResourceParams{URI: overviewURI})
+}
+
+func bloodMCPCallTool(t *testing.T, process *bloodMCPSession, name string, args map[string]any) map[string]any {
+	t.Helper()
+	result, err := process.session.CallTool(process.ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return workspaceToolView(t, result)
+}
+
+func assertBloodWorkspaceOverview(t *testing.T, process *bloodMCPSession, wid string) {
+	t.Helper()
+	overview, err := process.session.ReadResource(process.ctx, &mcp.ReadResourceParams{URI: "stow://workspaces/" + wid + "/v1"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,37 +168,26 @@ func TestBloodMCPWorkspaceResourcesAndEditing(t *testing.T) {
 	if err != nil || file.Contents[0].Text != "before" {
 		t.Fatalf("file=%+v err=%v", file, err)
 	}
-	observed, err := process.session.CallTool(process.ctx, &mcp.CallToolParams{Name: "stow_workspace_file_read_for_save", Arguments: map[string]any{"path": "docs/note.txt"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	obs := workspaceToolView(t, observed)
+}
+
+func assertBloodWorkspaceEditing(t *testing.T, process *bloodMCPSession) {
+	t.Helper()
+	obs := bloodMCPCallTool(t, process, "stow_workspace_file_read_for_save", map[string]any{"path": "docs/note.txt"})
 	token, _ := obs["observation_token"].(string)
 	if obs["text"] != "before" || token == "" {
 		t.Fatalf("observed=%+v", obs)
 	}
-	saved, err := process.session.CallTool(process.ctx, &mcp.CallToolParams{Name: "stow_workspace_file_save", Arguments: map[string]any{"path": "docs/note.txt", "text": "after", "request_key": "sdk-save-one", "observation_token": token}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	saveView := workspaceToolView(t, saved)
+	saveView := bloodMCPCallTool(t, process, "stow_workspace_file_save", map[string]any{"path": "docs/note.txt", "text": "after", "request_key": "sdk-save-one", "observation_token": token})
 	if saveView["outcome"] != "committed" || saveView["object"].(map[string]any)["size"].(float64) != 5 {
 		t.Fatalf("saved=%+v", saveView)
 	}
-	resolvedSave, err := process.session.CallTool(process.ctx, &mcp.CallToolParams{Name: "stow_workspace_file_resolve_save", Arguments: map[string]any{"path": "docs/note.txt", "request_key": "sdk-save-one"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	resolvedView := workspaceToolView(t, resolvedSave)
+	resolvedView := bloodMCPCallTool(t, process, "stow_workspace_file_resolve_save", map[string]any{"path": "docs/note.txt", "request_key": "sdk-save-one"})
 	if resolvedView["replayed"] != true || resolvedView["generation"] != saveView["generation"] {
 		t.Fatalf("resolved=%+v saved=%+v", resolvedView, saveView)
 	}
 	outside, err := process.session.CallTool(process.ctx, &mcp.CallToolParams{Name: "stow_workspace_file_read_for_save", Arguments: map[string]any{"path": "other.txt"}})
 	if err != nil {
 		t.Fatal(err)
-	}
-	if !outside.IsError && strings.Contains(strings.Join([]string{}, ""), "x") {
-		t.Fatal("impossible")
 	}
 	text := ""
 	for _, content := range outside.Content {
@@ -163,4 +198,145 @@ func TestBloodMCPWorkspaceResourcesAndEditing(t *testing.T) {
 	if !strings.Contains(text, "unavailable") {
 		t.Fatalf("outside=%s", text)
 	}
+}
+
+func TestBloodMCPWorkspaceResourcesAndEditing(t *testing.T) {
+	process, wid := startBloodWorkspaceMCP(t, "--workspace-files", "--workspace-edit", "--read-root", "docs", "--write-root", "docs", "--coordination", "host_quiesced")
+	defer process.close(t)
+	listed, err := process.session.ListTools(process.ctx, nil)
+	if err != nil || len(listed.Tools) != 9 {
+		t.Fatalf("tools=%d err=%v", len(listed.Tools), err)
+	}
+	checkpointID := bloodMCPCreateCheckpoint(t, process, wid, "sdk-request-one")
+	bloodMCPResolveCheckpoint(t, process, wid, "sdk-request-one", checkpointID)
+	assertBloodWorkspaceOverview(t, process, wid)
+	assertBloodWorkspaceEditing(t, process)
+}
+
+type bloodCheckpointOverview struct {
+	ManifestSHA256 string   `json:"manifest_sha256"`
+	View           string   `json:"view"`
+	RootURI        string   `json:"root_uri"`
+	ReadRoots      []string `json:"read_roots"`
+}
+
+type bloodCheckpointPage struct {
+	Entries []struct {
+		Path     string `json:"path"`
+		Kind     string `json:"kind"`
+		URI      string `json:"uri"`
+		RangeURI string `json:"range_uri"`
+	} `json:"entries"`
+}
+
+func bloodCheckpointRead(t *testing.T, process *bloodMCPSession, uri string) string {
+	t.Helper()
+	result, err := process.session.ReadResource(process.ctx, &mcp.ReadResourceParams{URI: uri})
+	if err != nil {
+		t.Fatalf("read %s: %v", uri, err)
+	}
+	return result.Contents[0].Text
+}
+
+func bloodCheckpointReadPage(t *testing.T, process *bloodMCPSession, uri string) bloodCheckpointPage {
+	t.Helper()
+	var page bloodCheckpointPage
+	if err := json.Unmarshal([]byte(bloodCheckpointRead(t, process, uri)), &page); err != nil {
+		t.Fatal(err)
+	}
+	return page
+}
+
+func assertBloodCheckpointSurface(t *testing.T, process *bloodMCPSession, fixture bloodWorkspaceMCPFixture, checkpointID string) bloodCheckpointOverview {
+	t.Helper()
+	tools, err := process.session.ListTools(process.ctx, nil)
+	if err != nil || len(tools.Tools) != 0 {
+		t.Fatalf("checkpoint resource-only tools=%d err=%v", len(tools.Tools), err)
+	}
+	resources, err := process.session.ListResources(process.ctx, nil)
+	if err != nil || len(resources.Resources) != 1 || resources.Resources[0].Name != "Checkpoint overview" {
+		t.Fatalf("checkpoint resources=%+v err=%v", resources, err)
+	}
+	overviewURI := "stow://workspaces/" + fixture.wid + "/checkpoints/" + checkpointID + "/v1"
+	var overview bloodCheckpointOverview
+	if err := json.Unmarshal([]byte(bloodCheckpointRead(t, process, overviewURI)), &overview); err != nil {
+		t.Fatal(err)
+	}
+	if overview.ManifestSHA256 == "" || overview.View != "checkpoint files" || overview.RootURI == "" || len(overview.ReadRoots) != 1 || overview.ReadRoots[0] != "docs" {
+		t.Fatalf("checkpoint overview=%+v", overview)
+	}
+	return overview
+}
+
+func bloodCheckpointDocsRangeURIs(t *testing.T, process *bloodMCPSession, overview bloodCheckpointOverview) (string, string) {
+	t.Helper()
+	rootPage := bloodCheckpointReadPage(t, process, overview.RootURI)
+	if len(rootPage.Entries) != 1 || rootPage.Entries[0].Path != "docs" || rootPage.Entries[0].Kind != "directory" {
+		t.Fatalf("checkpoint root page=%+v", rootPage.Entries)
+	}
+	docsPage := bloodCheckpointReadPage(t, process, rootPage.Entries[0].URI)
+	var largeRangeURI, emptyRangeURI string
+	for _, entry := range docsPage.Entries {
+		switch entry.Path {
+		case "docs/large.bin":
+			largeRangeURI = entry.RangeURI
+		case "docs/empty.txt":
+			emptyRangeURI = entry.RangeURI
+		}
+	}
+	if largeRangeURI == "" || emptyRangeURI == "" {
+		t.Fatalf("checkpoint docs page=%+v", docsPage.Entries)
+	}
+	return largeRangeURI, emptyRangeURI
+}
+
+func assertBloodCheckpointRange(t *testing.T, process *bloodMCPSession, uri string) {
+	t.Helper()
+	var rangeView struct {
+		Offset     int    `json:"offset"`
+		Length     int    `json:"length"`
+		SHA256     string `json:"sha256"`
+		NextURI    string `json:"next_uri"`
+		BlobBase64 string `json:"blob_base64"`
+	}
+	if err := json.Unmarshal([]byte(bloodCheckpointRead(t, process, uri)), &rangeView); err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(rangeView.BlobBase64)
+	if err != nil || rangeView.Offset != 0 || rangeView.Length != 65536 || len(decoded) != 65536 || rangeView.NextURI == "" || rangeView.SHA256 == "" {
+		t.Fatalf("checkpoint range=%+v decoded=%d err=%v", rangeView, len(decoded), err)
+	}
+}
+
+func assertBloodCheckpointRefusals(t *testing.T, process *bloodMCPSession, fixture bloodWorkspaceMCPFixture, checkpointID, wholeLargeURI string) {
+	t.Helper()
+	if _, err := process.session.ReadResource(process.ctx, &mcp.ReadResourceParams{URI: wholeLargeURI}); err == nil {
+		t.Fatal("checkpoint whole-file resource accepted a file over 64 KiB")
+	}
+	for _, uri := range []string{
+		"stow://workspaces/" + fixture.wid + "/v1",
+		"stow://workspaces/" + fixture.wid + "/checkpoints/" + checkpointID + "/ranges/v1/" + base64.RawURLEncoding.EncodeToString([]byte("docs/large.bin")) + "/00/10",
+	} {
+		if _, err := process.session.ReadResource(process.ctx, &mcp.ReadResourceParams{URI: uri}); err == nil {
+			t.Fatalf("checkpoint resource unexpectedly read %q", uri)
+		}
+	}
+}
+
+func TestBloodMCPWorkspaceCheckpointResources(t *testing.T) {
+	fixture := startBloodWorkspaceMCPFixture(t, "--workspace-files", "--read-root", "docs")
+	checkpointID := bloodMCPCreateCheckpoint(t, fixture.process, fixture.wid, "sdk-checkpoint-resources")
+	fixture.process.close(t)
+
+	process := connectBloodWorkspaceMCP(t, fixture.registry, fixture.wid, "--workspace-files", "--resources-only", "--checkpoint-id", checkpointID, "--read-root", "docs")
+	defer process.close(t)
+	overview := assertBloodCheckpointSurface(t, process, fixture, checkpointID)
+	largeRangeURI, emptyRangeURI := bloodCheckpointDocsRangeURIs(t, process, overview)
+	assertBloodCheckpointRange(t, process, largeRangeURI)
+	emptyText := bloodCheckpointRead(t, process, emptyRangeURI)
+	if !strings.Contains(emptyText, `"text":""`) {
+		t.Fatalf("empty checkpoint range=%s", emptyText)
+	}
+	wholeLargeURI := "stow://workspaces/" + fixture.wid + "/checkpoints/" + checkpointID + "/files/" + base64.RawURLEncoding.EncodeToString([]byte("docs/large.bin"))
+	assertBloodCheckpointRefusals(t, process, fixture, checkpointID, wholeLargeURI)
 }

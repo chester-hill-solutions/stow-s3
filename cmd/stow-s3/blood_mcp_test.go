@@ -93,8 +93,8 @@ func bloodMCPErrorCode(view bloodMCPView) string {
 	return ""
 }
 
-func TestBloodMCPObjectLifecycleAndReopen(t *testing.T) {
-	dir := t.TempDir()
+func bloodMCPInitialSaveSession(t *testing.T, dir string) {
+	t.Helper()
 	process := startBloodMCP(t, dir, "--create-bucket")
 	listed, err := process.session.ListTools(process.ctx, nil)
 	if err != nil || len(listed.Tools) != 5 {
@@ -118,7 +118,10 @@ func TestBloodMCPObjectLifecycleAndReopen(t *testing.T) {
 		t.Fatalf("replay=%+v", replay)
 	}
 	process.close(t)
+}
 
+func bloodMCPReopenAndReplace(t *testing.T, dir string) {
+	t.Helper()
 	reopened := startBloodMCP(t, dir)
 	resolved := reopened.call(t, "stow_object_resolve_save", map[string]any{"key": "report", "request_key": "rk-original"}, false)
 	if resolved["outcome"] != "committed" || resolved["replayed"] != true {
@@ -169,6 +172,12 @@ func TestBloodMCPObjectLifecycleAndReopen(t *testing.T) {
 		t.Fatalf("release=%+v", released)
 	}
 	reopened.close(t)
+}
+
+func TestBloodMCPObjectLifecycleAndReopen(t *testing.T) {
+	dir := t.TempDir()
+	bloodMCPInitialSaveSession(t, dir)
+	bloodMCPReopenAndReplace(t, dir)
 	if _, err := os.Stat(filepath.Join(dir, "state.json")); err != nil {
 		t.Fatalf("state not persisted: %v", err)
 	}

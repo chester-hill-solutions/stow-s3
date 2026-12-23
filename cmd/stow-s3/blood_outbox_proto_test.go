@@ -91,7 +91,8 @@ func s3TestClient(endpoint, ak, sk string) *s3.Client {
 	return s3.NewFromConfig(cfg, func(o *s3.Options) { o.BaseEndpoint = aws.String(endpoint); o.UsePathStyle = true })
 }
 
-func TestBloodOutboxProtoReadAndWrite(t *testing.T) {
+func bloodOutboxGoWritesBloodReads(t *testing.T) {
+	t.Helper()
 	// Direction 1: Go writes native protobuf, Blood reads it.
 	cacheDir := t.TempDir()
 	path := filepath.Join(cacheDir, "outbox.json")
@@ -121,7 +122,32 @@ func TestBloodOutboxProtoReadAndWrite(t *testing.T) {
 	if inspect.OutboxTerminal != 1 || len(inspect.OutboxEntries) != 1 || inspect.OutboxEntries[0]["id"] != "outbox-7" {
 		t.Fatalf("inspect = %+v", inspect)
 	}
+}
 
+func assertBloodOutboxGoReads(t *testing.T, protoPath string) {
+	t.Helper()
+	raw, err := os.ReadFile(protoPath)
+	if err != nil {
+		t.Fatalf("read outbox: %v", err)
+	}
+	if len(raw) < 8 || string(raw[:8]) != "STOWOUT4" {
+		t.Fatalf("outbox prefix: %q", raw[:min(12, len(raw))])
+	}
+	goOut, err := runthrough.NewFileOutbox(protoPath)
+	if err != nil {
+		t.Fatalf("Go cannot open Blood protobuf outbox: %v", err)
+	}
+	entries, err := goOut.PendingSnapshot()
+	if err != nil {
+		t.Fatalf("Go snapshot: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Key != "key" || !entries[0].Terminal || entries[0].LastError == "" {
+		t.Fatalf("Go entries = %+v", entries)
+	}
+}
+
+func bloodOutboxBloodWritesGoReads(t *testing.T) {
+	t.Helper()
 	// Direction 2: Blood writes native protobuf after a live-write conflict, Go reads it.
 	upstreamURL, upstreamCreds := startTestUpstream(t)
 	up := s3TestClient(upstreamURL, upstreamCreds.AccessKeyID, upstreamCreds.SecretAccessKey)
@@ -146,23 +172,10 @@ func TestBloodOutboxProtoReadAndWrite(t *testing.T) {
 	if _, err := bloodClient.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String("bucket"), Key: aws.String("key"), Body: strings.NewReader("local")}); err != nil {
 		t.Fatalf("put through blood: %v", err)
 	}
-	protoPath := filepath.Join(cache2, "outbox.json")
-	raw, err := os.ReadFile(protoPath)
-	if err != nil {
-		t.Fatalf("read outbox: %v", err)
-	}
-	if len(raw) < 8 || string(raw[:8]) != "STOWOUT4" {
-		t.Fatalf("outbox prefix: %q", raw[:min(12, len(raw))])
-	}
-	goOut, err := runthrough.NewFileOutbox(protoPath)
-	if err != nil {
-		t.Fatalf("Go cannot open Blood protobuf outbox: %v", err)
-	}
-	entries, err := goOut.PendingSnapshot()
-	if err != nil {
-		t.Fatalf("Go snapshot: %v", err)
-	}
-	if len(entries) != 1 || entries[0].Key != "key" || !entries[0].Terminal || entries[0].LastError == "" {
-		t.Fatalf("Go entries = %+v", entries)
-	}
+	assertBloodOutboxGoReads(t, filepath.Join(cache2, "outbox.json"))
+}
+
+func TestBloodOutboxProtoReadAndWrite(t *testing.T) {
+	bloodOutboxGoWritesBloodReads(t)
+	bloodOutboxBloodWritesGoReads(t)
 }
