@@ -1,0 +1,17 @@
+namespace stow_blood;
+
+test "prewarm parses exact keys" {
+    provide { std.sys.MemFs } {
+        let keys: Vec<str> = match prewarm_parse_keys("a, b ,a,#,x#y", "") {
+            .Ok(value) => value,
+            .Err(_) => Vec.new<str>(),
+        }
+        assert keys.len() == 4u64
+        assert keys[0] == "a"
+        assert keys[1] == "b"
+        assert keys[2] == "#"
+        assert keys[3] == "x#y"
+        assert prewarm_parse_keys("models/*", "").is_err()
+        assert prewarm_parse_keys("a", "b").is_err()
+    }
+}

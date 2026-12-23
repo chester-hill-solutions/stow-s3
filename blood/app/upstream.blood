@@ -1,0 +1,518 @@
+/// Upstream S3 client for run-through reads and prewarm.
+namespace stow_blood;
+
+pub struct UpstreamConfig {
+    pub endpoint: str,
+    pub access_key: str,
+    pub secret_key: str,
+    pub session_token: str,
+    pub signing_region: str,
+    pub bucket_filter: str,
+    pub virtual_hosted: bool,
+    pub allow_insecure_http: bool,
+}
+
+pub fn UpstreamConfig.disabled() -> UpstreamConfig {
+    UpstreamConfig {
+        endpoint: "",
+        access_key: "",
+        secret_key: "",
+        session_token: "",
+        signing_region: "us-east-1",
+        bucket_filter: "",
+        virtual_hosted: false,
+        allow_insecure_http: false,
+    }
+}
+
+pub fn UpstreamConfig.configured(config: UpstreamConfig) -> bool {
+    std.text.trim(config.endpoint) != "" && std.text.trim(config.access_key) != "" && std.text.trim(config.secret_key) != ""
+}
+
+priv fn upstream_env_first(keys: Vec<str>) -> str needs { std.sys.Env } {
+    for key in keys {
+        match std.sys.Env.var(key) {
+            .Some(value) => {
+                let trimmed: str = std.text.trim(value)
+                if trimmed != "" {
+                    return trimmed
+                }
+            },
+            .None => {},
+        }
+    }
+    ""
+}
+
+pub fn upstream_from_env() -> UpstreamConfig needs { std.sys.Env } {
+    let endpoint: str = upstream_env_first(["STOW_ENDPOINT", "S3_ENDPOINT", "AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL", "AWS_ENDPOINT"])
+    let access_key: str = upstream_env_first(["STOW_ACCESS_KEY_ID", "S3_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID"])
+    let secret_key: str = upstream_env_first(["STOW_SECRET_ACCESS_KEY", "S3_SECRET_ACCESS_KEY", "AWS_SECRET_ACCESS_KEY"])
+    let session_token: str = upstream_env_first(["STOW_SESSION_TOKEN", "S3_SESSION_TOKEN", "AWS_SESSION_TOKEN"])
+    let reg: str = upstream_env_first(["STOW_REGION", "S3_REGION", "AWS_REGION", "AWS_DEFAULT_REGION"])
+    if reg == "" {
+        reg = "us-east-1"
+    }
+    let bucket: str = upstream_env_first(["STOW_BUCKET", "S3_BUCKET"])
+    let addressing: str = std.text.lower(upstream_env_first(["STOW_UPSTREAM_ADDRESSING"]))
+    UpstreamConfig {
+        endpoint,
+        access_key,
+        secret_key,
+        session_token,
+        signing_region: reg,
+        bucket_filter: bucket,
+        virtual_hosted: addressing == "virtual-hosted",
+        allow_insecure_http: false,
+    }
+}
+
+pub fn upstream_config_error(config: UpstreamConfig) -> str {
+    let endpoint: str = std.text.trim(config.endpoint)
+    if endpoint == "" {
+        return "upstream endpoint is required"
+    }
+    if !endpoint.starts_with("https://") && !endpoint.starts_with("http://") {
+        return "upstream endpoint must start with http:// or https://"
+    }
+    if endpoint.starts_with("http://") && !config.allow_insecure_http {
+        let rest: str = endpoint[7u64..endpoint.len()]
+        let slash: u64 = try { rest.find("/")? } catch { std.NotFound {} => rest.len() }
+        let authority: str = rest[0u64..slash]
+        let at: u64 = try { authority.find("@")? } catch { std.NotFound {} => 0u64 }
+        let hostport: str = if at > 0u64 { authority[at + 1u64..authority.len()].clone() } else { authority.clone() }
+        let colon: u64 = try { hostport.find(":")? } catch { std.NotFound {} => hostport.len() }
+        let host: str = hostport[0u64..colon]
+        if host != "127.0.0.1" && host != "localhost" && host != "[::1]" && host != "::1" {
+            return "HTTP upstream endpoints are permitted only for literal loopback addresses unless --allow-insecure-upstream is set"
+        }
+    }
+    ""
+}
+
+pub fn upstream_redact_endpoint(raw: str) -> str {
+    let text: str = std.text.trim(raw)
+    let after: str = text.clone()
+    if text.starts_with("https://") {
+        after = text[8u64..text.len()].clone()
+    } else if text.starts_with("http://") {
+        after = text[7u64..text.len()].clone()
+    }
+    let end: u64 = after.len()
+    for sep in ["/", "?", "#"] {
+        let found: Option<u64> = try { Option<u64>.Some(after.find(sep)?) }
+        catch { std.NotFound { .. } => Option<u64>.None }
+        match found {
+            .Some(at) => if at < end { end = at },
+            .None => {},
+        }
+    }
+    let authority: str = after[0u64..end]
+    let at_sign: Option<u64> = try { Option<u64>.Some(authority.find("@")?) }
+    catch { std.NotFound { .. } => Option<u64>.None }
+    match at_sign {
+        .Some(at) => authority[at + 1u64..authority.len()].clone(),
+        .None => authority.clone(),
+    }
+}
+
+priv fn aws_uri_encode(text: str, encode_slash: bool) -> str {
+    let out: str = ""
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        let unreserved: bool = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 95u8 || c == 46u8 || c == 126u8
+        if unreserved || (!encode_slash && c == 47u8) {
+            out.push_byte(c & 127u8)
+        } else {
+            let hex_digits: str = "0123456789ABCDEF"
+            out.push("%")
+            out.push_byte(hex_digits.byte(((c >> 4) & 15u8).to_u64()) & 127u8)
+            out.push_byte(hex_digits.byte((c & 15u8).to_u64()) & 127u8)
+        }
+    }
+    out
+}
+
+priv fn upstream_endpoint_parts(endpoint: str) -> (str, str, str) {
+    let raw: str = std.text.trim(endpoint)
+    let scheme: str = "https"
+    let rest: str = raw.clone()
+    if raw.starts_with("http://") {
+        scheme = "http"
+        rest = raw[7u64..raw.len()].clone()
+    } else if raw.starts_with("https://") {
+        scheme = "https"
+        rest = raw[8u64..raw.len()].clone()
+    }
+    let slash: u64 = try { rest.find("/")? } catch { std.NotFound {} => rest.len() }
+    let authority: str = rest[0u64..slash]
+    let path: str = ""
+    if slash < rest.len() {
+        path = rest[slash..rest.len()].clone()
+    }
+    while path.len > 0u64 && path.byte(path.len - 1u64) == 47u8 {
+        path = path[0u64..path.len - 1u64].clone()
+    }
+    (scheme.clone(), authority.clone(), path.clone())
+}
+
+priv fn upstream_host_authority(authority: str) -> str {
+    let at: u64 = try { authority.find("@")? } catch { std.NotFound {} => authority.len() }
+    if at < authority.len() {
+        return authority[at + 1u64..authority.len()].clone()
+    }
+    authority.clone()
+}
+
+priv fn upstream_host_is_ip(host: str) -> bool {
+    if host.starts_with("[") { return true }
+    for i in 0..host.len() {
+        let c: u8 = host.byte(i)
+        if !(c >= 48u8 && c <= 57u8) && c != 46u8 {
+            return false
+        }
+    }
+    host.len > 0u64
+}
+
+priv fn hmac_sha256(key: [u8], data: [u8]) -> [u8; 32] {
+    let mac: std.crypto.HmacSha256 = std.crypto.HmacSha256.new(key)
+    mac.update(data)
+    mac.finish()
+}
+
+priv fn signing_key(secret: str, date: str, reg: str, service: str) -> [u8; 32] {
+    let prefix: str = "AWS4${secret}"
+    let k_date: [u8; 32] = hmac_sha256(std.bytes.of_str(prefix), std.bytes.of_str(date))
+    let k_region: [u8; 32] = hmac_sha256(k_date, std.bytes.of_str(reg))
+    let k_service: [u8; 32] = hmac_sha256(k_region, std.bytes.of_str(service))
+    hmac_sha256(k_service, std.bytes.of_str("aws4_request"))
+}
+
+priv fn sorted_query(pairs: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new<(str, str)>()
+    for pair in pairs {
+        if pair.1 != "" {
+            out.push((pair.0.clone(), pair.1.clone()))
+        }
+    }
+    out.sort_by(|a: (str, str), b: (str, str)| -> std.Ordering { a.0.cmp(b.0) })
+    out
+}
+
+priv fn canonical_query_string(pairs: Vec<(str, str)>) -> str {
+    let out: str = ""
+    let sorted: Vec<(str, str)> = sorted_query(pairs)
+    for i in 0..sorted.len() {
+        if i > 0u64 { out.push("&") }
+        out.push(aws_uri_encode(sorted[i].0, true))
+        out.push("=")
+        out.push(aws_uri_encode(sorted[i].1, true))
+    }
+    out
+}
+
+priv fn query_suffix(pairs: Vec<(str, str)>) -> str {
+    let query: str = canonical_query_string(pairs)
+    if query == "" { "" } else { "?${query}" }
+}
+
+priv fn sha256_hex(data: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(data)
+    std.enc.hex_str(digest)
+}
+
+pub struct UpstreamRequestSpec {
+    pub url: str,
+    pub method: http.Method,
+    pub headers: Vec<(str, str)>,
+    pub body: Vec<u8>,
+    pub body_sha256: str,
+}
+
+priv fn build_upstream_url(config: UpstreamConfig, bucket: str, key: str, query_pairs: Vec<(str, str)>) -> (str, str, str) {
+    let (scheme, authority, base_path) = upstream_endpoint_parts(config.endpoint)
+    let host_auth: str = upstream_host_authority(authority)
+    let port_colon: u64 = try { host_auth.find(":")? } catch { std.NotFound {} => host_auth.len() }
+    let bare_host: str = host_auth[0u64..port_colon]
+    let use_virtual: bool = config.virtual_hosted && !upstream_host_is_ip(bare_host)
+    let canonical_uri: str = if use_virtual {
+        let encoded_key: str = aws_uri_encode(key, false)
+        "${base_path}/${encoded_key}"
+    } else {
+        let encoded_bucket: str = aws_uri_encode(bucket, true)
+        let encoded_key: str = aws_uri_encode(key, false)
+        "${base_path}/${encoded_bucket}/${encoded_key}"
+    }
+    let host_header: str = if use_virtual { "${bucket.clone()}.${host_auth}" } else { host_auth.clone() }
+    let url_authority: str = if use_virtual { host_header.clone() } else { authority.clone() }
+    let url: str = "${scheme}://${url_authority}${canonical_uri}${query_suffix(query_pairs)}"
+    (url, canonical_uri, host_header)
+}
+
+pub fn sign_upstream_request(config: UpstreamConfig, method: http.Method, bucket: str, key: str, query_pairs: Vec<(str, str)>, move body: Vec<u8>) -> UpstreamRequestSpec needs { std.sys.Clock } {
+    let (url, canonical_uri, host_header) = build_upstream_url(config, bucket, key, query_pairs)
+    let method_text: str = http.method_name(method)
+    let canonical_query: str = canonical_query_string(query_pairs)
+    let now_secs: i64 = std.time.wall_ns() / 1_000_000_000i64
+    let amz_date: str = std.time.format_civil(std.time.utc(std.time.Timestamp { ns: now_secs * 1_000_000_000i64 }), "%Y%m%dT%H%M%SZ")
+    let date_stamp: str = amz_date[0u64..8u64]
+    let payload_hash: str = sha256_hex(body)
+    let canonical_headers: str = "host:${host_header}\n"
+    canonical_headers.push("x-amz-content-sha256:${payload_hash}\n")
+    canonical_headers.push("x-amz-date:${amz_date}\n")
+    let signed_headers: str = "host;x-amz-content-sha256;x-amz-date"
+    if config.session_token != "" {
+        canonical_headers.push("x-amz-security-token:${config.session_token}\n")
+        signed_headers.push(";x-amz-security-token")
+    }
+    let canonical_request: str = "${method_text}\n${canonical_uri}\n${canonical_query}\n${canonical_headers}\n${signed_headers}\n${payload_hash}"
+    let scope: str = "${date_stamp}/${config.signing_region}/s3/aws4_request"
+    let string_to_sign: str = "AWS4-HMAC-SHA256\n${amz_date}\n${scope}\n${sha256_hex(std.bytes.of_str(canonical_request))}"
+    let key: [u8; 32] = signing_key(config.secret_key, date_stamp, config.signing_region, "s3")
+    let signature: [u8; 32] = hmac_sha256(key, std.bytes.of_str(string_to_sign))
+    let authorization: str = "AWS4-HMAC-SHA256 Credential=${config.access_key}/${scope}, SignedHeaders=${signed_headers}, Signature=${std.enc.hex_str(signature)}"
+    let headers: Vec<(str, str)> = Vec.new<(str, str)>()
+    headers.push(("Host", host_header))
+    headers.push(("x-amz-content-sha256", payload_hash.clone()))
+    headers.push(("x-amz-date", amz_date))
+    if config.session_token != "" {
+        headers.push(("x-amz-security-token", config.session_token.clone()))
+    }
+    headers.push(("Authorization", authorization))
+    UpstreamRequestSpec { url, method, headers, body, body_sha256: payload_hash }
+}
+
+priv fn upstream_execute(spec: UpstreamRequestSpec) -> Result<http.ClientResponse, StoreError> needs { http.Client } {
+    let req: http.ClientRequest = http.ClientRequest.new(spec.method, spec.url)
+    for i in 0..spec.headers.len() {
+        let h = spec.headers[i]
+        if h.0 == "Host" {
+            continue
+        }
+        req = try { req.with_header(h.0, h.1)? }
+        catch { _ => return Result<http.ClientResponse, StoreError>.Err(StoreError { code: "UpstreamError", message: "invalid upstream request header" }) }
+    }
+    if spec.body.len() > 0u64 {
+        req = req.with_bytes_body(spec.body.clone())
+    }
+    try { Result<http.ClientResponse, StoreError>.Ok(http.Client.execute(req)?) }
+    catch { _ => Result<http.ClientResponse, StoreError>.Err(StoreError { code: "UpstreamError", message: "upstream request failed" }) }
+}
+
+priv fn upstream_error_status(status: u16) -> StoreError {
+    if status == 404u16 {
+        return StoreError { code: "ObjectNotFound", message: "object not found" }
+    }
+    if status == 412u16 {
+        return StoreError { code: "PreconditionFailed", message: "precondition failed" }
+    }
+    StoreError { code: "UpstreamError", message: "upstream returned HTTP ${status}" }
+}
+
+priv fn header_text(headers: http.ClientHeaders, name: str) -> str {
+    match headers.get(name) {
+        .Some(value) => value,
+        .None => "",
+    }
+}
+
+priv fn header_bytes_text(value: Vec<u8>) -> str {
+    std.text.from_utf8_lossy(value)
+}
+
+priv fn normalize_etag(raw: str) -> str {
+    let trimmed: str = std.text.trim(raw)
+    if trimmed == "" { return "" }
+    if trimmed.starts_with("\"") && trimmed.ends_with("\"") { return trimmed }
+    let inner: str = trimmed.clone()
+    if inner.starts_with("\"") {
+        inner = inner[1u64..inner.len()].clone()
+    }
+    if inner.ends_with("\"") && inner.len > 0u64 {
+        inner = inner[0u64..inner.len() - 1u64].clone()
+    }
+    "\"${inner}\""
+}
+
+priv fn upstream_meta_from_headers(bucket: str, key: str, headers: http.ClientHeaders, size_override: i64) -> ObjectMeta {
+    let metadata: Vec<MetaPair> = Vec.new<MetaPair>()
+    let entries: [http.ClientHeader] = headers.entries()
+    for entry in entries {
+        let lower: str = std.text.ascii_lower_str(entry.name)
+        if lower.starts_with("x-amz-meta-") {
+            let meta_key: str = lower[11u64..lower.len()].clone()
+            metadata.push(MetaPair { key: meta_key, value: header_bytes_text(entry.value) })
+        }
+    }
+    let etag: str = normalize_etag(header_text(headers, "etag"))
+    let content_type: str = header_text(headers, "content-type")
+    let size: u64 = 0u64
+    let raw_len: str = header_text(headers, "content-length")
+    if raw_len != "" {
+        size = try { std.num.parse_u64(std.text.trim(raw_len))? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+    }
+    if size_override >= 0i64 {
+        size = size_override.to_u64()
+    }
+    let last_modified: str = ""
+    let lm: str = header_text(headers, "last-modified")
+    if lm != "" {
+        match http.parse_date(lm) {
+            .Some(ts) => last_modified = std.time.format_rfc3339(ts),
+            .None => {},
+        }
+    }
+    let checksum_algorithm: str = ""
+    let checksum_value: str = ""
+    let checksum_candidates: Vec<(str, str)> = [
+        ("CRC64NVME", header_text(headers, "x-amz-checksum-crc64nvme")),
+        ("CRC32", header_text(headers, "x-amz-checksum-crc32")),
+        ("CRC32C", header_text(headers, "x-amz-checksum-crc32c")),
+        ("SHA1", header_text(headers, "x-amz-checksum-sha1")),
+        ("SHA256", header_text(headers, "x-amz-checksum-sha256")),
+    ]
+    for candidate in checksum_candidates {
+        if candidate.1 != "" {
+            checksum_algorithm = candidate.0.clone()
+            checksum_value = candidate.1.clone()
+            break
+        }
+    }
+    ObjectMeta {
+        bucket: bucket.clone(),
+        key: key.clone(),
+        version_id: "",
+        size,
+        etag,
+        content_type,
+        last_modified,
+        metadata,
+        checksum_algorithm,
+        checksum_value,
+    }
+}
+
+pub fn upstream_head(config: UpstreamConfig, bucket: str, key: str) -> Result<ObjectMeta, StoreError> needs { http.Client, std.sys.Clock } {
+    let spec: UpstreamRequestSpec = sign_upstream_request(config, http.Method.Head, bucket, key, Vec.new<(str, str)>(), Vec.new<u8>())
+    let resp: http.ClientResponse = match upstream_execute(spec) {
+        .Ok(value) => value,
+        .Err(e) => return Result<ObjectMeta, StoreError>.Err(e),
+    }
+    if resp.status != 200u16 {
+        return Result<ObjectMeta, StoreError>.Err(upstream_error_status(resp.status))
+    }
+    Result<ObjectMeta, StoreError>.Ok(upstream_meta_from_headers(bucket, key, resp.headers, -1i64))
+}
+
+pub fn upstream_get(config: UpstreamConfig, bucket: str, key: str) -> Result<ObjectEntry, StoreError> needs { http.Client, std.sys.Clock } {
+    let spec: UpstreamRequestSpec = sign_upstream_request(config, http.Method.Get, bucket, key, Vec.new<(str, str)>(), Vec.new<u8>())
+    let resp: http.ClientResponse = match upstream_execute(spec) {
+        .Ok(value) => value,
+        .Err(e) => return Result<ObjectEntry, StoreError>.Err(e),
+    }
+    if resp.status != 200u16 {
+        return Result<ObjectEntry, StoreError>.Err(upstream_error_status(resp.status))
+    }
+    let body: Vec<u8> = resp.body.clone()
+    let meta: ObjectMeta = upstream_meta_from_headers(bucket, key, resp.headers, body.len().to_i64())
+    Result<ObjectEntry, StoreError>.Ok(ObjectEntry { data: body, meta })
+}
+
+priv fn xml_between(text: str, tag: str, start: u64) -> Option<(u64, u64, u64)> {
+    let open_tag: str = "<${tag}>"
+    let close_tag: str = "</${tag}>"
+    let tail: str = text[start..text.len()]
+    let open_at: u64 = try { tail.find(open_tag)? } catch { std.NotFound {} => return Option<(u64, u64, u64)>.None }
+    let content_start: u64 = start + open_at + open_tag.len
+    let rest: str = text[content_start..text.len()]
+    let close_at: u64 = try { rest.find(close_tag)? } catch { std.NotFound {} => return Option<(u64, u64, u64)>.None }
+    let content_end: u64 = content_start + close_at
+    Option<(u64, u64, u64)>.Some((content_start, content_end, content_end + close_tag.len))
+}
+
+priv fn xml_value(text: str, tag: str) -> str {
+    match xml_between(text, tag, 0u64) {
+        .Some(found) => {
+            let raw: str = text[found.0..found.1].clone()
+            let unescaped: str = xml_unescape(raw)
+            unescaped
+        },
+        .None => "",
+    }
+}
+
+pub struct UpstreamListOptions {
+    pub prefix: str,
+    pub delimiter: str,
+    pub continuation_token: str,
+    pub max_keys: u64,
+    pub start_after: str,
+}
+
+pub fn upstream_list(config: UpstreamConfig, bucket: str, opts: UpstreamListOptions) -> Result<ListResult, StoreError> needs { http.Client, std.sys.Clock } {
+    let pairs: Vec<(str, str)> = Vec.new<(str, str)>()
+    pairs.push(("list-type", "2"))
+    if opts.prefix != "" { pairs.push(("prefix", opts.prefix.clone())) }
+    if opts.delimiter != "" { pairs.push(("delimiter", opts.delimiter.clone())) }
+    if opts.continuation_token != "" { pairs.push(("continuation-token", opts.continuation_token.clone())) }
+    if opts.max_keys > 0u64 { pairs.push(("max-keys", "${opts.max_keys}")) }
+    if opts.start_after != "" { pairs.push(("start-after", opts.start_after.clone())) }
+    let spec: UpstreamRequestSpec = sign_upstream_request(config, http.Method.Get, bucket, "", pairs, Vec.new<u8>())
+    let resp: http.ClientResponse = match upstream_execute(spec) {
+        .Ok(value) => value,
+        .Err(e) => return Result<ListResult, StoreError>.Err(e),
+    }
+    if resp.status != 200u16 {
+        return Result<ListResult, StoreError>.Err(upstream_error_status(resp.status))
+    }
+    let xml: str = std.text.from_utf8_lossy(resp.body)
+    let objects: Vec<ObjectMeta> = Vec.new<ObjectMeta>()
+    let prefixes: Vec<str> = Vec.new<str>()
+    let cursor: u64 = 0u64
+    loop {
+        match xml_between(xml, "Contents", cursor) {
+            .None => break,
+            .Some(span) => {
+                let block: str = xml[span.0..span.1]
+                let key_value: str = xml_value(block, "Key")
+                let size_text: str = xml_value(block, "Size")
+                let etag: str = normalize_etag(xml_value(block, "ETag"))
+                let last_modified: str = xml_value(block, "LastModified")
+                let size: u64 = 0u64
+                if size_text != "" {
+                    size = try { std.num.parse_u64(std.text.trim(size_text))? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+                }
+                objects.push(ObjectMeta {
+                    bucket: bucket.clone(), key: key_value, version_id: "", size, etag,
+                    content_type: "", last_modified, metadata: Vec.new<MetaPair>(),
+                    checksum_algorithm: "", checksum_value: "",
+                })
+                cursor = span.2
+            },
+        }
+    }
+    cursor = 0u64
+    loop {
+        match xml_between(xml, "CommonPrefixes", cursor) {
+            .None => break,
+            .Some(span) => {
+                let block: str = xml[span.0..span.1]
+                let prefix_value: str = xml_value(block, "Prefix")
+                if prefix_value != "" { prefixes.push(prefix_value) }
+                cursor = span.2
+            },
+        }
+    }
+    let truncated: bool = std.text.lower(xml_value(xml, "IsTruncated")) == "true"
+    let next_token: str = xml_value(xml, "NextContinuationToken")
+    let key_count: u64 = objects.len() + prefixes.len()
+    Result<ListResult, StoreError>.Ok(ListResult {
+        objects,
+        common_prefixes: prefixes,
+        is_truncated: truncated,
+        continuation_token: opts.continuation_token.clone(),
+        next_continuation_token: next_token,
+        key_count,
+    })
+}

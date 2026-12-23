@@ -1,0 +1,218 @@
+/// Read-through cache runtime for run-through mode and prewarm.
+namespace stow_blood;
+
+pub struct CacheEntry {
+    pub bucket: str,
+    pub key: str,
+    pub meta: ObjectMeta,
+    pub accessed_ns: i64,
+    pub expires_ns: i64,
+}
+
+pub struct RunthroughRuntime {
+    pub enabled: bool,
+    pub offline: bool,
+    pub revalidate: bool,
+    pub upstream: UpstreamConfig,
+    pub cache: Store,
+    pub cache_dir: str,
+    pub max_bytes: u64,
+    pub max_objects: u64,
+    pub ttl_ns: i64,
+    pub entries: Vec<CacheEntry>,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+}
+
+pub fn RunthroughRuntime.disabled() -> RunthroughRuntime needs { std.sys.Random } {
+    RunthroughRuntime {
+        enabled: false,
+        offline: true,
+        revalidate: false,
+        upstream: UpstreamConfig.disabled(),
+        cache: Store.open_memory(),
+        cache_dir: "",
+        max_bytes: 0u64,
+        max_objects: 0u64,
+        ttl_ns: 0i64,
+        entries: Vec.new<CacheEntry>(),
+        hits: 0u64,
+        misses: 0u64,
+        evictions: 0u64,
+    }
+}
+
+pub fn RunthroughRuntime.open(config: UpstreamConfig, cache_dir: str, max_bytes: u64, max_objects: u64, ttl_ns: i64, offline: bool, revalidate: bool) -> Result<RunthroughRuntime, StoreError> needs { std.sys.Fs, std.sys.Random } {
+    let cache: Store = match Store.open_filesystem(cache_dir) {
+        .Ok(value) => value,
+        .Err(e) => return Result<RunthroughRuntime, StoreError>.Err(e),
+    }
+    let upstream_copy: UpstreamConfig = UpstreamConfig {
+        endpoint: config.endpoint.clone(), access_key: config.access_key.clone(), secret_key: config.secret_key.clone(),
+        session_token: config.session_token.clone(), signing_region: config.signing_region.clone(), bucket_filter: config.bucket_filter.clone(),
+        virtual_hosted: config.virtual_hosted, allow_insecure_http: config.allow_insecure_http,
+    }
+    Result<RunthroughRuntime, StoreError>.Ok(RunthroughRuntime {
+        enabled: true, offline, revalidate, upstream: upstream_copy, cache, cache_dir: cache_dir.clone(), max_bytes, max_objects, ttl_ns,
+        entries: Vec.new<CacheEntry>(), hits: 0u64, misses: 0u64, evictions: 0u64,
+    })
+}
+
+priv fn rt_entry_index(rt: RunthroughRuntime, bucket: str, key: str) -> Option<u64> {
+    for i in 0..rt.entries.len() {
+        if rt.entries[i].bucket == bucket && rt.entries[i].key == key {
+            return Option<u64>.Some(i)
+        }
+    }
+    Option<u64>.None
+}
+
+priv fn rt_remove_entry(mut rt: RunthroughRuntime, bucket: str, key: str) needs { std.sys.Fs } {
+    let kept: Vec<CacheEntry> = Vec.new<CacheEntry>()
+    for e in rt.entries {
+        if e.bucket != bucket || e.key != key {
+            kept.push(CacheEntry { bucket: e.bucket.clone(), key: e.key.clone(), meta: clone_meta(e.meta), accessed_ns: e.accessed_ns, expires_ns: e.expires_ns })
+        }
+    }
+    rt.entries = kept
+    let _ = rt.cache.delete_object(bucket, key)
+}
+
+priv fn rt_bucket_allowed(rt: RunthroughRuntime, bucket: str) -> bool {
+    if !rt.enabled || rt.upstream.bucket_filter != "" && rt.upstream.bucket_filter != bucket {
+        return false
+    }
+    UpstreamConfig.configured(rt.upstream)
+}
+
+priv fn rt_evict(mut rt: RunthroughRuntime) needs { std.sys.Fs } {
+    loop {
+        let bytes: u64 = 0u64
+        for e in rt.entries { bytes += e.meta.size }
+        let over_bytes: bool = rt.max_bytes > 0u64 && bytes > rt.max_bytes
+        let over_objects: bool = rt.max_objects > 0u64 && rt.entries.len() > rt.max_objects
+        if !over_bytes && !over_objects {
+            break
+        }
+        if rt.entries.len() == 0u64 {
+            break
+        }
+        let oldest: u64 = 0u64
+        for i in 1..rt.entries.len() {
+            if rt.entries[i].accessed_ns < rt.entries[oldest].accessed_ns {
+                oldest = i
+            }
+        }
+        let victim: CacheEntry = CacheEntry { bucket: rt.entries[oldest].bucket.clone(), key: rt.entries[oldest].key.clone(), meta: clone_meta(rt.entries[oldest].meta), accessed_ns: rt.entries[oldest].accessed_ns, expires_ns: rt.entries[oldest].expires_ns }
+        let _ = try { rt.entries.swap_remove(oldest)? } catch { std.NotFound { .. } => CacheEntry { bucket: "", key: "", meta: empty_meta(), accessed_ns: 0i64, expires_ns: 0i64 } }
+        let _ = rt.cache.delete_object(victim.bucket, victim.key)
+        rt.evictions += 1u64
+    }
+}
+
+pub fn runthrough_cache_put(mut rt: RunthroughRuntime, bucket: str, key: str, entry: ObjectEntry) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let now_ns: i64 = std.time.wall_ns()
+    let expires: i64 = if rt.ttl_ns > 0i64 { now_ns + rt.ttl_ns } else { 0i64 }
+    match rt.cache.create_bucket(bucket) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+    let opts: PutOptions = PutOptions.default()
+    opts.content_type = entry.meta.content_type.clone()
+    opts.metadata = clone_pairs(entry.meta.metadata)
+    opts.checksum_algorithm = entry.meta.checksum_algorithm.clone()
+    opts.checksum_value = entry.meta.checksum_value.clone()
+    let _ = rt.cache.put_object(bucket, key, entry.data.clone(), opts)
+    match rt_entry_index(rt, bucket, key) {
+        .Some(i) => {
+            rt.entries[i].meta = clone_meta(entry.meta)
+            rt.entries[i].accessed_ns = now_ns
+            rt.entries[i].expires_ns = expires
+        },
+        .None => {
+            rt.entries.push(CacheEntry { bucket: bucket.clone(), key: key.clone(), meta: clone_meta(entry.meta), accessed_ns: now_ns, expires_ns: expires })
+        },
+    }
+    rt_evict(mut rt)
+}
+
+priv fn rt_load_cached(mut rt: RunthroughRuntime, index: u64, need_body: bool) -> Result<ObjectEntry, StoreError> needs { std.sys.Clock, std.sys.Fs } {
+    let now_ns: i64 = std.time.wall_ns()
+    rt.entries[index].accessed_ns = now_ns
+    let bucket: str = rt.entries[index].bucket.clone()
+    let key: str = rt.entries[index].key.clone()
+    let meta: ObjectMeta = clone_meta(rt.entries[index].meta)
+    let data: Vec<u8> = Vec.new<u8>()
+    if need_body {
+        match rt.cache.get_object(bucket, key) {
+            .Ok(stored) => data = stored.data,
+            .Err(_) => {
+                rt_remove_entry(mut rt, bucket, key)
+                return Result<ObjectEntry, StoreError>.Err(StoreError { code: "ObjectNotFound", message: "object not found" })
+            },
+        }
+    }
+    Result<ObjectEntry, StoreError>.Ok(ObjectEntry { data, meta })
+}
+
+pub fn runthrough_resolve(mut rt: RunthroughRuntime, bucket: str, key: str, need_body: bool) -> Result<ObjectEntry, StoreError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+    if !rt.enabled {
+        return Result<ObjectEntry, StoreError>.Err(StoreError { code: "ObjectNotFound", message: "object not found" })
+    }
+    let now_ns: i64 = std.time.wall_ns()
+    let existing: Option<u64> = rt_entry_index(rt, bucket, key)
+    if existing is .Some(index) {
+        let expired: bool = rt.entries[index].expires_ns > 0i64 && rt.entries[index].expires_ns <= now_ns
+        if expired {
+            rt_remove_entry(mut rt, bucket, key)
+        } else {
+            if rt.offline || !rt.revalidate || !rt_bucket_allowed(rt, bucket) {
+                rt.hits += 1u64
+                match rt_load_cached(mut rt, index, need_body) {
+                    .Ok(value) => return Result<ObjectEntry, StoreError>.Ok(value),
+                    .Err(e) => return Result<ObjectEntry, StoreError>.Err(e),
+                }
+            }
+            match upstream_head(rt.upstream, bucket, key) {
+                .Ok(up_meta) => {
+                    if up_meta.etag == rt.entries[index].meta.etag && up_meta.size == rt.entries[index].meta.size {
+                        rt.hits += 1u64
+                        match rt_load_cached(mut rt, index, need_body) {
+                            .Ok(value) => return Result<ObjectEntry, StoreError>.Ok(value),
+                            .Err(e) => return Result<ObjectEntry, StoreError>.Err(e),
+                        }
+                    }
+                },
+                .Err(e) => {
+                    if e.code == "ObjectNotFound" {
+                        rt_remove_entry(mut rt, bucket, key)
+                        rt.misses += 1u64
+                        return Result<ObjectEntry, StoreError>.Err(e)
+                    }
+                    // Stale-if-error fallback keeps cached bytes readable while the upstream is down.
+                    rt.hits += 1u64
+                    return rt_load_cached(mut rt, index, need_body)
+                },
+            }
+        }
+    }
+    rt.misses += 1u64
+    if rt.offline || !rt_bucket_allowed(rt, bucket) {
+        return Result<ObjectEntry, StoreError>.Err(StoreError { code: "ObjectNotFound", message: "object not found" })
+    }
+    match upstream_get(rt.upstream, bucket, key) {
+        .Err(e) => Result<ObjectEntry, StoreError>.Err(e),
+        .Ok(entry) => {
+            let meta: ObjectMeta = clone_meta(entry.meta)
+            let data: Vec<u8> = entry.data.clone()
+            if rt.max_bytes > 0u64 && entry.meta.size > rt.max_bytes {
+                rt_remove_entry(mut rt, bucket, key)
+                return Result<ObjectEntry, StoreError>.Ok(ObjectEntry { data, meta })
+            }
+            runthrough_cache_put(mut rt, bucket, key, entry)
+            let result_data: Vec<u8> = if need_body { data } else { Vec.new<u8>() }
+            Result<ObjectEntry, StoreError>.Ok(ObjectEntry { data: result_data, meta })
+        },
+    }
+}

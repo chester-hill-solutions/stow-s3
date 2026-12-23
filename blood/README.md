@@ -29,6 +29,9 @@ Everything below is implemented in Blood, under `namespace stow_blood`:
 | `app/sigv4.blood` | AWS Signature Version 4 verification for header auth and presigned query URLs, including canonical request construction, payload hashes, credential scope, time skew and signature comparison. |
 | `app/admin_cors.blood` | CORS allowlist/preflight handling and `/_stow/*` admin routes: loopback-or-token authorization, `health`, `status`, `inspect`, Prometheus `metrics`, and local-mode outbox responses. |
 | `app/doctor.blood` | `stow-s3 doctor [--json]`: binary path/version, platform, writable temp directory, memory/filesystem backend round-trip, upstream configuration redaction, and loopback bind/health checks. |
+| `app/upstream.blood` | Upstream S3 client: environment config resolution and redaction, SigV4 request signing, HeadObject/GetObject/ListObjectsV2 calls and XML list parsing. |
+| `app/runthrough.blood` | Read-through cache runtime: separate cache store, cache entries with TTL/limits/eviction, revalidation with stale-if-error fallback, and offline reads. |
+| `app/prewarm.blood` | `stow-s3 prewarm`: exact-key list parsing (comma/file/comment/dedupe/pattern refusal), online fetch into the cache through the run-through runtime, offline cache reporting, and JSON result summary. |
 | `app/mcp.blood` | `stow-s3 mcp` object profile: newline-delimited JSON-RPC 2.0 on stdio with the five bounded object tools (`stow_object_read_for_save`, `stow_object_save`, `stow_object_resolve_save`, `stow_object_release_observation`, `stow_object_capabilities`), guarded saves, request-key replay/resolve and observation tokens. |
 | `app/main.blood` | `stow_blood.main`: CLI dispatch (`serve`, `doctor`, `mcp`), flags (`--port`, `--data-dir`, `--backend`, `--memory`, `--tls-cert`, `--tls-key`, `--admin-token`, `--cors-origin`, `--read-only`, `--max-bytes`, `--max-objects`, `--max-request-bytes`, `--max-concurrent-requests`, `--ready-fd`, `--help`, `--version`), opens the Blood store, prints the readiness line and serves the HTTP API. |
 | `plain/main.blood` | `stow_plain.main`: entry point for the TLS-less build; same flags and storage, plain HTTP only. |
@@ -177,7 +180,8 @@ method persists automatically. For the HTTP surface, pass `store.shared()` and
 ## Go server feature coverage
 
 Ported to the Blood application: `serve`, `doctor`, CORS configuration,
-`--admin-token`, `--read-only`, storage quotas (`--max-bytes`, `--max-objects`),
+`--admin-token`, `prewarm` (online fetch into cache and offline reporting), the
+upstream S3 client and read-through cache runtime, `--read-only`, storage quotas (`--max-bytes`, `--max-objects`),
 request limits (`--max-request-bytes`, `--max-concurrent-requests`), the local
 `/_stow/*` admin routes (`health`, `status`, `inspect`, `metrics`), and the MCP
 stdio **object profile** (`mcp --object-dir
@@ -188,7 +192,7 @@ than silently accepted:
 
 - `workspace` (workspace backend, checkpoints, delta, handoff, archive, serve)
 - `mcp` workspace profile, streamable HTTP transport, browser UI and workspace editing tools
-- `prewarm` and `--mode run-through` (upstream proxy, cache and outbox)
+- `--mode run-through` serving (wiring the read-through cache runtime into the S3 app, cache admin reporting, outbox and live writes)
 
 Until those are ported, use the Go server (`go build ./cmd/stow-s3`) for them.
 

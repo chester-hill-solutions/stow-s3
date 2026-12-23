@@ -555,12 +555,12 @@ splits storage (`stow_core`), the HTTP app (`stow_app`), the C ABI library
 `bin/stow-blood-plain` without the TLS stack. The Blood app supports `serve` and
 `doctor`, `--port`, `--data-dir`, `--backend`, `--memory`, `--access-key`,
 `--secret-key`, `--region`, `--ready-fd`, `--tls-cert`, `--tls-key`,
-`--admin-token`, `--cors-origin`, CORS preflight, `--read-only`, quotas and
+`--admin-token`, `--cors-origin`, `prewarm`, CORS preflight, `--read-only`, quotas and
 request limits (`--max-bytes`, `--max-objects`, `--max-request-bytes`,
 `--max-concurrent-requests`), the local `/_stow/*` admin routes (`health`,
 `status`, `inspect`, `metrics`) and `mcp` with the object profile
 (`--object-dir`, `--bucket`). The Go server still carries `workspace`,
-the MCP workspace/HTTP/browser profiles, `prewarm`, run-through mode and
+the MCP workspace/HTTP/browser profiles, `--mode run-through` serving and
 parent-death features. See
 [blood/README.md](blood/README.md) for the architecture, wire protocol and test
 commands.
