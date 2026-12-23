@@ -28,7 +28,7 @@ blood-build-cdylib:
 # The standalone Blood application: an S3-compatible server implemented in Blood.
 blood-app:
 	mkdir -p bin
-	cd blood && $(BLOOD) build stow_blood.main --release -o ../bin/stow-blood
+	cd blood && $(BLOOD) build stow_blood.main --release --opt z --lto full -o ../bin/stow-blood
 blood-app-dev:
 	mkdir -p bin
 	cd blood && $(BLOOD) build stow_blood.main --dev -o ../bin/stow-blood
