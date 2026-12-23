@@ -252,17 +252,61 @@ priv fn mcpwf_entry_in_scope(path: str, roots: Vec<str>) -> bool {
     false
 }
 
-priv fn mcpwf_entries_for_dir(root: str, dir: str, roots: Vec<str>) -> Vec<(str, str, str, u64)> needs { std.sys.Fs } {
+priv struct McpWorkspaceSnapshot {
+    observed_at: str,
+    expires_ns: u64,
+    metadata_bytes: u64,
+    entries: Vec<(str, str, str, u64)>,
+}
+
+priv struct McpObservationMeta {
+    file_path: str,
+    expires_ns: u64,
+    last_used_ns: u64,
+    metadata_bytes: u64,
+}
+
+priv fn mcpwf_observation_id() -> str needs { std.sys.Random } {
+    let raw: Vec<u8> = std.sys.Random.bytes(16u64) ?? Vec.new<u8>()
+    if raw.len() == 0u64 { return random_hex_32() }
+    std.enc.base64_str(raw.view_of(), std.enc.Base64.UrlNoPad)
+}
+
+priv fn mcpwf_metadata_charge(entries: Vec<(str, str, str, u64)>) -> u64 {
+    let total: u64 = 256u64
+    for i in 0..entries.len() {
+        total += 256u64 + entries[i].0.len() + entries[i].1.len()
+    }
+    total
+}
+
+priv fn mcpwf_entries_for_dir(root: str, dir: str, roots: Vec<str>) -> Option<Vec<(str, str, str, u64)>> needs { std.sys.Fs } {
     let out: Vec<(str, str, str, u64)> = Vec.new<(str, str, str, u64)>()
     let dir_path: str = if dir == "." { root.clone() } else { std.path.join(root.clone(), dir) }
-    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir_path)? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+    let entries: Vec<std.sys.DirEntry> = match try { Option<Vec<std.sys.DirEntry>>.Some(std.sys.Fs.list(dir_path)?) } catch { std.sys.IoError { .. } => Option<Vec<std.sys.DirEntry>>.None } {
+        .Some(v) => v,
+        .None => return Option<Vec<(str, str, str, u64)>>.None,
+    }
     for ei in 0..entries.len() {
         let name: str = entries[ei].name.clone()
         if dir == "." && std.text.lower(name.clone()) == ".stow" { continue }
         let child: str = if dir == "." { name.clone() } else { "${dir}/${name}" }
         if mcpwcp_excluded(child) { continue }
         if !mcpwf_entry_in_scope(child, roots) { continue }
-        let kind: str = if entries[ei].kind is std.sys.FileKind.Dir { "directory" } else { "file" }
+        let kind: str = "file"
+        if entries[ei].kind is std.sys.FileKind.Dir {
+            kind = "directory"
+        } else if !(entries[ei].kind is std.sys.FileKind.File) {
+            continue
+        }
+        let ancestor: bool = false
+        for ri in 0..roots.len() {
+            let root_value: str = roots[ri]
+            if root_value != "." && root_value != child && mcpwf_within(child, root_value) {
+                ancestor = true
+            }
+        }
+        if ancestor && kind != "directory" { continue }
         let size: u64 = if kind == "file" {
             let full: str = std.path.join(root, child.clone())
             try { let st: std.sys.Stat = std.sys.Fs.stat(full)?; st.len } catch { std.sys.IoError { .. } => 0u64 }
@@ -270,27 +314,27 @@ priv fn mcpwf_entries_for_dir(root: str, dir: str, roots: Vec<str>) -> Vec<(str,
         out.push((name, child, kind, size))
     }
     out.sort_by(|a: (str, str, str, u64), b: (str, str, str, u64)| -> std.Ordering { a.0.cmp(b.0) })
-    out
+    Option<Vec<(str, str, str, u64)>>.Some(out)
 }
 
 priv fn mcpwf_snapshot_path(registry: str, id: str) -> str {
     std.path.join(std.path.join(registry, "mcp-workspace-observations"), "${id}.json")
 }
 
-priv fn mcpwf_write_snapshot(registry: str, id: str, path: str, entries: Vec<(str, str, str, u64)>, expires_ns: i64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+priv fn mcpwf_write_snapshot(registry: str, id: str, path: str, snap: McpWorkspaceSnapshot, last_used_ns: u64) -> bool needs { std.sys.Fs } {
     let out: str = "{\"id\":"
     out.push(json_string(id))
     out.push(",\"path\":")
     out.push(json_string(path))
     out.push(",\"observed_at\":")
-    out.push(json_string(std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })))
-    out.push(",\"expires_ns\":${expires_ns},\"entries\":[")
-    for i in 0..entries.len() {
+    out.push(json_string(snap.observed_at.clone()))
+    out.push(",\"expires_ns\":${snap.expires_ns},\"last_used_ns\":${last_used_ns},\"metadata_bytes\":${snap.metadata_bytes},\"entries\":[")
+    for i in 0..snap.entries.len() {
         if i > 0u64 { out.push(",") }
-        let name: str = entries[i].0.clone()
-        let entry_path: str = entries[i].1.clone()
-        let kind: str = entries[i].2.clone()
-        let size: u64 = entries[i].3
+        let name: str = snap.entries[i].0.clone()
+        let entry_path: str = snap.entries[i].1.clone()
+        let kind: str = snap.entries[i].2.clone()
+        let size: u64 = snap.entries[i].3
         out.push("{\"name\":")
         out.push(json_string(name))
         out.push(",\"path\":")
@@ -318,39 +362,124 @@ priv fn mcpwf_snapshot_entry(item: std.json.Cursor) -> Option<(str, str, str, u6
     }
 }
 
-priv fn mcpwf_load_snapshot(registry: str, id: str, path: str) -> Option<Vec<(str, str, str, u64)>> needs { std.sys.Fs, std.sys.Clock } {
-    let text: str = match ws_read_text(mcpwf_snapshot_path(registry, id)) { .Some(v) => v, .None => return Option<Vec<(str, str, str, u64)>>.None }
+priv fn mcpwf_load_snapshot(registry: str, id: str, path: str) -> Option<McpWorkspaceSnapshot> needs { std.sys.Fs, std.sys.Clock } {
+    let text: str = match ws_read_text(mcpwf_snapshot_path(registry, id)) { .Some(v) => v, .None => return Option<McpWorkspaceSnapshot>.None }
     let bytes: Vec<u8> = std.bytes.of_str(text)
     let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
     let doc_id: str = ws_cursor_str(cursor, "id") ?? ""
     let doc_path: str = ws_cursor_str(cursor, "path") ?? ""
+    let observed_at: str = ws_cursor_str(cursor, "observed_at") ?? ""
     let expires_ns: u64 = ws_cursor_u64(cursor, "expires_ns") ?? 0u64
+    let metadata_bytes: u64 = ws_cursor_u64(cursor, "metadata_bytes") ?? 0u64
     let now_ns: u64 = std.time.wall_ns().to_u64()
     if doc_id != id || doc_path != path || now_ns >= expires_ns {
-        return Option<Vec<(str, str, str, u64)>>.None
+        return Option<McpWorkspaceSnapshot>.None
     }
     let out: Vec<(str, str, str, u64)> = Vec.new<(str, str, str, u64)>()
-    let field: Option<std.json.Cursor> = try { cursor.opt_field("entries")? } catch { std.json.Bad { .. } => return Option<Vec<(str, str, str, u64)>>.None }
+    let field: Option<std.json.Cursor> = try { cursor.opt_field("entries")? } catch { std.json.Bad { .. } => return Option<McpWorkspaceSnapshot>.None }
     match field {
         .Some(arr_start) => {
             let arr: std.json.Cursor = arr_start
             loop {
-                let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { std.json.Bad { .. } => return Option<Vec<(str, str, str, u64)>>.None }
+                let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { std.json.Bad { .. } => return Option<McpWorkspaceSnapshot>.None }
                 match next {
                     .None => break,
                     .Some(item) => {
                         let entry: (str, str, str, u64) = match mcpwf_snapshot_entry(item) {
                             .Some(v) => v,
-                            .None => return Option<Vec<(str, str, str, u64)>>.None,
+                            .None => return Option<McpWorkspaceSnapshot>.None,
                         }
                         out.push(entry)
                     },
                 }
             }
         },
-        .None => return Option<Vec<(str, str, str, u64)>>.None,
+        .None => return Option<McpWorkspaceSnapshot>.None,
     }
-    Option<Vec<(str, str, str, u64)>>.Some(out)
+    let charge: u64 = if metadata_bytes == 0u64 { mcpwf_metadata_charge(out.clone()) } else { metadata_bytes }
+    Option<McpWorkspaceSnapshot>.Some(McpWorkspaceSnapshot {
+        observed_at,
+        expires_ns,
+        metadata_bytes: charge,
+        entries: out,
+    })
+}
+
+priv fn mcpwf_load_meta(id: str, file_path: str) -> Option<McpObservationMeta> needs { std.sys.Fs } {
+    let text: str = match ws_read_text(file_path.clone()) { .Some(v) => v, .None => return Option<McpObservationMeta>.None }
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
+    let doc_id: str = ws_cursor_str(cursor, "id") ?? ""
+    if doc_id != id { return Option<McpObservationMeta>.None }
+    let expires_ns: u64 = ws_cursor_u64(cursor, "expires_ns") ?? 0u64
+    let last_used_ns: u64 = ws_cursor_u64(cursor, "last_used_ns") ?? 0u64
+    let metadata_bytes: u64 = ws_cursor_u64(cursor, "metadata_bytes") ?? 0u64
+    Option<McpObservationMeta>.Some(McpObservationMeta {
+        file_path: file_path.clone(),
+        expires_ns,
+        last_used_ns,
+        metadata_bytes,
+    })
+}
+
+priv fn mcpwf_prune_observations(registry: str, now_ns: u64) needs { std.sys.Fs } {
+    let dir: str = std.path.join(registry, "mcp-workspace-observations")
+    let entries: Vec<std.sys.DirEntry> = match try { Option<Vec<std.sys.DirEntry>>.Some(std.sys.Fs.list(dir.clone())?) } catch { std.sys.IoError { .. } => Option<Vec<std.sys.DirEntry>>.None } {
+        .Some(v) => v,
+        .None => return,
+    }
+    let alive: Vec<McpObservationMeta> = Vec.new<McpObservationMeta>()
+    for ei in 0..entries.len() {
+        let name: str = entries[ei].name.clone()
+        if !name.ends_with(".json") || name.len() <= 5u64 { continue }
+        let id: str = name[0u64..name.len() - 5u64].clone()
+        let file_path: str = std.path.join(dir, name)
+        let meta: McpObservationMeta = match mcpwf_load_meta(id, file_path) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        if now_ns >= meta.expires_ns {
+            let _ = try { std.sys.Fs.remove(meta.file_path.clone())?; true } catch { std.sys.IoError { .. } => false }
+        } else {
+            alive.push(McpObservationMeta {
+                file_path: meta.file_path.clone(),
+                expires_ns: meta.expires_ns,
+                last_used_ns: meta.last_used_ns,
+                metadata_bytes: meta.metadata_bytes,
+            })
+        }
+    }
+    loop {
+        let total: u64 = 0u64
+        for mi in 0..alive.len() {
+            total += alive[mi].metadata_bytes
+        }
+        if alive.len() < 8u64 && total + 4194304u64 <= 16777216u64 {
+            break
+        }
+        if alive.len() == 0u64 {
+            break
+        }
+        let oldest: u64 = 0u64
+        for mi in 1..alive.len() {
+            if alive[mi].last_used_ns < alive[oldest].last_used_ns {
+                oldest = mi
+            }
+        }
+        let _ = try { std.sys.Fs.remove(alive[oldest].file_path.clone())?; true } catch { std.sys.IoError { .. } => false }
+        let next: Vec<McpObservationMeta> = Vec.new<McpObservationMeta>()
+        for mi in 0..alive.len() {
+            if mi != oldest {
+                next.push(McpObservationMeta {
+                    file_path: alive[mi].file_path.clone(),
+                    expires_ns: alive[mi].expires_ns,
+                    last_used_ns: alive[mi].last_used_ns,
+                    metadata_bytes: alive[mi].metadata_bytes,
+                })
+            }
+        }
+        alive = next
+    }
 }
 
 priv fn mcpwf_cursor_segment(id: str, offset: u64) -> str {
@@ -385,11 +514,8 @@ priv fn mcpwf_decode_page_cursor(wid: str, path: str, segment: str, expected_uri
     Option<(str, u64)>.Some((obs_id, offset))
 }
 
-priv fn mcpwf_page_content(registry: str, wid: str, path: str, entries: Vec<(str, str, str, u64)>, obs_id: str, offset: u64, observed_at: str) -> Option<str> {
-    let total: u64 = entries.len()
-    if offset > total { return Option<str>.None }
-    let limit: u64 = 100u64
-    let end: u64 = if offset + limit > total { total } else { offset + limit }
+priv fn mcpwf_build_page_json(wid: str, path: str, snap: McpWorkspaceSnapshot, obs_id: str, offset: u64, end: u64) -> str {
+    let total: u64 = snap.entries.len()
     let out: str = "{\"version\":1,\"workspace_id\":"
     out.push(json_string(wid))
     out.push(",\"path\":")
@@ -397,14 +523,14 @@ priv fn mcpwf_page_content(registry: str, wid: str, path: str, entries: Vec<(str
     out.push(",\"view\":\"mutable working view\",\"observation_id\":")
     out.push(json_string(obs_id))
     out.push(",\"observed_at\":")
-    out.push(json_string(observed_at))
+    out.push(json_string(snap.observed_at.clone()))
     out.push(",\"observation_complete\":true,\"entries\":[")
     for i in offset..end {
         if i > offset { out.push(",") }
-        let name: str = entries[i].0.clone()
-        let entry_path: str = entries[i].1.clone()
-        let kind: str = entries[i].2.clone()
-        let size: u64 = entries[i].3
+        let name: str = snap.entries[i].0.clone()
+        let entry_path: str = snap.entries[i].1.clone()
+        let kind: str = snap.entries[i].2.clone()
+        let size: u64 = snap.entries[i].3
         let entry_uri: str = if kind == "directory" {
             mcpwf_page_uri(wid, entry_path)
         } else {
@@ -426,19 +552,34 @@ priv fn mcpwf_page_content(registry: str, wid: str, path: str, entries: Vec<(str
         out.push(json_string("${mcpwf_page_uri(wid, path)}/${mcpwf_cursor_segment(obs_id, end)}"))
     }
     out.push("}}")
-    Option<str>.Some(out)
+    out
 }
 
-priv fn mcpwf_snapshot_observed_at(registry: str, obs_id: str) -> str needs { std.sys.Fs } {
-    let text: Option<str> = ws_read_text(mcpwf_snapshot_path(registry, obs_id))
-    match text {
-        .None => "",
-        .Some(doc) => {
-            let bytes: Vec<u8> = std.bytes.of_str(doc)
-            let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
-            ws_cursor_str(cursor, "observed_at") ?? ""
-        },
+priv fn mcpwf_page_content(wid: str, path: str, snap: McpWorkspaceSnapshot, obs_id: str, offset: u64) -> Option<str> {
+    let total: u64 = snap.entries.len()
+    if offset > total { return Option<str>.None }
+    let limit: u64 = 100u64
+    let end: u64 = if offset + limit > total { total } else { offset + limit }
+    let count: u64 = end - offset
+    let keep: u64 = count
+    let chosen: str = ""
+    loop {
+        if keep == 0u64 && offset < total { return Option<str>.None }
+        let candidate: str = mcpwf_build_page_json(wid, path, snap, obs_id, offset, offset + keep)
+        if candidate.len() <= 261120u64 {
+            chosen = candidate
+            break
+        }
+        if keep == 0u64 { break }
+        keep -= 1u64
     }
+    if chosen == "" { return Option<str>.None }
+    Option<str>.Some(chosen)
+}
+
+priv fn mcpwf_touch_snapshot(registry: str, id: str, path: str, snap: McpWorkspaceSnapshot) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let now_ns: u64 = std.time.wall_ns().to_u64()
+    mcpwf_write_snapshot(registry, id, path, snap, now_ns)
 }
 
 pub fn mcpwf_resource_read(registry: str, wid: str, uri: str, edit: bool, max_file_bytes_cfg: i64, read_roots_raw: Vec<str>, write_roots_raw: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
@@ -499,23 +640,36 @@ pub fn mcpwf_resource_read(registry: str, wid: str, uri: str, edit: bool, max_fi
             }
             let obs_id: str = decoded.0
             let offset: u64 = decoded.1
-            let entries: Vec<(str, str, str, u64)> = match mcpwf_load_snapshot(registry, obs_id.clone(), rel.clone()) {
+            let snapshot: McpWorkspaceSnapshot = match mcpwf_load_snapshot(registry, obs_id.clone(), rel.clone()) {
                 .Some(v) => v,
                 .None => return Option<str>.None,
             }
-            if offset >= entries.len() { return Option<str>.None }
-            let observed_at: str = mcpwf_snapshot_observed_at(registry, obs_id.clone())
-            return mcpwf_page_content(registry, wid, rel, entries, obs_id, offset, observed_at)
+            if offset >= snapshot.entries.len() { return Option<str>.None }
+            let _ = mcpwf_touch_snapshot(registry, obs_id.clone(), rel.clone(), snapshot)
+            return mcpwf_page_content(wid, rel, snapshot, obs_id, offset)
         }
-        let entries: Vec<(str, str, str, u64)> = mcpwf_entries_for_dir(working, rel.clone(), read_roots)
+        let entries: Vec<(str, str, str, u64)> = match mcpwf_entries_for_dir(working, rel.clone(), read_roots) {
+            .Some(v) => v,
+            .None => return Option<str>.None,
+        }
         if entries.len() > 10000u64 { return Option<str>.None }
-        let obs_id: str = random_hex_32()
-        let expires_ns: i64 = std.time.wall_ns() + 300000000000i64
+        let metadata_bytes: u64 = mcpwf_metadata_charge(entries.clone())
+        if metadata_bytes > 4194304u64 { return Option<str>.None }
+        let now_ns: u64 = std.time.wall_ns().to_u64()
+        let expires_ns: u64 = now_ns + 300000000000u64
         let observed_at: str = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
-        if !mcpwf_write_snapshot(registry, obs_id.clone(), rel.clone(), entries.clone(), expires_ns) {
+        let snapshot: McpWorkspaceSnapshot = McpWorkspaceSnapshot {
+            observed_at,
+            expires_ns,
+            metadata_bytes,
+            entries,
+        }
+        mcpwf_prune_observations(registry, now_ns)
+        let obs_id: str = mcpwf_observation_id()
+        if !mcpwf_write_snapshot(registry, obs_id.clone(), rel.clone(), snapshot, now_ns) {
             return Option<str>.None
         }
-        return mcpwf_page_content(registry, wid, rel, entries, obs_id, 0u64, observed_at)
+        return mcpwf_page_content(wid, rel, snapshot, obs_id, 0u64)
     }
     let tree_prefix: str = "/tree/"
     if rest.starts_with(tree_prefix) {
@@ -524,7 +678,10 @@ pub fn mcpwf_resource_read(registry: str, wid: str, uri: str, edit: bool, max_fi
         if rel != "." && !wca_valid_path(rel.clone()) { return Option<str>.None }
         if mcpwcp_excluded(rel.clone()) { return Option<str>.None }
         if !mcpwf_entry_in_scope(rel.clone(), read_roots) { return Option<str>.None }
-        let entries: Vec<(str, str, str, u64)> = mcpwf_entries_for_dir(working, rel.clone(), read_roots)
+        let entries: Vec<(str, str, str, u64)> = match mcpwf_entries_for_dir(working, rel.clone(), read_roots) {
+            .Some(v) => v,
+            .None => return Option<str>.None,
+        }
         if entries.len() > 100u64 { return Option<str>.None }
         let out: str = "{\"version\":1,\"workspace_id\":"
         out.push(json_string(wid))

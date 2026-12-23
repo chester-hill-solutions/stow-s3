@@ -337,8 +337,23 @@ priv fn mcpw_handle_line(registry: str, wid: str, edit: bool, files: bool, brows
     Option<str>.Some(mcp_json_error_response(id_raw, -32601i64, "method not found"))
 }
 
-pub fn mcpw_handle_body(registry: str, wid: str, edit: bool, files: bool, browser: bool, export_root: str, adopt_root: str, cp: McpCheckpointConfig, body: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    mcpw_handle_line(registry, wid, edit, files, browser, export_root, adopt_root, false, 1073741824i64, 100000i64, 65536i64, Vec.new<str>(), Vec.new<str>(), cp, body)
+pub struct McpWorkspaceProfileConfig {
+    edit: bool,
+    files: bool,
+    browser: bool,
+    resources_only: bool,
+    export_root: str,
+    adopt_root: str,
+    max_bytes: i64,
+    max_files: i64,
+    max_file_bytes: i64,
+    read_roots: Vec<str>,
+    write_roots: Vec<str>,
+    cp: McpCheckpointConfig,
+}
+
+pub fn mcpw_handle_body(registry: str, wid: str, cfg: McpWorkspaceProfileConfig, body: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    mcpw_handle_line(registry, wid, cfg.edit, cfg.files, cfg.browser, cfg.export_root, cfg.adopt_root, cfg.resources_only, cfg.max_bytes, cfg.max_files, cfg.max_file_bytes, cfg.read_roots, cfg.write_roots, cfg.cp, body)
 }
 
 pub fn run_mcp_workspace(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Poll } {
@@ -443,7 +458,21 @@ pub fn run_mcp_workspace(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio
         mcpwcp_inactive()
     }
     if flags.http_addr != "" {
-        return run_mcp_workspace_http(flags.registry_dir, flags.workspace_id, flags.workspace_edit, flags.workspace_files, flags.browser, flags.export_root, flags.adopt_root, checkpoint_cfg, flags.http_addr, token, flags.allow_insecure_remote)
+        let profile_cfg: McpWorkspaceProfileConfig = McpWorkspaceProfileConfig {
+            edit: flags.workspace_edit,
+            files: flags.workspace_files,
+            browser: flags.browser,
+            resources_only: flags.resources_only,
+            export_root: flags.export_root.clone(),
+            adopt_root: flags.adopt_root.clone(),
+            max_bytes: flags.max_bytes,
+            max_files: flags.max_files,
+            max_file_bytes: max_file_bytes_cfg,
+            read_roots: flags.read_roots.clone(),
+            write_roots: flags.write_roots.clone(),
+            cp: checkpoint_cfg,
+        }
+        return run_mcp_workspace_http(profile_cfg, flags.registry_dir, flags.workspace_id, flags.http_addr, token, flags.allow_insecure_remote)
     }
     let buffer: std.bytes.Bytes = std.bytes.Bytes.new()
     loop {

@@ -115,12 +115,12 @@ priv fn mcp_object_http_route(config: McpObjectConfig, obs: std.sync.Shared<std.
     }
 }
 
-priv fn mcp_workspace_http_route(registry: str, wid: str, edit: bool, files: bool, browser: bool, export_root: str, adopt_root: str, cp: McpCheckpointConfig, token: str, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+priv fn mcp_workspace_http_route(registry: str, wid: str, cfg: McpWorkspaceProfileConfig, token: str, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     if !mcp_http_authorized(req, token) { return mcp_http_unauthorized() }
     if !(req.head.method is http.Method.Post) { return mcp_http_method_not_allowed() }
     let body_vec: Vec<u8> = http.Request.body_bytes(req).to_vec()
     if body_vec.len() == 0u64 { return mcp_http_bad_request("empty request body") }
-    let response: Option<str> = mcpw_handle_body(registry, wid, edit, files, browser, export_root, adopt_root, cp, body_vec.view_of())
+    let response: Option<str> = mcpw_handle_body(registry, wid, cfg, body_vec.view_of())
     match response {
         .Some(text) => mcp_http_json(200u16, text),
         .None => http.Response.empty(202u16),
@@ -140,7 +140,7 @@ pub layer McpObjectHttp(config: McpObjectConfig, obs: std.sync.Shared<std.sync.M
     }
 }
 
-pub layer McpWorkspaceHttp(registry: str, wid: str, edit: bool, files: bool, browser: bool, export_root: str, adopt_root: str, cp: McpCheckpointConfig, token: str): http.App needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+pub layer McpWorkspaceHttp(registry: str, wid: str, cfg: McpWorkspaceProfileConfig, token: str): http.App needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Get, "/*rest", 1u32)?
         b.add(http.Method.Post, "/*rest", 2u32)?
@@ -149,7 +149,7 @@ pub layer McpWorkspaceHttp(registry: str, wid: str, edit: bool, files: bool, bro
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        mcp_workspace_http_route(registry, wid, edit, files, browser, export_root, adopt_root, cp, token, req)
+        mcp_workspace_http_route(registry, wid, cfg, token, req)
     }
 }
 
@@ -196,7 +196,7 @@ pub fn run_mcp_object_http(config: McpObjectConfig, addr: str, token: str, allow
     }
 }
 
-pub fn run_mcp_workspace_http(registry: str, wid: str, edit: bool, files: bool, browser: bool, export_root: str, adopt_root: str, cp: McpCheckpointConfig, addr: str, token: str, allow_remote: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals } {
+pub fn run_mcp_workspace_http(cfg: McpWorkspaceProfileConfig, registry: str, wid: str, addr: str, token: str, allow_remote: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals } {
     let parsed: McpHttpAddress = match mcp_http_validate(addr, token, allow_remote) {
         .Ok(value) => value,
         .Err(message) => { std.sys.Stdio.eprintln("${message}"); return 1u8 },
@@ -210,7 +210,7 @@ pub fn run_mcp_workspace_http(registry: str, wid: str, edit: bool, files: bool, 
     let options: http.ServeOptions = mcp_http_options(parsed.bind_addr)
     let watcher: std.sys.SignalWatcher = try { std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])? }
         catch { std.sys.IoError { .. } => { std.sys.Net.close_quiet(move listener); return 1u8 } }
-    let outcome: Result<(), str> = provide { McpWorkspaceHttp(registry, wid, edit, files, browser, export_root, adopt_root, cp, token) } {
+    let outcome: Result<(), str> = provide { McpWorkspaceHttp(registry, wid, cfg, token) } {
         try {
             http.serve_on_signals(listener, watcher, options, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
             Result<(), str>.Ok(())
