@@ -12,6 +12,7 @@ import (
 	"github.com/chester-hill-solutions/stow-s3/internal/runtime"
 	"github.com/chester-hill-solutions/stow-s3/internal/s3api"
 	"github.com/chester-hill-solutions/stow-s3/internal/storage"
+	"github.com/chester-hill-solutions/stow-s3/internal/storage/blood"
 	"github.com/chester-hill-solutions/stow-s3/internal/storage/fs"
 	"github.com/chester-hill-solutions/stow-s3/internal/version"
 	"io"
@@ -98,7 +99,7 @@ func readyMessage(details readyDetails) ready.Message {
 // to notice it.
 func parseBackend(value string) (runtime.Backend, error) {
 	switch backend := runtime.Backend(strings.ToLower(strings.TrimSpace(value))); backend {
-	case runtime.BackendMemory, runtime.BackendFilesystem:
+	case runtime.BackendMemory, runtime.BackendFilesystem, runtime.BackendBlood:
 		return backend, nil
 	case runtime.BackendWorkspace:
 		// Reachable as a value but not constructible here: the workspace backend
@@ -107,7 +108,7 @@ func parseBackend(value string) (runtime.Backend, error) {
 		// docs/history/architecture/environment-implementation.md M1.2.
 		return "", fmt.Errorf("--backend %q is not selectable from the CLI yet; use the embedded API", value)
 	default:
-		return "", fmt.Errorf("invalid --backend %q (want filesystem or memory)", value)
+		return "", fmt.Errorf("invalid --backend %q (want filesystem, memory or blood)", value)
 	}
 }
 
@@ -115,6 +116,25 @@ func parseBackend(value string) (runtime.Backend, error) {
 // backend. Backend selection is a startup decision, so an unknown value or a
 // failed open is fatal rather than an error a caller can recover from.
 func openLocalStore(backend runtime.Backend, dataDir string) storage.Store {
+	if blood.Available() {
+		switch backend {
+		case runtime.BackendFilesystem, runtime.BackendBlood:
+			store, err := blood.NewFilesystemStore(dataDir)
+			if err != nil {
+				log.Fatalf("open blood store: %v", err)
+			}
+			return store
+		case runtime.BackendMemory:
+			store, err := blood.NewMemoryStore()
+			if err != nil {
+				log.Fatalf("open blood memory store: %v", err)
+			}
+			return store
+		default:
+			log.Fatalf("no local store for backend %q", backend)
+			return nil
+		}
+	}
 	switch backend {
 	case runtime.BackendFilesystem:
 		store, err := fs.NewFilesystemStore(dataDir)
@@ -124,6 +144,12 @@ func openLocalStore(backend runtime.Backend, dataDir string) storage.Store {
 		return store
 	case runtime.BackendMemory:
 		return storage.NewMemoryStore()
+	case runtime.BackendBlood:
+		store, err := blood.NewFilesystemStore(dataDir)
+		if err != nil {
+			log.Fatalf("open blood store: %v", err)
+		}
+		return store
 	default:
 		log.Fatalf("no local store for backend %q", backend)
 		return nil

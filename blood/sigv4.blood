@@ -1,0 +1,512 @@
+/// AWS Signature Version 4 verification for the Blood S3 application.
+namespace stow_blood;
+
+pub struct Credentials {
+    pub access_key: str,
+    pub secret_key: str,
+    pub signing_region: str,
+}
+
+pub struct RawHeader {
+    name: str,
+    value: str,
+}
+
+priv fn scan_headers(req: http.Request) -> Vec<RawHeader> {
+    let out: Vec<RawHeader> = Vec.new<RawHeader>()
+    let raw: [u8] = req.rx.view_of()
+    let start: u64 = req.head.headers.off.to_u64()
+    let end: u64 = start + req.head.headers.len.to_u64()
+    if end > raw.len {
+        return out
+    }
+    let text: str = std.text.from_utf8_lossy(raw[start..end])
+    let lines: Vec<str> = text.lines()
+    for line in lines {
+        let colon: u64 = try { line.find(":")? } catch { std.NotFound {} => line.len() }
+        if colon == 0u64 || colon >= line.len() {
+            continue
+        }
+        let name: str = std.text.ascii_lower_str(line[0u64..colon].trim()).clone()
+        let value: str = line[colon + 1u64..line.len()].trim().clone()
+        out.push(RawHeader { name, value })
+    }
+    out
+}
+
+priv fn collapse_ws(value: str) -> str {
+    let trimmed: str = value.trim()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let in_space: bool = false
+    for i in 0..trimmed.len() {
+        let c: u8 = trimmed.byte(i)
+        if c == 32u8 || c == 9u8 {
+            if !in_space {
+                out.push_byte(32u8)
+                in_space = true
+            }
+        } else {
+            out.push_byte(c)
+            in_space = false
+        }
+    }
+    std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn header_first(headers: Vec<RawHeader>, name: str) -> str {
+    for i in 0..headers.len() {
+        if headers[i].name == name {
+            return headers[i].value.clone()
+        }
+    }
+    ""
+}
+
+priv fn header_all(headers: Vec<RawHeader>, name: str) -> str {
+    let out: str = ""
+    let found: bool = false
+    for i in 0..headers.len() {
+        if headers[i].name == name {
+            if found {
+                out.push(",")
+            }
+            out.push(collapse_ws(headers[i].value.clone()))
+            found = true
+        }
+    }
+    out
+}
+
+priv fn authority_of(req: http.Request) -> str {
+    let raw: [u8] = req.rx.view_of()
+    let off: u64 = req.head.authority.off.to_u64()
+    let len: u64 = req.head.authority.len.to_u64()
+    if len == 0u64 || off + len > raw.len {
+        return ""
+    }
+    std.text.from_utf8_lossy(raw[off..off + len])
+}
+
+priv fn join_strings(items: Vec<str>, separator: str) -> str {
+    let out: str = ""
+    for i in 0..items.len() {
+        if i > 0u64 {
+            out.push(separator)
+        }
+        out.push(items[i].clone())
+    }
+    out
+}
+
+priv fn uri_encode(value: str, encode_slash: bool) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..value.len() {
+        let c: u8 = value.byte(i)
+        let unreserved: bool = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 95u8 || c == 46u8 || c == 126u8
+        if unreserved {
+            out.push_byte(c)
+        } else if c == 47u8 && !encode_slash {
+            out.push_byte(c)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(std.enc.hex_digit_in((c >> 4u8).to_u64(), std.enc.Case.Upper))
+            out.push_byte(std.enc.hex_digit_in((c & 15u8).to_u64(), std.enc.Case.Upper))
+        }
+    }
+    std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn canonical_uri(raw_path: str) -> str {
+    let decoded: str = decode_path_text(raw_path)
+    let path: str = if decoded == "" {
+        "/"
+    } else if decoded.byte(0u64) != 47u8 {
+        "/${decoded.clone()}"
+    } else {
+        decoded.clone()
+    }
+    let segments: Vec<str> = path.split("/")
+    let out: str = ""
+    for i in 0..segments.len() {
+        if i > 0u64 {
+            out.push("/")
+        }
+        out.push(uri_encode(segments[i], false))
+    }
+    out
+}
+
+priv fn canonical_query(raw_query: str) -> str {
+    if raw_query == "" {
+        return ""
+    }
+    let params: Vec<(str, str)> = Vec.new<(str, str)>()
+    let parts: Vec<str> = raw_query.split("&")
+    for part in parts {
+        if part == "" {
+            continue
+        }
+        let eq: u64 = try { part.find("=")? } catch { std.NotFound {} => part.len() }
+        let key: str = decode_form(part[0u64..eq])
+        if std.text.eq_ignore_ascii_case(key, "X-Amz-Signature") {
+            continue
+        }
+        let value: str = if eq < part.len() { decode_form(part[eq + 1u64..part.len()]) } else { "" }
+        params.push((uri_encode(key, true), uri_encode(value, true)))
+    }
+    params.sort_by(|a: (str, str), b: (str, str)| -> std.Ordering {
+        if a.0 != b.0 { return a.0.cmp(b.0) }
+        a.1.cmp(b.1)
+    })
+    let out: str = ""
+    for i in 0..params.len() {
+        if i > 0u64 {
+            out.push("&")
+        }
+        out.push(params[i].0.clone())
+        out.push("=")
+        out.push(params[i].1.clone())
+    }
+    out
+}
+
+priv fn query_value_ci(raw_query: str, name: str) -> str {
+    for part in raw_query.split("&") {
+        if part == "" {
+            continue
+        }
+        let eq: u64 = try { part.find("=")? } catch { std.NotFound {} => part.len() }
+        let key: str = decode_form(part[0u64..eq])
+        if std.text.eq_ignore_ascii_case(key, name) {
+            if eq >= part.len() {
+                return ""
+            }
+            return decode_form(part[eq + 1u64..part.len()])
+        }
+    }
+    ""
+}
+
+priv fn exact_query(raw_query: str, name: str) -> Result<str, StoreError> {
+    let found: Option<str> = Option<str>.None
+    let count: u64 = 0u64
+    for part in raw_query.split("&") {
+        if part == "" {
+            continue
+        }
+        let eq: u64 = try { part.find("=")? } catch { std.NotFound {} => part.len() }
+        let key: str = decode_form(part[0u64..eq])
+        if key == name {
+            count += 1u64
+            let value: str = if eq < part.len() { decode_form(part[eq + 1u64..part.len()]) } else { "" }
+            found = Option<str>.Some(value)
+        } else if std.text.eq_ignore_ascii_case(key, name) {
+            return Result<str, StoreError>.Err(StoreError { code: "AccessDenied", message: "ambiguous presigned authentication parameter" })
+        }
+    }
+    if count != 1u64 {
+        return Result<str, StoreError>.Err(StoreError { code: "AccessDenied", message: "missing or repeated presigned authentication parameter" })
+    }
+    match found {
+        .Some(value) => Result<str, StoreError>.Ok(value),
+        .None => Result<str, StoreError>.Err(StoreError { code: "AccessDenied", message: "missing presigned authentication parameter" }),
+    }
+}
+
+priv fn parse_authorization(raw: str) -> Result<(str, str, str), StoreError> {
+    let value: str = std.text.trim(raw)
+    let prefix: str = "AWS4-HMAC-SHA256 "
+    if !value.starts_with(prefix) {
+        return Result<(str, str, str), StoreError>.Err(StoreError { code: "AccessDenied", message: "malformed Authorization header" })
+    }
+    let rest: str = value[prefix.len()..value.len()].clone()
+    let credential: str = ""
+    let signed_headers: str = ""
+    let signature: str = ""
+    let seen_cred: bool = false
+    let seen_signed: bool = false
+    let seen_sig: bool = false
+    for segment in rest.split(",") {
+        let trimmed: str = segment.trim()
+        let eq: u64 = try { trimmed.find("=")? } catch { std.NotFound {} => return Result<(str, str, str), StoreError>.Err(StoreError { code: "AccessDenied", message: "malformed Authorization header" }) }
+        let key: str = trimmed[0u64..eq].trim()
+        let val: str = trimmed[eq + 1u64..trimmed.len()].trim()
+        if key == "Credential" {
+            if seen_cred {
+                return Result<(str, str, str), StoreError>.Err(StoreError { code: "AccessDenied", message: "malformed Authorization header" })
+            }
+            seen_cred = true
+            credential = val.clone()
+        } else if key == "SignedHeaders" {
+            if seen_signed {
+                return Result<(str, str, str), StoreError>.Err(StoreError { code: "AccessDenied", message: "malformed Authorization header" })
+            }
+            seen_signed = true
+            signed_headers = val.clone()
+        } else if key == "Signature" {
+            if seen_sig {
+                return Result<(str, str, str), StoreError>.Err(StoreError { code: "AccessDenied", message: "malformed Authorization header" })
+            }
+            seen_sig = true
+            signature = val.clone()
+        } else {
+            return Result<(str, str, str), StoreError>.Err(StoreError { code: "AccessDenied", message: "malformed Authorization header" })
+        }
+    }
+    if !seen_cred || !seen_signed || !seen_sig || credential == "" || signed_headers == "" || signature == "" {
+        return Result<(str, str, str), StoreError>.Err(StoreError { code: "AccessDenied", message: "malformed Authorization header" })
+    }
+    Result<(str, str, str), StoreError>.Ok((credential, signed_headers, signature))
+}
+
+priv fn parse_scope(raw: str) -> Result<(str, str, str, str), StoreError> {
+    let parts: Vec<str> = raw.split("/")
+    if parts.len() != 5u64 || parts[4] != "aws4_request" {
+        return Result<(str, str, str, str), StoreError>.Err(StoreError { code: "AccessDenied", message: "malformed credential scope" })
+    }
+    Result<(str, str, str, str), StoreError>.Ok((parts[0].clone(), parts[1].clone(), parts[2].clone(), parts[3].clone()))
+}
+
+priv fn parse_signed_headers(raw: str) -> Result<Vec<str>, StoreError> {
+    if raw == "" {
+        return Result<Vec<str>, StoreError>.Err(StoreError { code: "AccessDenied", message: "malformed SignedHeaders" })
+    }
+    let out: Vec<str> = Vec.new<str>()
+    for part in raw.split(";") {
+        if part == "" {
+            return Result<Vec<str>, StoreError>.Err(StoreError { code: "AccessDenied", message: "malformed SignedHeaders" })
+        }
+        if part != std.text.lower(part) {
+            return Result<Vec<str>, StoreError>.Err(StoreError { code: "AccessDenied", message: "malformed SignedHeaders" })
+        }
+        if out.contains(part) {
+            return Result<Vec<str>, StoreError>.Err(StoreError { code: "AccessDenied", message: "malformed SignedHeaders" })
+        }
+        out.push(part.clone())
+    }
+    Result<Vec<str>, StoreError>.Ok(out)
+}
+
+priv fn parse_u64_opt(text: str) -> Option<u64> {
+    try { Option<u64>.Some(std.num.parse_u64(text)?) }
+    catch { std.Malformed { .. } => Option<u64>.None, std.Overflow { .. } => Option<u64>.None }
+}
+
+priv fn parse_amz_date_ns(raw: str) -> Option<i64> {
+    let text: str = raw.trim()
+    if text.len == 16u64 && text.byte(8u64) == 84u8 && text.byte(15u64) == 90u8 {
+        let year: u64 = parse_u64_opt(text[0u64..4u64]) ?? 0u64
+        let month: u64 = parse_u64_opt(text[4u64..6u64]) ?? 0u64
+        let day: u64 = parse_u64_opt(text[6u64..8u64]) ?? 0u64
+        let hour: u64 = parse_u64_opt(text[9u64..11u64]) ?? 0u64
+        let minute: u64 = parse_u64_opt(text[11u64..13u64]) ?? 0u64
+        let second: u64 = parse_u64_opt(text[13u64..15u64]) ?? 0u64
+        if year < 1970u64 || month < 1u64 || month > 12u64 || day < 1u64 || day > 31u64 || hour > 23u64 || minute > 59u64 || second > 60u64 {
+            return Option<i64>.None
+        }
+        let date: std.time.Date = try { std.time.date(year.to_i32(), std.time.Month(month.to_u8()), std.time.Day(day.to_u8()))? }
+        catch { std.Malformed { .. } => return Option<i64>.None }
+        let days: i64 = std.time.days_from_civil(date)
+        let secs: i64 = hour.to_i64() * 3600i64 + minute.to_i64() * 60i64 + second.to_i64()
+        return Option<i64>.Some(days * 86_400_000_000_000i64 + secs * 1_000_000_000i64)
+    }
+    parse_http_date_ns(text)
+}
+
+priv fn time_check(amz_date: str, presigned: bool, expires: u64) -> Option<StoreError> needs { std.sys.Clock } {
+    let request_ns: Option<i64> = parse_amz_date_ns(amz_date)
+    if request_ns is .None {
+        return Option<StoreError>.Some(StoreError { code: "AccessDenied", message: "malformed request date" })
+    }
+    let req_ns: i64 = request_ns ?? 0i64
+    let now_ns: i64 = std.sys.Clock.wall().ns
+    let skew_ns: i64 = 900_000_000_000i64
+    if presigned {
+        if req_ns > now_ns + skew_ns {
+            return Option<StoreError>.Some(StoreError { code: "RequestTimeTooSkewed", message: "request time skew too large" })
+        }
+        let expiry_ns: i64 = req_ns + expires.to_i64() * 1_000_000_000i64
+        if now_ns > expiry_ns {
+            return Option<StoreError>.Some(StoreError { code: "AccessDenied", message: "request has expired" })
+        }
+    } else {
+        let delta: i64 = now_ns - req_ns
+        if delta > skew_ns || delta < -skew_ns {
+            return Option<StoreError>.Some(StoreError { code: "RequestTimeTooSkewed", message: "request time skew too large" })
+        }
+    }
+    Option<StoreError>.None
+}
+
+/// Verifies a SigV4 request (header auth or presigned query).
+/// Returns `None` when authentic, or the S3 error to answer with.
+pub fn verify_request(req: http.Request, body: [u8], creds: Credentials) -> Option<StoreError> needs { std.sys.Clock } {
+    let headers: Vec<RawHeader> = scan_headers(req)
+    let raw_query: str = std.text.from_utf8_lossy(http.Request.query(req))
+    let raw_path: str = std.text.from_utf8_lossy(http.Request.path(req))
+    let presigned: bool = query_value_ci(raw_query, "X-Amz-Algorithm") != "" || query_value_ci(raw_query, "X-Amz-Signature") != ""
+    let credential_raw: str = ""
+    let signed_raw: str = ""
+    let signature: str = ""
+    let amz_date: str = ""
+    let expires: u64 = 0u64
+    if presigned {
+        let algorithm: str = match exact_query(raw_query, "X-Amz-Algorithm") {
+            .Ok(v) => v,
+            .Err(e) => return Option<StoreError>.Some(e),
+        }
+        if algorithm != "AWS4-HMAC-SHA256" {
+            return Option<StoreError>.Some(StoreError { code: "AccessDenied", message: "unsupported presigned algorithm" })
+        }
+        credential_raw = match exact_query(raw_query, "X-Amz-Credential") {
+            .Ok(v) => v,
+            .Err(e) => return Option<StoreError>.Some(e),
+        }
+        amz_date = match exact_query(raw_query, "X-Amz-Date") {
+            .Ok(v) => v,
+            .Err(e) => return Option<StoreError>.Some(e),
+        }
+        signed_raw = match exact_query(raw_query, "X-Amz-SignedHeaders") {
+            .Ok(v) => v,
+            .Err(e) => return Option<StoreError>.Some(e),
+        }
+        signature = match exact_query(raw_query, "X-Amz-Signature") {
+            .Ok(v) => v,
+            .Err(e) => return Option<StoreError>.Some(e),
+        }
+        let expires_raw: str = match exact_query(raw_query, "X-Amz-Expires") {
+            .Ok(v) => v,
+            .Err(e) => return Option<StoreError>.Some(e),
+        }
+        let expires_parsed: u64 = parse_u64_opt(expires_raw) ?? 0u64
+        if expires_parsed == 0u64 || expires_parsed > 604800u64 {
+            return Option<StoreError>.Some(StoreError { code: "AccessDenied", message: "invalid X-Amz-Expires" })
+        }
+        expires = expires_parsed
+    } else {
+        let auth: str = header_first(headers, "authorization")
+        let parsed: (str, str, str) = match parse_authorization(auth) {
+            .Ok(v) => v,
+            .Err(e) => return Option<StoreError>.Some(e),
+        }
+        credential_raw = parsed.0
+        signed_raw = parsed.1
+        signature = parsed.2
+        let date_hdr: str = header_first(headers, "x-amz-date")
+        if date_hdr != "" {
+            amz_date = date_hdr.clone()
+        } else {
+            amz_date = header_first(headers, "date")
+        }
+        if amz_date == "" {
+            return Option<StoreError>.Some(StoreError { code: "AccessDenied", message: "missing x-amz-date" })
+        }
+    }
+    let scope: (str, str, str, str) = match parse_scope(credential_raw) {
+        .Ok(v) => v,
+        .Err(e) => return Option<StoreError>.Some(e),
+    }
+    let (access_key, date_stamp, region_name, service) = scope
+    if access_key != creds.access_key {
+        return Option<StoreError>.Some(StoreError { code: "AccessDenied", message: "unknown access key" })
+    }
+    if service != "s3" {
+        return Option<StoreError>.Some(StoreError { code: "AccessDenied", message: "unsupported service in credential scope" })
+    }
+    if region_name != creds.signing_region {
+        return Option<StoreError>.Some(StoreError { code: "AccessDenied", message: "region mismatch" })
+    }
+    let signed: Vec<str> = match parse_signed_headers(signed_raw) {
+        .Ok(v) => v,
+        .Err(e) => return Option<StoreError>.Some(e),
+    }
+    if !signed.contains("host") {
+        return Option<StoreError>.Some(StoreError { code: "AccessDenied", message: "host must be signed" })
+    }
+    if !presigned {
+        let date_header: str = if header_first(headers, "x-amz-date") != "" { "x-amz-date" } else { "date" }
+        if !signed.contains(date_header) {
+            return Option<StoreError>.Some(StoreError { code: "AccessDenied", message: "date must be signed" })
+        }
+    }
+    if !amz_date.starts_with(date_stamp) {
+        return Option<StoreError>.Some(StoreError { code: "AccessDenied", message: "credential date mismatch" })
+    }
+    for i in 0..headers.len() {
+        let name: str = headers[i].name.clone()
+        if name == "x-amz-content-sha256" {
+            if presigned && !signed.contains(name) {
+                return Option<StoreError>.Some(StoreError { code: "AccessDenied", message: "x-amz header must be signed" })
+            }
+            continue
+        }
+        if name.starts_with("x-amz-") && !signed.contains(name) {
+            return Option<StoreError>.Some(StoreError { code: "AccessDenied", message: "x-amz header must be signed" })
+        }
+    }
+    let payload_hash: str = if presigned {
+        "UNSIGNED-PAYLOAD"
+    } else {
+        let declared: str = header_first(headers, "x-amz-content-sha256")
+        if declared == "" {
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        } else {
+            declared.clone()
+        }
+    }
+    if !presigned {
+        if !std.text.eq_ignore_ascii_case(payload_hash, "UNSIGNED-PAYLOAD") {
+            if payload_hash.starts_with("STREAMING-") || payload_hash.starts_with("streaming-") {
+                return Option<StoreError>.Some(StoreError { code: "NotImplemented", message: "streaming SigV4 payloads are not supported" })
+            }
+            if payload_hash.len() != 64u64 {
+                return Option<StoreError>.Some(StoreError { code: "AccessDenied", message: "invalid x-amz-content-sha256" })
+            }
+            let digest: [u8; 32] = std.crypto.sha256(body)
+            let body_hash: str = std.enc.hex_str(digest)
+            if !std.text.eq_ignore_ascii_case(payload_hash, body_hash) {
+                return Option<StoreError>.Some(StoreError { code: "SignatureDoesNotMatch", message: "payload hash mismatch" })
+            }
+        }
+    }
+    if time_check(amz_date, presigned, expires) is .Some(time_err) {
+        return Option<StoreError>.Some(time_err)
+    }
+    let sorted: Vec<str> = Vec.new<str>()
+    for i in 0..signed.len() {
+        sorted.push(signed[i].clone())
+    }
+    sorted.sort()
+    let canonical_headers: str = ""
+    for i in 0..sorted.len() {
+        let name: str = sorted[i].clone()
+        let value: str = if name == "host" {
+            let raw_host: str = header_all(headers, "host")
+            if raw_host == "" { collapse_ws(authority_of(req)) } else { raw_host }
+        } else {
+            header_all(headers, name)
+        }
+        if value == "" {
+            return Option<StoreError>.Some(StoreError { code: "AccessDenied", message: "missing signed header" })
+        }
+        canonical_headers.push(name.clone())
+        canonical_headers.push(":")
+        canonical_headers.push(value.clone())
+        canonical_headers.push("\n")
+    }
+    let signed_joined: str = join_strings(sorted, ";")
+    let canonical_request: str = "${http.method_name(req.head.method).clone()}\n${canonical_uri(raw_path)}\n${canonical_query(raw_query)}\n${canonical_headers.clone()}\n${signed_joined.clone()}\n${payload_hash.clone()}"
+    let canonical_digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(canonical_request))
+    let scope_string: str = "${date_stamp}/${region_name}/${service}/aws4_request"
+    let string_to_sign: str = "AWS4-HMAC-SHA256\n${amz_date}\n${scope_string}\n${std.enc.hex_str(canonical_digest)}"
+    let secret_prefix: str = "AWS4${creds.secret_key}"
+    let k_date: [u8; 32] = std.crypto.hmac_sha256(std.bytes.of_str(secret_prefix), std.bytes.of_str(date_stamp))
+    let k_region: [u8; 32] = std.crypto.hmac_sha256(k_date, std.bytes.of_str(region_name))
+    let k_service: [u8; 32] = std.crypto.hmac_sha256(k_region, std.bytes.of_str(service))
+    let k_signing: [u8; 32] = std.crypto.hmac_sha256(k_service, std.bytes.of_str("aws4_request"))
+    let expected: str = std.enc.hex_str(std.crypto.hmac_sha256(k_signing, std.bytes.of_str(string_to_sign)))
+    if expected != signature {
+        return Option<StoreError>.Some(StoreError { code: "SignatureDoesNotMatch", message: "signature mismatch" })
+    }
+    Option<StoreError>.None
+}

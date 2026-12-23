@@ -1,0 +1,131 @@
+/// Durable save-request semantics (RequestKey replay and resolution).
+namespace stow_blood;
+
+pub struct SaveReceiptResult {
+    pub found: bool,
+    pub outcome: str,
+    pub replayed: bool,
+    pub has_meta: bool,
+    pub meta: ObjectMeta,
+    pub error_code: str,
+}
+
+pub fn validate_request_key(request_key: str) -> Result<(), StoreError> {
+    if request_key.len() == 0u64 || request_key.len() > 256u64 {
+        return Result<(), StoreError>.Err(StoreError { code: "InvalidSaveRequest", message: "invalid save request" })
+    }
+    if std.text.trim(request_key) != request_key {
+        return Result<(), StoreError>.Err(StoreError { code: "InvalidSaveRequest", message: "invalid save request" })
+    }
+    Result<(), StoreError>.Ok(())
+}
+
+pub fn find_save_entry(s: StoreState, request_key: str) -> Option<u64> {
+    for i in 0..s.saves.len() {
+        if s.saves[i].request_key == request_key {
+            return Option<u64>.Some(i)
+        }
+    }
+    Option<u64>.None
+}
+
+/// Deterministic digest of what a save request meant. Two requests with the same
+/// key and the same meaning are replays; the same key with a different meaning is
+/// a conflict.
+pub fn save_meaning(store_id: str, bucket: str, key: str, data: [u8], opts: PutOptions, algorithm: str, checksum_value: str) -> str {
+    let out: str = "{\"StoreID\":"
+    out.push(go_json_quote(store_id))
+    out.push(",\"Bucket\":")
+    out.push(go_json_quote(bucket))
+    out.push(",\"Key\":")
+    out.push(go_json_quote(key))
+    out.push(",\"Operation\":\"save-v1\",\"ContentType\":")
+    out.push(go_json_quote(opts.content_type))
+    out.push(",\"ChecksumAlgorithm\":")
+    out.push(go_json_quote(algorithm))
+    out.push(",\"ChecksumValue\":")
+    out.push(go_json_quote(checksum_value))
+    out.push(",\"IfMatch\":")
+    out.push(go_json_quote(opts.if_match))
+    out.push(",\"IfNoneMatch\":")
+    out.push(go_json_quote(opts.if_none_match))
+    out.push(",\"Metadata\":")
+    out.push(fingerprint_metadata(opts.metadata))
+    out.push(",\"Guard\":")
+    if opts.guard_present {
+        out.push("{\"Absent\":")
+        out.push(if opts.guard_absent { "true" } else { "false" })
+        out.push(",\"Fingerprint\":")
+        out.push(go_json_quote(opts.guard_fingerprint))
+        out.push("}")
+    } else {
+        out.push("null")
+    }
+    out.push(",\"Payload\":")
+    let payload_digest: [u8; 32] = std.crypto.sha256(data)
+    out.push(go_json_quote(std.enc.hex_str(payload_digest)))
+    out.push("}")
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(out))
+    std.enc.hex_str(digest)
+}
+
+pub fn replay_save_request(s: StoreState, bucket: str, key: str, data: Vec<u8>, opts: PutOptions) -> Result<SaveReceiptResult, StoreError> {
+    validate_request_key(opts.request_key)?
+    let resolved: (str, str) = resolve_put_checksum(opts.compute_checksum, opts.checksum_algorithm, opts.checksum_value, data)?
+    let (algorithm, checksum_value) = resolved
+    let meaning: str = save_meaning(s.store_id, bucket, key, data, opts, algorithm, checksum_value)
+    match find_save_entry(s, opts.request_key) {
+        .Some(si) => {
+            if s.saves[si].meaning != meaning {
+                return Result<SaveReceiptResult, StoreError>.Ok(SaveReceiptResult {
+                    found: true,
+                    outcome: "unknown",
+                    replayed: true,
+                    has_meta: false,
+                    meta: empty_meta(),
+                    error_code: "SaveRequestConflict",
+                })
+            }
+            let phase: str = s.saves[si].phase.clone()
+            let error_code: str = if phase == "not_committed" { "SaveRequestNotCommitted" } else { "" }
+            Result<SaveReceiptResult, StoreError>.Ok(SaveReceiptResult {
+                found: true,
+                outcome: phase,
+                replayed: true,
+                has_meta: s.saves[si].has_meta,
+                meta: clone_meta(s.saves[si].meta),
+                error_code,
+            })
+        },
+        .None => Result<SaveReceiptResult, StoreError>.Ok(SaveReceiptResult {
+            found: false,
+            outcome: "",
+            replayed: false,
+            has_meta: false,
+            meta: empty_meta(),
+            error_code: "",
+        }),
+    }
+}
+
+pub fn resolve_save_request(s: StoreState, bucket: str, key: str, request_key: str) -> Result<SaveReceiptResult, StoreError> {
+    validate_request_key(request_key)?
+    match find_save_entry(s, request_key) {
+        .None => Result<SaveReceiptResult, StoreError>.Err(StoreError { code: "SaveRequestNotFound", message: "save request not found" }),
+        .Some(si) => {
+            if s.saves[si].bucket != bucket || s.saves[si].key != key {
+                return Result<SaveReceiptResult, StoreError>.Err(StoreError { code: "SaveRequestConflict", message: "save request meaning conflicts with retained request" })
+            }
+            let phase: str = s.saves[si].phase.clone()
+            let error_code: str = if phase == "not_committed" { "SaveRequestNotCommitted" } else { "" }
+            Result<SaveReceiptResult, StoreError>.Ok(SaveReceiptResult {
+                found: true,
+                outcome: phase,
+                replayed: true,
+                has_meta: s.saves[si].has_meta,
+                meta: clone_meta(s.saves[si].meta),
+                error_code,
+            })
+        },
+    }
+}

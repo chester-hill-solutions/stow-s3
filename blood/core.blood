@@ -1,0 +1,237 @@
+/// Core storage model, validation and shared helpers.
+namespace stow_blood;
+
+/// An error crossing the storage API. `code` is the stable machine-readable
+/// sentinel the Go adapter maps to `internal/storage` errors.
+@derive(std.Eq)
+pub struct StoreError {
+    pub code: str,
+    pub message: str,
+}
+
+@derive(std.Json)
+pub struct MetaPair {
+    pub key: str,
+    pub value: str,
+}
+
+@derive(std.Json)
+pub struct ObjectMeta {
+    pub bucket: str,
+    pub key: str,
+    pub version_id: str,
+    pub size: u64,
+    pub etag: str,
+    pub content_type: str,
+    pub last_modified: str,
+    pub metadata: Vec<MetaPair>,
+    pub checksum_algorithm: str,
+    pub checksum_value: str,
+}
+
+pub struct ObjectEntry {
+    pub data: Vec<u8>,
+    pub meta: ObjectMeta,
+}
+
+pub struct PartEntry {
+    pub part_number: u64,
+    pub etag: str,
+    pub size: u64,
+    pub last_modified: str,
+    pub data: Vec<u8>,
+}
+
+pub struct UploadEntry {
+    pub upload_id: str,
+    pub bucket: str,
+    pub key: str,
+    pub initiated: str,
+    pub content_type: str,
+    pub metadata: Vec<MetaPair>,
+    pub checksum_algorithm: str,
+    pub checksum_value: str,
+    pub parts: Vec<PartEntry>,
+}
+
+pub struct BucketEntry {
+    pub name: str,
+    pub created: str,
+    pub objects: Vec<ObjectEntry>,
+    pub uploads: Vec<UploadEntry>,
+}
+
+pub struct SaveEntry {
+    pub request_key: str,
+    pub bucket: str,
+    pub key: str,
+    pub meaning: str,
+    pub phase: str,
+    pub has_meta: bool,
+    pub meta: ObjectMeta,
+}
+
+pub struct StoreState {
+    pub kind: str,
+    pub dir: str,
+    pub store_id: str,
+    pub lock_fd: i32,
+    pub pending_unknown: bool,
+    pub buckets: Vec<BucketEntry>,
+    pub saves: Vec<SaveEntry>,
+    pub revision: u64,
+}
+
+pub fn empty_meta() -> ObjectMeta {
+    ObjectMeta {
+        bucket: "", key: "", version_id: "", size: 0u64, etag: "",
+        content_type: "", last_modified: "", metadata: Vec.new<MetaPair>(),
+        checksum_algorithm: "", checksum_value: "",
+    }
+}
+
+pub fn fail_code(code: str, message: str) -> StoreError {
+    StoreError { code: code.clone(), message: message.clone() }
+}
+
+pub const RESERVED_PREFIXES: [str; 4] = ["xn--", "sthree-", "amzn-s3-demo-", "amzn_s3_demo_"]
+
+priv fn is_valid_ipv4_octet(text: str, start: u64, end: u64) -> bool {
+    if end <= start || end - start > 3u64 { return false }
+    if end - start > 1u64 && text.byte(start) == 48u8 { return false }
+    let value: u64 = 0u64
+    for i in start..end {
+        let c: u8 = text.byte(i)
+        if c < 48u8 || c > 57u8 { return false }
+        value = value * 10u64 + (c - 48u8).to_u64()
+    }
+    value <= 255u64
+}
+
+priv fn is_ipv4(name: str) -> bool {
+    let dots: u64 = 0u64
+    let start: u64 = 0u64
+    for i in 0..name.len() {
+        if name.byte(i) == 46u8 {
+            if !is_valid_ipv4_octet(name, start, i) { return false }
+            dots += 1u64
+            start = i + 1u64
+        }
+    }
+    dots == 3u64 && is_valid_ipv4_octet(name, start, name.len())
+}
+
+pub fn validate_bucket_name(name: str) -> Result<(), StoreError> {
+    if name.len() < 3u64 || name.len() > 63u64 || name.contains("..") {
+        return Result<(), StoreError>.Err(StoreError { code: "InvalidBucketName", message: "invalid bucket name" })
+    }
+    for i in 0..name.len() {
+        let c: u8 = name.byte(i)
+        let ok: bool = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 95u8 || c == 46u8
+        if !ok {
+            return Result<(), StoreError>.Err(StoreError { code: "InvalidBucketName", message: "invalid bucket name" })
+        }
+    }
+    if is_ipv4(name) {
+        return Result<(), StoreError>.Err(StoreError { code: "InvalidBucketName", message: "invalid bucket name" })
+    }
+    for prefix in RESERVED_PREFIXES {
+        if name.starts_with(prefix) {
+            return Result<(), StoreError>.Err(StoreError { code: "InvalidBucketName", message: "invalid bucket name" })
+        }
+    }
+    Result<(), StoreError>.Ok(())
+}
+
+pub fn validate_key(key: str) -> Result<(), StoreError> {
+    if key.len() == 0u64 || key.len() > 1024u64 {
+        return Result<(), StoreError>.Err(StoreError { code: "InvalidKey", message: "invalid object key" })
+    }
+    let bytes: [u8] = std.bytes.of_str(key)
+    if !std.bytes.is_valid_utf8(bytes) {
+        return Result<(), StoreError>.Err(StoreError { code: "InvalidKey", message: "invalid object key" })
+    }
+    for i in 0..bytes.len() {
+        if bytes[i] == 0u8 {
+            return Result<(), StoreError>.Err(StoreError { code: "InvalidKey", message: "invalid object key" })
+        }
+    }
+    Result<(), StoreError>.Ok(())
+}
+
+pub fn normalize_algorithm(algorithm: str) -> str {
+    std.text.upper(std.text.trim(algorithm))
+}
+
+pub fn now_rfc3339() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+}
+
+pub fn random_hex_32() -> str needs { std.sys.Random } {
+    let raw: Vec<u8> = std.sys.Random.bytes(16u64) ?? Vec.new<u8>()
+    std.enc.hex_str(raw)
+}
+
+pub fn etag_for(data: [u8]) -> str {
+    let digest: [u8; 16] = std.crypto.md5(data)
+    "\"${std.enc.hex_str(digest)}\""
+}
+
+pub fn clone_pairs(pairs: Vec<MetaPair>) -> Vec<MetaPair> {
+    let out: Vec<MetaPair> = Vec.new<MetaPair>()
+    for p in pairs {
+        out.push(MetaPair { key: p.key.clone(), value: p.value.clone() })
+    }
+    out
+}
+
+pub fn clone_meta(m: ObjectMeta) -> ObjectMeta {
+    ObjectMeta {
+        bucket: m.bucket.clone(),
+        key: m.key.clone(),
+        version_id: m.version_id.clone(),
+        size: m.size,
+        etag: m.etag.clone(),
+        content_type: m.content_type.clone(),
+        last_modified: m.last_modified.clone(),
+        metadata: clone_pairs(m.metadata),
+        checksum_algorithm: m.checksum_algorithm.clone(),
+        checksum_value: m.checksum_value.clone(),
+    }
+}
+
+pub fn clone_upload(u: UploadEntry) -> UploadEntry {
+    let parts: Vec<PartEntry> = Vec.new<PartEntry>()
+    for p in u.parts {
+        parts.push(PartEntry {
+            part_number: p.part_number,
+            etag: p.etag.clone(),
+            size: p.size,
+            last_modified: p.last_modified.clone(),
+            data: p.data.clone(),
+        })
+    }
+    UploadEntry {
+        upload_id: u.upload_id.clone(),
+        bucket: u.bucket.clone(),
+        key: u.key.clone(),
+        initiated: u.initiated.clone(),
+        content_type: u.content_type.clone(),
+        metadata: clone_pairs(u.metadata),
+        checksum_algorithm: u.checksum_algorithm.clone(),
+        checksum_value: u.checksum_value.clone(),
+        parts,
+    }
+}
+
+test "bucket validation" {
+    assert validate_bucket_name("abc").is_ok()
+    assert validate_bucket_name("ab").is_err()
+    assert validate_bucket_name("192.168.0.1").is_err()
+    assert validate_bucket_name("xn--foo").is_err()
+    assert validate_bucket_name("good-bucket_1").is_ok()
+}
+
+ test "etag" {
+    assert etag_for("hello") == "\"5d41402abc4b2a76b9719d911017c592\""
+}

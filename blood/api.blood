@@ -1,0 +1,230 @@
+/// Public Blood embedding API for Stow's object store.
+///
+/// Consumers call these functions through `stow_blood.Store.*`; the HTTP layer
+/// (`stow_blood.StowApp`) and the C ABI both sit on the same underlying store.
+/// Mutating operations persist automatically for filesystem stores.
+namespace stow_blood;
+
+/// Owned handle to a Blood Stow store.
+pub struct Store {
+    priv state: StoreState,
+}
+
+/// Opens an ephemeral in-memory store.
+pub fn Store.open_memory() -> Store {
+    Store { state: new_state("memory", "") }
+}
+
+/// Opens a durable filesystem store rooted at `dir`.
+pub fn Store.open_filesystem(dir: str) -> Result<Store, StoreError> needs { std.sys.Fs, std.sys.Random } {
+    match load_state("filesystem", dir) {
+        .Ok(state) => Result<Store, StoreError>.Ok(Store { state }),
+        .Err(e) => Result<Store, StoreError>.Err(e),
+    }
+}
+
+/// Wraps this store in the shared handle the HTTP application layer consumes.
+pub fn Store.shared(move s: Store) -> std.sync.Shared<std.sync.Mutex<StoreState>> {
+    let Store { state } = move s
+    std.sync.Shared.new_mutex<StoreState>(state)
+}
+
+priv fn persist_unit(s: StoreState, move result: Result<(), StoreError>) -> Result<(), StoreError> needs { std.sys.Fs } {
+    match result {
+        .Ok(_) => persist_state(s),
+        .Err(e) => Result<(), StoreError>.Err(e),
+    }
+}
+
+priv fn persist_meta(s: StoreState, move result: Result<ObjectMeta, StoreError>) -> Result<ObjectMeta, StoreError> needs { std.sys.Fs } {
+    match result {
+        .Ok(value) => {
+            match persist_state(s) {
+                .Ok(_) => Result<ObjectMeta, StoreError>.Ok(value),
+                .Err(e) => Result<ObjectMeta, StoreError>.Err(e),
+            }
+        },
+        .Err(e) => Result<ObjectMeta, StoreError>.Err(e),
+    }
+}
+
+priv fn persist_upload(s: StoreState, move result: Result<UploadEntry, StoreError>) -> Result<UploadEntry, StoreError> needs { std.sys.Fs } {
+    match result {
+        .Ok(value) => {
+            match persist_state(s) {
+                .Ok(_) => Result<UploadEntry, StoreError>.Ok(value),
+                .Err(e) => Result<UploadEntry, StoreError>.Err(e),
+            }
+        },
+        .Err(e) => Result<UploadEntry, StoreError>.Err(e),
+    }
+}
+
+priv fn persist_part(s: StoreState, move result: Result<PartEntry, StoreError>) -> Result<PartEntry, StoreError> needs { std.sys.Fs } {
+    match result {
+        .Ok(value) => {
+            match persist_state(s) {
+                .Ok(_) => Result<PartEntry, StoreError>.Ok(value),
+                .Err(e) => Result<PartEntry, StoreError>.Err(e),
+            }
+        },
+        .Err(e) => Result<PartEntry, StoreError>.Err(e),
+    }
+}
+
+pub fn Store.create_bucket(mut s: Store, name: str) -> Result<(), StoreError> needs { std.sys.Clock, std.sys.Fs } {
+    let result: Result<(), StoreError> = stow_blood.create_bucket(mut s.state, name)
+    persist_unit(s.state, move result)
+}
+
+pub fn Store.delete_bucket(mut s: Store, name: str) -> Result<(), StoreError> needs { std.sys.Fs } {
+    let result: Result<(), StoreError> = stow_blood.delete_bucket(mut s.state, name)
+    persist_unit(s.state, move result)
+}
+
+pub fn Store.head_bucket(s: Store, name: str) -> Result<str, StoreError> {
+    stow_blood.head_bucket(s.state, name)
+}
+
+pub fn Store.list_buckets(s: Store) -> Vec<(str, str)> {
+    stow_blood.list_buckets(s.state)
+}
+
+pub fn Store.put_object(mut s: Store, bucket: str, key: str, data: Vec<u8>, opts: PutOptions) -> Result<ObjectMeta, StoreError> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let result: Result<ObjectMeta, StoreError> = stow_blood.put_object(mut s.state, bucket, key, data, opts)
+    persist_meta(s.state, move result)
+}
+
+pub fn Store.get_object(s: Store, bucket: str, key: str) -> Result<ObjectEntry, StoreError> {
+    stow_blood.get_object(s.state, bucket, key)
+}
+
+pub fn Store.head_object(s: Store, bucket: str, key: str) -> Result<ObjectMeta, StoreError> {
+    stow_blood.head_object(s.state, bucket, key)
+}
+
+pub fn Store.delete_object(mut s: Store, bucket: str, key: str) -> Result<(), StoreError> needs { std.sys.Fs } {
+    let result: Result<(), StoreError> = stow_blood.delete_object(mut s.state, bucket, key)
+    persist_unit(s.state, move result)
+}
+
+pub fn Store.delete_objects(mut s: Store, bucket: str, keys: Vec<str>) -> DeleteManyResult needs { std.sys.Fs } {
+    let result: DeleteManyResult = stow_blood.delete_objects(mut s.state, bucket, keys)
+    if result.error is .None {
+        match persist_state(s.state) {
+            .Ok(_) => {},
+            .Err(e) => { result.error = Option<StoreError>.Some(e) },
+        }
+    }
+    result
+}
+
+pub fn Store.copy_object(mut s: Store, request: CopyRequest) -> Result<ObjectMeta, StoreError> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let result: Result<ObjectMeta, StoreError> = stow_blood.copy_object(mut s.state, request)
+    persist_meta(s.state, move result)
+}
+
+pub fn Store.list_objects(s: Store, bucket: str, opts: ListOptions) -> Result<ListResult, StoreError> {
+    stow_blood.list_objects(s.state, bucket, opts)
+}
+
+pub fn Store.create_multipart_upload(mut s: Store, bucket: str, key: str, content_type: str, metadata: Vec<MetaPair>, checksum_algorithm: str, checksum_value: str) -> Result<UploadEntry, StoreError> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let result: Result<UploadEntry, StoreError> = stow_blood.create_multipart(mut s.state, bucket, key, content_type, metadata, checksum_algorithm, checksum_value)
+    persist_upload(s.state, move result)
+}
+
+pub fn Store.get_multipart_upload(s: Store, upload_id: str) -> Result<UploadEntry, StoreError> {
+    stow_blood.get_multipart(s.state, upload_id)
+}
+
+pub fn Store.upload_part(mut s: Store, upload_id: str, part_number: u64, data: Vec<u8>) -> Result<PartEntry, StoreError> needs { std.sys.Clock, std.sys.Fs } {
+    let result: Result<PartEntry, StoreError> = stow_blood.upload_part(mut s.state, upload_id, part_number, data)
+    persist_part(s.state, move result)
+}
+
+pub fn Store.complete_multipart_upload(mut s: Store, upload_id: str, parts: Vec<PartRef>, claim_algorithm: str, claim_value: str, claim_type: str) -> Result<ObjectMeta, StoreError> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let result: Result<ObjectMeta, StoreError> = stow_blood.complete_multipart(mut s.state, upload_id, parts, claim_algorithm, claim_value, claim_type)
+    persist_meta(s.state, move result)
+}
+
+pub fn Store.abort_multipart_upload(mut s: Store, upload_id: str) -> Result<(), StoreError> needs { std.sys.Fs } {
+    let result: Result<(), StoreError> = stow_blood.abort_multipart(mut s.state, upload_id)
+    persist_unit(s.state, move result)
+}
+
+pub fn Store.list_parts(s: Store, upload_id: str) -> Result<Vec<PartEntry>, StoreError> {
+    stow_blood.list_parts(s.state, upload_id)
+}
+
+pub fn Store.list_parts_page(s: Store, upload_id: str, marker: u64, max_parts: u64) -> Result<ListPartsResult, StoreError> {
+    stow_blood.list_parts_page(s.state, upload_id, marker, max_parts)
+}
+
+pub fn Store.list_multipart_uploads(s: Store, bucket: str, opts: ListUploadsOptions) -> Result<ListUploadsResult, StoreError> {
+    stow_blood.list_multipart_uploads(s.state, bucket, opts)
+}
+
+pub fn Store.validate_multipart_upload(s: Store, upload_id: str, bucket: str, key: str) -> Result<(), StoreError> {
+    stow_blood.validate_multipart_upload(s.state, upload_id, bucket, key)
+}
+
+pub fn Store.scan_object_usage(s: Store, bucket: str) -> Result<Usage, StoreError> {
+    stow_blood.scan_object_usage(s.state, bucket)
+}
+
+pub fn Store.usage_revision(s: Store) -> u64 {
+    s.state.revision
+}
+
+pub fn Store.replay_save_request(s: Store, bucket: str, key: str, data: Vec<u8>, opts: PutOptions) -> Result<SaveReceiptResult, StoreError> {
+    stow_blood.replay_save_request(s.state, bucket, key, data, opts)
+}
+
+pub fn Store.resolve_save_request(s: Store, bucket: str, key: str, request_key: str) -> Result<SaveReceiptResult, StoreError> {
+    stow_blood.resolve_save_request(s.state, bucket, key, request_key)
+}
+
+pub fn PutOptions.default() -> PutOptions {
+    PutOptions {
+        content_type: "",
+        metadata: Vec.new<MetaPair>(),
+        checksum_algorithm: "",
+        checksum_value: "",
+        compute_checksum: false,
+        if_match: "",
+        if_none_match: "",
+        guard_present: false,
+        guard_absent: false,
+        guard_fingerprint: "",
+        request_key: "",
+    }
+}
+
+pub fn CopyOptions.default() -> CopyOptions {
+    CopyOptions {
+        source_if_match: "",
+        source_if_none_match: "",
+        source_if_modified_since: "",
+        source_if_unmodified_since: "",
+    }
+}
+
+pub fn ListOptions.default() -> ListOptions {
+    ListOptions {
+        prefix: "",
+        delimiter: "",
+        continuation_token: "",
+        max_keys: 0u64,
+        start_after: "",
+    }
+}
+
+pub fn ListUploadsOptions.default() -> ListUploadsOptions {
+    ListUploadsOptions {
+        prefix: "",
+        delimiter: "",
+        key_marker: "",
+        upload_id_marker: "",
+        max_uploads: 0u64,
+    }
+}

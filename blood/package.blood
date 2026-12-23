@@ -1,0 +1,27 @@
+/// Stow's storage backend and S3-compatible server as a Blood application.
+///
+/// The same package builds as a C-ABI static library consumed by the Go
+/// adapter (`--emit staticlib`) and as a standalone native application
+/// (`blood build stow_blood.main`).
+Package {
+    name: "stow_blood"
+    entry: "stow_blood.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep {
+            name: "http"
+            source: .Blood
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+        Dep {
+            name: "tls"
+            source: .Blood
+            caps: [.Fs]
+        }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    ffi: Ffi { symbols: ["stow_blood_*"] }
+}

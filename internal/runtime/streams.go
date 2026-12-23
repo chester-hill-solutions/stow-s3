@@ -99,6 +99,36 @@ type objectStream struct {
 	position int64
 }
 
+// TryTakeBytes adopts an underlying reader's already-owned byte slice when nothing
+// has been read yet. It reports false for stores whose readers are streaming or
+// borrowed, leaving Read as the only path for them.
+func (r *objectStream) TryTakeBytes() ([]byte, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return nil, false, io.ErrClosedPipe
+	}
+	i := r.instance
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	if err := r.authorizeLocked(); err != nil {
+		_ = r.closeLocked()
+		return nil, false, err
+	}
+	if r.position != 0 {
+		return nil, false, nil
+	}
+	if owned, ok := r.reader.(interface{ TakeBytes() ([]byte, error) }); ok {
+		data, err := owned.TakeBytes()
+		if err != nil {
+			return nil, false, err
+		}
+		r.position = int64(len(data))
+		return data, true, nil
+	}
+	return nil, false, nil
+}
+
 func (r *objectStream) Read(buffer []byte) (int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

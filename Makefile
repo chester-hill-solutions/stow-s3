@@ -4,9 +4,50 @@ BINARY := bin/stow-s3
 GO_TOOLCHAIN := $(shell tr -d '\r\n' < .go-version)
 PINNED_GO := GOTOOLCHAIN=go$(GO_TOOLCHAIN) go
 
-build:
-	# Match the release build exactly, so a local binary is the binary that ships.
-	$(PINNED_GO) build -trimpath -ldflags "-s -w" -o $(BINARY) ./cmd/stow-s3
+# The native binary is the standalone Blood application.
+build: blood-app
+	mkdir -p bin
+	cp bin/stow-blood $(BINARY)
+
+# The Blood storage backend lives in blood/ and is linked through cgo. Its
+# generated static library is not committed, so build it before compiling Go
+# with the Blood backend.
+BLOOD ?= $(HOME)/.blood/bin/blood
+blood-build:
+	mkdir -p blood/target
+	cd blood && $(BLOOD) build stow_blood --emit staticlib --emit-header target/stow_blood.h -o target/libstow_blood.a
+blood-check:
+	cd blood && $(BLOOD) check
+blood-lint:
+	cd blood && $(BLOOD) lint
+blood-test:
+	cd blood && $(BLOOD) test
+blood-build-cdylib:
+	mkdir -p blood/target
+	cd blood && $(BLOOD) build stow_blood --emit cdylib --emit-header target/stow_blood.h -o target/libstow_blood.$$(if [ "$$(uname)" = Darwin ]; then echo dylib; else echo so; fi)
+# The standalone Blood application: an S3-compatible server implemented in Blood.
+blood-app:
+	mkdir -p bin
+	cd blood && $(BLOOD) build stow_blood.main --release -o ../bin/stow-blood
+blood-app-dev:
+	mkdir -p bin
+	cd blood && $(BLOOD) build stow_blood.main --dev -o ../bin/stow-blood
+blood-app-smoke: blood-app-dev
+	./bin/stow-blood --help
+# Runs the Blood checks and tests, the storage contract, the S3 conformance
+# corpus and the CLI backend tests against the Blood backend.
+PERF_OPS ?= 500
+blood-perf: blood-app blood-build
+	mkdir -p bin
+	CGO_ENABLED=0 $(PINNED_GO) build -trimpath -ldflags "-s -w" -o bin/stow-s3-go ./cmd/stow-s3
+	$(PINNED_GO) test -run '^$$' -bench 'BenchmarkStore' -benchmem -benchtime=1s ./internal/storage/blood
+	$(PINNED_GO) run ./tools/bloodperf --blood bin/stow-blood --go-binary bin/stow-s3-go --ops $(PERF_OPS)
+test-blood: blood-check blood-lint blood-test blood-build blood-app-dev
+	$(PINNED_GO) test ./internal/storage/blood ./internal/storage ./internal/runtime ./internal/embedded ./cmd/stow-s3 ./pkg/stow -count=1
+	STOW_CONFORMANCE_BACKEND=blood-memory $(PINNED_GO) test ./conformance -count=1
+	STOW_CONFORMANCE_BACKEND=blood $(PINNED_GO) test ./conformance -count=1
+	STOW_CONFORMANCE_BACKEND=runtime STOW_CONFORMANCE_RUNTIME_BACKEND=blood $(PINNED_GO) test ./conformance -count=1
+	STOW_CONFORMANCE_EXTERNAL=blood $(PINNED_GO) test ./conformance -count=1
 
 # -trimpath matches the native build and is what makes the artifact reproducible
 # across directories. Without it the wasm embeds its source path, so the

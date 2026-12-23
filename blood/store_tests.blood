@@ -1,0 +1,121 @@
+namespace stow_blood;
+
+priv fn put_opt() -> PutOptions {
+    PutOptions {
+        content_type: "text/plain",
+        metadata: Vec.new<MetaPair>(),
+        checksum_algorithm: "",
+        checksum_value: "",
+        compute_checksum: false,
+        if_match: "",
+        if_none_match: "",
+        guard_present: false,
+        guard_absent: false,
+        guard_fingerprint: "",
+        request_key: "",
+    }
+}
+
+priv fn blank_meta() -> ObjectMeta {
+    ObjectMeta {
+        bucket: "", key: "", version_id: "", size: 0u64, etag: "",
+        content_type: "", last_modified: "", metadata: Vec.new<MetaPair>(),
+        checksum_algorithm: "", checksum_value: "",
+    }
+}
+
+priv fn blank_entry() -> ObjectEntry { ObjectEntry { data: Vec.new<u8>(), meta: blank_meta() } }
+
+priv fn blank_list() -> ListResult {
+    ListResult { objects: Vec.new<ObjectMeta>(), common_prefixes: Vec.new<str>(), is_truncated: false, continuation_token: "", next_continuation_token: "", key_count: 0u64 }
+}
+
+priv fn blank_upload() -> UploadEntry {
+    UploadEntry { upload_id: "", bucket: "", key: "", initiated: "", content_type: "", metadata: Vec.new<MetaPair>(), checksum_algorithm: "", checksum_value: "", parts: Vec.new<PartEntry>() }
+}
+
+priv fn blank_part() -> PartEntry {
+    PartEntry { part_number: 0u64, etag: "", size: 0u64, last_modified: "", data: Vec.new<u8>() }
+}
+
+priv fn blank_parts() -> ListPartsResult {
+    ListPartsResult { parts: Vec.new<PartEntry>(), part_number_marker: 0u64, next_part_number_marker: 0u64, max_parts: 0u64, is_truncated: false }
+}
+
+test "bucket and object lifecycle" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s: StoreState = new_state("memory", "")
+        assert create_bucket(mut s, "alpha").is_ok()
+        assert create_bucket(mut s, "alpha").is_err()
+        assert head_bucket(s, "alpha").is_ok()
+        assert list_buckets(s).len() == 1u64
+        let data: Vec<u8> = std.bytes.of_str("hello")
+        let meta: ObjectMeta = try { put_object(mut s, "alpha", "dir/one.txt", data, put_opt())? } catch { StoreError { .. } => blank_meta() }
+        assert meta.etag == "\"5d41402abc4b2a76b9719d911017c592\""
+        assert meta.size == 5u64
+        let got: ObjectEntry = try { get_object(s, "alpha", "dir/one.txt")? } catch { StoreError { .. } => blank_entry() }
+        assert got.data.len() == 5u64
+        let list: ListResult = try { list_objects(s, "alpha", ListOptions { prefix: "", delimiter: "", continuation_token: "", max_keys: 10u64, start_after: "" })? } catch { StoreError { .. } => blank_list() }
+        assert list.key_count == 1u64
+        assert delete_object(mut s, "alpha", "dir/one.txt").is_ok()
+        assert get_object(s, "alpha", "dir/one.txt").is_err()
+    }
+}
+
+test "delimiter listing and pagination" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s: StoreState = new_state("memory", "")
+        assert create_bucket(mut s, "alpha").is_ok()
+        for key in ["a/1", "a/2", "b/1", "root"] {
+            let data: Vec<u8> = std.bytes.of_str(key)
+            assert put_object(mut s, "alpha", key, data, put_opt()).is_ok()
+        }
+        let page: ListResult = try { list_objects(s, "alpha", ListOptions { prefix: "", delimiter: "/", continuation_token: "", max_keys: 10u64, start_after: "" })? } catch { StoreError { .. } => blank_list() }
+        assert page.common_prefixes.len() == 2u64
+        assert page.objects.len() == 1u64
+        assert page.key_count == 3u64
+        let first: ListResult = try { list_objects(s, "alpha", ListOptions { prefix: "", delimiter: "/", continuation_token: "", max_keys: 2u64, start_after: "" })? } catch { StoreError { .. } => blank_list() }
+        assert first.is_truncated
+        assert first.next_continuation_token == "b/"
+    }
+}
+
+test "preconditions and copy" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s: StoreState = new_state("memory", "")
+        assert create_bucket(mut s, "alpha").is_ok()
+        assert create_bucket(mut s, "beta").is_ok()
+        let data: Vec<u8> = std.bytes.of_str("hello")
+        let meta: ObjectMeta = try { put_object(mut s, "alpha", "k", data, put_opt())? } catch { StoreError { .. } => blank_meta() }
+        let bad: PutOptions = PutOptions {
+            content_type: "", metadata: Vec.new<MetaPair>(), checksum_algorithm: "", checksum_value: "",
+            compute_checksum: false, if_match: "", if_none_match: "*",
+            guard_present: false, guard_absent: false, guard_fingerprint: "",
+            request_key: "",
+        }
+        let data2: Vec<u8> = std.bytes.of_str("x")
+        assert put_object(mut s, "alpha", "k", data2, bad).is_err()
+        let copied: ObjectMeta = try { copy_object(mut s, CopyRequest { source_bucket: "alpha", source_key: "k", dest_bucket: "beta", dest_key: "copied", options: CopyOptions { source_if_match: meta.etag, source_if_none_match: "", source_if_modified_since: "", source_if_unmodified_since: "" }, replace_metadata: false, content_type: "", metadata: Vec.new<MetaPair>() })? } catch { StoreError { .. } => blank_meta() }
+        assert copied.bucket == "beta"
+        assert head_object(s, "beta", "copied").is_ok()
+    }
+}
+
+test "multipart lifecycle" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s: StoreState = new_state("memory", "")
+        assert create_bucket(mut s, "alpha").is_ok()
+        let upload: UploadEntry = try { create_multipart(mut s, "alpha", "big", "application/json", Vec.new<MetaPair>(), "CRC32", "")? } catch { StoreError { .. } => blank_upload() }
+        assert upload.upload_id.len() == 32u64
+        let part1: PartEntry = try { upload_part(mut s, upload.upload_id, 1u64, std.bytes.of_str("hello"))? } catch { StoreError { .. } => blank_part() }
+        let page: ListPartsResult = try { list_parts_page(s, upload.upload_id, 0u64, 10u64)? } catch { StoreError { .. } => blank_parts() }
+        assert page.parts.len() == 1u64
+        let refs: Vec<PartRef> = Vec.new<PartRef>()
+        refs.push(PartRef { part_number: 1u64, etag: part1.etag.clone() })
+        let meta: ObjectMeta = try { complete_multipart(mut s, upload.upload_id, refs, "", "", "")? } catch { StoreError { .. } => blank_meta() }
+        assert meta.size == 5u64
+        assert meta.content_type == "application/json"
+        assert meta.checksum_algorithm == "CRC32"
+        assert head_object(s, "alpha", "big").is_ok()
+    }
+}

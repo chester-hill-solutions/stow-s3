@@ -1,0 +1,316 @@
+/// Entry point for the Blood-native Stow application.
+namespace stow_blood;
+
+priv struct CliOptions {
+    port: u16,
+    data_dir: str,
+    backend: str,
+    access_key: str,
+    secret_key: str,
+    signing_region: str,
+    ready_fd: i32,
+    tls_cert: str,
+    tls_key: str,
+    help: bool,
+    version: bool,
+}
+
+priv fn print_out(text: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(text))? }
+    catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln(text) }
+}
+
+priv fn parse_port(value: str, fallback: u16) -> u16 {
+    let parsed: Option<u64> = try { Option<u64>.Some(std.num.parse_u64(value)?) }
+    catch { std.Malformed { .. } => Option<u64>.None, std.Overflow { .. } => Option<u64>.None }
+    match parsed {
+        .Some(v) => if v <= 65535u64 { v.to_u16() } else { fallback },
+        .None => fallback,
+    }
+}
+
+priv fn parse_i32(value: str, fallback: i32) -> i32 {
+    let parsed: Option<i64> = try { Option<i64>.Some(std.num.parse_i64(value)?) }
+    catch { std.Malformed { .. } => Option<i64>.None, std.Overflow { .. } => Option<i64>.None }
+    match parsed {
+        .Some(v) => if v >= -2147483648i64 && v <= 2147483647i64 { v.to_i32() } else { fallback },
+        .None => fallback,
+    }
+}
+
+priv fn write_ready_fd(fd: i32, payload: str) -> bool needs { std.os.Libc } {
+    try { std.os.write_raw_all(fd, std.bytes.of_str(payload))?; true }
+    catch { std.os.Errno { .. } => false }
+}
+
+priv fn announce_ready(cli: CliOptions, kind: str, port: u16, scheme: str) -> bool needs { std.sys.Stdio, std.os.Libc } {
+    std.sys.Stdio.eprintln("stow-blood mode=local backend=${kind} data-dir=${cli.data_dir} scheme=${scheme}")
+    if cli.ready_fd >= 0i32 {
+        let persistent: str = if kind == "filesystem" { "true" } else { "false" }
+        let ready_json: str = "{\"protocolVersion\":1,\"binaryVersion\":\"0.4.4\",\"endpoint\":\"${scheme}://127.0.0.1:${port}\",\"region\":\"${cli.signing_region}\",\"accessKeyId\":\"${cli.access_key}\",\"secretAccessKey\":\"${cli.secret_key}\",\"mode\":\"local\",\"backend\":\"${cli.backend}\",\"capabilities\":{\"persistent\":${persistent},\"multipart\":true,\"upstream\":false,\"conditionalWrites\":true,\"presignedUrls\":true,\"maxBytes\":0,\"maxMultipartUploads\":1024,\"maxObjects\":0,\"maxRequestBytes\":8388608,\"maxConcurrentRequests\":0}}\n"
+        return write_ready_fd(cli.ready_fd, ready_json)
+    }
+    print_out("STOW_READY endpoint=${scheme}://127.0.0.1:${port} access_key=${cli.access_key} secret_key=${cli.secret_key} mode=local\n")
+    true
+}
+
+priv fn parse_args() -> CliOptions needs { std.sys.Env } {
+    let cli: CliOptions = CliOptions {
+        port: 9000u16,
+        data_dir: ".stow",
+        backend: "filesystem",
+        access_key: "STOWBLOODACCESSKEY",
+        secret_key: "STOWBLOODSECRETKEY0123456789ABCDEF",
+        signing_region: "us-east-1",
+        ready_fd: -1i32,
+        tls_cert: "",
+        tls_key: "",
+        help: false,
+        version: false,
+    }
+    let args: Vec<str> = std.os.args()
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--help" || arg == "-h" {
+            cli.help = true
+        } else if arg == "--version" || arg == "-version" {
+            cli.version = true
+        } else if arg == "--memory" {
+            cli.backend = "memory"
+        } else if arg == "--backend" && i + 1u64 < args.len() {
+            cli.backend = std.text.lower(args[i + 1u64])
+            i += 1u64
+        } else if arg.starts_with("--backend=") {
+            let raw: str = arg[10u64..arg.len()].clone()
+            cli.backend = std.text.lower(raw)
+        } else if arg == "--port" && i + 1u64 < args.len() {
+            cli.port = parse_port(args[i + 1u64], cli.port)
+            i += 1u64
+        } else if arg.starts_with("--port=") {
+            cli.port = parse_port(arg[7u64..arg.len()], cli.port)
+        } else if arg == "--data-dir" && i + 1u64 < args.len() {
+            cli.data_dir = args[i + 1u64].clone()
+            i += 1u64
+        } else if arg.starts_with("--data-dir=") {
+            cli.data_dir = arg[11u64..arg.len()].clone()
+        } else if arg == "--access-key" && i + 1u64 < args.len() {
+            cli.access_key = args[i + 1u64].clone()
+            i += 1u64
+        } else if arg.starts_with("--access-key=") {
+            cli.access_key = arg[13u64..arg.len()].clone()
+        } else if arg == "--secret-key" && i + 1u64 < args.len() {
+            cli.secret_key = args[i + 1u64].clone()
+            i += 1u64
+        } else if arg.starts_with("--secret-key=") {
+            cli.secret_key = arg[13u64..arg.len()].clone()
+        } else if arg == "--region" && i + 1u64 < args.len() {
+            cli.signing_region = args[i + 1u64].clone()
+            i += 1u64
+        } else if arg.starts_with("--region=") {
+            cli.signing_region = arg[9u64..arg.len()].clone()
+        } else if arg == "--ready-fd" && i + 1u64 < args.len() {
+            cli.ready_fd = parse_i32(args[i + 1u64], cli.ready_fd)
+            i += 1u64
+        } else if arg.starts_with("--ready-fd=") {
+            cli.ready_fd = parse_i32(arg[11u64..arg.len()], cli.ready_fd)
+        } else if arg == "--tls-cert" && i + 1u64 < args.len() {
+            cli.tls_cert = args[i + 1u64].clone()
+            i += 1u64
+        } else if arg.starts_with("--tls-cert=") {
+            cli.tls_cert = arg[11u64..arg.len()].clone()
+        } else if arg == "--tls-key" && i + 1u64 < args.len() {
+            cli.tls_key = args[i + 1u64].clone()
+            i += 1u64
+        } else if arg.starts_with("--tls-key=") {
+            cli.tls_key = arg[10u64..arg.len()].clone()
+        }
+        i += 1u64
+    }
+    cli
+}
+
+priv fn run_tls(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc } fails { std.sys.IoError } {
+    if cli.tls_cert == "" || cli.tls_key == "" {
+        std.sys.Stdio.eprintln("stow_blood: both --tls-cert and --tls-key are required")
+        return 1u8
+    }
+    let chain: Vec<u8> = try { std.sys.Fs.read(cli.tls_cert)? }
+    catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("stow_blood: failed to read TLS certificate ${cli.tls_cert}")
+        return 1u8
+    } }
+    let key_pem: Vec<u8> = try { std.sys.Fs.read(cli.tls_key)? }
+    catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("stow_blood: failed to read TLS key ${cli.tls_key}")
+        return 1u8
+    } }
+    let (server, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { port: cli.port, config: http.Config { max_body: 8_388_608u64 } })?
+    let names: Vec<str> = ["localhost"]
+    let identity: tls.ServerIdentity = try { tls.ServerIdentity.from_pem(chain, key_pem, names)? }
+    catch {
+        tls.ServerConfigError.EmptyChain
+        | tls.ServerConfigError.ChainTooLarge
+        | tls.ServerConfigError.BadPem
+        | tls.ServerConfigError.EncryptedKey
+        | tls.ServerConfigError.UnsupportedKey
+        | tls.ServerConfigError.KeyMismatch
+        | tls.ServerConfigError.BadChain { .. }
+        | tls.ServerConfigError.BadFallback
+        | tls.ServerConfigError.BadName => {
+            std.sys.Stdio.eprintln("stow_blood: invalid TLS certificate or key")
+            server.close()
+            handle.release()
+            return 1u8
+        },
+    }
+    let tls_server: tls.TlsServer = try { tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], alpn: ["http/1.1"] })? }
+    catch {
+        tls.ServerConfigError.EmptyChain
+        | tls.ServerConfigError.ChainTooLarge
+        | tls.ServerConfigError.BadPem
+        | tls.ServerConfigError.EncryptedKey
+        | tls.ServerConfigError.UnsupportedKey
+        | tls.ServerConfigError.KeyMismatch
+        | tls.ServerConfigError.BadChain { .. }
+        | tls.ServerConfigError.BadFallback
+        | tls.ServerConfigError.BadName => {
+            std.sys.Stdio.eprintln("stow_blood: invalid TLS server configuration")
+            server.close()
+            handle.release()
+            return 1u8
+        },
+    }
+    let tls_port: u16 = server.port()
+    let kind: str = if cli.backend == "memory" { "memory" } else { "filesystem" }
+    if !announce_ready(cli, kind, tls_port, "https") {
+        std.sys.Stdio.eprintln("stow_blood: failed to write ready message")
+        server.close()
+        handle.release()
+        tls_server.close()
+        return 1u8
+    }
+    let tls_outcome: Result<(), str> = provide {
+        StowApp(shared, creds),
+        http.Exchange.FromApp,
+        http.Ticker.None,
+        http.SseHub.None,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+    } {
+        try {
+            server.run_tls(move tls_server)?
+            Result<(), str>.Ok(())
+        } catch {
+            std.sys.IoError { .. } => Result<(), str>.Err("server i/o error"),
+            http.RouteConflict.Duplicate { .. }
+            | http.RouteConflict.AmbiguousParam { .. }
+            | http.RouteConflict.AmbiguousAffix { .. }
+            | http.RouteConflict.DuplicateRouteId { .. }
+            | http.RouteConflict.InvalidPattern { .. }
+            | http.RouteConflict.BacktrackLimitExceeded { .. } => Result<(), str>.Err("route conflict"),
+        }
+    }
+    handle.release()
+    match tls_outcome {
+        .Ok(_) => 0u8,
+        .Err(message) => {
+            std.sys.Stdio.eprintln("stow_blood: ${message}")
+            1u8
+        },
+    }
+}
+
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc } {
+    let cli: CliOptions = parse_args()
+    if cli.version {
+        print_out("stow-blood 0.4.4\n")
+        return 0u8
+    }
+    if cli.help {
+        print_out("usage: stow_blood [serve] [--port N] [--data-dir DIR] [--backend blood|filesystem|memory]\n")
+        print_out("       [--access-key KEY] [--secret-key SECRET] [--region REGION] [--tls-cert FILE --tls-key FILE]\n")
+        print_out("  S3-compatible storage server on 127.0.0.1 (default --port 9000, --data-dir .stow, --backend filesystem, --region us-east-1).\n")
+        return 0u8
+    }
+    let kind: str = if cli.backend == "memory" { "memory" } else if cli.backend == "filesystem" || cli.backend == "blood" { "filesystem" } else {
+        std.sys.Stdio.eprintln("stow_blood: unknown backend ${cli.backend} (want blood, filesystem or memory)")
+        return 1u8
+    }
+    let lock_fd: i32 = if kind == "filesystem" { lock_dir(cli.data_dir) } else { -1i32 }
+    if kind == "filesystem" && lock_fd < 0i32 {
+        std.sys.Stdio.eprintln("stow_blood: data directory is already in use: ${cli.data_dir}")
+        return 1u8
+    }
+    defer unlock_dir(lock_fd)
+    let loaded: Result<StoreState, StoreError> = load_state(kind, cli.data_dir)
+    let state: StoreState = match loaded {
+        .Ok(value) => value,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("stow_blood: ${e.message}")
+            return 1u8
+        },
+    }
+    let shared: std.sync.Shared<std.sync.Mutex<StoreState>> = std.sync.Shared.new_mutex<StoreState>(state)
+    defer std.sync.Shared.release_mutex<StoreState>(move shared)
+
+    let creds: Credentials = Credentials {
+        access_key: cli.access_key.clone(),
+        secret_key: cli.secret_key.clone(),
+        signing_region: cli.signing_region.clone(),
+    }
+
+    if cli.tls_cert != "" || cli.tls_key != "" {
+        let tls_code: u8 = try { run_tls(cli, shared, creds)? }
+        catch { std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("stow_blood: failed to listen on 127.0.0.1:${cli.port}")
+            1u8
+        } }
+        return tls_code
+    }
+
+    let listener: std.os.Fd = try { http.listen_on(http.LOOPBACK, cli.port)? }
+    catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("stow_blood: failed to listen on 127.0.0.1:${cli.port}")
+        return 1u8
+    } }
+    let actual_port: u16 = try { std.sys.Net.local_port(listener)? }
+    catch { std.sys.IoError { .. } => cli.port }
+    if !announce_ready(cli, kind, actual_port, "http") {
+        std.sys.Stdio.eprintln("stow_blood: failed to write ready message")
+        std.sys.Net.close_quiet(move listener)
+        return 1u8
+    }
+    let options: http.ServeOptions = http.ServeOptions {
+        config: http.Config { max_body: 8_388_608u64 },
+        max_conns: 1024u64,
+    }
+    let outcome: Result<(), str> = provide { StowApp(shared, creds) } {
+        try {
+            http.serve_on(listener, options, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
+            Result<(), str>.Ok(())
+        } catch {
+            std.sys.IoError { .. } => Result<(), str>.Err("server i/o error"),
+            http.RouteConflict.Duplicate { .. }
+            | http.RouteConflict.AmbiguousParam { .. }
+            | http.RouteConflict.AmbiguousAffix { .. }
+            | http.RouteConflict.DuplicateRouteId { .. }
+            | http.RouteConflict.InvalidPattern { .. }
+            | http.RouteConflict.BacktrackLimitExceeded { .. } => Result<(), str>.Err("route conflict"),
+        }
+    }
+    std.sys.Net.close_quiet(move listener)
+    match outcome {
+        .Ok(_) => 0u8,
+        .Err(message) => {
+            std.sys.Stdio.eprintln("stow_blood: ${message}")
+            1u8
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        run()
+    }
+}

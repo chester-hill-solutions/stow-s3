@@ -63,7 +63,8 @@ func backendFactories(t *testing.T) []storeFactory {
 
 func withStores(t *testing.T, test func(*testing.T, storage.Store)) {
 	t.Helper()
-	for _, factory := range backendFactories(t) {
+	factories := append(backendFactories(t), extraBackendFactories(t)...)
+	for _, factory := range factories {
 		t.Run(factory.name, func(t *testing.T) {
 			store := factory.new(t)
 			t.Cleanup(func() {

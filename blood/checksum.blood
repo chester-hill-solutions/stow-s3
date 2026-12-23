@@ -1,0 +1,141 @@
+/// Checksum computation and verification matching the S3 object model.
+namespace stow_blood;
+
+pub fn crc64_nvme(data: [u8]) -> u64 {
+    let crc: u64 = 0xffff_ffff_ffff_ffffu64
+    for i in 0..data.len() {
+        crc = crc ^ data[i].to_u64()
+        for _ in 0..8u64 {
+            if (crc & 1u64) == 1u64 {
+                crc = (crc >> 1u64) ^ 0x9a6c9329ac4bc9b5u64
+            } else {
+                crc = crc >> 1u64
+            }
+        }
+    }
+    crc ^ 0xffff_ffff_ffff_ffffu64
+}
+
+priv fn base64_u32_be(v: u32) -> str {
+    let raw: [u8; 4] = [
+        ((v >> 24u32) & 0xffu32).to_u8(),
+        ((v >> 16u32) & 0xffu32).to_u8(),
+        ((v >> 8u32) & 0xffu32).to_u8(),
+        (v & 0xffu32).to_u8(),
+    ]
+    std.enc.base64_str(raw, std.enc.Base64.Standard)
+}
+
+priv fn base64_u64_be(v: u64) -> str {
+    let raw: [u8; 8] = [
+        ((v >> 56u64) & 0xffu64).to_u8(),
+        ((v >> 48u64) & 0xffu64).to_u8(),
+        ((v >> 40u64) & 0xffu64).to_u8(),
+        ((v >> 32u64) & 0xffu64).to_u8(),
+        ((v >> 24u64) & 0xffu64).to_u8(),
+        ((v >> 16u64) & 0xffu64).to_u8(),
+        ((v >> 8u64) & 0xffu64).to_u8(),
+        (v & 0xffu64).to_u8(),
+    ]
+    std.enc.base64_str(raw, std.enc.Base64.Standard)
+}
+
+/// Returns the S3 base64 checksum for a normalized algorithm name, or an
+/// error message in `.Err` for an unsupported algorithm.
+pub fn compute_checksum(algorithm: str, data: [u8]) -> Result<str, str> {
+    let alg: str = normalize_algorithm(algorithm)
+    if alg == "CRC32" {
+        return Result<str, str>.Ok(base64_u32_be(std.hash.crc32(data)))
+    }
+    if alg == "CRC32C" {
+        return Result<str, str>.Ok(base64_u32_be(std.hash.crc32c(data)))
+    }
+    if alg == "CRC64NVME" {
+        return Result<str, str>.Ok(base64_u64_be(crc64_nvme(data)))
+    }
+    if alg == "SHA1" {
+        let digest: [u8; 20] = std.crypto.sha1(data)
+        return Result<str, str>.Ok(std.enc.base64_str(digest, std.enc.Base64.Standard))
+    }
+    if alg == "SHA256" {
+        let digest: [u8; 32] = std.crypto.sha256(data)
+        return Result<str, str>.Ok(std.enc.base64_str(digest, std.enc.Base64.Standard))
+    }
+    Result<str, str>.Err("unsupported checksum algorithm \"${algorithm}\"")
+}
+
+/// Applies the store's PutOptions checksum rules.
+/// `compute` mirrors PutOptions.ComputeChecksum; `algorithm` and `value` are
+/// the caller's inputs. Answers the normalized algorithm and resolved value.
+pub fn resolve_put_checksum(compute: bool, algorithm: str, value: str, data: [u8]) -> Result<(str, str), StoreError> {
+    let alg: str = normalize_algorithm(algorithm)
+    if !compute {
+        if alg == "" && value == "" {
+            return Result<(str, str), StoreError>.Ok(("", ""))
+        }
+        if alg == "" || value == "" {
+            return Result<(str, str), StoreError>.Err(StoreError { code: "ChecksumError", message: "checksum algorithm and value must be supplied together" })
+        }
+        let computed: Result<str, str> = compute_checksum(alg, data)
+        match computed {
+            .Ok(v) => {
+                if v != value {
+                    return Result<(str, str), StoreError>.Err(StoreError { code: "ChecksumMismatch", message: "checksum mismatch" })
+                }
+                return Result<(str, str), StoreError>.Ok((alg, value.clone()))
+            },
+            .Err(message) => return Result<(str, str), StoreError>.Err(StoreError { code: "ChecksumError", message }),
+        }
+    }
+    if alg == "" {
+        if value != "" {
+            return Result<(str, str), StoreError>.Err(StoreError { code: "ChecksumError", message: "checksum value requires an algorithm" })
+        }
+        return Result<(str, str), StoreError>.Ok(("", ""))
+    }
+    let computed: Result<str, str> = compute_checksum(alg, data)
+    match computed {
+        .Ok(v) => {
+            if value != "" && value != v {
+                return Result<(str, str), StoreError>.Err(StoreError { code: "ChecksumMismatch", message: "checksum mismatch" })
+            }
+            return Result<(str, str), StoreError>.Ok((alg, v))
+        },
+        .Err(message) => return Result<(str, str), StoreError>.Err(StoreError { code: "ChecksumError", message }),
+    }
+}
+
+/// Resolves the checksum of an assembled multipart object: an algorithm
+/// declaration alone is kept with an empty value; a supplied value is checked.
+pub fn resolve_multipart_checksum(algorithm: str, value: str, data: [u8]) -> Result<(str, str), StoreError> {
+    let alg: str = normalize_algorithm(algorithm)
+    if alg == "" {
+        return Result<(str, str), StoreError>.Ok(("", ""))
+    }
+    let computed: Result<str, str> = compute_checksum(alg, data)
+    match computed {
+        .Ok(v) => {
+            if value != "" && value != v {
+                return Result<(str, str), StoreError>.Err(StoreError { code: "ChecksumMismatch", message: "checksum mismatch" })
+            }
+            return Result<(str, str), StoreError>.Ok((alg, v))
+        },
+        .Err(message) => return Result<(str, str), StoreError>.Err(StoreError { code: "ChecksumError", message }),
+    }
+}
+
+test "checksum values match the reference" {
+    let body: [u8] = std.bytes.of_str("hello")
+    assert compute_checksum("crc32", body) == Result<str, str>.Ok("NhCmhg==")
+    assert compute_checksum("CRC32C", body) == Result<str, str>.Ok("mnG7TA==")
+    assert compute_checksum("SHA1", body) == Result<str, str>.Ok("qvTGHdzF6KLavt4PO0gs2a6pQ00=")
+    assert compute_checksum("SHA256", body) == Result<str, str>.Ok("LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=")
+    assert compute_checksum("CRC64NVME", body) == Result<str, str>.Ok("M3eFcAZSQlc=")
+}
+
+test "put checksum resolution" {
+    let body: [u8] = std.bytes.of_str("hello")
+    assert resolve_put_checksum(false, "crc32", "NhCmhg==", body) == Result<(str, str), StoreError>.Ok(("CRC32", "NhCmhg=="))
+    assert resolve_put_checksum(false, "crc32", "AAAA", body) is .Err(_)
+    assert resolve_put_checksum(true, "sha1", "", body) is .Ok(_)
+}

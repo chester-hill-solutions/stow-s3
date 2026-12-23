@@ -14,12 +14,20 @@ import (
 	"github.com/chester-hill-solutions/stow-s3/internal/runtime"
 	"github.com/chester-hill-solutions/stow-s3/internal/s3api"
 	"github.com/chester-hill-solutions/stow-s3/internal/storage"
+	"github.com/chester-hill-solutions/stow-s3/internal/storage/blood"
 )
 
 // upstreamRecorder is an upstream that fails the test if it is ever reached.
 type upstreamRecorder struct {
 	server *httptest.Server
 	hits   atomic.Int64
+}
+
+func isPlainLocalMemoryStore(store storage.Store) bool {
+	if _, ok := store.(*storage.MemoryStore); ok {
+		return true
+	}
+	return blood.IsStore(store)
 }
 
 func newUpstreamRecorder(t *testing.T) *upstreamRecorder {
@@ -217,7 +225,7 @@ func TestBareAWSEnvironmentVariablesDoNotSelectRunThrough(t *testing.T) {
 	if adapter != nil {
 		t.Fatal("an AWS_* environment alone built a run-through adapter")
 	}
-	if _, ok := store.(*storage.MemoryStore); !ok {
+	if !isPlainLocalMemoryStore(store) {
 		t.Fatalf("store = %T, want the plain local memory store", store)
 	}
 	upstream.requireUntouched(t, "build store with AWS credentials present")
@@ -280,7 +288,7 @@ func TestBuildStoreIgnoresUpstreamConfigInLocalMode(t *testing.T) {
 	if adapter != nil {
 		t.Fatal("local mode built a run-through adapter despite live-write consent")
 	}
-	if _, ok := store.(*storage.MemoryStore); !ok {
-		t.Fatalf("local mode store = %T, want *storage.MemoryStore", store)
+	if !isPlainLocalMemoryStore(store) {
+		t.Fatalf("local mode store = %T, want a plain local memory store", store)
 	}
 }

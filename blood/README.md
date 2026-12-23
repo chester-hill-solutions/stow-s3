@@ -1,0 +1,202 @@
+# Stow in Blood
+
+This directory contains both the Blood implementation of Stow's object-store
+backend (compiled to a C-ABI static library and linked into the Go server
+through `internal/storage/blood`) and a standalone Blood application, `stow_blood.main`,
+that serves an S3-compatible HTTP API on top of that backend.
+
+Blood is fetched and installed from
+<https://github.com/anomalyco/blood>; the project follows the instructions in
+that repository's `skills/blood/SKILL.md`.
+
+## What lives in Blood
+
+Everything below is implemented in Blood, under `namespace stow_blood`:
+
+| File | Responsibility |
+|---|---|
+| `core.blood` | Store data model (`StoreState`, buckets, objects, multipart uploads, save requests, metadata), bucket-name and key validation, RFC 3339 timestamps, ETag and version/upload ID generation, metadata cloning. |
+| `checksum.blood` | S3 checksum computation and verification: CRC32, CRC32C, CRC64NVME, SHA1 and SHA256, plus the `PutOptions` and multipart checksum rules. |
+| `fingerprint.blood` | Go-compatible JSON quoting and object fingerprints for guarded writes. |
+| `save_requests.blood` | Durable save-request meaning digests, replay and resolution (`RequestKey` semantics). |
+| `store.blood` | The in-memory object store: bucket CRUD, object put/get/head/delete/batch-delete, conditional writes, conditional copy, ListObjectsV2 pagination and delimiters, multipart initiation/upload/list/abort/completion, minimum part size rules, completion ETags, upload listing, usage scan and guarded-put precheck. |
+| `filesystem.blood` | Durable persistence: a versioned JSON snapshot (`<data-dir>/state.json`, version 2) written with `std.sys.Fs.write_atomic` after every mutation and loaded on open. |
+| `wire.blood` | The JSON request/response protocol and operation dispatcher, including raw base64 key decoding and JSON encoding of metadata, objects, parts and uploads. |
+| `abi.blood` | The exported C ABI: `stow_blood_abi_version`, `stow_blood_open`, `stow_blood_call`, `stow_blood_call_body`, `stow_blood_get_object`, `stow_blood_close`. |
+| `s3.blood` | The Blood-native S3 HTTP application: routing, SigV4-authenticated request handling, bucket/object/multipart/delete/copy/list handlers, range reads, XML responses and header/metadata mapping. Uses Blood's `pkg/http` server. |
+| `sigv4.blood` | AWS Signature Version 4 verification for header auth and presigned query URLs, including canonical request construction, payload hashes, credential scope, time skew and signature comparison. |
+| `main.blood` | `stow_blood.main`: CLI flags (`--port`, `--data-dir`, `--backend`, `--memory`, `--help`), opens the Blood store, prints the readiness line and serves the HTTP API.
+
+The Go side (`internal/storage/blood`) only translates between Go's
+`storage.Store` interface and the JSON wire protocol and maps Blood error codes
+to `internal/storage` sentinels. Every backend decision — validation, checksum
+resolution, guarded writes, save-request replay, persistence, listing and
+multipart assembly — happens in Blood.
+
+`make build` produces this Blood application at `bin/stow-s3` (also
+`bin/stow-blood`) with no Go in the binary. The Go server can still be built explicitly with
+`go build ./cmd/stow-s3`; in that build `openLocalStore` routes all
+three local backend names (`filesystem`, `memory`, `blood`) through this Blood
+library. The untagged stub exists only so wasm and non-cgo builds still
+compile.
+
+## Build and test
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+
+# Blood checks and tests
+cd blood && blood check && blood lint && blood test
+
+# Build the static library used by cgo
+cd blood && blood build stow_blood --emit staticlib -o target/libstow_blood.a
+
+# Go tests against the Blood backend (from the repository root)
+go test ./internal/storage/blood ./internal/storage ./internal/runtime ./internal/embedded ./cmd/stow-s3 ./pkg/stow -count=1
+
+# S3 conformance against the Blood backend
+STOW_CONFORMANCE_BACKEND=blood-memory go test ./conformance -count=1
+STOW_CONFORMANCE_BACKEND=blood go test ./conformance -count=1
+STOW_CONFORMANCE_BACKEND=runtime STOW_CONFORMANCE_RUNTIME_BACKEND=blood go test ./conformance -count=1
+
+# Run the S3 conformance suite against the standalone Blood app binary
+STOW_CONFORMANCE_EXTERNAL=blood go test ./conformance -count=1
+```
+
+The root `Makefile` wraps these as `make blood-check`, `make blood-lint`,
+`make blood-test`, `make blood-build` and `make test-blood`.
+
+### Standalone Blood application
+
+```sh
+make build              # builds bin/stow-s3 and bin/stow-blood from Blood only
+./bin/stow-s3 --port 9000 --data-dir .stow --backend filesystem
+./bin/stow-s3 --port 9000 --memory
+./bin/stow-s3 --port 9443 --memory --tls-cert cert.pem --tls-key key.pem
+```
+
+The application implements path-style S3: `ListBuckets`, `CreateBucket`,
+`HeadBucket`, `DeleteBucket`, `PutObject`, `GetObject` (including byte ranges),
+`HeadObject`, `DeleteObject`, `DeleteObjects`, `CopyObject`, `ListObjectsV2`
+(and basic v1), `CreateMultipartUpload`, `UploadPart`, `ListParts`,
+`CompleteMultipartUpload`, `AbortMultipartUpload`, `ListMultipartUploads`,
+`x-amz-meta-*` metadata and the `/_stow/health` endpoint. The readiness line is
+printed on stdout as `STOW_READY endpoint=… access_key=… secret_key=… mode=local`.
+The Blood app verifies SigV4 header signatures and presigned URLs with
+`--access-key` (default `STOWBLOODACCESSKEY`), `--secret-key` and `--region`
+(default `us-east-1`). With `--ready-fd N` it writes the versioned JSON readiness
+record to that descriptor (as the TypeScript/Python launchers expect); otherwise
+it prints `STOW_READY endpoint=… access_key=… secret_key=… mode=local` on stdout.
+With `--tls-cert FILE --tls-key FILE` it serves TLS 1.3 through Blood's `pkg/tls`
+using `BoundServer.run_tls`; without them it serves plain HTTP on loopback. The
+complete shared S3 conformance suite passes against this binary with
+`STOW_CONFORMANCE_EXTERNAL=blood`.
+
+On non-cgo or non-Unix targets the adapter compiles to a stub. On native
+builds the Blood backend is the default. To build the Go server:
+
+```sh
+make blood-build   # builds blood/target/libstow_blood.a
+go build -o bin/stow-s3-go ./cmd/stow-s3
+./bin/stow-s3-go serve --port 0 --backend blood --data-dir .stow
+```
+
+## Wire protocol
+
+`stow_blood_call(handle, request_ptr, request_len, out_ptr, out_len)` takes one
+UTF-8 JSON request with an `op` field and writes one UTF-8 JSON response. It
+returns the response length when the buffer fits, the required buffer length
+when it does not, and a negative value when the handle is not usable. The
+response envelope is:
+
+```json
+{"ok": true, "data": { ... }}
+```
+
+or
+
+```json
+{"ok": false, "error": "BucketNotFound", "message": "bucket not found"}
+```
+
+Binary bodies travel either as raw bytes beside the control JSON through
+`stow_blood_call_body` (with `body_raw: true`) or as standard base64 under `body`;
+object metadata uses an ordered array of `[key, value]` pairs. Reads use
+`stow_blood_get_object`, which returns one JSON envelope line followed by raw
+object bytes. Object keys are sent as raw bytes under
+`key_b64`, `source_key_b64`, `dest_key_b64` and `keys_b64`, and Blood decodes and
+validates them before any operation (the plain string form remains accepted for
+readable tests). Operations are listed in `wire.blood` and cover the complete
+`storage.Store`, `storage.MultipartStore`, `storage.ConditionalCopyStore`,
+`storage.UsageRevisionStore`, `storage.ObjectUsageStore`,
+`storage.PutChecksumStore`, `storage.SaveRequestStore` and paginated `ListParts`
+surface.
+
+## Persistence format
+
+The filesystem kind writes `state.json` in the data directory:
+
+```json
+{
+  "version": 2,
+  "store_id": "<32 hex>",
+  "buckets": [
+    {
+      "name": "...",
+      "created": "2026-01-01T00:00:00Z",
+      "objects": [{"meta": { ... }, "data": "<base64>"}],
+      "uploads": [{"upload_id": "...", "parts": [{"part_number": 1, "data": "<base64>"}]}]
+    }
+  ],
+  "saves": [
+    {"request_key": "...", "meaning": "<64 hex>", "phase": "committed", "meta": { ... }}
+  ]
+}
+```
+
+Writes are atomic replacements through `std.sys.Fs.write_atomic`, so a
+`state.json` on disk is always either the previous complete snapshot or the
+next one. Newer versions are rejected at load time with `CorruptState`.
+
+## Blood embedding API
+
+The public Blood API is `stow_blood.Store` in `api.blood`:
+
+```blood
+provide { std.sys.Host } {
+    let store = stow_blood.Store.open_memory()
+    _ = store.create_bucket("bucket")?
+    _ = store.put_object("bucket", "key", std.bytes.of_str("value"), stow_blood.PutOptions.default())?
+    let got = store.get_object("bucket", "key")?
+}
+```
+
+For a durable store use `Store.open_filesystem(dir)`; every mutating `Store`
+method persists automatically. For the HTTP surface, pass `store.shared()` and
+`Credentials` to the public `stow_blood.StowApp` layer.
+
+## Why any code is not Blood
+
+Every storage-backend behaviour is in Blood. What remains outside it is the
+minimum needed to expose the library to Stow's existing Go API and test harness:
+
+- `internal/storage/blood/blood.go` is the C ABI shim. It declares the cgo
+  functions, serializes calls onto the single-writer Blood hot box, encodes Go
+  values as JSON, decodes Blood's answers, and maps Blood error codes to the
+  exported Go sentinels from `internal/storage`. It makes no storage decisions:
+  bucket/key validation, checksums, preconditions, guarded-write fingerprints,
+  save-request meaning, multipart assembly, listing and persistence are all in
+  Blood.
+- `pkg/stow`, the S3 server, the npm client and the Python client are the public
+  Go/TypeScript/Python surfaces that call the backend; they are consumers rather
+  than alternative backend implementations.
+- `cmd/stow-wasm` targets `js/wasm`, where cgo cannot link a native Blood
+  archive; the untagged build therefore keeps the embedded Go memory store as a
+  wasm-only fallback. Native builds (`make build`) are the Blood application;
+  native builds link Blood by default for every local backend name,
+  and even `runtime.Open` and `pkg/stow`’s embedded native API use the Blood
+  memory store.
+
+The filesystem kind persists one versioned snapshot atomically
+(`state.json`), so a crash never exposes a partial object or save entry; the
+trade-off is that every mutation rewrites the snapshot.

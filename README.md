@@ -398,7 +398,7 @@ For Python or local TypeScript development, use a source checkout:
 ```bash
 git clone https://github.com/chester-hill-solutions/stow-s3
 cd stow-s3
-make build                        # bin/stow-s3 for your platform
+make build                        # bin/stow-s3 (Blood-native server)
 export STOW_BIN="$PWD/bin/stow-s3"
 
 # TypeScript development
@@ -544,6 +544,17 @@ For a temporary in-memory server:
 ```bash
 ./bin/stow-s3 serve --port 0 --backend memory
 ```
+
+The native server is the Blood application under [blood/](blood/): `make build`
+builds it from Blood only and writes `bin/stow-s3` (also kept as
+`bin/stow-blood`). It is an S3-compatible HTTP server written in Blood on
+Blood's `pkg/http` and the Blood object store, and all three local backend names
+(`filesystem`, `memory` and `blood`) are served by Blood. The Blood app supports `serve`, `--port`, `--data-dir`,
+`--backend`, `--memory`, `--access-key`, `--secret-key`, `--region`,
+`--ready-fd`, `--tls-cert`, `--tls-key`, `--version` and `--help`; the Go server also carries workspace,
+MCP, run-through, parent-death and CORS features. See
+[blood/README.md](blood/README.md) for the architecture, wire protocol and test
+commands.
 
 ## Quick start: TypeScript
 
