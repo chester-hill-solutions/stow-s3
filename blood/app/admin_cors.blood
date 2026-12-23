@@ -189,7 +189,7 @@ priv fn not_found_plain() -> http.Response {
     text_error(404u16, "404 page not found\n")
 }
 
-pub fn handle_stow_admin(config: StowAppConfig, s: StoreState, method: u32, path: str, query: str) -> http.Response needs { std.sys.Clock } {
+pub fn handle_stow_admin(config: StowAppConfig, s: StoreState, snapshot: CacheSnapshot, method: u32, path: str, query: str) -> http.Response needs { std.sys.Clock } {
     if path == "/_stow/health" {
         if method != METHOD_GET { return not_found_plain() }
         return json_response(200u16, "{\"status\":\"ok\"}")
@@ -200,11 +200,11 @@ pub fn handle_stow_admin(config: StowAppConfig, s: StoreState, method: u32, path
     }
     if path == "/_stow/inspect" {
         if method != METHOD_GET { return not_found_plain() }
-        return admin_inspect(s, query)
+        return admin_inspect(s, query, snapshot)
     }
     if path == "/_stow/metrics" {
         if method != METHOD_GET { return not_found_plain() }
-        return admin_metrics(s)
+        return admin_metrics(s, snapshot)
     }
     if path == "/_stow/outbox/retry" {
         if method != METHOD_POST { return not_found_plain() }
@@ -261,7 +261,8 @@ priv fn admin_status(config: StowAppConfig, s: StoreState) -> http.Response need
     json_response(200u16, out)
 }
 
-priv fn admin_inspect(s: StoreState, query: str) -> http.Response {
+priv fn admin_inspect(s: StoreState, query: str, snapshot: CacheSnapshot) -> http.Response {
+    let limit_value: u64 = 500u64
     if query_get(query, "limit") is .Some(raw) {
         if raw != "" {
             let parsed: i64 = try { std.num.parse_i64(raw)? }
@@ -269,11 +270,20 @@ priv fn admin_inspect(s: StoreState, query: str) -> http.Response {
             if parsed < 0i64 {
                 return text_error(400u16, "limit must be a non-negative integer\n")
             }
+            if parsed > 10000i64 {
+                limit_value = 10000u64
+            } else {
+                limit_value = parsed.to_u64()
+            }
         }
     }
     let filter: str = ""
     if query_get(query, "bucket") is .Some(bucket_name) {
         filter = bucket_name.clone()
+    }
+    let prefix: str = ""
+    if query_get(query, "prefix") is .Some(prefix_value) {
+        prefix = prefix_value.clone()
     }
     let buckets: Vec<(str, str)> = list_buckets(s)
     let out: str = "{\"buckets\":["
@@ -299,18 +309,53 @@ priv fn admin_inspect(s: StoreState, query: str) -> http.Response {
         out.push(json_string(b.1))
         out.push("}")
     }
-    out.push("],\"multipart_uploads\":${multipart_uploads},\"cache_hits\":0,\"cache_misses\":0,\"cache_evictions\":0,\"cached_keys\":[],\"cached_key_count\":0,\"outbox_pending\":0,\"outbox_terminal\":0,\"outbox_entries\":[],\"outbox_prepared\":[],\"last_upstream_error\":\"\",\"outbox_retry_attempts\":0}")
+    out.push("],\"multipart_uploads\":${multipart_uploads},\"cache_hits\":${snapshot.hits},\"cache_misses\":${snapshot.misses},\"cache_evictions\":${snapshot.evictions},\"cached_keys\":[")
+    let first_key: bool = true
+    let emitted: u64 = 0u64
+    for entry in snapshot.entries {
+        if filter != "" && entry.bucket != filter {
+            continue
+        }
+        if prefix != "" && !entry.key.starts_with(prefix) {
+            continue
+        }
+        if emitted >= limit_value {
+            continue
+        }
+        if !first_key {
+            out.push(",")
+        }
+        first_key = false
+        emitted += 1u64
+        out.push("{\"bucket\":")
+        out.push(json_string(entry.bucket))
+        out.push(",\"key\":")
+        out.push(json_string(entry.key))
+        out.push(",\"size\":${entry.size},\"accessed\":")
+        out.push(json_string(rfc3339_from_ns(entry.accessed_ns)))
+        out.push(",\"expires_at\":")
+        out.push(json_string(if entry.expires_ns > 0i64 { rfc3339_from_ns(entry.expires_ns) } else { "0001-01-01T00:00:00Z" }))
+        out.push(",\"has_expiry\":${json_bool(entry.expires_ns > 0i64)},\"readable\":${json_bool(entry.readable)}}")
+    }
+    out.push("],\"cached_key_count\":${snapshot.entries.len()},\"outbox_pending\":0,\"outbox_terminal\":0,\"outbox_entries\":[],\"outbox_prepared\":[],\"last_upstream_error\":\"\",\"outbox_retry_attempts\":0}")
     json_response(200u16, out)
 }
 
-priv fn admin_metrics(s: StoreState) -> http.Response {
+priv fn rfc3339_from_ns(ns: i64) -> str {
+    if ns <= 0i64 {
+        return "1970-01-01T00:00:00Z"
+    }
+    std.time.format_rfc3339(std.time.Timestamp { ns })
+}
+
+priv fn admin_metrics(s: StoreState, snapshot: CacheSnapshot) -> http.Response {
     let multipart_uploads: u64 = 0u64
     for bi in 0..s.buckets.len() {
         multipart_uploads += s.buckets[bi].uploads.len()
     }
-    let out: str = "# HELP stow_cache_hits_total Cache hits observed by the runtime.\n# TYPE stow_cache_hits_total counter\nstow_cache_hits_total 0\n"
-    out.push("# HELP stow_cache_misses_total Cache misses observed by the runtime.\n# TYPE stow_cache_misses_total counter\nstow_cache_misses_total 0\n")
-    out.push("# HELP stow_cache_evictions_total Cache entries evicted by policy.\n# TYPE stow_cache_evictions_total counter\nstow_cache_evictions_total 0\n")
+    let out: str = "# HELP stow_cache_hits_total Cache hits observed by the runtime.\n# TYPE stow_cache_hits_total counter\nstow_cache_hits_total ${snapshot.hits}\n"
+    out.push("# HELP stow_cache_misses_total Cache misses observed by the runtime.\n# TYPE stow_cache_misses_total counter\nstow_cache_misses_total ${snapshot.misses}\n")
+    out.push("# HELP stow_cache_evictions_total Cache entries evicted by policy.\n# TYPE stow_cache_evictions_total counter\nstow_cache_evictions_total ${snapshot.evictions}\n")
     out.push("# HELP stow_multipart_uploads Active multipart uploads.\n# TYPE stow_multipart_uploads gauge\nstow_multipart_uploads ${multipart_uploads}\n")
     out.push("# HELP stow_outbox_pending_entries Pending outbox entries.\n# TYPE stow_outbox_pending_entries gauge\nstow_outbox_pending_entries 0\n")
     out.push("# HELP stow_outbox_terminal_entries Terminal outbox entries.\n# TYPE stow_outbox_terminal_entries gauge\nstow_outbox_terminal_entries 0\n")

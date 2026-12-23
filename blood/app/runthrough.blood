@@ -222,3 +222,37 @@ pub fn runthrough_invalidate(mut rt: RunthroughRuntime, bucket: str, key: str) n
     if !rt.enabled { return }
     rt_remove_entry(mut rt, bucket, key)
 }
+
+
+pub struct CacheSnapshotEntry {
+    pub bucket: str,
+    pub key: str,
+    pub size: u64,
+    pub accessed_ns: i64,
+    pub expires_ns: i64,
+    pub readable: bool,
+}
+
+pub struct CacheSnapshot {
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub entries: Vec<CacheSnapshotEntry>,
+}
+
+pub fn CacheSnapshot.empty() -> CacheSnapshot {
+    CacheSnapshot { hits: 0u64, misses: 0u64, evictions: 0u64, entries: Vec.new<CacheSnapshotEntry>() }
+}
+
+pub fn runthrough_snapshot(rt: RunthroughRuntime) -> CacheSnapshot needs { std.sys.Clock } {
+    let now_ns: i64 = std.time.wall_ns()
+    let entries: Vec<CacheSnapshotEntry> = Vec.new<CacheSnapshotEntry>()
+    for e in rt.entries {
+        let readable: bool = !(e.expires_ns > 0i64 && e.expires_ns <= now_ns)
+        entries.push(CacheSnapshotEntry {
+            bucket: e.bucket.clone(), key: e.key.clone(), size: e.meta.size,
+            accessed_ns: e.accessed_ns, expires_ns: e.expires_ns, readable,
+        })
+    }
+    CacheSnapshot { hits: rt.hits, misses: rt.misses, evictions: rt.evictions, entries }
+}

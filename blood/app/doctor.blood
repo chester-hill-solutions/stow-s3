@@ -191,7 +191,7 @@ priv fn doctor_endpoint() -> Vec<DoctorCheck> needs { std.sys.Clock, std.sys.Ran
     checks.push(check_ok(bind_check, endpoint))
     let health: DoctorCheck = doctor_check("endpoint.health", true)
     let state: StoreState = new_state("memory", "")
-    let response: http.Response = handle_stow_admin(StowAppConfig.default(), state, METHOD_GET, "/_stow/health", "")
+    let response: http.Response = handle_stow_admin(StowAppConfig.default(), state, CacheSnapshot.empty(), METHOD_GET, "/_stow/health", "")
     if response.status == 200u16 {
         checks.push(check_ok(health, "${endpoint} answered 200"))
     } else {

@@ -1054,8 +1054,15 @@ pub fn handle_stow_http(state: std.sync.Shared<std.sync.Mutex<StoreState>>, cred
         if !admin_authorized(config, req, path_text) {
             return with_cors(http.Response.text(404u16, "404 page not found\n").with_content_type("text/plain; charset=utf-8"), config, origin)
         }
+        let cache_snapshot: CacheSnapshot = if config.mode == "run-through" {
+            std.sync.Shared.with_mutex<RunthroughRuntime, CacheSnapshot>(runtime, |mut rt: RunthroughRuntime| -> CacheSnapshot {
+                runthrough_snapshot(rt)
+            })
+        } else {
+            CacheSnapshot.empty()
+        }
         let admin_response: http.Response = std.sync.Shared.with_mutex<StoreState, http.Response>(state, |mut admin_state: StoreState| -> http.Response {
-            handle_stow_admin(config, admin_state, method_id, path_text.clone(), query_text.clone())
+            handle_stow_admin(config, admin_state, cache_snapshot, method_id, path_text.clone(), query_text.clone())
         })
         return with_cors(admin_response, config, origin)
     }

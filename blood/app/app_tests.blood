@@ -125,31 +125,31 @@ test "admin routes report local state" {
         assert create_bucket(mut s, "admin-bucket").is_ok()
         assert put_object(mut s, "admin-bucket", "key", std.bytes.of_str("body"), put_default()).is_ok()
         let config: StowAppConfig = StowAppConfig.default()
-        let health: http.Response = handle_stow_admin(config, s, METHOD_GET, "/_stow/health", "")
+        let health: http.Response = handle_stow_admin(config, s, CacheSnapshot.empty(), METHOD_GET, "/_stow/health", "")
         assert health.status == 200u16
         assert response_text(health) == "{\"status\":\"ok\"}"
-        let status: http.Response = handle_stow_admin(config, s, METHOD_GET, "/_stow/status", "")
+        let status: http.Response = handle_stow_admin(config, s, CacheSnapshot.empty(), METHOD_GET, "/_stow/status", "")
         assert status.status == 200u16
         let status_body: str = response_text(status)
         assert status_body.contains("\"bucket_count\":1")
         assert status_body.contains("\"object_count\":1")
         assert status_body.contains("\"mode\":\"local\"")
         assert status_body.contains("\"cache_policy\":\"none\"")
-        let inspect: http.Response = handle_stow_admin(config, s, METHOD_GET, "/_stow/inspect", "bucket=admin-bucket")
+        let inspect: http.Response = handle_stow_admin(config, s, CacheSnapshot.empty(), METHOD_GET, "/_stow/inspect", "bucket=admin-bucket")
         assert inspect.status == 200u16
         let inspect_body: str = response_text(inspect)
         assert inspect_body.contains("\"name\":\"admin-bucket\"")
         assert inspect_body.contains("\"object_count\":1")
-        let bad_limit: http.Response = handle_stow_admin(config, s, METHOD_GET, "/_stow/inspect", "limit=-1")
+        let bad_limit: http.Response = handle_stow_admin(config, s, CacheSnapshot.empty(), METHOD_GET, "/_stow/inspect", "limit=-1")
         assert bad_limit.status == 400u16
-        let metrics: http.Response = handle_stow_admin(config, s, METHOD_GET, "/_stow/metrics", "")
+        let metrics: http.Response = handle_stow_admin(config, s, CacheSnapshot.empty(), METHOD_GET, "/_stow/metrics", "")
         assert metrics.status == 200u16
         assert response_text(metrics).contains("stow_multipart_uploads 0")
-        let retry: http.Response = handle_stow_admin(config, s, METHOD_POST, "/_stow/outbox/retry", "")
+        let retry: http.Response = handle_stow_admin(config, s, CacheSnapshot.empty(), METHOD_POST, "/_stow/outbox/retry", "")
         assert retry.status == 501u16
-        let missing: http.Response = handle_stow_admin(config, s, METHOD_POST, "/_stow/outbox/discard", "")
+        let missing: http.Response = handle_stow_admin(config, s, CacheSnapshot.empty(), METHOD_POST, "/_stow/outbox/discard", "")
         assert missing.status == 400u16
-        let unknown: http.Response = handle_stow_admin(config, s, METHOD_GET, "/_stow/nope", "")
+        let unknown: http.Response = handle_stow_admin(config, s, CacheSnapshot.empty(), METHOD_GET, "/_stow/nope", "")
         assert unknown.status == 404u16
     }
 }
@@ -169,5 +169,31 @@ test "quota limits refuse writes" {
         config.max_bytes = 5u64
         assert quota_violation(config, s, "quota-bucket", "existing", 6u64) is .Some(_)
         assert quota_violation(config, s, "missing-bucket", "new", 1u64) is .None
+    }
+}
+
+test "admin cache snapshot reporting" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let s: StoreState = new_state("memory", "")
+        assert create_bucket(mut s, "cache-bucket").is_ok()
+        let config: StowAppConfig = StowAppConfig.default()
+        let entries: Vec<CacheSnapshotEntry> = Vec.new<CacheSnapshotEntry>()
+        entries.push(CacheSnapshotEntry { bucket: "cache-bucket", key: "dir/key", size: 12u64, accessed_ns: 1_700_000_000_000_000_000i64, expires_ns: 0i64, readable: true })
+        let snapshot: CacheSnapshot = CacheSnapshot { hits: 3u64, misses: 2u64, evictions: 1u64, entries }
+        let inspect: http.Response = handle_stow_admin(config, s, snapshot, METHOD_GET, "/_stow/inspect", "bucket=cache-bucket&prefix=dir")
+        assert inspect.status == 200u16
+        let body: str = response_text(inspect)
+        assert body.contains("\"cache_hits\":3")
+        assert body.contains("\"cache_misses\":2")
+        assert body.contains("\"cache_evictions\":1")
+        assert body.contains("\"key\":\"dir/key\"")
+        assert body.contains("\"cached_key_count\":1")
+        let limited: http.Response = handle_stow_admin(config, s, snapshot, METHOD_GET, "/_stow/inspect", "limit=0")
+        assert !response_text(limited).contains("\"key\":\"dir/key\"")
+        let metrics: http.Response = handle_stow_admin(config, s, snapshot, METHOD_GET, "/_stow/metrics", "")
+        let m: str = response_text(metrics)
+        assert m.contains("stow_cache_hits_total 3")
+        assert m.contains("stow_cache_misses_total 2")
+        assert m.contains("stow_cache_evictions_total 1")
     }
 }
