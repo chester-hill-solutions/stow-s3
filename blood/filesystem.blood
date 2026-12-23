@@ -1,9 +1,12 @@
 /// Filesystem persistence for the Blood store.
 ///
-/// State is persisted as one versioned JSON document (`state.json`) written
-/// atomically after every mutation. The document is a snapshot of buckets,
-/// objects (base64 bodies) and in-flight multipart uploads; opening a store
-/// replays it. The memory backend skips persistence entirely.
+/// `state.json` holds metadata, save receipts and upload descriptors.
+/// Object and part bodies are stored as raw byte files beside it:
+///   <data-dir>/state.json
+///   <data-dir>/bodies/<sha256(bucket|key)>
+///   <data-dir>/parts/<upload-id>/<part-number>.bin
+/// Version 2 snapshots with inline base64 bodies remain readable and migrate
+/// to version 3 on the next write. Bodies are loaded lazily on read.
 namespace stow_blood;
 
 @derive(std.Json)
@@ -65,48 +68,135 @@ pub fn state_path(dir: str) -> str {
     std.path.join(dir, "state.json")
 }
 
-pub fn persist_state(s: StoreState) -> Result<(), StoreError> needs { std.sys.Fs } {
+pub fn bodies_dir(dir: str) -> str {
+    std.path.join(dir, "bodies")
+}
+
+pub fn body_path(dir: str, bucket: str, key: str) -> str {
+    let material: str = "${bucket.clone()}|${key.clone()}"
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(material))
+    std.path.join(bodies_dir(dir), std.enc.hex_str(digest))
+}
+
+pub fn parts_dir(dir: str, upload_id: str) -> str {
+    std.path.join(std.path.join(dir, "parts"), upload_id.clone())
+}
+
+pub fn part_path(dir: str, upload_id: str, part_number: u64) -> str {
+    std.path.join(parts_dir(dir, upload_id), "${part_number}.bin")
+}
+
+pub fn read_object_body(dir: str, bucket: str, key: str, expected_size: u64) -> Result<Vec<u8>, StoreError> needs { std.sys.Fs } {
+    read_body_file(body_path(dir, bucket, key), expected_size)
+}
+
+pub fn read_part_body(dir: str, upload_id: str, part_number: u64, expected_size: u64) -> Result<Vec<u8>, StoreError> needs { std.sys.Fs } {
+    read_body_file(part_path(dir, upload_id, part_number), expected_size)
+}
+
+priv fn read_body_file(path: str, expected_size: u64) -> Result<Vec<u8>, StoreError> needs { std.sys.Fs } {
+    if expected_size == 0u64 {
+        return Result<Vec<u8>, StoreError>.Ok(Vec.new<u8>())
+    }
+    let bytes: Vec<u8> = try { std.sys.Fs.read(path)? }
+    catch { std.sys.IoError { .. } => return Result<Vec<u8>, StoreError>.Err(StoreError { code: "IoError", message: "failed to read stored object body" }) }
+    if bytes.len() < expected_size {
+        return Result<Vec<u8>, StoreError>.Err(StoreError { code: "CorruptState", message: "stored object body is shorter than its metadata" })
+    }
+    if bytes.len() > expected_size {
+        return Result<Vec<u8>, StoreError>.Ok(bytes.slice(0u64, expected_size))
+    }
+    Result<Vec<u8>, StoreError>.Ok(bytes)
+}
+
+pub fn read_object_range(dir: str, bucket: str, key: str, expected_size: u64, offset: u64, length: u64) -> Result<Vec<u8>, StoreError> needs { std.sys.Fs } {
+    if expected_size == 0u64 || length == 0u64 {
+        return Result<Vec<u8>, StoreError>.Ok(Vec.new<u8>())
+    }
+    let start: u64 = if offset > expected_size { expected_size } else { offset }
+    let available: u64 = expected_size - start
+    let want: u64 = if length > available { available } else { length }
+    if want == 0u64 {
+        return Result<Vec<u8>, StoreError>.Ok(Vec.new<u8>())
+    }
+    let path: str = body_path(dir, bucket, key)
+    let fd: std.os.Fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? }
+    catch { std.sys.IoError { .. } => return Result<Vec<u8>, StoreError>.Err(StoreError { code: "IoError", message: "failed to open stored object body" }) }
+    let into: std.bytes.Bytes = std.bytes.Bytes.new()
+    let done: u64 = 0u64
+    let failed: bool = false
+    while done < want {
+        let got: u64 = try { std.sys.Fs.read_at(fd, start + done, want - done, mut into)? }
+        catch { std.sys.IoError { .. } => { failed = true; break } }
+        if got == 0u64 { break }
+        done += got
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if failed || done < want {
+        return Result<Vec<u8>, StoreError>.Err(StoreError { code: "CorruptState", message: "stored object body is shorter than its metadata" })
+    }
+    Result<Vec<u8>, StoreError>.Ok(std.bytes.Bytes.into_vec(move into))
+}
+
+pub fn persist_state(mut s: StoreState) -> Result<(), StoreError> needs { std.sys.Fs } {
     if s.kind != "filesystem" {
         return Result<(), StoreError>.Ok(())
     }
+    try { std.sys.Fs.make_dir_all(bodies_dir(s.dir))? }
+    catch { std.sys.IoError { .. } => return Result<(), StoreError>.Err(StoreError { code: "IoError", message: "failed to create body directory" }) }
     let buckets: Vec<PersistBucket> = Vec.new<PersistBucket>()
     for bi in 0..s.buckets.len() {
-        let b: BucketEntry = s.buckets[bi]
         let objects: Vec<PersistObject> = Vec.new<PersistObject>()
-        for oi in 0..b.objects.len() {
+        for oi in 0..s.buckets[bi].objects.len() {
+            let body_len: u64 = s.buckets[bi].objects[oi].data.len()
+            if body_len > 0u64 {
+                let path: str = body_path(s.dir, s.buckets[bi].name, s.buckets[bi].objects[oi].meta.key)
+                try { std.sys.Fs.write_atomic(path, s.buckets[bi].objects[oi].data)? }
+                catch { std.sys.IoError { .. } => return Result<(), StoreError>.Err(StoreError { code: "IoError", message: "failed to persist object body" }) }
+                s.buckets[bi].objects[oi].data.clear()
+            }
             objects.push(PersistObject {
-                meta: clone_meta(b.objects[oi].meta),
-                data: std.enc.base64_str(b.objects[oi].data, std.enc.Base64.Standard),
+                meta: clone_meta(s.buckets[bi].objects[oi].meta),
+                data: "",
             })
         }
         let uploads: Vec<PersistUpload> = Vec.new<PersistUpload>()
-        for ui in 0..b.uploads.len() {
-            let u: UploadEntry = b.uploads[ui]
+        for ui in 0..s.buckets[bi].uploads.len() {
             let parts: Vec<PersistPart> = Vec.new<PersistPart>()
-            for pi in 0..u.parts.len() {
+            for pi in 0..s.buckets[bi].uploads[ui].parts.len() {
+                let body_len: u64 = s.buckets[bi].uploads[ui].parts[pi].data.len()
+                if body_len > 0u64 {
+                    let pdir: str = parts_dir(s.dir, s.buckets[bi].uploads[ui].upload_id)
+                    try { std.sys.Fs.make_dir_all(pdir)? }
+                    catch { std.sys.IoError { .. } => return Result<(), StoreError>.Err(StoreError { code: "IoError", message: "failed to create part directory" }) }
+                    let path: str = part_path(s.dir, s.buckets[bi].uploads[ui].upload_id, s.buckets[bi].uploads[ui].parts[pi].part_number)
+                    try { std.sys.Fs.write_atomic(path, s.buckets[bi].uploads[ui].parts[pi].data)? }
+                    catch { std.sys.IoError { .. } => return Result<(), StoreError>.Err(StoreError { code: "IoError", message: "failed to persist part body" }) }
+                    s.buckets[bi].uploads[ui].parts[pi].data.clear()
+                }
                 parts.push(PersistPart {
-                    part_number: u.parts[pi].part_number,
-                    etag: u.parts[pi].etag.clone(),
-                    size: u.parts[pi].size,
-                    last_modified: u.parts[pi].last_modified.clone(),
-                    data: std.enc.base64_str(u.parts[pi].data, std.enc.Base64.Standard),
+                    part_number: s.buckets[bi].uploads[ui].parts[pi].part_number,
+                    etag: s.buckets[bi].uploads[ui].parts[pi].etag.clone(),
+                    size: s.buckets[bi].uploads[ui].parts[pi].size,
+                    last_modified: s.buckets[bi].uploads[ui].parts[pi].last_modified.clone(),
+                    data: "",
                 })
             }
             uploads.push(PersistUpload {
-                upload_id: u.upload_id.clone(),
-                bucket: u.bucket.clone(),
-                key: u.key.clone(),
-                initiated: u.initiated.clone(),
-                content_type: u.content_type.clone(),
-                metadata: clone_pairs(u.metadata),
-                checksum_algorithm: u.checksum_algorithm.clone(),
-                checksum_value: u.checksum_value.clone(),
+                upload_id: s.buckets[bi].uploads[ui].upload_id.clone(),
+                bucket: s.buckets[bi].uploads[ui].bucket.clone(),
+                key: s.buckets[bi].uploads[ui].key.clone(),
+                initiated: s.buckets[bi].uploads[ui].initiated.clone(),
+                content_type: s.buckets[bi].uploads[ui].content_type.clone(),
+                metadata: clone_pairs(s.buckets[bi].uploads[ui].metadata),
+                checksum_algorithm: s.buckets[bi].uploads[ui].checksum_algorithm.clone(),
+                checksum_value: s.buckets[bi].uploads[ui].checksum_value.clone(),
                 parts,
             })
         }
         buckets.push(PersistBucket {
-            name: b.name.clone(),
-            created: b.created.clone(),
+            name: s.buckets[bi].name.clone(),
+            created: s.buckets[bi].created.clone(),
             objects,
             uploads,
         })
@@ -123,7 +213,7 @@ pub fn persist_state(s: StoreState) -> Result<(), StoreError> needs { std.sys.Fs
             meta: clone_meta(s.saves[si].meta),
         })
     }
-    let document: PersistState = PersistState { version: 2u64, store_id: s.store_id.clone(), buckets, saves }
+    let document: PersistState = PersistState { version: 3u64, store_id: s.store_id.clone(), buckets, saves }
     let text: str = std.json.encode(document)
     let path: str = state_path(s.dir)
     try { std.sys.Fs.write_atomic(path, std.bytes.of_str(text))? }
@@ -148,14 +238,14 @@ pub fn load_state(kind: str, dir: str) -> Result<StoreState, StoreError> needs {
         try { std.sys.Fs.make_dir_all(dir)? }
         catch { std.sys.IoError { .. } => return Result<StoreState, StoreError>.Err(StoreError { code: "IoError", message: "failed to create data directory" }) }
         state.store_id = random_hex_32()
-        let _ = persist_state(state)
+        let _ = persist_state(mut state)
         return Result<StoreState, StoreError>.Ok(state)
     }
     let text: str = try { std.sys.Fs.read_text(path)? }
     catch { std.sys.IoError { .. } => return Result<StoreState, StoreError>.Err(StoreError { code: "IoError", message: "failed to read store state" }), std.Malformed { .. } => return Result<StoreState, StoreError>.Err(StoreError { code: "CorruptState", message: "store state is not UTF-8" }) }
     let document: PersistState = try { std.json.decode<PersistState>(text)? }
     catch { std.json.Bad { .. } => return Result<StoreState, StoreError>.Err(StoreError { code: "CorruptState", message: "store state is not valid JSON" }) }
-    if document.version != 2u64 {
+    if document.version != 2u64 && document.version != 3u64 {
         return Result<StoreState, StoreError>.Err(StoreError { code: "CorruptState", message: "unsupported store state version" })
     }
     state.store_id = document.store_id.clone()
@@ -179,8 +269,12 @@ pub fn load_state(kind: str, dir: str) -> Result<StoreState, StoreError> needs {
         let objects: Vec<ObjectEntry> = Vec.new<ObjectEntry>()
         for oi in 0..pb.objects.len() {
             let po: PersistObject = pb.objects[oi]
-            let body: Vec<u8> = try { std.enc.base64_decode_vec(po.data, std.enc.Base64.Standard)? }
-            catch { std.Malformed { .. } => return Result<StoreState, StoreError>.Err(StoreError { code: "CorruptState", message: "object body is not valid base64" }) }
+            let body: Vec<u8> = if po.data != "" {
+                try { std.enc.base64_decode_vec(po.data, std.enc.Base64.Standard)? }
+                catch { std.Malformed { .. } => return Result<StoreState, StoreError>.Err(StoreError { code: "CorruptState", message: "object body is not valid base64" }) }
+            } else {
+                Vec.new<u8>()
+            }
             objects.push(ObjectEntry { data: body, meta: clone_meta(po.meta) })
         }
         let uploads: Vec<UploadEntry> = Vec.new<UploadEntry>()
@@ -189,8 +283,12 @@ pub fn load_state(kind: str, dir: str) -> Result<StoreState, StoreError> needs {
             let parts: Vec<PartEntry> = Vec.new<PartEntry>()
             for pi in 0..pu.parts.len() {
                 let pp: PersistPart = pu.parts[pi]
-                let body: Vec<u8> = try { std.enc.base64_decode_vec(pp.data, std.enc.Base64.Standard)? }
-                catch { std.Malformed { .. } => return Result<StoreState, StoreError>.Err(StoreError { code: "CorruptState", message: "part body is not valid base64" }) }
+                let body: Vec<u8> = if pp.data != "" {
+                    try { std.enc.base64_decode_vec(pp.data, std.enc.Base64.Standard)? }
+                    catch { std.Malformed { .. } => return Result<StoreState, StoreError>.Err(StoreError { code: "CorruptState", message: "part body is not valid base64" }) }
+                } else {
+                    Vec.new<u8>()
+                }
                 parts.push(PartEntry {
                     part_number: pp.part_number,
                     etag: pp.etag.clone(),

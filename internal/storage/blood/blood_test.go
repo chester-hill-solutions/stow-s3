@@ -7,6 +7,9 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/chester-hill-solutions/stow-s3/internal/storage"
@@ -343,5 +346,61 @@ func TestBloodSaveRequestReplayAndResolve(t *testing.T) {
 	}
 	if _, err := reopened.ResolveSaveRequest(ctx, "saved", "report", "never-written"); !errors.Is(err, storage.ErrSaveRequestNotFound) {
 		t.Fatalf("resolve missing = %v, want ErrSaveRequestNotFound", err)
+	}
+}
+
+func TestBloodRangeReadAndRawFilesystemState(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewFilesystemStore(dir)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	ctx := context.Background()
+	if err := store.CreateBucket(ctx, "ranges"); err != nil {
+		t.Fatalf("create bucket: %v", err)
+	}
+	if _, err := store.PutObject(ctx, "ranges", "key", bytes.NewReader([]byte("0123456789")), storage.PutOptions{}); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	state, err := os.ReadFile(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatalf("read state: %v", err)
+	}
+	if strings.Contains(string(state), "MDEyMzQ1Njc4OQ==") {
+		t.Fatalf("state.json still embeds the base64 object body")
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, "bodies"))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("body files = %v, err=%v; want one raw body", entries, err)
+	}
+	reopened, err := NewFilesystemStore(dir)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer reopened.Close()
+	ranged, ok := interface{}(reopened).(storage.RangeStore)
+	if !ok {
+		t.Fatal("blood store does not implement storage.RangeStore")
+	}
+	rc, meta, err := ranged.OpenObjectRange(ctx, "ranges", "key", storage.ObjectRange{Offset: 2, Length: 4})
+	if err != nil {
+		t.Fatalf("open range: %v", err)
+	}
+	body, _ := io.ReadAll(rc)
+	rc.Close()
+	if string(body) != "2345" || meta.Size != 10 {
+		t.Fatalf("range body=%q meta=%+v; want 2345 and full size 10", body, meta)
+	}
+	rc2, _, err := reopened.GetObject(ctx, "ranges", "key")
+	if err != nil {
+		t.Fatalf("get after reopen: %v", err)
+	}
+	full, _ := io.ReadAll(rc2)
+	rc2.Close()
+	if string(full) != "0123456789" {
+		t.Fatalf("full body = %q", full)
 	}
 }

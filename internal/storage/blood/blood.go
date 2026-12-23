@@ -34,6 +34,11 @@ static int64_t stow_go_get_object(uint64_t handle, const uint8_t *req, size_t re
 	return stow_blood_get_object(handle, req, req_len, out, out_len);
 }
 
+static int64_t stow_go_get_object_range(uint64_t handle, const uint8_t *req, size_t req_len, uint8_t *out, size_t out_len) {
+	blood_thread_enter();
+	return stow_blood_get_object_range(handle, req, req_len, out, out_len);
+}
+
 static int32_t stow_go_close(uint64_t handle) {
 	blood_thread_enter();
 	return stow_blood_close(handle);
@@ -507,11 +512,11 @@ func (s *Store) ListBuckets(_ context.Context) ([]storage.BucketInfo, error) {
 	return out, nil
 }
 
-func (s *Store) getRawLocked(bucket, key string) (*storage.ObjectMeta, []byte, error) {
+func (s *Store) requestRawLocked(req map[string]any, ranged bool) (*storage.ObjectMeta, []byte, error) {
 	if s.closed {
 		return nil, nil, errors.New("blood: store is closed")
 	}
-	payload, err := json.Marshal(map[string]any{"op": "get_object", "bucket": bucket, "key_b64": b64Key(key)})
+	payload, err := json.Marshal(req)
 	if err != nil {
 		return nil, nil, fmt.Errorf("blood: encode request: %w", err)
 	}
@@ -521,7 +526,12 @@ func (s *Store) getRawLocked(bucket, key string) (*storage.ObjectMeta, []byte, e
 	}
 	out := make([]byte, 4096)
 	for {
-		n := int64(C.stow_go_get_object(C.uint64_t(s.handle), reqPtr, C.size_t(len(payload)), (*C.uint8_t)(unsafe.Pointer(&out[0])), C.size_t(len(out))))
+		var n int64
+		if ranged {
+			n = int64(C.stow_go_get_object_range(C.uint64_t(s.handle), reqPtr, C.size_t(len(payload)), (*C.uint8_t)(unsafe.Pointer(&out[0])), C.size_t(len(out))))
+		} else {
+			n = int64(C.stow_go_get_object(C.uint64_t(s.handle), reqPtr, C.size_t(len(payload)), (*C.uint8_t)(unsafe.Pointer(&out[0])), C.size_t(len(out))))
+		}
 		if n < 0 {
 			return nil, nil, fmt.Errorf("blood: get failed (%d): %s", n, lastTrap())
 		}
@@ -558,6 +568,31 @@ func (s *Store) getRawLocked(bucket, key string) (*storage.ObjectMeta, []byte, e
 		}
 		return &meta, response[bodyStart : bodyStart+resp.BodyLen], nil
 	}
+}
+
+func (s *Store) getRawLocked(bucket, key string) (*storage.ObjectMeta, []byte, error) {
+	return s.requestRawLocked(map[string]any{"op": "get_object", "bucket": bucket, "key_b64": b64Key(key)}, false)
+}
+
+func (s *Store) getRawRangeLocked(bucket, key string, offset, length int64) (*storage.ObjectMeta, []byte, error) {
+	if offset < 0 || length < 0 {
+		return nil, nil, fmt.Errorf("blood: negative object range")
+	}
+	return s.requestRawLocked(map[string]any{
+		"op": "get_object_range", "bucket": bucket, "key_b64": b64Key(key),
+		"offset": uint64(offset), "length": uint64(length),
+	}, true)
+}
+
+// OpenObjectRange reads only the requested byte span from the Blood store.
+func (s *Store) OpenObjectRange(_ context.Context, bucket, key string, span storage.ObjectRange) (io.ReadCloser, *storage.ObjectMeta, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	meta, data, err := s.getRawRangeLocked(bucket, key, span.Offset, span.Length)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &bytesReadCloser{Reader: bytes.NewReader(data), data: data}, meta, nil
 }
 
 func (s *Store) PutObject(_ context.Context, bucket, key string, body io.Reader, opts storage.PutOptions) (*storage.ObjectMeta, error) {

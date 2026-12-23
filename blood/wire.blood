@@ -362,24 +362,43 @@ pub fn ok_envelope(data: str) -> str {
 /// Raw-object response for the C ABI fast path: one JSON envelope line
 /// (metadata and body length) followed by the object's bytes, with no base64
 /// or JSON string copy.
-pub fn get_object_wire(s: StoreState, req: [u8]) -> Vec<u8> {
+priv fn raw_object_wire(entry: ObjectEntry) -> Vec<u8> {
+    let header: str = "{\"ok\":true,\"data\":{\"meta\":"
+    header.push(json_meta(entry.meta))
+    header.push(",\"body_len\":${entry.data.len()}}}")
+    let out: Vec<u8> = Vec.new<u8>()
+    out.push_bytes(std.bytes.of_str(header))
+    out.push_byte(10u8)
+    out.push_bytes(entry.data)
+    out
+}
+
+pub fn get_object_wire(s: StoreState, req: [u8]) -> Vec<u8> needs { std.sys.Fs } {
     try {
         let c: std.json.Cursor = std.json.Cursor.new(req)
         let bucket: str = fstr(c, "bucket")?
         let key: str = key_text(c, "key")?
         let entry: ObjectEntry = get_object(s, bucket, key)?
-        let header: str = "{\"ok\":true,\"data\":{\"meta\":"
-        header.push(json_meta(entry.meta))
-        header.push(",\"body_len\":${entry.data.len()}}}")
-        let out: Vec<u8> = Vec.new<u8>()
-        out.push_bytes(std.bytes.of_str(header))
-        out.push_byte(10u8)
-        out.push_bytes(entry.data)
-        out
+        raw_object_wire(entry)
     } catch {
         StoreError { code, message } => std.bytes.of_str(error_envelope(StoreError { code: code.clone(), message: message.clone() })),
     }
 }
+
+pub fn get_object_range_wire(s: StoreState, req: [u8]) -> Vec<u8> needs { std.sys.Fs } {
+    try {
+        let c: std.json.Cursor = std.json.Cursor.new(req)
+        let bucket: str = fstr(c, "bucket")?
+        let key: str = key_text(c, "key")?
+        let offset: u64 = fu64(c, "offset")?
+        let length: u64 = fu64(c, "length")?
+        let entry: ObjectEntry = get_object_range(s, bucket, key, offset, length)?
+        raw_object_wire(entry)
+    } catch {
+        StoreError { code, message } => std.bytes.of_str(error_envelope(StoreError { code: code.clone(), message: message.clone() })),
+    }
+}
+
 pub fn dispatch(mut s: StoreState, req: [u8]) -> str needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
     dispatch_body(mut s, req, b"")
 }
@@ -405,12 +424,12 @@ priv fn dispatch_inner(mut s: StoreState, req: [u8], raw_body: [u8]) -> str need
     let op: str = fstr(c, "op")?
     if op == "create_bucket" {
         create_bucket(mut s, fstr(c, "bucket")?)?
-        persist_state(s)?
+        persist_state(mut s)?
         return ok_envelope("{}")
     }
     if op == "delete_bucket" {
         delete_bucket(mut s, fstr(c, "bucket")?)?
-        persist_state(s)?
+        persist_state(mut s)?
         return ok_envelope("{}")
     }
     if op == "head_bucket" {
@@ -440,7 +459,7 @@ priv fn dispatch_inner(mut s: StoreState, req: [u8], raw_body: [u8]) -> str need
         let data: Vec<u8> = read_request_body(c, raw_body)?
         let opts: PutOptions = parse_put_options(c)?
         let meta: ObjectMeta = put_object_owned(mut s, fstr(c, "bucket")?, key_text(c, "key")?, move data, opts)?
-        persist_state(s)?
+        persist_state(mut s)?
         return ok_envelope(json_meta(meta))
     }
     if op == "get_object" {
@@ -458,13 +477,13 @@ priv fn dispatch_inner(mut s: StoreState, req: [u8], raw_body: [u8]) -> str need
     }
     if op == "delete_object" {
         delete_object(mut s, fstr(c, "bucket")?, key_text(c, "key")?)?
-        persist_state(s)?
+        persist_state(mut s)?
         return ok_envelope("{}")
     }
     if op == "delete_objects" {
         let parsed: KeyListParse = parse_key_list(c)?
         let result: DeleteManyResult = delete_objects(mut s, fstr(c, "bucket")?, parsed.keys)
-        persist_state(s)?
+        persist_state(mut s)?
         match result.error {
             .Some(e) => return delete_error_envelope(e, result.deleted),
             .None => {
@@ -503,7 +522,7 @@ priv fn dispatch_inner(mut s: StoreState, req: [u8], raw_body: [u8]) -> str need
             metadata: parse_pairs(c, "metadata")?,
         }
         let meta: ObjectMeta = copy_object(mut s, request)?
-        persist_state(s)?
+        persist_state(mut s)?
         return ok_envelope(json_meta(meta))
     }
     if op == "list_objects_v2" {
@@ -527,7 +546,7 @@ priv fn dispatch_inner(mut s: StoreState, req: [u8], raw_body: [u8]) -> str need
             fstr(c, "checksum_algorithm")?,
             fstr(c, "checksum_value")?,
         )?
-        persist_state(s)?
+        persist_state(mut s)?
         return ok_envelope(json_upload(upload))
     }
     if op == "get_multipart" {
@@ -537,7 +556,7 @@ priv fn dispatch_inner(mut s: StoreState, req: [u8], raw_body: [u8]) -> str need
     if op == "upload_part" {
         let data: Vec<u8> = read_request_body(c, raw_body)?
         let part: PartEntry = upload_part(mut s, fstr(c, "upload_id")?, fu64(c, "part_number")?, move data)?
-        persist_state(s)?
+        persist_state(mut s)?
         return ok_envelope(json_part(part))
     }
     if op == "complete_multipart" {
@@ -550,12 +569,12 @@ priv fn dispatch_inner(mut s: StoreState, req: [u8], raw_body: [u8]) -> str need
             fstr(c, "claim_value")?,
             fstr(c, "claim_type")?,
         )?
-        persist_state(s)?
+        persist_state(mut s)?
         return ok_envelope(json_meta(meta))
     }
     if op == "abort_multipart" {
         abort_multipart(mut s, fstr(c, "upload_id")?)?
-        persist_state(s)?
+        persist_state(mut s)?
         return ok_envelope("{}")
     }
     if op == "list_parts" {

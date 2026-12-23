@@ -587,8 +587,8 @@ priv fn parse_range(spec: str, total: u64) -> Option<(u64, u64)> {
     Option<(u64, u64)>.Some((start, end))
 }
 
-priv fn persist_or_error(s: StoreState) -> Option<http.Response> needs { std.sys.Fs } {
-    match persist_state(s) {
+priv fn persist_or_error(mut s: StoreState) -> Option<http.Response> needs { std.sys.Fs } {
+    match persist_state(mut s) {
         .Ok(_) => Option<http.Response>.None,
         .Err(e) => Option<http.Response>.Some(store_error_response(e, "/")),
     }
@@ -609,7 +609,7 @@ priv fn op_head_bucket(s: StoreState, bucket: str) -> http.Response {
 priv fn op_create_bucket(mut s: StoreState, bucket: str) -> http.Response needs { std.sys.Clock, std.sys.Fs } {
     match create_bucket(mut s, bucket) {
         .Ok(_) => {
-            match persist_or_error(s) {
+            match persist_or_error(mut s) {
                 .Some(err_resp) => err_resp,
                 .None => {
                     let location: str = "/${bucket.clone()}"
@@ -624,7 +624,7 @@ priv fn op_create_bucket(mut s: StoreState, bucket: str) -> http.Response needs 
 priv fn op_delete_bucket(mut s: StoreState, bucket: str) -> http.Response needs { std.sys.Fs } {
     match delete_bucket(mut s, bucket) {
         .Ok(_) => {
-            match persist_or_error(s) {
+            match persist_or_error(mut s) {
                 .Some(err_resp) => err_resp,
                 .None => http.Response.no_content(),
             }
@@ -684,7 +684,7 @@ priv fn op_copy_object(mut s: StoreState, info: S3Request) -> http.Response need
     }
     match copy_object(mut s, request) {
         .Ok(meta) => {
-            match persist_or_error(s) {
+            match persist_or_error(mut s) {
                 .Some(err_resp) => err_resp,
                 .None => http.Response.text(200u16, copy_result_xml(meta)).with_content_type("application/xml"),
             }
@@ -734,7 +734,7 @@ priv fn op_put_object(mut s: StoreState, move info: S3Request) -> http.Response 
         let part_number: u64 = query_u64(info.query, "partNumber", 0u64)
         match upload_part(mut s, upload_id, part_number, move info.body) {
             .Ok(part) => {
-                match persist_or_error(s) {
+                match persist_or_error(mut s) {
                     .Some(err_resp) => err_resp,
                     .None => {
                         let resp: http.Response = http.Response.empty(200u16).with_header("ETag", part.etag)
@@ -767,7 +767,7 @@ priv fn op_put_object(mut s: StoreState, move info: S3Request) -> http.Response 
         }
         match put_object_owned(mut s, info.bucket, info.key, move info.body, opts) {
             .Ok(meta) => {
-                match persist_or_error(s) {
+                match persist_or_error(mut s) {
                     .Some(err_resp) => err_resp,
                     .None => {
                         let resp: http.Response = http.Response.empty(200u16).with_header("ETag", meta.etag)
@@ -780,7 +780,7 @@ priv fn op_put_object(mut s: StoreState, move info: S3Request) -> http.Response 
     }
 }
 
-priv fn op_get_object(s: StoreState, info: S3Request) -> http.Response {
+priv fn op_get_object(s: StoreState, info: S3Request) -> http.Response needs { std.sys.Fs } {
     match get_object(s, info.bucket, info.key) {
         .Ok(entry) => {
             match check_read_preconditions(info, entry.meta, resource_of(info.bucket, info.key)) {
@@ -820,7 +820,7 @@ priv fn op_head_object(s: StoreState, info: S3Request) -> http.Response {
 priv fn op_delete_object(mut s: StoreState, info: S3Request) -> http.Response needs { std.sys.Fs } {
     match delete_object(mut s, info.bucket, info.key) {
         .Ok(_) => {
-            match persist_or_error(s) {
+            match persist_or_error(mut s) {
                 .Some(err_resp) => err_resp,
                 .None => http.Response.no_content(),
             }
@@ -843,7 +843,7 @@ priv fn op_delete_objects(mut s: StoreState, info: S3Request) -> http.Response n
     match result.error {
         .Some(e) => store_error_response(e, resource_of(info.bucket, "")),
         .None => {
-            match persist_or_error(s) {
+            match persist_or_error(mut s) {
                 .Some(err_resp) => err_resp,
                 .None => {
                     let reported: Vec<str> = if quiet { Vec.new<str>() } else { result.deleted.clone() }
@@ -866,7 +866,7 @@ priv fn op_create_multipart(mut s: StoreState, info: S3Request) -> http.Response
         info.checksum_value,
     ) {
         .Ok(upload) => {
-            match persist_or_error(s) {
+            match persist_or_error(mut s) {
                 .Some(err_resp) => err_resp,
                 .None => http.Response.text(200u16, initiate_multipart_xml(upload)).with_content_type("application/xml"),
             }
@@ -895,7 +895,7 @@ priv fn op_complete_multipart(mut s: StoreState, info: S3Request, upload_id: str
         "",
     ) {
         .Ok(meta) => {
-            match persist_or_error(s) {
+            match persist_or_error(mut s) {
                 .Some(err_resp) => err_resp,
                 .None => {
                     let resp: http.Response = http.Response.text(200u16, complete_multipart_xml(info.bucket, info.key, meta)).with_content_type("application/xml")
@@ -915,7 +915,7 @@ priv fn op_complete_multipart(mut s: StoreState, info: S3Request, upload_id: str
 priv fn op_abort_multipart(mut s: StoreState, info: S3Request, upload_id: str) -> http.Response needs { std.sys.Fs } {
     match abort_multipart(mut s, upload_id) {
         .Ok(_) => {
-            match persist_or_error(s) {
+            match persist_or_error(mut s) {
                 .Some(err_resp) => err_resp,
                 .None => http.Response.no_content(),
             }

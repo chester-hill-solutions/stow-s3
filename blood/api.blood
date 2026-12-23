@@ -29,17 +29,17 @@ pub fn Store.shared(move s: Store) -> std.sync.Shared<std.sync.Mutex<StoreState>
     std.sync.Shared.new_mutex<StoreState>(state)
 }
 
-priv fn persist_unit(s: StoreState, move result: Result<(), StoreError>) -> Result<(), StoreError> needs { std.sys.Fs } {
+priv fn persist_unit(mut s: StoreState, move result: Result<(), StoreError>) -> Result<(), StoreError> needs { std.sys.Fs } {
     match result {
-        .Ok(_) => persist_state(s),
+        .Ok(_) => persist_state(mut s),
         .Err(e) => Result<(), StoreError>.Err(e),
     }
 }
 
-priv fn persist_meta(s: StoreState, move result: Result<ObjectMeta, StoreError>) -> Result<ObjectMeta, StoreError> needs { std.sys.Fs } {
+priv fn persist_meta(mut s: StoreState, move result: Result<ObjectMeta, StoreError>) -> Result<ObjectMeta, StoreError> needs { std.sys.Fs } {
     match result {
         .Ok(value) => {
-            match persist_state(s) {
+            match persist_state(mut s) {
                 .Ok(_) => Result<ObjectMeta, StoreError>.Ok(value),
                 .Err(e) => Result<ObjectMeta, StoreError>.Err(e),
             }
@@ -48,10 +48,10 @@ priv fn persist_meta(s: StoreState, move result: Result<ObjectMeta, StoreError>)
     }
 }
 
-priv fn persist_upload(s: StoreState, move result: Result<UploadEntry, StoreError>) -> Result<UploadEntry, StoreError> needs { std.sys.Fs } {
+priv fn persist_upload(mut s: StoreState, move result: Result<UploadEntry, StoreError>) -> Result<UploadEntry, StoreError> needs { std.sys.Fs } {
     match result {
         .Ok(value) => {
-            match persist_state(s) {
+            match persist_state(mut s) {
                 .Ok(_) => Result<UploadEntry, StoreError>.Ok(value),
                 .Err(e) => Result<UploadEntry, StoreError>.Err(e),
             }
@@ -60,10 +60,10 @@ priv fn persist_upload(s: StoreState, move result: Result<UploadEntry, StoreErro
     }
 }
 
-priv fn persist_part(s: StoreState, move result: Result<PartEntry, StoreError>) -> Result<PartEntry, StoreError> needs { std.sys.Fs } {
+priv fn persist_part(mut s: StoreState, move result: Result<PartEntry, StoreError>) -> Result<PartEntry, StoreError> needs { std.sys.Fs } {
     match result {
         .Ok(value) => {
-            match persist_state(s) {
+            match persist_state(mut s) {
                 .Ok(_) => Result<PartEntry, StoreError>.Ok(value),
                 .Err(e) => Result<PartEntry, StoreError>.Err(e),
             }
@@ -74,12 +74,12 @@ priv fn persist_part(s: StoreState, move result: Result<PartEntry, StoreError>) 
 
 pub fn Store.create_bucket(mut s: Store, name: str) -> Result<(), StoreError> needs { std.sys.Clock, std.sys.Fs } {
     let result: Result<(), StoreError> = stow_blood.create_bucket(mut s.state, name)
-    persist_unit(s.state, move result)
+    persist_unit(mut s.state, move result)
 }
 
 pub fn Store.delete_bucket(mut s: Store, name: str) -> Result<(), StoreError> needs { std.sys.Fs } {
     let result: Result<(), StoreError> = stow_blood.delete_bucket(mut s.state, name)
-    persist_unit(s.state, move result)
+    persist_unit(mut s.state, move result)
 }
 
 pub fn Store.head_bucket(s: Store, name: str) -> Result<str, StoreError> {
@@ -92,10 +92,10 @@ pub fn Store.list_buckets(s: Store) -> Vec<(str, str)> {
 
 pub fn Store.put_object(mut s: Store, bucket: str, key: str, data: Vec<u8>, opts: PutOptions) -> Result<ObjectMeta, StoreError> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let result: Result<ObjectMeta, StoreError> = stow_blood.put_object(mut s.state, bucket, key, data, opts)
-    persist_meta(s.state, move result)
+    persist_meta(mut s.state, move result)
 }
 
-pub fn Store.get_object(s: Store, bucket: str, key: str) -> Result<ObjectEntry, StoreError> {
+pub fn Store.get_object(s: Store, bucket: str, key: str) -> Result<ObjectEntry, StoreError> needs { std.sys.Fs } {
     stow_blood.get_object(s.state, bucket, key)
 }
 
@@ -105,13 +105,13 @@ pub fn Store.head_object(s: Store, bucket: str, key: str) -> Result<ObjectMeta, 
 
 pub fn Store.delete_object(mut s: Store, bucket: str, key: str) -> Result<(), StoreError> needs { std.sys.Fs } {
     let result: Result<(), StoreError> = stow_blood.delete_object(mut s.state, bucket, key)
-    persist_unit(s.state, move result)
+    persist_unit(mut s.state, move result)
 }
 
 pub fn Store.delete_objects(mut s: Store, bucket: str, keys: Vec<str>) -> DeleteManyResult needs { std.sys.Fs } {
     let result: DeleteManyResult = stow_blood.delete_objects(mut s.state, bucket, keys)
     if result.error is .None {
-        match persist_state(s.state) {
+        match persist_state(mut s.state) {
             .Ok(_) => {},
             .Err(e) => { result.error = Option<StoreError>.Some(e) },
         }
@@ -121,7 +121,7 @@ pub fn Store.delete_objects(mut s: Store, bucket: str, keys: Vec<str>) -> Delete
 
 pub fn Store.copy_object(mut s: Store, request: CopyRequest) -> Result<ObjectMeta, StoreError> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let result: Result<ObjectMeta, StoreError> = stow_blood.copy_object(mut s.state, request)
-    persist_meta(s.state, move result)
+    persist_meta(mut s.state, move result)
 }
 
 pub fn Store.list_objects(s: Store, bucket: str, opts: ListOptions) -> Result<ListResult, StoreError> {
@@ -130,7 +130,7 @@ pub fn Store.list_objects(s: Store, bucket: str, opts: ListOptions) -> Result<Li
 
 pub fn Store.create_multipart_upload(mut s: Store, bucket: str, key: str, content_type: str, metadata: Vec<MetaPair>, checksum_algorithm: str, checksum_value: str) -> Result<UploadEntry, StoreError> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let result: Result<UploadEntry, StoreError> = stow_blood.create_multipart(mut s.state, bucket, key, content_type, metadata, checksum_algorithm, checksum_value)
-    persist_upload(s.state, move result)
+    persist_upload(mut s.state, move result)
 }
 
 pub fn Store.get_multipart_upload(s: Store, upload_id: str) -> Result<UploadEntry, StoreError> {
@@ -139,17 +139,17 @@ pub fn Store.get_multipart_upload(s: Store, upload_id: str) -> Result<UploadEntr
 
 pub fn Store.upload_part(mut s: Store, upload_id: str, part_number: u64, move data: Vec<u8>) -> Result<PartEntry, StoreError> needs { std.sys.Clock, std.sys.Fs } {
     let result: Result<PartEntry, StoreError> = stow_blood.upload_part(mut s.state, upload_id, part_number, move data)
-    persist_part(s.state, move result)
+    persist_part(mut s.state, move result)
 }
 
 pub fn Store.complete_multipart_upload(mut s: Store, upload_id: str, parts: Vec<PartRef>, claim_algorithm: str, claim_value: str, claim_type: str) -> Result<ObjectMeta, StoreError> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let result: Result<ObjectMeta, StoreError> = stow_blood.complete_multipart(mut s.state, upload_id, parts, claim_algorithm, claim_value, claim_type)
-    persist_meta(s.state, move result)
+    persist_meta(mut s.state, move result)
 }
 
 pub fn Store.abort_multipart_upload(mut s: Store, upload_id: str) -> Result<(), StoreError> needs { std.sys.Fs } {
     let result: Result<(), StoreError> = stow_blood.abort_multipart(mut s.state, upload_id)
-    persist_unit(s.state, move result)
+    persist_unit(mut s.state, move result)
 }
 
 pub fn Store.list_parts(s: Store, upload_id: str) -> Result<Vec<PartEntry>, StoreError> {

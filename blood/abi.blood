@@ -87,6 +87,16 @@ pub fn stow_blood_get_object(handle: u64, req: [u8], mut out: [u8]) -> i64 {
     }
 }
 
+@export("stow_blood_get_object_range")
+pub fn stow_blood_get_object_range(handle: u64, req: [u8], mut out: [u8]) -> i64 {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let payload: Option<Vec<u8>> = std.hot.try_with_box_mut<StoreState, Vec<u8>>(handle, |mut state| {
+            get_object_range_wire(state, req)
+        })
+        write_payload(payload, mut out)
+    }
+}
+
 @export("stow_blood_close")
 pub fn stow_blood_close(handle: u64) -> i32 {
     let _ = provide { std.sys.SystemFs } {

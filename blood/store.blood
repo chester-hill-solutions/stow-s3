@@ -374,7 +374,7 @@ pub fn list_buckets(s: StoreState) -> Vec<(str, str)> {
     out
 }
 
-pub fn put_object_owned(mut s: StoreState, bucket: str, key: str, move data: Vec<u8>, opts: PutOptions) -> Result<ObjectMeta, StoreError> needs { std.sys.Clock, std.sys.Random } {
+pub fn put_object_owned(mut s: StoreState, bucket: str, key: str, move data: Vec<u8>, opts: PutOptions) -> Result<ObjectMeta, StoreError> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
     validate_bucket_name(bucket)?
     validate_key(key)?
     check_mutable(s)?
@@ -414,7 +414,12 @@ pub fn put_object_owned(mut s: StoreState, bucket: str, key: str, move data: Vec
                 if opts.guard_absent {
                     return Result<ObjectMeta, StoreError>.Err(StoreError { code: "SaveConflict", message: "guarded save conflicts with current object" })
                 }
-                let existing_fp: str = object_fingerprint(s.buckets[bi].objects[oi].meta, s.buckets[bi].objects[oi].data)
+                let existing_data: Vec<u8> = if s.kind == "filesystem" && s.buckets[bi].objects[oi].data.len() < s.buckets[bi].objects[oi].meta.size {
+                    read_object_body(s.dir, bucket, key, s.buckets[bi].objects[oi].meta.size)?
+                } else {
+                    s.buckets[bi].objects[oi].data.clone()
+                }
+                let existing_fp: str = object_fingerprint(s.buckets[bi].objects[oi].meta, existing_data)
                 if existing_fp != opts.guard_fingerprint {
                     return Result<ObjectMeta, StoreError>.Err(StoreError { code: "SaveConflict", message: "guarded save conflicts with current object" })
                 }
@@ -464,17 +469,45 @@ pub fn put_object_owned(mut s: StoreState, bucket: str, key: str, move data: Vec
 
 /// Borrowing wrapper for callers that still need their buffer; the S3 and wire
 /// paths call [[put_object_owned]] to avoid this copy.
-pub fn put_object(mut s: StoreState, bucket: str, key: str, data: Vec<u8>, opts: PutOptions) -> Result<ObjectMeta, StoreError> needs { std.sys.Clock, std.sys.Random } {
+pub fn put_object(mut s: StoreState, bucket: str, key: str, data: Vec<u8>, opts: PutOptions) -> Result<ObjectMeta, StoreError> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
     put_object_owned(mut s, bucket, key, data.clone(), opts)
 }
 
-pub fn get_object(s: StoreState, bucket: str, key: str) -> Result<ObjectEntry, StoreError> {
+pub fn get_object(s: StoreState, bucket: str, key: str) -> Result<ObjectEntry, StoreError> needs { std.sys.Fs } {
     validate_bucket_name(bucket)?
     validate_key(key)?
     let bi: u64 = bucket_index_or_fail(s, bucket)?
     let oi: u64 = object_index_or_fail(s.buckets[bi], key)?
+    let expected_size: u64 = s.buckets[bi].objects[oi].meta.size
+    let body: Vec<u8> = if s.kind == "filesystem" && s.buckets[bi].objects[oi].data.len() < expected_size {
+        read_object_body(s.dir, bucket, key, expected_size)?
+    } else {
+        s.buckets[bi].objects[oi].data.clone()
+    }
     Result<ObjectEntry, StoreError>.Ok(ObjectEntry {
-        data: s.buckets[bi].objects[oi].data.clone(),
+        data: body,
+        meta: clone_meta(s.buckets[bi].objects[oi].meta),
+    })
+}
+
+/// Reads one byte range of an object, using `read_at` on filesystem bodies so
+/// a range request never loads the whole object.
+pub fn get_object_range(s: StoreState, bucket: str, key: str, offset: u64, length: u64) -> Result<ObjectEntry, StoreError> needs { std.sys.Fs } {
+    validate_bucket_name(bucket)?
+    validate_key(key)?
+    let bi: u64 = bucket_index_or_fail(s, bucket)?
+    let oi: u64 = object_index_or_fail(s.buckets[bi], key)?
+    let expected_size: u64 = s.buckets[bi].objects[oi].meta.size
+    let body: Vec<u8> = if s.kind == "filesystem" && s.buckets[bi].objects[oi].data.len() < expected_size {
+        read_object_range(s.dir, bucket, key, expected_size, offset, length)?
+    } else {
+        let data: Vec<u8> = s.buckets[bi].objects[oi].data.clone()
+        let start: u64 = if offset > data.len() { data.len() } else { offset }
+        let end: u64 = if start + length > data.len() { data.len() } else { start + length }
+        data.slice(start, end)
+    }
+    Result<ObjectEntry, StoreError>.Ok(ObjectEntry {
+        data: body,
         meta: clone_meta(s.buckets[bi].objects[oi].meta),
     })
 }
@@ -529,7 +562,7 @@ pub fn delete_objects(mut s: StoreState, bucket: str, keys: Vec<str>) -> DeleteM
     DeleteManyResult { deleted, error: Option<StoreError>.None }
 }
 
-pub fn copy_object(mut s: StoreState, req: CopyRequest) -> Result<ObjectMeta, StoreError> needs { std.sys.Clock, std.sys.Random } {
+pub fn copy_object(mut s: StoreState, req: CopyRequest) -> Result<ObjectMeta, StoreError> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
     validate_bucket_name(req.source_bucket)?
     validate_key(req.source_key)?
     validate_bucket_name(req.dest_bucket)?
@@ -560,7 +593,11 @@ pub fn copy_object(mut s: StoreState, req: CopyRequest) -> Result<ObjectMeta, St
         checksum_algorithm: src_meta.checksum_algorithm.clone(),
         checksum_value: src_meta.checksum_value.clone(),
     }
-    let data: Vec<u8> = s.buckets[sbi].objects[soi].data.clone()
+    let data: Vec<u8> = if s.kind == "filesystem" && s.buckets[sbi].objects[soi].data.len() < src_meta.size {
+        read_object_body(s.dir, req.source_bucket, req.source_key, src_meta.size)?
+    } else {
+        s.buckets[sbi].objects[soi].data.clone()
+    }
     let existing_idx: Option<u64> = find_object(s.buckets[dbi], req.dest_key)
     let entry: ObjectEntry = ObjectEntry { data: move data, meta: clone_meta(meta) }
     match existing_idx {
@@ -858,7 +895,7 @@ pub fn list_parts_page(s: StoreState, upload_id: str, marker: u64, max_parts: u6
     Result<ListPartsResult, StoreError>.Ok(result)
 }
 
-pub fn complete_multipart(mut s: StoreState, upload_id: str, parts: Vec<PartRef>, claim_alg: str, claim_val: str, claim_type: str) -> Result<ObjectMeta, StoreError> needs { std.sys.Clock, std.sys.Random } {
+pub fn complete_multipart(mut s: StoreState, upload_id: str, parts: Vec<PartRef>, claim_alg: str, claim_val: str, claim_type: str) -> Result<ObjectMeta, StoreError> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
     validate_part_numbers(parts)?
     validate_upload_id(upload_id)?
     check_mutable(s)?
@@ -883,7 +920,12 @@ pub fn complete_multipart(mut s: StoreState, upload_id: str, parts: Vec<PartRef>
                 }
                 sizes.push(upload.parts[pi].size)
                 part_etags.push(upload.parts[pi].etag.clone())
-                selected.push(upload.parts[pi].data.clone())
+                let part_body: Vec<u8> = if s.kind == "filesystem" && upload.parts[pi].data.len() < upload.parts[pi].size {
+                    read_part_body(s.dir, upload_id, upload.parts[pi].part_number, upload.parts[pi].size)?
+                } else {
+                    upload.parts[pi].data.clone()
+                }
+                selected.push(part_body)
                 total += upload.parts[pi].size
                 break
             }

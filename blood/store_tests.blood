@@ -43,7 +43,7 @@ priv fn blank_parts() -> ListPartsResult {
 }
 
 test "bucket and object lifecycle" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
         let s: StoreState = new_state("memory", "")
         assert create_bucket(mut s, "alpha").is_ok()
         assert create_bucket(mut s, "alpha").is_err()
@@ -63,7 +63,7 @@ test "bucket and object lifecycle" {
 }
 
 test "delimiter listing and pagination" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
         let s: StoreState = new_state("memory", "")
         assert create_bucket(mut s, "alpha").is_ok()
         for key in ["a/1", "a/2", "b/1", "root"] {
@@ -81,7 +81,7 @@ test "delimiter listing and pagination" {
 }
 
 test "preconditions and copy" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
         let s: StoreState = new_state("memory", "")
         assert create_bucket(mut s, "alpha").is_ok()
         assert create_bucket(mut s, "beta").is_ok()
@@ -102,7 +102,7 @@ test "preconditions and copy" {
 }
 
 test "multipart lifecycle" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
         let s: StoreState = new_state("memory", "")
         assert create_bucket(mut s, "alpha").is_ok()
         let upload: UploadEntry = try { create_multipart(mut s, "alpha", "big", "application/json", Vec.new<MetaPair>(), "CRC32", "")? } catch { StoreError { .. } => blank_upload() }
