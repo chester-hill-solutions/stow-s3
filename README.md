@@ -549,7 +549,10 @@ The native server is the Blood application under [blood/](blood/): `make build`
 builds it from Blood only and writes `bin/stow-s3` (also kept as
 `bin/stow-blood`). It is an S3-compatible HTTP server written in Blood on
 Blood's `pkg/http` and the Blood object store, and all three local backend names
-(`filesystem`, `memory` and `blood`) are served by Blood. The Blood app supports `serve`, `--port`, `--data-dir`,
+(`filesystem`, `memory` and `blood`) are served by Blood. The `blood/` workspace
+splits storage (`stow_core`), the HTTP app (`stow_app`), the C ABI library
+(`stow_cabi`) and a TLS-less entry (`stow_plain`); `make blood-app-plain` builds
+`bin/stow-blood-plain` without the TLS stack. The Blood app supports `serve`, `--port`, `--data-dir`,
 `--backend`, `--memory`, `--access-key`, `--secret-key`, `--region`,
 `--ready-fd`, `--tls-cert`, `--tls-key`, `--version` and `--help`; the Go server also carries workspace,
 MCP, run-through, parent-death and CORS features. See
