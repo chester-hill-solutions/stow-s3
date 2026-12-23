@@ -10,6 +10,11 @@ priv struct CliOptions {
     signing_region: str,
     admin_token: str,
     cors_origins: Vec<str>,
+    read_only: bool,
+    max_bytes: i64,
+    max_objects: i64,
+    max_request_bytes: i64,
+    max_concurrent_requests: i64,
     ready_fd: i32,
     tls_cert: str,
     tls_key: str,
@@ -32,6 +37,15 @@ priv fn parse_port(value: str, fallback: u16) -> u16 {
     }
 }
 
+priv fn parse_i64_arg(value: str, fallback: i64) -> i64 {
+    let parsed: Option<i64> = try { Option<i64>.Some(std.num.parse_i64(value)?) }
+    catch { std.Malformed { .. } => Option<i64>.None, std.Overflow { .. } => Option<i64>.None }
+    match parsed {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
 priv fn parse_i32(value: str, fallback: i32) -> i32 {
     let parsed: Option<i64> = try { Option<i64>.Some(std.num.parse_i64(value)?) }
     catch { std.Malformed { .. } => Option<i64>.None, std.Overflow { .. } => Option<i64>.None }
@@ -50,7 +64,9 @@ priv fn announce_ready(cli: CliOptions, kind: str, port: u16, scheme: str) -> bo
     std.sys.Stdio.eprintln("stow-blood mode=local backend=${kind} data-dir=${cli.data_dir} scheme=${scheme}")
     if cli.ready_fd >= 0i32 {
         let persistent: str = if kind == "filesystem" { "true" } else { "false" }
-        let ready_json: str = "{\"protocolVersion\":1,\"binaryVersion\":\"0.4.4\",\"endpoint\":\"${scheme}://127.0.0.1:${port}\",\"region\":\"${cli.signing_region}\",\"accessKeyId\":\"${cli.access_key}\",\"secretAccessKey\":\"${cli.secret_key}\",\"mode\":\"local\",\"backend\":\"${cli.backend}\",\"capabilities\":{\"persistent\":${persistent},\"multipart\":true,\"upstream\":false,\"conditionalWrites\":true,\"presignedUrls\":true,\"maxBytes\":0,\"maxMultipartUploads\":1024,\"maxObjects\":0,\"maxRequestBytes\":8388608,\"maxConcurrentRequests\":0}}\n"
+        let max_bytes_ready: i64 = if cli.max_bytes > 0i64 { cli.max_bytes } else { 0i64 }
+        let max_objects_ready: i64 = if cli.max_objects > 0i64 { cli.max_objects } else { 0i64 }
+        let ready_json: str = "{\"protocolVersion\":1,\"binaryVersion\":\"0.4.4\",\"endpoint\":\"${scheme}://127.0.0.1:${port}\",\"region\":\"${cli.signing_region}\",\"accessKeyId\":\"${cli.access_key}\",\"secretAccessKey\":\"${cli.secret_key}\",\"mode\":\"local\",\"backend\":\"${cli.backend}\",\"capabilities\":{\"persistent\":${persistent},\"multipart\":true,\"upstream\":false,\"conditionalWrites\":true,\"presignedUrls\":true,\"maxBytes\":${max_bytes_ready},\"maxMultipartUploads\":1024,\"maxObjects\":${max_objects_ready},\"maxRequestBytes\":${cli.max_request_bytes},\"maxConcurrentRequests\":${cli.max_concurrent_requests}}}}\n"
         return write_ready_fd(cli.ready_fd, ready_json)
     }
     print_out("STOW_READY endpoint=${scheme}://127.0.0.1:${port} access_key=${cli.access_key} secret_key=${cli.secret_key} mode=local\n")
@@ -67,6 +83,11 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env } {
         signing_region: "us-east-1",
         admin_token: "",
         cors_origins: Vec.new<str>(),
+        read_only: false,
+        max_bytes: 0i64,
+        max_objects: 0i64,
+        max_request_bytes: 8388608i64,
+        max_concurrent_requests: 16i64,
         ready_fd: -1i32,
         tls_cert: "",
         tls_key: "",
@@ -163,6 +184,42 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env } {
             } else if mode != "" && mode != "local" {
                 cli.parse_error = "invalid --mode (want local or run-through)"
             }
+        } else if arg == "--read-only" {
+            cli.read_only = true
+        } else if arg.starts_with("--read-only=") {
+            cli.read_only = mcp_parse_bool_flag(arg[12u64..arg.len()], false)
+        } else if arg == "--allow-public-admin" {
+            cli.help = cli.help
+        } else if arg.starts_with("--allow-public-admin=") {
+            cli.help = cli.help
+        } else if arg == "--max-bytes" && i + 1u64 < args.len() {
+            cli.max_bytes = parse_i64_arg(args[i + 1u64], -1i64)
+            if cli.max_bytes < 0i64 { cli.parse_error = "--max-bytes must not be negative" }
+            i += 1u64
+        } else if arg.starts_with("--max-bytes=") {
+            cli.max_bytes = parse_i64_arg(arg[12u64..arg.len()], -1i64)
+            if cli.max_bytes < 0i64 { cli.parse_error = "--max-bytes must not be negative" }
+        } else if arg == "--max-objects" && i + 1u64 < args.len() {
+            cli.max_objects = parse_i64_arg(args[i + 1u64], -1i64)
+            if cli.max_objects < 0i64 { cli.parse_error = "--max-objects must not be negative" }
+            i += 1u64
+        } else if arg.starts_with("--max-objects=") {
+            cli.max_objects = parse_i64_arg(arg[14u64..arg.len()], -1i64)
+            if cli.max_objects < 0i64 { cli.parse_error = "--max-objects must not be negative" }
+        } else if arg == "--max-request-bytes" && i + 1u64 < args.len() {
+            cli.max_request_bytes = parse_i64_arg(args[i + 1u64], -1i64)
+            if cli.max_request_bytes <= 0i64 { cli.parse_error = "--max-request-bytes must be positive" }
+            i += 1u64
+        } else if arg.starts_with("--max-request-bytes=") {
+            cli.max_request_bytes = parse_i64_arg(arg[20u64..arg.len()], -1i64)
+            if cli.max_request_bytes <= 0i64 { cli.parse_error = "--max-request-bytes must be positive" }
+        } else if arg == "--max-concurrent-requests" && i + 1u64 < args.len() {
+            cli.max_concurrent_requests = parse_i64_arg(args[i + 1u64], -1i64)
+            if cli.max_concurrent_requests <= 0i64 { cli.parse_error = "--max-concurrent-requests must be positive" }
+            i += 1u64
+        } else if arg.starts_with("--max-concurrent-requests=") {
+            cli.max_concurrent_requests = parse_i64_arg(arg[25u64..arg.len()], -1i64)
+            if cli.max_concurrent_requests <= 0i64 { cli.parse_error = "--max-concurrent-requests must be positive" }
         }
         i += 1u64
     }
@@ -192,6 +249,11 @@ priv fn app_config(cli: CliOptions, listen: str) -> StowAppConfig needs { std.sy
         upstream_host: "",
         version: STOW_VERSION,
         started_ns: std.time.wall_ns(),
+        read_only: cli.read_only,
+        max_bytes: if cli.max_bytes > 0i64 { cli.max_bytes.to_u64() } else { 0u64 },
+        max_objects: if cli.max_objects > 0i64 { cli.max_objects.to_u64() } else { 0u64 },
+        max_request_bytes: cli.max_request_bytes.to_u64(),
+        max_concurrent_requests: cli.max_concurrent_requests.to_u64(),
     }
 }
 
@@ -210,7 +272,7 @@ priv fn run_tls(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreSta
         std.sys.Stdio.eprintln("stow_blood: failed to read TLS key ${cli.tls_key}")
         return 1u8
     } }
-    let (server, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { port: cli.port, config: http.Config { max_body: 8_388_608u64 } })?
+    let (server, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { port: cli.port, config: http.Config { max_body: cli.max_request_bytes.to_u64() } })?
     let names: Vec<str> = ["localhost"]
     let identity: tls.ServerIdentity = try { tls.ServerIdentity.from_pem(chain, key_pem, names)? }
     catch {
@@ -342,8 +404,8 @@ priv fn serve_plain(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<Stor
         return 1u8
     }
     let options: http.ServeOptions = http.ServeOptions {
-        config: http.Config { max_body: 8_388_608u64 },
-        max_conns: 1024u64,
+        config: http.Config { max_body: cli.max_request_bytes.to_u64() },
+        max_conns: cli.max_concurrent_requests.to_u64(),
     }
     let plain_config: StowAppConfig = app_config(cli, "127.0.0.1:${actual_port}")
     let outcome: Result<(), str> = provide { StowAppConfigured(shared, creds, plain_config) } {

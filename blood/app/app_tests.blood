@@ -153,3 +153,21 @@ test "admin routes report local state" {
         assert unknown.status == 404u16
     }
 }
+
+test "quota limits refuse writes" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let s: StoreState = new_state("memory", "")
+        assert create_bucket(mut s, "quota-bucket").is_ok()
+        assert put_object(mut s, "quota-bucket", "existing", std.bytes.of_str("12345"), put_default()).is_ok()
+        let config: StowAppConfig = StowAppConfig.default()
+        config.max_bytes = 30u64
+        config.max_objects = 1u64
+        assert quota_violation(config, s, "quota-bucket", "new", 1u64) is .Some(_)
+        config.max_objects = 2u64
+        assert quota_violation(config, s, "quota-bucket", "new", 2u64) is .None
+        assert quota_violation(config, s, "quota-bucket", "existing", 6u64) is .None
+        config.max_bytes = 5u64
+        assert quota_violation(config, s, "quota-bucket", "existing", 6u64) is .Some(_)
+        assert quota_violation(config, s, "missing-bucket", "new", 1u64) is .None
+    }
+}

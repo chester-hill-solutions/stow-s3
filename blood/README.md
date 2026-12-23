@@ -30,7 +30,7 @@ Everything below is implemented in Blood, under `namespace stow_blood`:
 | `app/admin_cors.blood` | CORS allowlist/preflight handling and `/_stow/*` admin routes: loopback-or-token authorization, `health`, `status`, `inspect`, Prometheus `metrics`, and local-mode outbox responses. |
 | `app/doctor.blood` | `stow-s3 doctor [--json]`: binary path/version, platform, writable temp directory, memory/filesystem backend round-trip, upstream configuration redaction, and loopback bind/health checks. |
 | `app/mcp.blood` | `stow-s3 mcp` object profile: newline-delimited JSON-RPC 2.0 on stdio with the five bounded object tools (`stow_object_read_for_save`, `stow_object_save`, `stow_object_resolve_save`, `stow_object_release_observation`, `stow_object_capabilities`), guarded saves, request-key replay/resolve and observation tokens. |
-| `app/main.blood` | `stow_blood.main`: CLI dispatch (`serve`, `doctor`, `mcp`), flags (`--port`, `--data-dir`, `--backend`, `--memory`, `--tls-cert`, `--tls-key`, `--admin-token`, `--cors-origin`, `--ready-fd`, `--help`, `--version`), opens the Blood store, prints the readiness line and serves the HTTP API. |
+| `app/main.blood` | `stow_blood.main`: CLI dispatch (`serve`, `doctor`, `mcp`), flags (`--port`, `--data-dir`, `--backend`, `--memory`, `--tls-cert`, `--tls-key`, `--admin-token`, `--cors-origin`, `--read-only`, `--max-bytes`, `--max-objects`, `--max-request-bytes`, `--max-concurrent-requests`, `--ready-fd`, `--help`, `--version`), opens the Blood store, prints the readiness line and serves the HTTP API. |
 | `plain/main.blood` | `stow_plain.main`: entry point for the TLS-less build; same flags and storage, plain HTTP only. |
 
 The Go side (`internal/storage/blood`) only translates between Go's
@@ -177,8 +177,10 @@ method persists automatically. For the HTTP surface, pass `store.shared()` and
 ## Go server feature coverage
 
 Ported to the Blood application: `serve`, `doctor`, CORS configuration,
-`--admin-token`, the local `/_stow/*` admin routes (`health`, `status`,
-`inspect`, `metrics`), and the MCP stdio **object profile** (`mcp --object-dir
+`--admin-token`, `--read-only`, storage quotas (`--max-bytes`, `--max-objects`),
+request limits (`--max-request-bytes`, `--max-concurrent-requests`), the local
+`/_stow/*` admin routes (`health`, `status`, `inspect`, `metrics`), and the MCP
+stdio **object profile** (`mcp --object-dir
 DIR --bucket NAME`, including guarded saves, observation tokens, request-key
 replay/resolve, bounds, `--create-bucket` and `--read-only`). The remaining
 Go-only features are explicitly refused by the Blood app with an error rather

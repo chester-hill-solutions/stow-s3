@@ -15,6 +15,11 @@ pub struct StowAppConfig {
     pub upstream_host: str,
     pub version: str,
     pub started_ns: i64,
+    pub read_only: bool,
+    pub max_bytes: u64,
+    pub max_objects: u64,
+    pub max_request_bytes: u64,
+    pub max_concurrent_requests: u64,
 }
 
 pub fn StowAppConfig.default() -> StowAppConfig {
@@ -30,6 +35,11 @@ pub fn StowAppConfig.default() -> StowAppConfig {
         upstream_host: "",
         version: STOW_VERSION,
         started_ns: 0i64,
+        read_only: false,
+        max_bytes: 0u64,
+        max_objects: 0u64,
+        max_request_bytes: 8388608u64,
+        max_concurrent_requests: 16u64,
     }
 }
 

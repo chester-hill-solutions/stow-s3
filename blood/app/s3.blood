@@ -1047,6 +1047,9 @@ pub fn handle_stow_http(state: std.sync.Shared<std.sync.Mutex<StoreState>>, cred
         .None => (path_bucket, path_key),
     }
     let method_id: u32 = method_id_of(req.head.method)
+    if !is_admin_path(path_text) && config.read_only && method_id != METHOD_GET && method_id != METHOD_HEAD && method_id != METHOD_OPTIONS {
+        return with_cors(error_response(403u16, "AccessDenied", "Access Denied: write is not permitted by this environment", resource_of(bucket, key)), config, origin)
+    }
     if is_admin_path(path_text) {
         if !admin_authorized(config, req, path_text) {
             return with_cors(http.Response.text(404u16, "404 page not found\n").with_content_type("text/plain; charset=utf-8"), config, origin)
@@ -1067,6 +1070,13 @@ pub fn handle_stow_http(state: std.sync.Shared<std.sync.Mutex<StoreState>>, cred
     }
     let checksums: (str, str) = checksum_pair(req)
     let (checksum_algorithm, checksum_value) = checksums
+    let upload_id_query: str = query_str(query_text, "uploadId")
+    let copy_source_header: str = header(req, "x-amz-copy-source")
+    let quota_key: str = key.clone()
+    let quota_bucket: str = bucket.clone()
+    let quota_incoming: u64 = if method_id == METHOD_PUT && info_key_present(key) && upload_id_query == "" && copy_source_header == "" {
+        body.len()
+    } else { 0u64 }
     let info: S3Request = S3Request {
         method: method_id,
         path: path_text.clone(),
@@ -1090,6 +1100,57 @@ pub fn handle_stow_http(state: std.sync.Shared<std.sync.Mutex<StoreState>>, cred
         body,
     }
     let response: http.Response = std.sync.Shared.with_mutex<StoreState, http.Response>(state, |mut state: StoreState| -> http.Response {
+        if config.max_bytes > 0u64 || config.max_objects > 0u64 {
+            let incoming: u64 = quota_incoming
+            let check: bool = false
+            if method_id == METHOD_PUT && quota_key.len > 0u64 && upload_id_query == "" {
+                if copy_source_header != "" {
+                    let (source_bucket, source_key) = parse_copy_source(copy_source_header)
+                    if find_bucket(state, source_bucket) is .Some(bi) {
+                        if find_object(state.buckets[bi], source_key) is .Some(oi) {
+                            incoming = state.buckets[bi].objects[oi].meta.size
+                            check = true
+                        }
+                    }
+                } else {
+                    check = true
+                }
+            }
+            if method_id == METHOD_POST && quota_key.len > 0u64 && upload_id_query != "" {
+                match find_upload_loc(state, upload_id_query) {
+                    .Some(loc) => {
+                        let (ubi, uui) = loc
+                        let xml_text: str = std.text.from_utf8_lossy(info.body)
+                        let part_numbers: Vec<str> = xml_tag_values(xml_text, "PartNumber")
+                        let total: u64 = 0u64
+                        let matched: bool = false
+                        for part_text in part_numbers {
+                            let number: Option<u64> = try { Option<u64>.Some(std.num.parse_u64(std.text.trim(part_text))?) }
+                                catch { std.Malformed { .. } => Option<u64>.None, std.Overflow { .. } => Option<u64>.None }
+                            if number is .Some(wanted) {
+                                for pi in 0..state.buckets[ubi].uploads[uui].parts.len() {
+                                    if state.buckets[ubi].uploads[uui].parts[pi].part_number == wanted {
+                                        total += state.buckets[ubi].uploads[uui].parts[pi].size
+                                        matched = true
+                                    }
+                                }
+                            }
+                        }
+                        if matched {
+                            incoming = total
+                            check = true
+                        }
+                    },
+                    .None => {},
+                }
+            }
+            if check {
+                match quota_violation(config, state, quota_bucket, quota_key, incoming) {
+                    .Some(resp) => return resp,
+                    .None => {},
+                }
+            }
+        }
         handle_s3(mut state, move info)
     })
     with_cors(response, config, origin)
@@ -1120,4 +1181,34 @@ pub layer StowAppConfigured(state: std.sync.Shared<std.sync.Mutex<StoreState>>, 
     fn handle(mut req: http.Request) -> http.Response {
         handle_stow_http(state, creds, config, mut req)
     }
+}
+
+
+priv fn info_key_present(key: str) -> bool {
+    key.len > 0u64
+}
+
+/// Checks a put/copy against the configured byte and object quotas.
+pub fn quota_violation(config: StowAppConfig, s: StoreState, bucket: str, key: str, incoming: u64) -> Option<http.Response> {
+    let bi: u64 = match find_bucket(s, bucket) {
+        .Some(index) => index,
+        .None => return Option<http.Response>.None,
+    }
+    let usage: Usage = match scan_object_usage(s, bucket) {
+        .Ok(value) => value,
+        .Err(_) => return Option<http.Response>.None,
+    }
+    let existed: bool = false
+    let existing_size: u64 = 0u64
+    if find_object(s.buckets[bi], key) is .Some(oi) {
+        existed = true
+        existing_size = s.buckets[bi].objects[oi].meta.size
+    }
+    let new_bytes: u64 = usage.bytes() - existing_size + incoming
+    let new_objects: u64 = usage.objects() + if existed { 0u64 } else { 1u64 }
+    if (config.max_bytes > 0u64 && new_bytes > config.max_bytes)
+        || (config.max_objects > 0u64 && new_objects > config.max_objects) {
+        return Option<http.Response>.Some(error_response(507u16, "InsufficientStorage", "The runtime storage quota was exceeded", resource_of(bucket, key)))
+    }
+    Option<http.Response>.None
 }
