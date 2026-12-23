@@ -1055,9 +1055,32 @@ pub fn handle_stow_http(state: std.sync.Shared<std.sync.Mutex<StoreState>>, cred
     if !is_admin_path(path_text) && config.read_only && method_id != METHOD_GET && method_id != METHOD_HEAD && method_id != METHOD_OPTIONS {
         return with_cors(error_response(403u16, "AccessDenied", "Access Denied: write is not permitted by this environment", resource_of(bucket, key)), config, origin)
     }
+    if !is_admin_path(path_text) && config.mode == "run-through" && config.cache_policy == "mirrorWrites" && config.write_policy != "allowLiveWrites" && (method_id == METHOD_PUT || method_id == METHOD_POST || method_id == METHOD_DELETE) {
+        return with_cors(error_response(403u16, "AccessDenied", "Access Denied: live writes are not permitted by this environment", resource_of(bucket, key)), config, origin)
+    }
     if is_admin_path(path_text) {
         if !admin_authorized(config, req, path_text) {
             return with_cors(http.Response.text(404u16, "404 page not found\n").with_content_type("text/plain; charset=utf-8"), config, origin)
+        }
+        if config.mode == "run-through" && method_id == METHOD_POST && path_text == "/_stow/outbox/retry" {
+            let ok: bool = std.sync.Shared.with_mutex<RunthroughRuntime, bool>(runtime, |mut rt: RunthroughRuntime| -> bool {
+                runthrough_retry_outbox(mut rt)
+            })
+            let status: u16 = if ok { 200u16 } else { 500u16 }
+            return with_cors(http.Response.text(status, "{\"status\":\"ok\"}\n").with_content_type("application/json"), config, origin)
+        }
+        if config.mode == "run-through" && method_id == METHOD_POST && path_text == "/_stow/outbox/discard" {
+            let id: str = std.text.trim(query_str(query_text, "id"))
+            if id == "" {
+                return with_cors(http.Response.text(400u16, "id is required\n").with_content_type("text/plain; charset=utf-8"), config, origin)
+            }
+            let found: bool = std.sync.Shared.with_mutex<RunthroughRuntime, bool>(runtime, |mut rt: RunthroughRuntime| -> bool {
+                runthrough_discard_outbox(mut rt, id)
+            })
+            if found {
+                return with_cors(http.Response.text(200u16, "{\"status\":\"ok\"}\n").with_content_type("application/json"), config, origin)
+            }
+            return with_cors(http.Response.text(404u16, "outbox entry was not found\n").with_content_type("text/plain; charset=utf-8"), config, origin)
         }
         let cache_snapshot: CacheSnapshot = if config.mode == "run-through" {
             std.sync.Shared.with_mutex<RunthroughRuntime, CacheSnapshot>(runtime, |mut rt: RunthroughRuntime| -> CacheSnapshot {
@@ -1195,6 +1218,18 @@ pub fn handle_stow_http(state: std.sync.Shared<std.sync.Mutex<StoreState>>, cred
     let quota_incoming: u64 = if method_id == METHOD_PUT && info_key_present(key) && upload_id_query == "" && copy_source_header == "" {
         body.len()
     } else { 0u64 }
+    let live_precheck: bool = config.mode == "run-through" && config.write_policy == "allowLiveWrites" && upload_id_query == "" && ((method_id == METHOD_PUT && key != "" && copy_source_header == "") || (method_id == METHOD_DELETE && key != ""))
+    let live_operation: str = if live_precheck { if method_id == METHOD_PUT { "put" } else { "delete" } } else { "" }
+    let live_body: Vec<u8> = if live_precheck && live_operation == "put" { body.clone() } else { Vec.new<u8>() }
+    let live_content_type: str = header(req, "Content-Type")
+    let live_metadata: Vec<MetaPair> = extract_metadata(req)
+    let live_condition_etag: str = if live_precheck {
+        std.sync.Shared.with_mutex<RunthroughRuntime, str>(runtime, |mut rt: RunthroughRuntime| -> str {
+            runthrough_condition_etag(rt, quota_bucket, quota_key)
+        })
+    } else { "" }
+    let live_if_match: str = live_condition_etag.clone()
+    let live_if_none_match: str = if live_precheck && live_operation == "put" && live_condition_etag == "" { "*" } else { "" }
     let info: S3Request = S3Request {
         method: method_id,
         path: path_text.clone(),
@@ -1276,6 +1311,11 @@ pub fn handle_stow_http(state: std.sync.Shared<std.sync.Mutex<StoreState>>, cred
         let _ = std.sync.Shared.with_mutex<RunthroughRuntime, ()>(runtime, |mut rt: RunthroughRuntime| -> () {
             runthrough_invalidate(mut rt, quota_bucket, quota_key)
         })
+        if live_precheck && live_operation != "" {
+            let _ = std.sync.Shared.with_mutex<RunthroughRuntime, ()>(runtime, |mut rt: RunthroughRuntime| -> () {
+                runthrough_outbox_enqueue(mut rt, live_operation, quota_bucket, quota_key, live_body, live_content_type, live_metadata, live_if_match, live_if_none_match)
+            })
+        }
     }
     with_cors(response, config, origin)
 }

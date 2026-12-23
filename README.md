@@ -561,8 +561,7 @@ request limits (`--max-bytes`, `--max-objects`, `--max-request-bytes`,
 `--max-concurrent-requests`), the local `/_stow/*` admin routes (`health`,
 `status`, `inspect`, `metrics`) and `mcp` with the object profile
 (`--object-dir`, `--bucket`). The Go server still carries `workspace`, the MCP
-workspace/HTTP/browser profiles, run-through outbox/live writes and
-parent-death features. See
+workspace/HTTP/browser profiles, run-through outbox/live-write semantics parity and parent-death features. See
 [blood/README.md](blood/README.md) for the architecture, wire protocol and test
 commands.
 

@@ -339,7 +339,26 @@ priv fn admin_inspect(s: StoreState, query: str, snapshot: CacheSnapshot) -> htt
         out.push(json_string(if entry.expires_ns > 0i64 { rfc3339_from_ns(entry.expires_ns) } else { "0001-01-01T00:00:00Z" }))
         out.push(",\"has_expiry\":${json_bool(entry.expires_ns > 0i64)},\"readable\":${json_bool(entry.readable)}}")
     }
-    out.push("],\"cached_key_count\":${snapshot.entries.len()},\"outbox_pending\":0,\"outbox_terminal\":0,\"outbox_entries\":[],\"outbox_prepared\":[],\"last_upstream_error\":\"\",\"outbox_retry_attempts\":0}")
+    out.push("],\"cached_key_count\":${snapshot.entries.len()},\"outbox_pending\":${snapshot.outbox_pending},\"outbox_terminal\":${snapshot.outbox_terminal},\"outbox_entries\":[")
+    let first_out: bool = true
+    for e in snapshot.outbox_entries {
+        if !first_out { out.push(",") }
+        first_out = false
+        out.push("{\"id\":")
+        out.push(json_string(e.id))
+        out.push(",\"operation\":")
+        out.push(json_string(e.operation))
+        out.push(",\"bucket\":")
+        out.push(json_string(e.bucket))
+        out.push(",\"key\":")
+        out.push(json_string(e.key))
+        out.push(",\"attempts\":${e.attempts},\"terminal\":${json_bool(e.terminal)},\"last_error\":")
+        out.push(json_string(e.last_error))
+        out.push("}")
+    }
+    out.push("],\"outbox_prepared\":[],\"last_upstream_error\":")
+    out.push(json_string(snapshot.outbox_last_error))
+    out.push(",\"outbox_retry_attempts\":${snapshot.outbox_attempts}}")
     json_response(200u16, out)
 }
 
@@ -359,9 +378,9 @@ priv fn admin_metrics(s: StoreState, snapshot: CacheSnapshot) -> http.Response {
     out.push("# HELP stow_cache_misses_total Cache misses observed by the runtime.\n# TYPE stow_cache_misses_total counter\nstow_cache_misses_total ${snapshot.misses}\n")
     out.push("# HELP stow_cache_evictions_total Cache entries evicted by policy.\n# TYPE stow_cache_evictions_total counter\nstow_cache_evictions_total ${snapshot.evictions}\n")
     out.push("# HELP stow_multipart_uploads Active multipart uploads.\n# TYPE stow_multipart_uploads gauge\nstow_multipart_uploads ${multipart_uploads}\n")
-    out.push("# HELP stow_outbox_pending_entries Pending outbox entries.\n# TYPE stow_outbox_pending_entries gauge\nstow_outbox_pending_entries 0\n")
-    out.push("# HELP stow_outbox_terminal_entries Terminal outbox entries.\n# TYPE stow_outbox_terminal_entries gauge\nstow_outbox_terminal_entries 0\n")
+    out.push("# HELP stow_outbox_pending_entries Pending outbox entries.\n# TYPE stow_outbox_pending_entries gauge\nstow_outbox_pending_entries ${snapshot.outbox_pending}\n")
+    out.push("# HELP stow_outbox_terminal_entries Terminal outbox entries.\n# TYPE stow_outbox_terminal_entries gauge\nstow_outbox_terminal_entries ${snapshot.outbox_terminal}\n")
     out.push("# HELP stow_outbox_prepared_entries Prepared outbox entries awaiting reconciliation.\n# TYPE stow_outbox_prepared_entries gauge\nstow_outbox_prepared_entries 0\n")
-    out.push("# HELP stow_outbox_retry_attempts_total Total upstream propagation attempts.\n# TYPE stow_outbox_retry_attempts_total counter\nstow_outbox_retry_attempts_total 0\n")
+    out.push("# HELP stow_outbox_retry_attempts_total Total upstream propagation attempts.\n# TYPE stow_outbox_retry_attempts_total counter\nstow_outbox_retry_attempts_total ${snapshot.outbox_attempts}\n")
     http.Response.text(200u16, out).with_content_type("text/plain; version=0.0.4; charset=utf-8")
 }

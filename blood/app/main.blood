@@ -25,6 +25,7 @@ priv struct CliOptions {
     host: str,
     base_host: str,
     allow_insecure_remote: bool,
+    allow_live_writes: bool,
     ready_fd: i32,
     tls_cert: str,
     tls_key: str,
@@ -141,6 +142,7 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env } {
         host: "127.0.0.1",
         base_host: "",
         allow_insecure_remote: false,
+        allow_live_writes: false,
         ready_fd: -1i32,
         tls_cert: "",
         tls_key: "",
@@ -268,6 +270,10 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env } {
             cli.allow_insecure_remote = true
         } else if arg.starts_with("--allow-insecure-remote=") {
             cli.allow_insecure_remote = mcp_parse_bool_flag(arg[24u64..arg.len()], false)
+        } else if arg == "--allow-live-writes" {
+            cli.allow_live_writes = true
+        } else if arg.starts_with("--allow-live-writes=") {
+            cli.allow_live_writes = mcp_parse_bool_flag(arg[20u64..arg.len()], false)
         } else if arg == "--cache-max-bytes" && i + 1u64 < args.len() {
             cli.cache_max_bytes = parse_i64_arg(args[i + 1u64], -1i64)
             if cli.cache_max_bytes < 0i64 { cli.parse_error = "--cache-max-bytes must not be negative" }
@@ -328,6 +334,15 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env } {
         }
         i += 1u64
     }
+    if !cli.allow_live_writes {
+        match std.sys.Env.var("STOW_ALLOW_LIVE_WRITES") {
+            .Some(raw) => {
+                let value: str = std.text.lower(std.text.trim(raw))
+                if value == "1" || value == "true" || value == "yes" || value == "on" { cli.allow_live_writes = true }
+            },
+            .None => {},
+        }
+    }
     if cli.admin_token == "" {
         match std.sys.Env.var("STOW_ADMIN_TOKEN") {
             .Some(value) => cli.admin_token = std.text.trim(value),
@@ -374,8 +389,8 @@ priv fn app_config(cli: CliOptions, listen: str) -> StowAppConfig needs { std.sy
         listen: listen.clone(),
         mode: if cli.mode == "run-through" { "run-through" } else { "local" },
         signing_region: cli.signing_region.clone(),
-        cache_policy: if cli.mode == "run-through" { "readThroughCache" } else { "none" },
-        write_policy: "local-only",
+        cache_policy: if cli.mode == "run-through" { policy_from_env() } else { "none" },
+        write_policy: if cli.mode == "run-through" { if cli.allow_live_writes { "allowLiveWrites" } else if policy_from_env() == "mirrorWrites" { "mirrorWrites-disabled" } else { "local-only" } } else { "local-only" },
         upstream_host: upstream_host_value,
         version: STOW_VERSION,
         started_ns: std.time.wall_ns(),
@@ -385,6 +400,17 @@ priv fn app_config(cli: CliOptions, listen: str) -> StowAppConfig needs { std.sy
         max_request_bytes: cli.max_request_bytes.to_u64(),
         max_concurrent_requests: cli.max_concurrent_requests.to_u64(),
         base_host: cli.base_host.clone(),
+    }
+}
+
+priv fn policy_from_env() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("STOW_POLICY") {
+        .Some(raw) => {
+            let value: str = std.text.trim(raw)
+            if value == "mirrorWrites" { return "mirrorWrites" }
+            "readThroughCache"
+        },
+        .None => "readThroughCache",
     }
 }
 
@@ -404,7 +430,11 @@ priv fn make_runtime(cli: CliOptions) -> Result<std.sync.Shared<std.sync.Mutex<R
     let offline: bool = cli.offline
     let cache_dir: str = if cli.cache_dir != "" { cli.cache_dir.clone() } else { "${cli.data_dir}/cache" }
     match RunthroughRuntime.open(config, cache_dir, if cli.cache_max_bytes > 0i64 { cli.cache_max_bytes.to_u64() } else { 0u64 }, if cli.cache_max_objects > 0i64 { cli.cache_max_objects.to_u64() } else { 0u64 }, if cli.cache_ttl_ns > 0i64 { cli.cache_ttl_ns } else { 0i64 }, offline, true) {
-        .Ok(rt) => Result<std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, str>.Ok(std.sync.Shared.new_mutex<RunthroughRuntime>(rt)),
+        .Ok(rt) => {
+            rt.allow_live_writes = cli.allow_live_writes
+            rt.policy = policy_from_env()
+            Result<std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, str>.Ok(std.sync.Shared.new_mutex<RunthroughRuntime>(rt))
+        },
         .Err(e) => Result<std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, str>.Err(e.message.clone()),
     }
 }

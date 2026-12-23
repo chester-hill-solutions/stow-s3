@@ -251,6 +251,10 @@ priv fn build_upstream_url(config: UpstreamConfig, bucket: str, key: str, query_
 }
 
 pub fn sign_upstream_request(config: UpstreamConfig, method: http.Method, bucket: str, key: str, query_pairs: Vec<(str, str)>, move body: Vec<u8>) -> UpstreamRequestSpec needs { std.sys.Clock } {
+    sign_upstream_request_extra(config, method, bucket, key, query_pairs, move body, Vec.new<(str, str)>())
+}
+
+pub fn sign_upstream_request_extra(config: UpstreamConfig, method: http.Method, bucket: str, key: str, query_pairs: Vec<(str, str)>, move body: Vec<u8>, extra: Vec<(str, str)>) -> UpstreamRequestSpec needs { std.sys.Clock } {
     let (url, canonical_uri, host_header) = build_upstream_url(config, bucket, key, query_pairs)
     let method_text: str = http.method_name(method)
     let canonical_query: str = canonical_query_string(query_pairs)
@@ -258,29 +262,52 @@ pub fn sign_upstream_request(config: UpstreamConfig, method: http.Method, bucket
     let amz_date: str = std.time.format_civil(std.time.utc(std.time.Timestamp { ns: now_secs * 1_000_000_000i64 }), "%Y%m%dT%H%M%SZ")
     let date_stamp: str = amz_date[0u64..8u64]
     let payload_hash: str = sha256_hex(body)
-    let canonical_headers: str = "host:${host_header}\n"
-    canonical_headers.push("x-amz-content-sha256:${payload_hash}\n")
-    canonical_headers.push("x-amz-date:${amz_date}\n")
-    let signed_headers: str = "host;x-amz-content-sha256;x-amz-date"
-    if config.session_token != "" {
-        canonical_headers.push("x-amz-security-token:${config.session_token}\n")
-        signed_headers.push(";x-amz-security-token")
-    }
-    let canonical_request: str = "${method_text}\n${canonical_uri}\n${canonical_query}\n${canonical_headers}\n${signed_headers}\n${payload_hash}"
-    let scope: str = "${date_stamp}/${config.signing_region}/s3/aws4_request"
-    let string_to_sign: str = "AWS4-HMAC-SHA256\n${amz_date}\n${scope}\n${sha256_hex(std.bytes.of_str(canonical_request))}"
-    let key: [u8; 32] = signing_key(config.secret_key, date_stamp, config.signing_region, "s3")
-    let signature: [u8; 32] = hmac_sha256(key, std.bytes.of_str(string_to_sign))
-    let authorization: str = "AWS4-HMAC-SHA256 Credential=${config.access_key}/${scope}, SignedHeaders=${signed_headers}, Signature=${std.enc.hex_str(signature)}"
     let headers: Vec<(str, str)> = Vec.new<(str, str)>()
-    headers.push(("Host", host_header))
+    headers.push(("host", host_header.clone()))
     headers.push(("x-amz-content-sha256", payload_hash.clone()))
-    headers.push(("x-amz-date", amz_date))
+    headers.push(("x-amz-date", amz_date.clone()))
     if config.session_token != "" {
         headers.push(("x-amz-security-token", config.session_token.clone()))
     }
-    headers.push(("Authorization", authorization))
-    UpstreamRequestSpec { url, method, headers, body, body_sha256: payload_hash }
+    for pair in extra {
+        if pair.0 != "" && pair.1 != "" {
+            let lower_name: str = std.text.ascii_lower_str(pair.0)
+            if lower_name != "host" && lower_name != "authorization" && lower_name != "x-amz-date" && lower_name != "x-amz-content-sha256" && lower_name != "x-amz-security-token" {
+                headers.push((lower_name, pair.1.clone()))
+            }
+        }
+    }
+    headers.sort_by(|a: (str, str), b: (str, str)| -> std.Ordering { a.0.cmp(b.0) })
+    let canonical_headers: str = ""
+    let signed_headers: str = ""
+    for i in 0..headers.len() {
+        canonical_headers.push("${headers[i].0}:${headers[i].1}
+")
+        if i > 0u64 { signed_headers.push(";") }
+        signed_headers.push(headers[i].0)
+    }
+    let canonical_request: str = "${method_text}
+${canonical_uri}
+${canonical_query}
+${canonical_headers}
+${signed_headers}
+${payload_hash}"
+    let scope: str = "${date_stamp}/${config.signing_region}/s3/aws4_request"
+    let string_to_sign: str = "AWS4-HMAC-SHA256
+${amz_date}
+${scope}
+${sha256_hex(std.bytes.of_str(canonical_request))}"
+    let key_bytes: [u8; 32] = signing_key(config.secret_key, date_stamp, config.signing_region, "s3")
+    let signature: [u8; 32] = hmac_sha256(key_bytes, std.bytes.of_str(string_to_sign))
+    let authorization: str = "AWS4-HMAC-SHA256 Credential=${config.access_key}/${scope}, SignedHeaders=${signed_headers}, Signature=${std.enc.hex_str(signature)}"
+    let out_headers: Vec<(str, str)> = Vec.new<(str, str)>()
+    for i in 0..headers.len() {
+        if headers[i].0 != "host" {
+            out_headers.push((headers[i].0.clone(), headers[i].1.clone()))
+        }
+    }
+    out_headers.push(("Authorization", authorization))
+    UpstreamRequestSpec { url, method, headers: out_headers, body, body_sha256: payload_hash }
 }
 
 priv fn upstream_execute(spec: UpstreamRequestSpec) -> Result<http.ClientResponse, StoreError> needs { http.Client } {
@@ -417,6 +444,42 @@ pub fn upstream_get(config: UpstreamConfig, bucket: str, key: str) -> Result<Obj
     let body: Vec<u8> = resp.body.clone()
     let meta: ObjectMeta = upstream_meta_from_headers(bucket, key, resp.headers, body.len().to_i64())
     Result<ObjectEntry, StoreError>.Ok(ObjectEntry { data: body, meta })
+}
+
+pub fn upstream_put(config: UpstreamConfig, bucket: str, key: str, move data: Vec<u8>, content_type: str, metadata: Vec<MetaPair>, if_match: str, if_none_match: str) -> Result<(), StoreError> needs { http.Client, std.sys.Clock } {
+    let extra: Vec<(str, str)> = Vec.new<(str, str)>()
+    if content_type != "" { extra.push(("content-type", content_type.clone())) }
+    for pair in metadata {
+        if pair.key != "" { extra.push(("x-amz-meta-${pair.key}", pair.value.clone())) }
+    }
+    if if_match != "" { extra.push(("if-match", if_match.clone())) }
+    if if_none_match != "" { extra.push(("if-none-match", if_none_match.clone())) }
+    let spec: UpstreamRequestSpec = sign_upstream_request_extra(config, http.Method.Put, bucket, key, Vec.new<(str, str)>(), move data, extra)
+    let resp: http.ClientResponse = match upstream_execute(spec) {
+        .Ok(value) => value,
+        .Err(e) => return Result<(), StoreError>.Err(e),
+    }
+    if resp.status >= 200u16 && resp.status < 300u16 {
+        return Result<(), StoreError>.Ok(())
+    }
+    Result<(), StoreError>.Err(upstream_error_status(resp.status))
+}
+
+pub fn upstream_delete(config: UpstreamConfig, bucket: str, key: str, if_match: str) -> Result<(), StoreError> needs { http.Client, std.sys.Clock } {
+    let extra: Vec<(str, str)> = Vec.new<(str, str)>()
+    if if_match != "" { extra.push(("if-match", if_match.clone())) }
+    let spec: UpstreamRequestSpec = sign_upstream_request_extra(config, http.Method.Delete, bucket, key, Vec.new<(str, str)>(), Vec.new<u8>(), extra)
+    let resp: http.ClientResponse = match upstream_execute(spec) {
+        .Ok(value) => value,
+        .Err(e) => return Result<(), StoreError>.Err(e),
+    }
+    if resp.status == 404u16 {
+        return Result<(), StoreError>.Ok(())
+    }
+    if resp.status >= 200u16 && resp.status < 300u16 {
+        return Result<(), StoreError>.Ok(())
+    }
+    Result<(), StoreError>.Err(upstream_error_status(resp.status))
 }
 
 priv fn xml_between(text: str, tag: str, start: u64) -> Option<(u64, u64, u64)> {

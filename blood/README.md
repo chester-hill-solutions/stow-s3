@@ -181,6 +181,8 @@ method persists automatically. For the HTTP surface, pass `store.shared()` and
 
 Ported to the Blood application: `serve`, `doctor`, CORS configuration,
 `--admin-token`, `prewarm` (online fetch into cache and offline reporting),
+`--mode run-through` read-through GET/HEAD, cache-aware listing, `--allow-live-writes`
+with a durable JSON outbox, `/_stow/outbox/retry` and `/_stow/outbox/discard`,
 `--mode run-through` read-through GET/HEAD with cache reuse, revalidation,
 stale-if-error fallback, `--offline`, cache limits/TTL, local-mutation
 invalidation and cache counters/cached-key listing in admin status/inspect/metrics, the upstream S3 client and read-through cache runtime,
@@ -196,7 +198,7 @@ than silently accepted:
 - `workspace` (workspace backend, checkpoints, delta, handoff, archive, serve)
 - `--parent-pid` parent-death watch
 - `mcp` workspace profile, streamable HTTP transport, browser UI and workspace editing tools
-- Run-through completion: cache-aware ListObjectsV2, durable outbox and live writes (`--allow-live-writes`)
+- Run-through completion: outbox conflict-recovery semantics parity and cache-aware details
 
 Until those are ported, use the Go server (`go build ./cmd/stow-s3`) for them.
 
