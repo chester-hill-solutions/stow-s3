@@ -185,7 +185,7 @@ priv fn ws_record_json(id: str, root: str, working: str, bucket: str, registry: 
     ws_record_json_full(id, root, working, bucket, registry, created, created, 0u64, 67108864u64, 10000u64, 0u64, 0u64, true)
 }
 
-priv fn ws_write_stow_identity(root: str, id: str, bucket: str, created: str, ttl_seconds: u64) -> bool needs { std.sys.Fs } {
+priv fn ws_write_stow_identity(root: str, id: str, bucket: str, created: str, ttl_seconds: u64, owned: bool) -> bool needs { std.sys.Fs } {
     let meta: str = std.path.join(root, ".stow")
     wc_make_dir(std.path.join(meta, "keys"))
     let manifest: str = "{\"version\":3,\"workspace_id\":"
@@ -196,7 +196,9 @@ priv fn ws_write_stow_identity(root: str, id: str, bucket: str, created: str, tt
     manifest.push(json_string(created))
     manifest.push(",\"last_used\":")
     manifest.push(json_string(created))
-    manifest.push(",\"ttl_seconds\":${ttl_seconds},\"owned\":true}")
+    manifest.push(",\"ttl_seconds\":${ttl_seconds},\"owned\":")
+    manifest.push(if owned { "true" } else { "false" })
+    manifest.push("}")
     let index: str = "{\"version\":3,\"buckets\":{}}"
     let ok1: bool = ws_write(std.path.join(meta, "manifest.json"), std.bytes.of_str(manifest))
     let ok2: bool = ws_write(std.path.join(meta, "index.json"), std.bytes.of_str(index))
@@ -346,7 +348,7 @@ pub fn ws_prepare(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sy
     }
     let id: str = "ws_${random_hex_32()}"
     let created: str = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
-    if !ws_write_stow_identity(root.clone(), id.clone(), bucket.clone(), created.clone(), ttl_seconds) {
+    if !ws_write_stow_identity(root.clone(), id.clone(), bucket.clone(), created.clone(), ttl_seconds, true) {
         std.sys.Stdio.eprintln("write workspace identity: failed")
         return false
     }

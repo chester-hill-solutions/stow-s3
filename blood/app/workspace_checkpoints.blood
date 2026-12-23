@@ -243,7 +243,7 @@ pub fn ws_restore_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, st
     let suffix: str = hexid[0u64..16u64].clone()
     let bucket: str = "stow-workspace-${suffix}"
     let created: str = wc_now()
-    if !ws_write_stow_identity(root.clone(), new_id.clone(), bucket.clone(), created.clone(), 0u64) {
+    if !ws_write_stow_identity(root.clone(), new_id.clone(), bucket.clone(), created.clone(), 0u64, true) {
         std.sys.Stdio.eprintln("write workspace identity: failed")
         return false
     }
@@ -458,6 +458,7 @@ pub fn ws_handoff_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, st
             std.sys.Stdio.eprintln("write handoff reference: failed")
             return false
         }
+        return true
     }
     print_out("${doc}\n")
     true
@@ -568,11 +569,11 @@ pub fn ws_adopt_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.
     let doc_bucket: str = ws_field(doc, "bucket")
     let bucket: str = if doc_bucket != "" { doc_bucket.clone() } else { "stow-workspace-${suffix}" }
     let created: str = wc_now()
-    if !ws_write_stow_identity(root.clone(), new_id.clone(), bucket.clone(), created.clone(), 0u64) {
+    if !ws_write_stow_identity(root.clone(), new_id.clone(), bucket.clone(), created.clone(), 0u64, false) {
         std.sys.Stdio.eprintln("write workspace identity: failed")
         return false
     }
-    let record: str = ws_record_json(new_id.clone(), root.clone(), root.clone(), bucket.clone(), registry.clone(), created)
+    let record: str = ws_record_json_full(new_id.clone(), root.clone(), root.clone(), bucket.clone(), registry.clone(), created.clone(), created, 0u64, 67108864u64, 10000u64, 0u64, 0u64, false)
     wc_make_dir(ws_workspaces_dir(registry))
     if !ws_write(ws_record_path(registry, new_id.clone()), std.bytes.of_str(record)) {
         std.sys.Stdio.eprintln("register workspace: failed")
@@ -581,27 +582,98 @@ pub fn ws_adopt_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.
     print_out("${ws_result_extra(new_id, root.clone(), root.clone(), bucket, manifest.id.clone(), registry.clone(), adopted_team)}\n")
     true
 }
-pub fn ws_prune_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+pub fn ws_collect_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
     let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), ws_flag(args, start, "team"))
-    let dir: str = ws_workspaces_dir(registry)
-    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
-    let removed: u64 = 0u64
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(registry.clone())? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+    let rows: Vec<(str, str)> = Vec.new<(str, str)>()
+    let now_ns: i64 = std.time.wall_ns()
     for entry in entries {
         let name: str = entry.name.clone()
-        if !name.ends_with(".json") { continue }
-        let path: str = ws_join(dir, name)
-        match ws_read_text(path) {
+        if name.starts_with(".") || !name.ends_with(".json") { continue }
+        match ws_read_text(ws_join(registry, name)) {
             .Some(record) => {
-                let root: str = ws_field(record, "root")
-                let exists: bool = try { std.sys.Fs.exists(root)? } catch { std.sys.IoError { .. } => false }
-                if !exists {
-                    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
-                    removed += 1u64
+                let id: str = ws_field(record, "id")
+                if id == "" { continue }
+                let dir: str = ws_field(record, "dir")
+                let ttl: u64 = ws_u64(record, "ttl_seconds")
+                let owned: bool = ws_bool_field(record, "owned")
+                let last_used: str = if ws_field(record, "last_used") != "" { ws_field(record, "last_used") } else { ws_field(record, "created") }
+                let used_ns: i64 = ws_epoch_ns(last_used)
+                let reason: str = if ttl == 0u64 { "no-ttl" } else if !owned { "adopted" } else if now_ns <= used_ns + ttl.to_i64() * 1_000_000_000i64 { "not-expired" } else { "expired" }
+                let removed: bool = reason == "expired"
+                if removed {
+                    let _ = try { std.os.remove_all(dir.clone())?; true } catch { std.os.Errno { .. } => false }
+                    let _ = try { std.sys.Fs.remove(ws_record_path(registry, id))?; true } catch { std.sys.IoError { .. } => false }
                 }
+                let item: str = "{\"id\":"
+                item.push(json_string(id.clone()))
+                item.push(",\"dir\":")
+                item.push(json_string(dir))
+                item.push(",\"removed\":")
+                item.push(if removed { "true" } else { "false" })
+                item.push(",\"reason\":")
+                item.push(json_string(reason))
+                item.push("}")
+                rows.push((id, item))
             },
             .None => {},
         }
     }
-    print_out("{\"version\":1,\"removed\":${removed}}\n")
+    rows.sort_by(|a: (str, str), b: (str, str)| -> std.Ordering { a.0.cmp(b.0) })
+    let out: str = "{\"version\":1,\"results\":["
+    for i in 0..rows.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(rows[i].1.clone())
+    }
+    out.push("]}")
+    print_out("${out}\n")
+    true
+}
+
+pub fn ws_prune_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), ws_flag(args, start, "team"))
+    let include_adopted: bool = ws_flag_bool(args, start, "include-adopted")
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(registry.clone())? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+    let rows: Vec<(str, str)> = Vec.new<(str, str)>()
+    let removed_count: u64 = 0u64
+    for entry in entries {
+        let name: str = entry.name.clone()
+        if name.starts_with(".") || !name.ends_with(".json") { continue }
+        match ws_read_text(ws_join(registry, name)) {
+            .Some(record) => {
+                let id: str = ws_field(record, "id")
+                if id == "" { continue }
+                let dir: str = ws_field(record, "dir")
+                let owned: bool = ws_bool_field(record, "owned")
+                let present: bool = try { let st: std.sys.Stat = std.sys.Fs.stat(dir.clone())?; st.kind is std.sys.FileKind.Dir }
+                    catch { std.sys.IoError { .. } => false }
+                let reason: str = if present { "present" } else if owned { "pruned" } else if include_adopted { "pruned-adopted" } else { "gone-adopted" }
+                let removed: bool = reason == "pruned" || reason == "pruned-adopted"
+                if removed {
+                    let _ = try { std.sys.Fs.remove(ws_record_path(registry, id))?; true } catch { std.sys.IoError { .. } => false }
+                    removed_count += 1u64
+                }
+                let item: str = "{\"id\":"
+                item.push(json_string(id.clone()))
+                item.push(",\"dir\":")
+                item.push(json_string(dir))
+                item.push(",\"removed\":")
+                item.push(if removed { "true" } else { "false" })
+                item.push(",\"reason\":")
+                item.push(json_string(reason))
+                item.push("}")
+                rows.push((id, item))
+            },
+            .None => {},
+        }
+    }
+    rows.sort_by(|a: (str, str), b: (str, str)| -> std.Ordering { a.0.cmp(b.0) })
+    let out: str = "{\"version\":1,\"count\":${rows.len()},\"removed\":${removed_count},\"results\":["
+    for i in 0..rows.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(rows[i].1.clone())
+    }
+    out.push("]}")
+    print_out("${out}\n")
     true
 }

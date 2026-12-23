@@ -9,26 +9,28 @@ pub struct CacheEntry {
     pub expires_ns: i64,
 }
 
-@derive(std.Json)
 pub struct OutboxEntry {
     pub id: str,
     pub operation: str,
     pub bucket: str,
     pub key: str,
+    pub source_bucket: str,
+    pub source_key: str,
+    pub version: str,
     pub content_type: str,
     pub metadata: Vec<MetaPair>,
     pub data: str,
     pub if_match: str,
     pub if_none_match: str,
+    pub prepared: bool,
+    pub created_at: str,
     pub attempts: u64,
+    pub next_attempt: str,
     pub terminal: bool,
     pub last_error: str,
-}
-
-@derive(std.Json)
-pub struct OutboxDoc {
-    pub version: u64,
-    pub entries: Vec<OutboxEntry>,
+    pub claim_owner: str,
+    pub claim_until: str,
+    pub attempted: bool,
 }
 
 pub struct RunthroughRuntime {
@@ -39,6 +41,7 @@ pub struct RunthroughRuntime {
     pub policy: str,
     pub outbox_path: str,
     pub outbox: Vec<OutboxEntry>,
+    pub outbox_seq: u64,
     pub outbox_attempts: u64,
     pub outbox_last_error: str,
     pub upstream: UpstreamConfig,
@@ -62,6 +65,7 @@ pub fn RunthroughRuntime.disabled() -> RunthroughRuntime needs { std.sys.Random 
         policy: "readThroughCache",
         outbox_path: "",
         outbox: Vec.new<OutboxEntry>(),
+        outbox_seq: 0u64,
         outbox_attempts: 0u64,
         outbox_last_error: "",
         upstream: UpstreamConfig.disabled(),
@@ -77,6 +81,155 @@ pub fn RunthroughRuntime.disabled() -> RunthroughRuntime needs { std.sys.Random 
     }
 }
 
+priv fn rt_cstr(c: std.json.Cursor, key: str) -> Option<str> {
+    try { Option<str>.Some(c.str_or(key, "")?) } catch { std.json.Bad { .. } => Option<str>.None }
+}
+
+priv fn rt_cstr_or(c: std.json.Cursor, key: str, fallback: str) -> str {
+    match rt_cstr(c, key) {
+        .Some(v) => v.clone(),
+        .None => fallback.clone(),
+    }
+}
+
+priv fn rt_cu64(c: std.json.Cursor, key: str) -> Option<u64> {
+    try { Option<u64>.Some(c.u64_or(key, 0u64)?) } catch { std.json.Bad { .. } => Option<u64>.None }
+}
+
+priv fn rt_cbool(c: std.json.Cursor, key: str) -> Option<bool> {
+    try { Option<bool>.Some(c.bool_or(key, false)?) } catch { std.json.Bad { .. } => Option<bool>.None }
+}
+
+priv fn rt_parse_seq(id: str) -> u64 {
+    if !id.starts_with("outbox-") { return 0u64 }
+    let tail: str = id[7u64..id.len()]
+    try { std.num.parse_u64(tail)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+}
+
+priv fn rt_outbox_copy(e: OutboxEntry) -> OutboxEntry {
+    OutboxEntry {
+        id: e.id.clone(), operation: e.operation.clone(), bucket: e.bucket.clone(), key: e.key.clone(),
+        source_bucket: e.source_bucket.clone(), source_key: e.source_key.clone(), version: e.version.clone(),
+        content_type: e.content_type.clone(), metadata: clone_pairs(e.metadata), data: e.data.clone(),
+        if_match: e.if_match.clone(), if_none_match: e.if_none_match.clone(), prepared: e.prepared,
+        created_at: e.created_at.clone(), attempts: e.attempts, next_attempt: e.next_attempt.clone(),
+        terminal: e.terminal, last_error: e.last_error.clone(), claim_owner: e.claim_owner.clone(),
+        claim_until: e.claim_until.clone(), attempted: e.attempted,
+    }
+}
+
+priv fn rt_parse_metadata(cursor: std.json.Cursor) -> Vec<MetaPair> {
+    let out: Vec<MetaPair> = Vec.new<MetaPair>()
+    let field: Option<std.json.Cursor> = try { cursor.opt_field("metadata")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+    match field {
+        .None => {},
+        .Some(start_cursor) => {
+            let arr: std.json.Cursor = start_cursor
+            loop {
+                let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+                match next {
+                    .None => break,
+                    .Some(item) => {
+                        let k: str = rt_cstr_or(item, "key", "")
+                        let v: str = rt_cstr_or(item, "value", "")
+                        if k != "" { out.push(MetaPair { key: k, value: v }) }
+                    },
+                }
+            }
+        },
+    }
+    out
+}
+
+priv fn rt_parse_outbox_entry(cursor: std.json.Cursor, fallback_id: str) -> Option<OutboxEntry> {
+    let mut_id: str = rt_cstr_or(cursor, "id", "")
+    if mut_id == "" { mut_id = fallback_id.clone() }
+    if mut_id == "" { return Option<OutboxEntry>.None }
+    Option<OutboxEntry>.Some(OutboxEntry {
+        id: mut_id.clone(),
+        operation: rt_cstr_or(cursor, "operation", ""),
+        bucket: rt_cstr_or(cursor, "bucket", ""),
+        key: rt_cstr_or(cursor, "key", ""),
+        source_bucket: rt_cstr_or(cursor, "source_bucket", ""),
+        source_key: rt_cstr_or(cursor, "source_key", ""),
+        version: rt_cstr_or(cursor, "version", ""),
+        content_type: rt_cstr_or(cursor, "content_type", ""),
+        metadata: rt_parse_metadata(cursor),
+        data: rt_cstr_or(cursor, "data", ""),
+        if_match: rt_cstr_or(cursor, "if_match", ""),
+        if_none_match: rt_cstr_or(cursor, "if_none_match", ""),
+        prepared: rt_cbool(cursor, "prepared") ?? false,
+        created_at: rt_cstr_or(cursor, "created_at", ""),
+        attempts: rt_cu64(cursor, "attempts") ?? 0u64,
+        next_attempt: rt_cstr_or(cursor, "next_attempt", ""),
+        terminal: rt_cbool(cursor, "terminal") ?? false,
+        last_error: rt_cstr_or(cursor, "last_error", ""),
+        claim_owner: rt_cstr_or(cursor, "claim_owner", ""),
+        claim_until: rt_cstr_or(cursor, "claim_until", ""),
+        attempted: rt_cbool(cursor, "attempted") ?? false,
+    })
+}
+
+priv fn rt_load_outbox(path: str) -> (Vec<OutboxEntry>, u64) needs { std.sys.Fs } {
+    let loaded: Vec<OutboxEntry> = Vec.new<OutboxEntry>()
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return (loaded, 0u64) }
+    let text: Option<str> = try { Option<str>.Some(std.sys.Fs.read_text(path)?) }
+        catch { std.sys.IoError { .. } => Option<str>.None, std.Malformed { .. } => Option<str>.None }
+    let raw: str = match text { .Some(v) => v, .None => return (loaded, 0u64) }
+    let bytes: Vec<u8> = std.bytes.of_str(raw)
+    let root: std.json.Cursor = std.json.Cursor.new(bytes)
+    let seq: u64 = rt_cu64(root, "seq") ?? 0u64
+    let entries_field: Option<std.json.Cursor> = try { root.opt_field("entries")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+    match entries_field {
+        .None => {
+            // Legacy Blood array root (no wrapper) or corrupt; leave empty.
+        },
+        .Some(entries_cursor) => {
+            let kind: Option<std.json.Kind> = try { Option<std.json.Kind>.Some(entries_cursor.kind()?) } catch { std.json.Bad { .. } => Option<std.json.Kind>.None }
+            match kind {
+                .Some(std.json.Kind.Object) => {
+                    let obj: std.json.Cursor = entries_cursor
+                    loop {
+                        let next: Option<std.json.Field> = try { obj.next_field()? } catch { std.json.Bad { .. } => Option<std.json.Field>.None }
+                        match next {
+                            .None => break,
+                            .Some(field) => {
+                                let key_opt: Option<str> = rt_key_str(field)
+                                let key: str = match key_opt { .Some(v) => v, .None => "" }
+                                match rt_parse_outbox_entry(field.value, key) {
+                                    .Some(entry) => loaded.push(entry),
+                                    .None => {},
+                                }
+                            },
+                        }
+                    }
+                },
+                .Some(std.json.Kind.Array) => {
+                    let arr: std.json.Cursor = entries_cursor
+                    loop {
+                        let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+                        match next {
+                            .None => break,
+                            .Some(item) => match rt_parse_outbox_entry(item, "") {
+                                .Some(entry) => loaded.push(entry),
+                                .None => {},
+                            },
+                        }
+                    }
+                },
+                _ => {},
+            }
+        },
+    }
+    let max_seq: u64 = seq
+    for e in loaded {
+        let parsed: u64 = rt_parse_seq(e.id.clone())
+        if parsed > max_seq { max_seq = parsed }
+    }
+    (loaded, max_seq)
+}
+
 pub fn RunthroughRuntime.open(config: UpstreamConfig, cache_dir: str, max_bytes: u64, max_objects: u64, ttl_ns: i64, offline: bool, revalidate: bool) -> Result<RunthroughRuntime, StoreError> needs { std.sys.Fs, std.sys.Random } {
     let cache: Store = match Store.open_filesystem(cache_dir) {
         .Ok(value) => value,
@@ -88,26 +241,14 @@ pub fn RunthroughRuntime.open(config: UpstreamConfig, cache_dir: str, max_bytes:
         virtual_hosted: config.virtual_hosted, allow_insecure_http: config.allow_insecure_http,
     }
     let outbox_path: str = std.path.join(cache_dir, "outbox.json")
-    let loaded_entries: Vec<OutboxEntry> = Vec.new<OutboxEntry>()
-    let exists: bool = try { std.sys.Fs.exists(outbox_path)? } catch { std.sys.IoError { .. } => false }
-    if exists {
-        let text: Option<str> = try { Option<str>.Some(std.sys.Fs.read_text(outbox_path)?) }
-            catch { std.sys.IoError { .. } => Option<str>.None, std.Malformed { .. } => Option<str>.None }
-        if text is .Some(raw) {
-            let doc: Option<OutboxDoc> = try { Option<OutboxDoc>.Some(std.json.decode<OutboxDoc>(raw)?) }
-                catch { std.json.Bad { .. } => Option<OutboxDoc>.None }
-            if doc is .Some(parsed) {
-                for e in parsed.entries { loaded_entries.push(OutboxEntry { id: e.id.clone(), operation: e.operation.clone(), bucket: e.bucket.clone(), key: e.key.clone(), content_type: e.content_type.clone(), metadata: clone_pairs(e.metadata), data: e.data.clone(), if_match: e.if_match.clone(), if_none_match: e.if_none_match.clone(), attempts: e.attempts, terminal: e.terminal, last_error: e.last_error.clone() }) }
-            }
-        }
-    }
+    let loaded: (Vec<OutboxEntry>, u64) = rt_load_outbox(outbox_path.clone())
     Result<RunthroughRuntime, StoreError>.Ok(RunthroughRuntime {
-        enabled: true, offline, revalidate, allow_live_writes: false, policy: "readThroughCache", outbox_path, outbox: loaded_entries, outbox_attempts: 0u64, outbox_last_error: "",
+        enabled: true, offline, revalidate, allow_live_writes: false, policy: "readThroughCache", outbox_path,
+        outbox: loaded.0, outbox_seq: loaded.1, outbox_attempts: 0u64, outbox_last_error: "",
         upstream: upstream_copy, cache, cache_dir: cache_dir.clone(), max_bytes, max_objects, ttl_ns,
         entries: Vec.new<CacheEntry>(), hits: 0u64, misses: 0u64, evictions: 0u64,
     })
 }
-
 priv fn rt_entry_index(rt: RunthroughRuntime, bucket: str, key: str) -> Option<u64> {
     for i in 0..rt.entries.len() {
         if rt.entries[i].bucket == bucket && rt.entries[i].key == key {
@@ -314,7 +455,7 @@ pub fn runthrough_snapshot(rt: RunthroughRuntime) -> CacheSnapshot needs { std.s
         if e.terminal { terminal += 1u64 } else { pending += 1u64 }
     }
     let out_entries: Vec<OutboxEntry> = Vec.new<OutboxEntry>()
-    for e in rt.outbox { out_entries.push(OutboxEntry { id: e.id.clone(), operation: e.operation.clone(), bucket: e.bucket.clone(), key: e.key.clone(), content_type: e.content_type.clone(), metadata: clone_pairs(e.metadata), data: e.data.clone(), if_match: e.if_match.clone(), if_none_match: e.if_none_match.clone(), attempts: e.attempts, terminal: e.terminal, last_error: e.last_error.clone() }) }
+    for e in rt.outbox { out_entries.push(rt_outbox_copy(e)) }
     CacheSnapshot { hits: rt.hits, misses: rt.misses, evictions: rt.evictions, entries, outbox_pending: pending, outbox_terminal: terminal, outbox_attempts: rt.outbox_attempts, outbox_last_error: rt.outbox_last_error.clone(), outbox_entries: out_entries }
 }
 
@@ -341,14 +482,87 @@ pub fn runthrough_list_metas(rt: RunthroughRuntime, bucket: str, prefix: str) ->
 }
 
 
+priv fn rt_key_str(f: std.json.Field) -> Option<str> {
+    try { Option<str>.Some(f.key_str()?) } catch { std.json.Bad { .. } => Option<str>.None }
+}
+
+priv fn rt_meta_json(metadata: Vec<MetaPair>) -> str {
+    let out: str = "["
+    for i in 0..metadata.len() {
+        if i > 0u64 { out.push(",") }
+        out.push("{\"key\":")
+        out.push(json_string(metadata[i].key))
+        out.push(",\"value\":")
+        out.push(json_string(metadata[i].value))
+        out.push("}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn outbox_entry_json(e: OutboxEntry) -> str {
+    let out: str = "{\"id\":"
+    out.push(json_string(e.id))
+    out.push(",\"operation\":")
+    out.push(json_string(e.operation))
+    out.push(",\"bucket\":")
+    out.push(json_string(e.bucket))
+    out.push(",\"key\":")
+    out.push(json_string(e.key))
+    out.push(",\"source_bucket\":")
+    out.push(json_string(e.source_bucket))
+    out.push(",\"source_key\":")
+    out.push(json_string(e.source_key))
+    out.push(",\"version\":")
+    out.push(json_string(e.version))
+    out.push(",\"upstream_version\":")
+    out.push(json_string(e.if_match))
+    out.push(",\"upstream_absent\":")
+    out.push(if e.if_none_match == "*" { "true" } else { "false" })
+    out.push(",\"prepared\":")
+    out.push(if e.prepared { "true" } else { "false" })
+    out.push(",\"created_at\":")
+    out.push(json_string(e.created_at))
+    out.push(",\"attempts\":${e.attempts},\"next_attempt\":")
+    let next_attempt: str = if e.next_attempt == "" { "0001-01-01T00:00:00Z" } else { e.next_attempt.clone() }
+    out.push(json_string(next_attempt))
+    out.push(",\"last_error\":")
+    out.push(json_string(e.last_error))
+    out.push(",\"terminal\":")
+    out.push(if e.terminal { "true" } else { "false" })
+    out.push(",\"claim_owner\":")
+    out.push(json_string(e.claim_owner))
+    out.push(",\"claim_until\":")
+    let claim_until: str = if e.claim_until == "" { "0001-01-01T00:00:00Z" } else { e.claim_until.clone() }
+    out.push(json_string(claim_until))
+    out.push(",\"attempted\":")
+    out.push(if e.attempted { "true" } else { "false" })
+    out.push(",\"content_type\":")
+    out.push(json_string(e.content_type))
+    out.push(",\"metadata\":")
+    out.push(rt_meta_json(e.metadata))
+    out.push(",\"data\":")
+    out.push(json_string(e.data))
+    out.push(",\"if_match\":")
+    out.push(json_string(e.if_match))
+    out.push(",\"if_none_match\":")
+    out.push(json_string(e.if_none_match))
+    out.push("}")
+    out
+}
+
 priv fn outbox_persist(rt: RunthroughRuntime) needs { std.sys.Fs } {
     if rt.outbox_path == "" { return }
-    let entries: Vec<OutboxEntry> = Vec.new<OutboxEntry>()
+    let text: str = "{\"version\":3,\"entries\":{"
+    let first: bool = true
     for e in rt.outbox {
-        entries.push(OutboxEntry { id: e.id.clone(), operation: e.operation.clone(), bucket: e.bucket.clone(), key: e.key.clone(), content_type: e.content_type.clone(), metadata: clone_pairs(e.metadata), data: e.data.clone(), if_match: e.if_match.clone(), if_none_match: e.if_none_match.clone(), attempts: e.attempts, terminal: e.terminal, last_error: e.last_error.clone() })
+        if !first { text.push(",") }
+        first = false
+        text.push(json_string(e.id.clone()))
+        text.push(":")
+        text.push(outbox_entry_json(e))
     }
-    let doc: OutboxDoc = OutboxDoc { version: 1u64, entries }
-    let text: str = std.json.encode(doc)
+    text.push("},\"prepared\":{},\"seq\":${rt.outbox_seq}}")
     let _ = try { std.sys.Fs.write_atomic(rt.outbox_path, std.bytes.of_str(text))?; true }
         catch { std.sys.IoError { .. } => false }
 }
@@ -367,6 +581,59 @@ pub fn runthrough_condition_etag(rt: RunthroughRuntime, bucket: str, key: str) -
     }
 }
 
+priv fn rt_effective_ct(value: str) -> str {
+    let trimmed: str = std.text.trim(value)
+    if trimmed == "" { return "application/octet-stream" }
+    std.text.lower(trimmed)
+}
+
+priv fn rt_meta_equal(a: Vec<MetaPair>, b: Vec<MetaPair>) -> bool {
+    if a.len() != b.len() { return false }
+    for left in a {
+        let lk: str = std.text.lower(left.key)
+        let found: bool = false
+        for right in b {
+            let rk: str = std.text.lower(right.key)
+            if lk == rk && left.value == right.value { found = true; break }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn rt_outbox_reconcile(rt: RunthroughRuntime, index: u64) -> bool needs { http.Client, std.sys.Clock } {
+    let entry: OutboxEntry = rt.outbox[index]
+    if entry.operation == "put" {
+        let decoded: Result<Vec<u8>, std.Malformed> = try { Result<Vec<u8>, std.Malformed>.Ok(std.enc.base64_decode_vec(std.bytes.of_str(entry.data), std.enc.Base64.Standard)?) }
+            catch { e => Result<Vec<u8>, std.Malformed>.Err(e) }
+        let wanted_len: u64 = match decoded { .Ok(v) => v.len(), .Err(_) => return false }
+        match upstream_head(rt.upstream, entry.bucket.clone(), entry.key.clone()) {
+            .Ok(remote) => {
+                if remote.size != wanted_len { return false }
+                if rt_effective_ct(remote.content_type) != rt_effective_ct(entry.content_type) { return false }
+                return rt_meta_equal(remote.metadata, entry.metadata)
+            },
+            .Err(_) => return false,
+        }
+    }
+    match upstream_head(rt.upstream, entry.bucket.clone(), entry.key.clone()) {
+        .Ok(_) => false,
+        .Err(e) => e.code == "ObjectNotFound",
+    }
+}
+
+priv fn rt_outbox_drop(mut rt: RunthroughRuntime, index: u64) needs { std.sys.Fs } {
+    let removed: Result<OutboxEntry, std.NotFound> = try { Result<OutboxEntry, std.NotFound>.Ok(rt.outbox.remove(index)?) }
+        catch { e => Result<OutboxEntry, std.NotFound>.Err(e) }
+    match removed {
+        .Ok(_) => {
+            rt.outbox_last_error = ""
+            outbox_persist(rt)
+        },
+        .Err(_) => {},
+    }
+}
+
 pub fn runthrough_outbox_process(mut rt: RunthroughRuntime, id: str) -> () needs { std.sys.Fs, std.sys.Clock, http.Client } {
     let index: u64 = match outbox_find(rt, id) {
         .Some(value) => value,
@@ -375,42 +642,61 @@ pub fn runthrough_outbox_process(mut rt: RunthroughRuntime, id: str) -> () needs
     let operation: str = rt.outbox[index].operation.clone()
     let bucket: str = rt.outbox[index].bucket.clone()
     let key: str = rt.outbox[index].key.clone()
+    for i in 0..index {
+        if !rt.outbox[i].terminal && rt.outbox[i].bucket == bucket && rt.outbox[i].key == key {
+            return
+        }
+    }
+    let attempted_before: bool = rt.outbox[index].attempted
+    if attempted_before {
+        if rt_outbox_reconcile(rt, index) {
+            rt_outbox_drop(mut rt, index)
+            return
+        }
+    }
     let content_type: str = rt.outbox[index].content_type.clone()
     let metadata: Vec<MetaPair> = clone_pairs(rt.outbox[index].metadata)
     let encoded: str = rt.outbox[index].data.clone()
     let if_match: str = rt.outbox[index].if_match.clone()
     let if_none_match: str = rt.outbox[index].if_none_match.clone()
     rt.outbox[index].attempts += 1u64
+    rt.outbox[index].attempted = true
     rt.outbox_attempts += 1u64
+    outbox_persist(rt)
     let result: Result<(), StoreError> = if operation == "put" {
-        let data: Vec<u8> = try { std.enc.base64_decode_vec(std.bytes.of_str(encoded), std.enc.Base64.Standard)? }
-            catch { std.Malformed { .. } => return }
+        let decoded: Result<Vec<u8>, std.Malformed> = try { Result<Vec<u8>, std.Malformed>.Ok(std.enc.base64_decode_vec(std.bytes.of_str(encoded), std.enc.Base64.Standard)?) }
+            catch { e => Result<Vec<u8>, std.Malformed>.Err(e) }
+        let data: Vec<u8> = match decoded { .Ok(v) => v, .Err(_) => { rt.outbox[index].last_error = "invalid_payload"; outbox_persist(rt); return } }
         upstream_put(rt.upstream, bucket, key, data, content_type, metadata, if_match, if_none_match)
     } else {
         upstream_delete(rt.upstream, bucket, key, if_match)
     }
     match result {
         .Ok(_) => {
-            let _ = try { rt.outbox.swap_remove(index)? } catch { std.NotFound { .. } => OutboxEntry { id: "", operation: "", bucket: "", key: "", content_type: "", metadata: Vec.new<MetaPair>(), data: "", if_match: "", if_none_match: "", attempts: 0u64, terminal: false, last_error: "" } }
-            rt.outbox_last_error = ""
-            outbox_persist(rt)
+            rt_outbox_drop(mut rt, index)
         },
         .Err(e) => {
-            let code: str = "upstream_error"
-            if e.code == "PreconditionFailed" { code = "conflict" }
-            rt.outbox[index].last_error = e.code.clone()
+            rt.outbox[index].last_error = e.message.clone()
             rt.outbox[index].terminal = e.code == "PreconditionFailed"
             rt.outbox_last_error = e.message.clone()
             outbox_persist(rt)
-            let _ = code
         },
     }
 }
 
 pub fn runthrough_outbox_enqueue(mut rt: RunthroughRuntime, operation: str, bucket: str, key: str, data: Vec<u8>, content_type: str, metadata: Vec<MetaPair>, if_match: str, if_none_match: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
-    let id: str = random_hex_32()
+    let next_seq: u64 = rt.outbox_seq + 1u64
+    let id: str = "outbox-${next_seq}"
+    rt.outbox_seq = next_seq
     let encoded: str = if data.len() > 0u64 { std.enc.base64_str(data, std.enc.Base64.Standard) } else { "" }
-    rt.outbox.push(OutboxEntry { id: id.clone(), operation: operation.clone(), bucket: bucket.clone(), key: key.clone(), content_type: content_type.clone(), metadata: clone_pairs(metadata), data: encoded, if_match: if_match.clone(), if_none_match: if_none_match.clone(), attempts: 0u64, terminal: false, last_error: "" })
+    let created_at: str = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+    rt.outbox.push(OutboxEntry {
+        id: id.clone(), operation: operation.clone(), bucket: bucket.clone(), key: key.clone(),
+        source_bucket: "", source_key: "", version: "", content_type: content_type.clone(),
+        metadata: clone_pairs(metadata), data: encoded, if_match: if_match.clone(), if_none_match: if_none_match.clone(),
+        prepared: false, created_at, attempts: 0u64, next_attempt: "", terminal: false, last_error: "",
+        claim_owner: "", claim_until: "", attempted: false,
+    })
     outbox_persist(rt)
     runthrough_outbox_process(mut rt, id)
 }
@@ -427,9 +713,15 @@ pub fn runthrough_retry_outbox(mut rt: RunthroughRuntime) -> bool needs { std.sy
 pub fn runthrough_discard_outbox(mut rt: RunthroughRuntime, id: str) -> bool needs { std.sys.Fs } {
     match outbox_find(rt, id) {
         .Some(index) => {
-            let _ = try { rt.outbox.swap_remove(index)? } catch { std.NotFound { .. } => OutboxEntry { id: "", operation: "", bucket: "", key: "", content_type: "", metadata: Vec.new(), data: "", if_match: "", if_none_match: "", attempts: 0u64, terminal: false, last_error: "" } }
-            outbox_persist(rt)
-            true
+            let removed: Result<OutboxEntry, std.NotFound> = try { Result<OutboxEntry, std.NotFound>.Ok(rt.outbox.remove(index)?) }
+                catch { e => Result<OutboxEntry, std.NotFound>.Err(e) }
+            match removed {
+                .Ok(_) => {
+                    outbox_persist(rt)
+                    true
+                },
+                .Err(_) => false,
+            }
         },
         .None => false,
     }

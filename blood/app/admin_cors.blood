@@ -352,14 +352,36 @@ priv fn admin_inspect(s: StoreState, query: str, snapshot: CacheSnapshot) -> htt
         out.push(json_string(e.bucket))
         out.push(",\"key\":")
         out.push(json_string(e.key))
-        out.push(",\"attempts\":${e.attempts},\"terminal\":${json_bool(e.terminal)},\"last_error\":")
-        out.push(json_string(e.last_error))
+        out.push(",\"source_bucket\":")
+        out.push(json_string(e.source_bucket))
+        out.push(",\"source_key\":")
+        out.push(json_string(e.source_key))
+        out.push(",\"version\":")
+        out.push(json_string(e.version))
+        out.push(",\"attempts\":${e.attempts},\"terminal\":${json_bool(e.terminal)},\"prepared\":${json_bool(e.prepared)},\"last_error\":")
+        out.push(json_string(outbox_error_class(e.last_error)))
+        out.push(",\"next_attempt\":")
+        out.push(json_string(e.next_attempt))
+        out.push(",\"claim_owner\":")
+        out.push(json_string(e.claim_owner))
+        out.push(",\"claim_until\":")
+        out.push(json_string(e.claim_until))
         out.push("}")
     }
     out.push("],\"outbox_prepared\":[],\"last_upstream_error\":")
     out.push(json_string(snapshot.outbox_last_error))
     out.push(",\"outbox_retry_attempts\":${snapshot.outbox_attempts}}")
     json_response(200u16, out)
+}
+
+priv fn outbox_error_class(message: str) -> str {
+    if message == "" { return "" }
+    let lower: str = std.text.lower(message)
+    if lower.contains("not found") { return "not_found" }
+    if lower.contains("timeout") || lower.contains("deadline") { return "timeout" }
+    if lower.contains("accessdenied") || lower.contains("signature") || lower.contains("credential") { return "authorization" }
+    if lower.contains("quota") || lower.contains("throttl") { return "capacity" }
+    "upstream_error"
 }
 
 priv fn rfc3339_from_ns(ns: i64) -> str {

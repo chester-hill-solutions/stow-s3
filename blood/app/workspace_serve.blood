@@ -1,42 +1,59 @@
 /// `workspace serve`: announce the workspace readiness record and wait for signals.
 namespace stow_blood;
 
-pub fn ws_serve_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Signals } {
+pub fn ws_serve_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Signals, std.sys.Net, std.sys.Clock, std.sys.Random } {
     let id: str = ws_flag(args, start, "id")
     if id == "" { std.sys.Stdio.eprintln("workspace serve requires --id"); return false }
-    let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), ws_flag(args, start, "team"))
-    let record: str = match ws_read_text(ws_record_path(registry, id)) { .Some(v) => v, .None => { std.sys.Stdio.eprintln("workspace not found: ${id}"); return false } }
+    let team: str = ws_flag(args, start, "team")
+    let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), team.clone())
+    let record: str = match ws_read_text(ws_record_path(registry.clone(), id.clone())) {
+        .Some(v) => v,
+        .None => { std.sys.Stdio.eprintln("workspace not found: ${id}"); return false },
+    }
+    let max_request_bytes: i64 = ws_flag_i64(args, start, "max-request-bytes", 8388608i64)
+    let max_concurrent: i64 = ws_flag_i64(args, start, "max-concurrent-requests", 16i64)
+    if max_request_bytes <= 0i64 || max_concurrent <= 0i64 {
+        std.sys.Stdio.eprintln("max-request-bytes and max-concurrent-requests must be positive")
+        return false
+    }
+    let listener: std.os.Fd = try { http.listen_on(http.LOOPBACK, 0u16)? }
+        catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("workspace serve: failed to bind loopback endpoint"); return false } }
+    let port: u16 = try { std.sys.Net.local_port(listener)? }
+        catch { std.sys.IoError { .. } => 0u16 }
     let root: str = ws_field(record, "root")
     let working: str = ws_field(record, "working_directory")
+    if working == "" { working = root.clone() }
     let bucket: str = ws_field(record, "bucket")
-    let team: str = ws_flag(args, start, "team")
-    let result: str = "{\"version\":1,\"workspace_id\":"
-    result.push(json_string(id))
-    result.push(",\"root\":")
-    result.push(json_string(root))
-    result.push(",\"working_directory\":")
-    result.push(json_string(working))
-    result.push(",\"bucket\":")
-    result.push(json_string(bucket))
-    result.push(",\"registry_dir\":")
-    result.push(json_string(registry))
-    if team != "" {
-        result.push(",\"team\":")
-        result.push(json_string(team))
-    }
-    result.push(",\"capabilities\":{\"backend\":\"workspace\",\"max_bytes\":0,\"max_objects\":0,\"persistent\":true,\"multipart\":true,\"upstream\":false,\"checkpoint_limits\":{\"max_bytes\":0,\"max_count\":0},\"registry_bound\":{\"max_workspaces\":0,\"in_use\":0,\"remaining\":0}},\"authority\":[]}\n")
+    let max_bytes: u64 = ws_u64(record, "max_bytes")
+    let max_objects: u64 = ws_u64(record, "max_objects")
+    let max_ckpt_bytes: u64 = ws_u64(record, "max_checkpoint_bytes")
+    let max_ckpt_count: u64 = ws_u64(record, "max_checkpoints")
+    let key_hex: str = random_hex_32()
+    let access_key: str = "STOW${key_hex[0u64..16u64].clone()}"
+    let secret_key: str = random_hex_32()
+    let base: str = ws_result_full(id.clone(), root.clone(), working.clone(), bucket.clone(), "", registry.clone(), team.clone(), max_bytes, max_objects, max_ckpt_bytes, max_ckpt_count, 0u64, 0u64, 0u64, 0u64, Vec.new<str>())
+    let result: str = base[0u64..base.len - 1u64].clone()
+    result.push(",\"max_multipart_uploads\":1,\"max_concurrent_requests\":${max_concurrent},\"max_request_bytes\":${max_request_bytes},\"endpoint\":")
+    result.push(json_string("http://127.0.0.1:${port}"))
+    result.push(",\"region\":\"us-east-1\",\"access_key_id\":")
+    result.push(json_string(access_key))
+    result.push(",\"secret_access_key\":")
+    result.push(json_string(secret_key))
+    result.push("}\n")
     let ready_fd: i32 = parse_i32(ws_flag(args, start, "ready-fd"), -1i32)
     if ready_fd >= 0i32 {
         if !write_ready_fd(ready_fd, result) {
             std.sys.Stdio.eprintln("workspace serve: failed to write readiness")
+            std.sys.Net.close_quiet(move listener)
             return false
         }
     } else {
         print_out(result)
     }
     let watcher: std.sys.SignalWatcher = try { std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])? }
-        catch { std.sys.IoError { .. } => return false }
+        catch { std.sys.IoError { .. } => { std.sys.Net.close_quiet(move listener); return false } }
     let _ = try { std.sys.Signals.wait(watcher, Option<u64>.None)?; true } catch { std.sys.IoError { .. } => false }
     std.sys.SignalWatcher.close(move watcher) ?? ()
+    std.sys.Net.close_quiet(move listener)
     true
 }

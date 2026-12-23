@@ -130,10 +130,10 @@ pub fn mcpwh_tool_call(registry: str, wid: str, export_root: str, adopt_root: st
         let suffix: str = hexid[0u64..16u64].clone()
         let bucket: str = "stow-workspace-${suffix}"
         let created: str = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
-        if !ws_write_stow_identity(root.clone(), new_id.clone(), bucket.clone(), created.clone(), 0u64) {
+        if !ws_write_stow_identity(root.clone(), new_id.clone(), bucket.clone(), created.clone(), 0u64, false) {
             return Option<str>.Some(mcpwh_error("unavailable"))
         }
-        let record: str = ws_record_json(new_id.clone(), root.clone(), root.clone(), bucket.clone(), registry.clone(), created)
+        let record: str = ws_record_json_full(new_id.clone(), root.clone(), root.clone(), bucket.clone(), registry.clone(), created.clone(), created, 0u64, 67108864u64, 10000u64, 0u64, 0u64, false)
         wc_make_dir(ws_workspaces_dir(registry))
         if !ws_write(ws_record_path(registry, new_id.clone()), std.bytes.of_str(record)) {
             return Option<str>.Some(mcpwh_error("unavailable"))
