@@ -256,3 +256,25 @@ pub fn runthrough_snapshot(rt: RunthroughRuntime) -> CacheSnapshot needs { std.s
     }
     CacheSnapshot { hits: rt.hits, misses: rt.misses, evictions: rt.evictions, entries }
 }
+
+
+/// Returns object metadata for a run-through list: upstream objects when online
+/// and permitted, otherwise the readable cached entries.
+pub fn runthrough_list_metas(rt: RunthroughRuntime, bucket: str, prefix: str) -> Vec<ObjectMeta> needs { std.sys.Clock, http.Client } {
+    let cache_items: Vec<ObjectMeta> = Vec.new<ObjectMeta>()
+    let now_ns: i64 = std.time.wall_ns()
+    for e in rt.entries {
+        if e.bucket != bucket { continue }
+        if prefix != "" && !e.key.starts_with(prefix) { continue }
+        if e.expires_ns > 0i64 && e.expires_ns <= now_ns { continue }
+        cache_items.push(clone_meta(e.meta))
+    }
+    if rt.offline || !rt_bucket_allowed(rt, bucket) {
+        return cache_items
+    }
+    let opts: UpstreamListOptions = UpstreamListOptions { prefix: prefix.clone(), delimiter: "", continuation_token: "", max_keys: 1000u64, start_after: "" }
+    match upstream_list(rt.upstream, bucket, opts) {
+        .Ok(result) => result.objects,
+        .Err(_) => cache_items,
+    }
+}

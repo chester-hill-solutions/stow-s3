@@ -1076,6 +1076,57 @@ pub fn handle_stow_http(state: std.sync.Shared<std.sync.Mutex<StoreState>>, cred
         .None => {},
     }
     let upload_id_query: str = query_str(query_text, "uploadId")
+    // Run-through listing merges local objects with upstream (or cache) objects.
+    if config.mode == "run-through" && method_id == METHOD_GET && key == "" && !query_present(query_text, "uploads") {
+        let list_prefix: str = query_str(query_text, "prefix")
+        let list_delimiter: str = query_str(query_text, "delimiter")
+        let list_v2: bool = query_str(query_text, "list-type") == "2"
+        let raw_max_keys: u64 = query_u64(query_text, "max-keys", 0u64)
+        let max_keys_page: u64 = if raw_max_keys == 0u64 || raw_max_keys > 1000u64 { 1000u64 } else { raw_max_keys }
+        let list_continuation: str = query_str(query_text, "continuation-token")
+        let list_marker: str = query_str(query_text, "marker")
+        let list_start_after: str = query_str(query_text, "start-after")
+        let list_encode_url: bool = query_str(query_text, "encoding-type") == "url"
+        if list_v2 && list_continuation != "" && validate_key(list_continuation).is_err() {
+            return with_cors(error_response(400u16, "InvalidArgument", "Invalid continuation token", resource_of(bucket, "")), config, origin)
+        }
+        let local_list: Result<Vec<ObjectMeta>, StoreError> = std.sync.Shared.with_mutex<StoreState, Result<Vec<ObjectMeta>, StoreError>>(state, |mut state_view: StoreState| -> Result<Vec<ObjectMeta>, StoreError> {
+            validate_bucket_name(bucket)?
+            let bi: u64 = bucket_index_or_fail(state_view, bucket)?
+            let items: Vec<ObjectMeta> = Vec.new<ObjectMeta>()
+            for o in state_view.buckets[bi].objects {
+                if list_prefix != "" && !o.meta.key.starts_with(list_prefix) { continue }
+                items.push(clone_meta(o.meta))
+            }
+            Result<Vec<ObjectMeta>, StoreError>.Ok(items)
+        })
+        let local_items: Vec<ObjectMeta> = match local_list {
+            .Ok(value) => value,
+            .Err(e) => return with_cors(store_error_response(e, resource_of(bucket, "")), config, origin),
+        }
+        let remote_items: Vec<ObjectMeta> = std.sync.Shared.with_mutex<RunthroughRuntime, Vec<ObjectMeta>>(runtime, |mut rt: RunthroughRuntime| -> Vec<ObjectMeta> {
+            runthrough_list_metas(rt, bucket, list_prefix)
+        })
+        let merged: Vec<ObjectMeta> = Vec.new<ObjectMeta>()
+        for item in local_items { merged.push(clone_meta(item)) }
+        for item in remote_items {
+            let seen: bool = false
+            for existing in merged {
+                if existing.key == item.key { seen = true; break }
+            }
+            if !seen { merged.push(clone_meta(item)) }
+        }
+        let opts: ListOptions = ListOptions {
+            prefix: list_prefix.clone(),
+            delimiter: list_delimiter.clone(),
+            continuation_token: if list_v2 { list_continuation.clone() } else { list_marker.clone() },
+            max_keys: max_keys_page,
+            start_after: list_start_after.clone(),
+        }
+        let result: ListResult = paginate_objects(merged, opts)
+        let body_xml: str = list_objects_xml(bucket, result, list_prefix, list_delimiter, max_keys_page, list_v2, list_marker, list_encode_url)
+        return with_cors(http.Response.text(200u16, body_xml).with_content_type("application/xml"), config, origin)
+    }
     // Run-through read-through for GET/HEAD of an object missing locally.
     if config.mode == "run-through" && (method_id == METHOD_GET || method_id == METHOD_HEAD) && key != "" && upload_id_query == "" {
         let bucket_exists: bool = std.sync.Shared.with_mutex<StoreState, bool>(state, |mut state_view: StoreState| -> bool {
