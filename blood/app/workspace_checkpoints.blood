@@ -326,6 +326,18 @@ pub fn ws_delta_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.
             out.push(item)
         }
     }
+    for rel in from_files {
+        let still_there = false
+        for new_rel in files { if new_rel == rel { still_there = true; break } }
+        if !still_there {
+            let item: str = "{\"path\":"
+            item.push(json_string(rel))
+            item.push(",\"op\":\"delete\"}")
+            if !first_change { out.push(",") }
+            first_change = false
+            out.push(item)
+        }
+    }
     out.push("]}")
     if !ws_write(output, std.bytes.of_str(out)) { return false }
     let resp: str = "{\"version\":1,\"delta\":"
@@ -357,11 +369,19 @@ pub fn ws_apply_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.
                     .Some(item) => {
                         let rel_opt: Option<str> = try { Option<str>.Some(item.str_or("path", "")?) } catch { std.json.Bad { .. } => Option<str>.None }
                         let data_opt: Option<str> = try { Option<str>.Some(item.str_or("data_base64", "")?) } catch { std.json.Bad { .. } => Option<str>.None }
+                        let op_opt: Option<str> = try { Option<str>.Some(item.str_or("op", "put")?) } catch { std.json.Bad { .. } => Option<str>.None }
+                        let op: str = match op_opt { .Some(v) => v, .None => "put" }
                         let rel: str = match rel_opt { .Some(v) => v, .None => "" }
                         let encoded: str = match data_opt { .Some(v) => v, .None => "" }
                         if rel != "" {
-                            let decoded: Vec<u8> = try { std.enc.base64_decode_vec(std.bytes.of_str(encoded), std.enc.Base64.Standard)? } catch { std.Malformed { .. } => Vec.new<u8>() }
-                            if ws_write(std.path.join(working, rel), decoded) { applied += 1u64 }
+                            if op == "delete" {
+                                let target: str = std.path.join(working, rel)
+                                let _ = try { std.sys.Fs.remove(target)?; true } catch { std.sys.IoError { .. } => false }
+                                applied += 1u64
+                            } else {
+                                let decoded: Vec<u8> = try { std.enc.base64_decode_vec(std.bytes.of_str(encoded), std.enc.Base64.Standard)? } catch { std.Malformed { .. } => Vec.new<u8>() }
+                                if ws_write(std.path.join(working, rel), decoded) { applied += 1u64 }
+                            }
                         }
                     },
                 }

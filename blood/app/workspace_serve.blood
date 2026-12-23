@@ -1,0 +1,42 @@
+/// `workspace serve`: announce the workspace readiness record and wait for signals.
+namespace stow_blood;
+
+pub fn ws_serve_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Signals } {
+    let id: str = ws_flag(args, start, "id")
+    if id == "" { std.sys.Stdio.eprintln("workspace serve requires --id"); return false }
+    let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), ws_flag(args, start, "team"))
+    let record: str = match ws_read_text(ws_record_path(registry, id)) { .Some(v) => v, .None => { std.sys.Stdio.eprintln("workspace not found: ${id}"); return false } }
+    let root: str = ws_field(record, "root")
+    let working: str = ws_field(record, "working_directory")
+    let bucket: str = ws_field(record, "bucket")
+    let team: str = ws_flag(args, start, "team")
+    let result: str = "{\"version\":1,\"workspace_id\":"
+    result.push(json_string(id))
+    result.push(",\"root\":")
+    result.push(json_string(root))
+    result.push(",\"working_directory\":")
+    result.push(json_string(working))
+    result.push(",\"bucket\":")
+    result.push(json_string(bucket))
+    result.push(",\"registry_dir\":")
+    result.push(json_string(registry))
+    if team != "" {
+        result.push(",\"team\":")
+        result.push(json_string(team))
+    }
+    result.push(",\"capabilities\":{\"backend\":\"workspace\",\"max_bytes\":0,\"max_objects\":0,\"persistent\":true,\"multipart\":true,\"upstream\":false,\"checkpoint_limits\":{\"max_bytes\":0,\"max_count\":0},\"registry_bound\":{\"max_workspaces\":0,\"in_use\":0,\"remaining\":0}},\"authority\":[]}\n")
+    let ready_fd: i32 = parse_i32(ws_flag(args, start, "ready-fd"), -1i32)
+    if ready_fd >= 0i32 {
+        if !write_ready_fd(ready_fd, result) {
+            std.sys.Stdio.eprintln("workspace serve: failed to write readiness")
+            return false
+        }
+    } else {
+        print_out(result)
+    }
+    let watcher: std.sys.SignalWatcher = try { std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])? }
+        catch { std.sys.IoError { .. } => return false }
+    let _ = try { std.sys.Signals.wait(watcher, Option<u64>.None)?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.SignalWatcher.close(move watcher) ?? ()
+    true
+}
