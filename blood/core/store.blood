@@ -472,7 +472,7 @@ pub fn put_object_owned(mut s: StoreState, bucket: str, key: str, move data: Vec
         .None => "",
     }
     check_write_preconditions(opts.if_match, opts.if_none_match, exists, existing_etag)?
-    if opts.guard_present {
+    if opts.guard_present || opts.guard_absent {
         match existing_idx {
             .Some(oi) => {
                 if opts.guard_absent {
@@ -1104,6 +1104,9 @@ pub fn list_multipart_uploads(s: StoreState, bucket: str, opts: ListUploadsOptio
 
 @derive(Copy)
 pub struct Usage { bytes: u64, objects: u64 }
+
+pub fn Usage.bytes(u: Usage) -> u64 { u.bytes }
+pub fn Usage.objects(u: Usage) -> u64 { u.objects }
 
 pub fn scan_object_usage(s: StoreState, bucket: str) -> Result<Usage, StoreError> {
     validate_bucket_name(bucket)?

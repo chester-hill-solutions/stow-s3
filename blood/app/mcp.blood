@@ -1,0 +1,927 @@
+/// MCP (Model Context Protocol) stdio server for the object-store profile.
+///
+/// The server speaks newline-delimited JSON-RPC 2.0 on stdin/stdout and exposes
+/// the five bounded object tools: read-for-save, guarded save, resolve, release
+/// observation and capabilities.
+namespace stow_blood;
+
+priv const MCP_MAX_RESPONSE_BYTES: u64 = 262144u64
+priv const MCP_MAX_OBJECT_PAYLOAD: u64 = 65536u64
+priv const MCP_MAX_OBSERVATIONS: u64 = 256u64
+priv const MCP_OBSERVATION_TTL_NS: i64 = 900_000_000_000i64
+priv const MCP_MAX_WORKSPACE_FILE_BYTES: i64 = 1048576i64
+priv const MCP_OBJECT_GUIDE: str = "This host exposes one configured bucket. Read before editing and use its live observation token with a persisted random request_key. Use replace:true only for deliberate replacement. Preserve the same token, request key, bytes and options on live retries. After reopening, resolve the original key instead of reading again and blindly retrying. Only outcome=committed proves a save; not_found does not prove no prior effect. Observation tokens expire after 15 minutes, are bounded and can be released. These tools do not coordinate arbitrary host file edits, grant resource ACLs, or retain historical object bodies."
+
+priv struct McpObservation {
+    token: str,
+    key: str,
+    guard_present: bool,
+    guard_absent: bool,
+    fingerprint: str,
+    expires_ns: i64,
+}
+
+priv struct McpObservations {
+    entries: Vec<McpObservation>,
+}
+
+priv struct McpObjectConfig {
+    dir: str,
+    bucket: str,
+    max_bytes: u64,
+    max_objects: u64,
+    max_object_bytes: u64,
+    max_observations: u64,
+    create_bucket: bool,
+    read_only: bool,
+    browser: bool,
+}
+
+priv struct McpFlags {
+    visited_object_dir: bool,
+    visited_bucket: bool,
+    visited_any_workspace: bool,
+    visited_max_bytes: bool,
+    visited_max_objects: bool,
+    visited_max_object_bytes: bool,
+    visited_max_observations: bool,
+    visited_create_bucket: bool,
+    visited_read_only: bool,
+    visited_browser: bool,
+    object_dir: str,
+    bucket: str,
+    max_bytes: i64,
+    max_objects: i64,
+    max_object_bytes: i64,
+    max_observations: i64,
+    create_bucket: bool,
+    read_only: bool,
+    browser: bool,
+    parse_error: str,
+    help: bool,
+    version: bool,
+}
+
+priv fn mcp_flags_default() -> McpFlags {
+    McpFlags {
+        visited_object_dir: false,
+        visited_bucket: false,
+        visited_any_workspace: false,
+        visited_max_bytes: false,
+        visited_max_objects: false,
+        visited_max_object_bytes: false,
+        visited_max_observations: false,
+        visited_create_bucket: false,
+        visited_read_only: false,
+        visited_browser: false,
+        object_dir: "",
+        bucket: "",
+        max_bytes: 1073741824i64,
+        max_objects: 10000i64,
+        max_object_bytes: 65536i64,
+        max_observations: 256i64,
+        create_bucket: false,
+        read_only: false,
+        browser: false,
+        parse_error: "",
+        help: false,
+        version: false,
+    }
+}
+
+priv fn mcp_parse_i64(value: str, fallback: i64) -> i64 {
+    try { std.num.parse_i64(value)? }
+    catch { std.Malformed { .. } => fallback, std.Overflow { .. } => fallback }
+}
+
+priv fn mcp_parse_bool_flag(raw: str, fallback: bool) -> bool {
+    let value: str = std.text.lower(std.text.trim(raw))
+    if value == "true" || value == "1" || value == "t" || value == "yes" {
+        return true
+    }
+    if value == "false" || value == "0" || value == "f" || value == "no" {
+        return false
+    }
+    fallback
+}
+
+priv fn mcp_parse_flags(args: Vec<str>, start: u64) -> McpFlags {
+    let flags: McpFlags = mcp_flags_default()
+    let i: u64 = start
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--help" || arg == "-h" || arg == "-help" {
+            flags.help = true
+        } else if arg == "--version" || arg == "-version" || arg == "-v" {
+            flags.version = true
+        } else if arg == "--object-dir" && i + 1u64 < args.len() {
+            flags.object_dir = args[i + 1u64].clone()
+            flags.visited_object_dir = true
+            i += 1u64
+        } else if arg.starts_with("--object-dir=") {
+            flags.object_dir = arg[13u64..arg.len()].clone()
+            flags.visited_object_dir = true
+        } else if arg == "--bucket" && i + 1u64 < args.len() {
+            flags.bucket = args[i + 1u64].clone()
+            flags.visited_bucket = true
+            i += 1u64
+        } else if arg.starts_with("--bucket=") {
+            flags.bucket = arg[9u64..arg.len()].clone()
+            flags.visited_bucket = true
+        } else if arg == "--max-bytes" && i + 1u64 < args.len() {
+            flags.max_bytes = mcp_parse_i64(args[i + 1u64], -1i64)
+            flags.visited_max_bytes = true
+            i += 1u64
+        } else if arg.starts_with("--max-bytes=") {
+            flags.max_bytes = mcp_parse_i64(arg[12u64..arg.len()], -1i64)
+            flags.visited_max_bytes = true
+        } else if arg == "--max-objects" && i + 1u64 < args.len() {
+            flags.max_objects = mcp_parse_i64(args[i + 1u64], -1i64)
+            flags.visited_max_objects = true
+            i += 1u64
+        } else if arg.starts_with("--max-objects=") {
+            flags.max_objects = mcp_parse_i64(arg[14u64..arg.len()], -1i64)
+            flags.visited_max_objects = true
+        } else if arg == "--max-object-bytes" && i + 1u64 < args.len() {
+            flags.max_object_bytes = mcp_parse_i64(args[i + 1u64], -1i64)
+            flags.visited_max_object_bytes = true
+            i += 1u64
+        } else if arg.starts_with("--max-object-bytes=") {
+            flags.max_object_bytes = mcp_parse_i64(arg[19u64..arg.len()], -1i64)
+            flags.visited_max_object_bytes = true
+        } else if arg == "--max-observations" && i + 1u64 < args.len() {
+            flags.max_observations = mcp_parse_i64(args[i + 1u64], -1i64)
+            flags.visited_max_observations = true
+            i += 1u64
+        } else if arg.starts_with("--max-observations=") {
+            flags.max_observations = mcp_parse_i64(arg[19u64..arg.len()], -1i64)
+            flags.visited_max_observations = true
+        } else if arg == "--create-bucket" {
+            flags.create_bucket = true
+            flags.visited_create_bucket = true
+        } else if arg.starts_with("--create-bucket=") {
+            flags.create_bucket = mcp_parse_bool_flag(arg[16u64..arg.len()], false)
+            flags.visited_create_bucket = true
+        } else if arg == "--read-only" {
+            flags.read_only = true
+            flags.visited_read_only = true
+        } else if arg.starts_with("--read-only=") {
+            flags.read_only = mcp_parse_bool_flag(arg[12u64..arg.len()], false)
+            flags.visited_read_only = true
+        } else if arg == "--browser" {
+            flags.browser = true
+            flags.visited_browser = true
+        } else if arg.starts_with("--browser=") {
+            flags.browser = mcp_parse_bool_flag(arg[10u64..arg.len()], false)
+            flags.visited_browser = true
+        } else if arg == "--registry-dir" || arg == "--workspace-id" || arg == "--checkpoint-id"
+            || arg == "--max-files" || arg == "--export-root" || arg == "--adopt-root"
+            || arg == "--timeout" || arg == "--workspace-files" || arg == "--resources-only"
+            || arg == "--read-root" || arg == "--workspace-edit" || arg == "--write-root"
+            || arg == "--coordination" || arg == "--recover-file-saves" || arg == "--max-file-bytes"
+            || arg == "--http-addr" || arg == "--mcp-token" || arg == "--allow-insecure-remote" {
+            flags.visited_any_workspace = true
+            if i + 1u64 < args.len() && !arg.starts_with("--") {
+                if arg == "--registry-dir" || arg == "--workspace-id" || arg == "--checkpoint-id"
+                    || arg == "--max-files" || arg == "--export-root" || arg == "--adopt-root"
+                    || arg == "--timeout" || arg == "--read-root" || arg == "--write-root"
+                    || arg == "--coordination" || arg == "--max-file-bytes" || arg == "--http-addr"
+                    || arg == "--mcp-token" {
+                    i += 1u64
+                }
+            }
+        } else if arg.starts_with("--registry-dir=") || arg.starts_with("--workspace-id=")
+            || arg.starts_with("--checkpoint-id=") || arg.starts_with("--max-files=")
+            || arg.starts_with("--export-root=") || arg.starts_with("--adopt-root=")
+            || arg.starts_with("--timeout=") || arg.starts_with("--workspace-files=")
+            || arg.starts_with("--resources-only=") || arg.starts_with("--read-root=")
+            || arg.starts_with("--workspace-edit=") || arg.starts_with("--write-root=")
+            || arg.starts_with("--coordination=") || arg.starts_with("--recover-file-saves=")
+            || arg.starts_with("--max-file-bytes=") || arg.starts_with("--browser=") {
+            flags.visited_any_workspace = true
+        } else {
+            flags.parse_error = "mcp takes flags only"
+        }
+        i += 1u64
+    }
+    flags
+}
+
+priv fn mcp_validate_flags(flags: McpFlags) -> Option<McpObjectConfig> {
+    if flags.parse_error != "" {
+        return Option<McpObjectConfig>.None
+    }
+    let object_mode: bool = flags.visited_object_dir || flags.visited_bucket
+    if !object_mode {
+        return Option<McpObjectConfig>.None
+    }
+    if flags.visited_any_workspace {
+        return Option<McpObjectConfig>.None
+    }
+    if flags.object_dir == "" || validate_bucket_name(flags.bucket).is_err() {
+        return Option<McpObjectConfig>.None
+    }
+    if flags.read_only && flags.create_bucket {
+        return Option<McpObjectConfig>.None
+    }
+    if flags.max_bytes < 0i64 || flags.max_objects < 0i64 || flags.max_object_bytes < 0i64 || flags.max_observations < 0i64 {
+        return Option<McpObjectConfig>.None
+    }
+    if flags.max_object_bytes > 65536i64 || flags.max_observations > 256i64 {
+        return Option<McpObjectConfig>.None
+    }
+    let max_object_bytes: u64 = if flags.max_object_bytes == 0i64 { MCP_MAX_OBJECT_PAYLOAD } else { flags.max_object_bytes.to_u64() }
+    let max_observations: u64 = if flags.max_observations == 0i64 { MCP_MAX_OBSERVATIONS } else { flags.max_observations.to_u64() }
+    Option<McpObjectConfig>.Some(McpObjectConfig {
+        dir: flags.object_dir.clone(),
+        bucket: flags.bucket.clone(),
+        max_bytes: flags.max_bytes.to_u64(),
+        max_objects: flags.max_objects.to_u64(),
+        max_object_bytes,
+        max_observations,
+        create_bucket: flags.create_bucket,
+        read_only: flags.read_only,
+        browser: flags.browser,
+    })
+}
+
+priv fn mcp_reap(mut obs: McpObservations, now_ns: i64) {
+    let kept: Vec<McpObservation> = Vec.new<McpObservation>()
+    for e in obs.entries {
+        if e.expires_ns > now_ns {
+            kept.push(McpObservation {
+                token: e.token.clone(), key: e.key.clone(), guard_present: e.guard_present,
+                guard_absent: e.guard_absent, fingerprint: e.fingerprint.clone(), expires_ns: e.expires_ns,
+            })
+        }
+    }
+    obs.entries = kept
+}
+
+priv fn mcp_remove_token(mut obs: McpObservations, token: str) {
+    let kept: Vec<McpObservation> = Vec.new<McpObservation>()
+    for e in obs.entries {
+        if e.token != token {
+            kept.push(McpObservation {
+                token: e.token.clone(), key: e.key.clone(), guard_present: e.guard_present,
+                guard_absent: e.guard_absent, fingerprint: e.fingerprint.clone(), expires_ns: e.expires_ns,
+            })
+        }
+    }
+    obs.entries = kept
+}
+
+priv fn mcp_find_observation(obs: McpObservations, token: str) -> Option<u64> {
+    for i in 0..obs.entries.len() {
+        if obs.entries[i].token == token {
+            return Option<u64>.Some(i)
+        }
+    }
+    Option<u64>.None
+}
+
+priv fn mcp_retain_observation(mut obs: McpObservations, key: str, guard_present: bool, guard_absent: bool, fingerprint: str, max_observations: u64) -> Option<str> needs { std.sys.Random, std.sys.Clock } {
+    let now_ns: i64 = std.time.wall_ns()
+    mcp_reap(mut obs, now_ns)
+    if obs.entries.len() >= max_observations {
+        return Option<str>.None
+    }
+    let token: str = random_hex_32()
+    obs.entries.push(McpObservation {
+        token: token.clone(), key: key.clone(), guard_present, guard_absent,
+        fingerprint: fingerprint.clone(), expires_ns: now_ns + MCP_OBSERVATION_TTL_NS,
+    })
+    Option<str>.Some(token)
+}
+
+priv fn mcp_error_message(code: str) -> str {
+    if code == "denied" { return "object operation denied" }
+    if code == "unavailable" { return "object operation unavailable" }
+    if code == "conflict" || code == "request_conflict" || code == "not_found"
+        || code == "not_committed" || code == "retention_full" || code == "quota_exceeded"
+        || code == "unsupported" {
+        return "object operation ${code}"
+    }
+    "object request ${code}"
+}
+
+priv fn mcp_map_store_code(code: str) -> str {
+    if code == "ObjectNotFound" { return "not_found" }
+    if code == "SaveConflict" { return "conflict" }
+    if code == "SaveRequestConflict" { return "request_conflict" }
+    if code == "SaveRequestNotFound" { return "not_found" }
+    if code == "SaveRequestNotCommitted" { return "not_committed" }
+    if code == "SaveRequestFull" { return "retention_full" }
+    if code == "QuotaExceeded" { return "quota_exceeded" }
+    if code == "InvalidSaveCondition" || code == "InvalidSaveRequest" || code == "InvalidKey" || code == "InvalidBucketName" {
+        return "invalid"
+    }
+    "unavailable"
+}
+
+priv fn mcp_pairs_json(pairs: Vec<MetaPair>) -> str {
+    let out: str = "{"
+    let first: bool = true
+    for p in pairs {
+        if !first { out.push(",") }
+        first = false
+        out.push(json_string(p.key))
+        out.push(":")
+        out.push(json_string(p.value))
+    }
+    out.push("}")
+    out
+}
+
+priv fn mcp_object_json(meta: ObjectMeta, data_base64: str, include_data: bool) -> str {
+    let out: str = "{\"key\":"
+    out.push(json_string(meta.key))
+    out.push(",\"size\":${meta.size}")
+    out.push(",\"etag\":")
+    out.push(json_string(meta.etag))
+    if meta.content_type != "" {
+        out.push(",\"content_type\":")
+        out.push(json_string(meta.content_type))
+    }
+    if meta.metadata.len() > 0u64 {
+        out.push(",\"metadata\":")
+        out.push(mcp_pairs_json(clone_pairs(meta.metadata)))
+    }
+    out.push(",\"last_modified\":")
+    out.push(json_string(meta.last_modified))
+    if include_data && data_base64 != "" {
+        out.push(",\"data_base64\":")
+        out.push(json_string(data_base64))
+    }
+    out.push("}")
+    out
+}
+
+priv fn mcp_envelope(outcome: str, available: bool, object_json: str, has_object: bool, observation_token: str, absent: bool, replayed: bool, released: bool, capabilities_json: str, error_code: str) -> str {
+    let out: str = "{\"version\":1,\"outcome\":"
+    out.push(json_string(outcome))
+    out.push(",\"available\":${json_bool(available)}")
+    if has_object {
+        out.push(",\"object\":")
+        out.push(object_json)
+    }
+    if observation_token != "" {
+        out.push(",\"observation_token\":")
+        out.push(json_string(observation_token))
+    }
+    out.push(",\"absent\":${json_bool(absent)},\"replayed\":${json_bool(replayed)}")
+    if released {
+        out.push(",\"released\":true")
+    }
+    if capabilities_json != "" {
+        out.push(",\"capabilities\":")
+        out.push(capabilities_json)
+    }
+    if error_code != "" {
+        out.push(",\"error\":{\"code\":")
+        out.push(json_string(error_code))
+        out.push(",\"message\":")
+        out.push(json_string(mcp_error_message(error_code)))
+        out.push("}")
+    }
+    out.push("}")
+    out
+}
+
+priv fn mcp_minimal_envelope(outcome: str, replayed: bool, code: str) -> str {
+    let out: str = "{\"version\":1,\"outcome\":"
+    out.push(json_string(outcome))
+    out.push(",\"available\":false,\"absent\":false,\"replayed\":${json_bool(replayed)},\"error\":{\"code\":")
+    out.push(json_string(code))
+    out.push(",\"message\":")
+    out.push(json_string(mcp_error_message(code)))
+    out.push("}}")
+    out
+}
+
+priv fn mcp_envelope_ok(outcome: str, available: bool, object_json: str, has_object: bool, observation_token: str, absent: bool, replayed: bool, released: bool, capabilities_json: str) -> str {
+    let body: str = mcp_envelope(outcome, available, object_json, has_object, observation_token, absent, replayed, released, capabilities_json, "")
+    if body.len > MCP_MAX_RESPONSE_BYTES {
+        return mcp_minimal_envelope(outcome, replayed, "response_too_large")
+    }
+    body
+}
+
+priv fn mcp_envelope_err(outcome: str, replayed: bool, code: str) -> str {
+    mcp_envelope(outcome, false, "", false, "", false, replayed, false, "", code)
+}
+
+priv fn mcp_error_of(result: str) -> bool {
+    result.contains("\"error\":{")
+}
+
+priv fn mcp_json_response(id_raw: str, result_body: str) -> str {
+    let out: str = "{\"jsonrpc\":\"2.0\",\"id\":"
+    out.push(id_raw)
+    out.push(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":")
+    out.push(json_string(result_body))
+    out.push("}],\"structuredContent\":")
+    out.push(result_body)
+    out.push(",\"isError\":${json_bool(mcp_error_of(result_body))}}}")
+    out
+}
+
+priv fn mcp_simple_result(id_raw: str, result_json: str) -> str {
+    let out: str = "{\"jsonrpc\":\"2.0\",\"id\":"
+    out.push(id_raw)
+    out.push(",\"result\":")
+    out.push(result_json)
+    out.push("}")
+    out
+}
+
+priv fn mcp_json_error_response(id_raw: str, code: i64, message: str) -> str {
+    let out: str = "{\"jsonrpc\":\"2.0\",\"id\":"
+    out.push(id_raw)
+    out.push(",\"error\":{\"code\":${code},\"message\":")
+    out.push(json_string(message))
+    out.push("}}")
+    out
+}
+
+priv fn mcp_arg_str(args: std.json.Cursor, key: str) -> str {
+    let parsed: Option<str> = try { Option<str>.Some(args.str_or(key, "")?) }
+        catch { std.json.Bad { .. } => Option<str>.None }
+    match parsed {
+        .Some(value) => value,
+        .None => "",
+    }
+}
+
+priv fn mcp_arg_bool(args: std.json.Cursor, key: str) -> bool {
+    let parsed: Option<bool> = try { Option<bool>.Some(args.bool_or(key, false)?) }
+        catch { std.json.Bad { .. } => Option<bool>.None }
+    match parsed {
+        .Some(value) => value,
+        .None => false,
+    }
+}
+
+priv fn mcp_parse_metadata(args: std.json.Cursor) -> Option<Vec<MetaPair>> {
+    let field: Option<std.json.Cursor> = try { args.opt_field("metadata")? }
+        catch { std.json.Bad { .. } => return Option<Vec<MetaPair>>.None }
+    match field {
+        .None => Option<Vec<MetaPair>>.Some(Vec.new<MetaPair>()),
+        .Some(meta_cursor) => {
+            let pairs: Vec<MetaPair> = Vec.new<MetaPair>()
+            let meta_walk: std.json.Cursor = meta_cursor
+            let running: bool = true
+            while running {
+                let next: Option<std.json.Field> = try { meta_walk.next_field()? }
+                    catch { std.json.Bad { .. } => return Option<Vec<MetaPair>>.None }
+                match next {
+                    .None => running = false,
+                    .Some(field_value) => {
+                        let key: str = std.text.from_utf8_lossy(field_value.key_raw)
+                        let value: str = try { field_value.value.as_str()? }
+                            catch { std.json.Bad { .. } => return Option<Vec<MetaPair>>.None }
+                        pairs.push(MetaPair { key, value })
+                    },
+                }
+            }
+            Option<Vec<MetaPair>>.Some(pairs)
+        },
+    }
+}
+
+priv fn mcp_read_tool(mut store: Store, mut obs: McpObservations, config: McpObjectConfig, args: std.json.Cursor) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let key: str = mcp_arg_str(args, "key")
+    if validate_key(key).is_err() {
+        return mcp_envelope_err("unknown", false, "invalid")
+    }
+    let now_ns: i64 = std.time.wall_ns()
+    mcp_reap(mut obs, now_ns)
+    if obs.entries.len() >= config.max_observations {
+        return mcp_envelope_err("unknown", false, "observation_full")
+    }
+    match store.head_object(config.bucket, key) {
+        .Err(e) => {
+            if e.code == "ObjectNotFound" {
+                match mcp_retain_observation(mut obs, key, false, true, "", config.max_observations) {
+                    .None => return mcp_envelope_err("unknown", false, "observation_full"),
+                    .Some(token) => return mcp_envelope_ok("ok", true, "", false, token, true, false, false, ""),
+                }
+            }
+            return mcp_envelope_err("unknown", false, mcp_map_store_code(e.code))
+        },
+        .Ok(meta) => {
+            if meta.size > config.max_object_bytes {
+                return mcp_envelope_err("unknown", false, "payload_too_large")
+            }
+            match store.get_object(config.bucket, key) {
+                .Err(e) => return mcp_envelope_err("unknown", false, mcp_map_store_code(e.code)),
+                .Ok(entry) => {
+                    let fingerprint: str = object_fingerprint(entry.meta, entry.data)
+                    let token: str = match mcp_retain_observation(mut obs, key, true, false, fingerprint, config.max_observations) {
+                        .Some(value) => value,
+                        .None => return mcp_envelope_err("unknown", false, "observation_full"),
+                    }
+                    let encoded: str = if entry.data.len() > 0u64 { std.enc.base64_str(entry.data, std.enc.Base64.Standard) } else { "" }
+                    let object_json: str = mcp_object_json(entry.meta, encoded, true)
+                    let body: str = mcp_envelope_ok("ok", true, object_json, true, token, false, false, false, "")
+                    if mcp_error_of(body) {
+                        mcp_remove_token(mut obs, token)
+                    }
+                    body
+                },
+            }
+        },
+    }
+}
+
+priv fn mcp_save_failure(code: str, outcome: str) -> str {
+    mcp_envelope_err(outcome, false, code)
+}
+
+priv fn mcp_save_tool(mut store: Store, mut obs: McpObservations, config: McpObjectConfig, args: std.json.Cursor) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if config.read_only {
+        return mcp_save_failure("denied", "unknown")
+    }
+    let key: str = mcp_arg_str(args, "key")
+    let data_base64: str = mcp_arg_str(args, "data_base64")
+    let content_type: str = mcp_arg_str(args, "content_type")
+    let observation_token: str = mcp_arg_str(args, "observation_token")
+    let replace: bool = mcp_arg_bool(args, "replace")
+    let request_key: str = mcp_arg_str(args, "request_key")
+    if request_key == "" || validate_key(key).is_err() || (observation_token != "") == replace {
+        return mcp_save_failure("invalid", "unknown")
+    }
+    let metadata: Vec<MetaPair> = match mcp_parse_metadata(args) {
+        .Some(pairs) => pairs,
+        .None => return mcp_save_failure("invalid", "unknown"),
+    }
+    let encoded_limit: u64 = (config.max_object_bytes * 4u64) / 3u64 + 8u64
+    if data_base64.len > encoded_limit {
+        return mcp_save_failure("payload_too_large", "unknown")
+    }
+    let data: Vec<u8> = try { std.enc.base64_decode_vec(std.bytes.of_str(data_base64), std.enc.Base64.Standard)? }
+        catch { std.Malformed { .. } => return mcp_save_failure("invalid", "unknown") }
+    if data.len() > config.max_object_bytes {
+        return mcp_save_failure("payload_too_large", "unknown")
+    }
+    let guard_present: bool = false
+    let guard_absent: bool = false
+    let fingerprint: str = ""
+    if !replace {
+        let now_ns: i64 = std.time.wall_ns()
+        mcp_reap(mut obs, now_ns)
+        let index: Option<u64> = mcp_find_observation(obs, observation_token)
+        match index {
+            .None => return mcp_save_failure("invalid_observation", "unknown"),
+            .Some(i) => {
+                if i >= obs.entries.len() || obs.entries[i].token != observation_token {
+                    return mcp_save_failure("invalid_observation", "unknown")
+                }
+                if obs.entries[i].expires_ns <= now_ns {
+                    return mcp_save_failure("expired_observation", "unknown")
+                }
+                if obs.entries[i].key != key {
+                    return mcp_save_failure("invalid_observation", "unknown")
+                }
+                // Blood's guard is active when guard_present is true; an absence
+                // observation also carries guard_absent so an existing object conflicts.
+                guard_present = true
+                guard_absent = obs.entries[i].guard_absent
+                fingerprint = obs.entries[i].fingerprint.clone()
+            },
+        }
+    }
+    let opts: PutOptions = PutOptions {
+        content_type: content_type.clone(),
+        metadata,
+        checksum_algorithm: "",
+        checksum_value: "",
+        compute_checksum: false,
+        if_match: "",
+        if_none_match: "",
+        guard_present,
+        guard_absent,
+        guard_fingerprint: fingerprint.clone(),
+        request_key: request_key.clone(),
+    }
+    // Replay first so a retried request returns its original receipt without a second write.
+    match store.replay_save_request(config.bucket, key, data, opts) {
+        .Ok(receipt) => {
+            if receipt.found {
+                if receipt.outcome == "committed" {
+                    if receipt.has_meta {
+                        let object_json: str = mcp_object_json(receipt.meta, "", false)
+                        return mcp_envelope_ok("committed", true, object_json, true, "", false, true, false, "")
+                    }
+                    return mcp_envelope_err("committed", true, "unavailable")
+                }
+                if receipt.error_code == "SaveRequestConflict" {
+                    return mcp_envelope_err("unknown", true, "request_conflict")
+                }
+                return mcp_envelope_err("not_committed", true, "not_committed")
+            }
+        },
+        .Err(e) => {
+            if e.code == "SaveRequestConflict" {
+                return mcp_envelope_err("unknown", false, "request_conflict")
+            }
+            return mcp_envelope_err("unknown", false, mcp_map_store_code(e.code))
+        },
+    }
+    // Quota checks happen before mutation so a refusal is not_committed.
+    if config.max_bytes > 0u64 || config.max_objects > 0u64 {
+        let usage: Usage = match store.scan_object_usage(config.bucket) {
+            .Ok(value) => value,
+            .Err(_) => return mcp_envelope_err("unknown", false, "unavailable"),
+        }
+        let existing_size: u64 = 0u64
+        let existed: bool = false
+        match store.head_object(config.bucket, key) {
+            .Ok(meta) => { existed = true; existing_size = meta.size },
+            .Err(_) => {},
+        }
+        let new_bytes: u64 = usage.bytes() - existing_size + data.len()
+        let new_objects: u64 = usage.objects() + if existed { 0u64 } else { 1u64 }
+        if (config.max_bytes > 0u64 && new_bytes > config.max_bytes)
+            || (config.max_objects > 0u64 && new_objects > config.max_objects) {
+            return mcp_envelope_err("not_committed", false, "quota_exceeded")
+        }
+    }
+    match store.put_object(config.bucket, key, data, opts) {
+        .Ok(meta) => {
+            let object_json: str = mcp_object_json(meta, "", false)
+            mcp_envelope_ok("committed", true, object_json, true, "", false, false, false, "")
+        },
+        .Err(e) => {
+            let outcome: str = "unknown"
+            let code: str = mcp_map_store_code(e.code)
+            if e.code == "SaveConflict" {
+                outcome = "not_committed"
+                code = "conflict"
+            } else if e.code == "InvalidKey" || e.code == "InvalidBucketName" || e.code == "InvalidSaveRequest" {
+                outcome = "not_committed"
+            } else if e.code == "BucketNotFound" {
+                outcome = "not_committed"
+                code = "unavailable"
+            } else if e.code == "SaveRequestNotCommitted" {
+                outcome = "not_committed"
+            }
+            mcp_envelope_err(outcome, false, code)
+        },
+    }
+}
+
+priv fn mcp_resolve_tool(store: Store, config: McpObjectConfig, args: std.json.Cursor) -> str {
+    let key: str = mcp_arg_str(args, "key")
+    let request_key: str = mcp_arg_str(args, "request_key")
+    if validate_key(key).is_err() || request_key == "" {
+        return mcp_envelope_err("unknown", false, "invalid")
+    }
+    match store.resolve_save_request(config.bucket, key, request_key) {
+        .Err(e) => mcp_envelope_err("unknown", false, mcp_map_store_code(e.code)),
+        .Ok(receipt) => {
+            if receipt.error_code == "SaveRequestNotCommitted" {
+                return mcp_envelope_err("not_committed", true, "not_committed")
+            }
+            if receipt.error_code != "" {
+                return mcp_envelope_err(receipt.outcome, true, mcp_map_store_code(receipt.error_code))
+            }
+            if receipt.outcome == "committed" && receipt.has_meta {
+                let object_json: str = mcp_object_json(receipt.meta, "", false)
+                return mcp_envelope_ok("committed", true, object_json, true, "", false, true, false, "")
+            }
+            if receipt.outcome == "not_committed" {
+                return mcp_envelope_err("not_committed", true, "not_committed")
+            }
+            mcp_envelope_err("unknown", true, "unavailable")
+        },
+    }
+}
+
+priv fn mcp_release_tool(mut obs: McpObservations, args: std.json.Cursor) -> str needs { std.sys.Clock } {
+    let token: str = mcp_arg_str(args, "observation_token")
+    if token == "" {
+        return mcp_envelope_err("unknown", false, "invalid")
+    }
+    mcp_reap(mut obs, std.time.wall_ns())
+    mcp_remove_token(mut obs, token)
+    mcp_envelope_ok("ok", true, "", false, "", false, false, true, "")
+}
+
+priv fn mcp_capabilities_json(config: McpObjectConfig) -> str {
+    let out: str = "{\"backend\":\"filesystem\",\"persistent\":true,\"guarded_saves\":true,\"durable_save_requests\":true,\"read_only\":${json_bool(config.read_only)},\"max_object_bytes\":${config.max_object_bytes},\"max_observations\":${config.max_observations},\"observation_ttl_seconds\":900,\"max_response_bytes\":${MCP_MAX_RESPONSE_BYTES},\"max_tool_arguments_bytes\":${MCP_MAX_RESPONSE_BYTES},\"max_concurrent_calls\":8}"
+    out
+}
+
+priv fn mcp_capabilities_tool(config: McpObjectConfig) -> str {
+    mcp_envelope_ok("ok", true, "", false, "", false, false, false, mcp_capabilities_json(config))
+}
+
+priv fn mcp_tools_json() -> str {
+    let out: str = "{\"tools\":["
+    out.push("{\"name\":\"stow_object_read_for_save\",\"title\":\"Read an object for saving\",\"description\":\"Read one object's bytes and metadata from the configured bucket and return a short-lived comparison token. Use it before a guarded save, or to check what a key contains; do not use it to browse the bucket, which stow_browser pages by prefix. The token expires, so save promptly. Returns outcome observed, base64 bytes, ETag and observation_token; refusals carry a next step.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"}},\"required\":[\"key\"],\"additionalProperties\":false},\"annotations\":{\"title\":\"Read an object for saving\",\"readOnlyHint\":true,\"openWorldHint\":false}},")
+    out.push("{\"name\":\"stow_object_save\",\"title\":\"Save an object\",\"description\":\"Save one object using the observation token from stow_object_read_for_save, or replace true to overwrite deliberately. Persist request_key before calling: retrying with the same key returns the original receipt instead of a second write, and that is the only safe retry. Do not reuse a key for a different body or path. Returns outcome committed, not_committed or unknown, metadata, and a next step on refusal.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"data_base64\":{\"type\":\"string\"},\"content_type\":{\"type\":\"string\"},\"metadata\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"observation_token\":{\"type\":\"string\"},\"replace\":{\"type\":\"boolean\"},\"request_key\":{\"type\":\"string\"}},\"required\":[\"key\",\"data_base64\",\"request_key\"],\"additionalProperties\":false},\"annotations\":{\"title\":\"Save an object\",\"destructiveHint\":true,\"openWorldHint\":false}},")
+    out.push("{\"name\":\"stow_object_resolve_save\",\"title\":\"Resolve an object save\",\"description\":\"Return the retained result of an earlier object save, identified by its original request key. Use it after a timeout, a dropped reply or outcome unknown; never use it to start a new save. It is safe to call repeatedly. Returns the same receipt with replayed true.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"request_key\":{\"type\":\"string\"}},\"required\":[\"key\",\"request_key\"],\"additionalProperties\":false},\"annotations\":{\"title\":\"Resolve an object save\",\"readOnlyHint\":true,\"openWorldHint\":false}},")
+    out.push("{\"name\":\"stow_object_release_observation\",\"title\":\"Release an object observation\",\"description\":\"Release a live object observation token and stop counting it against the observation limit. Use it when the edit will not happen; an unknown or expired token is an error. Saved receipts are unaffected.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"observation_token\":{\"type\":\"string\"}},\"required\":[\"observation_token\"],\"additionalProperties\":false},\"annotations\":{\"title\":\"Release an object observation\",\"destructiveHint\":false,\"openWorldHint\":false}},")
+    out.push("{\"name\":\"stow_object_capabilities\",\"title\":\"Inspect object capabilities\",\"description\":\"Report the configured object profile: allowed bucket, byte and object bounds, observation limits and whether saves are enabled. Use it when a call was refused for a bound you do not know. Read-only, and it does not disclose host paths.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false},\"annotations\":{\"title\":\"Inspect object capabilities\",\"readOnlyHint\":true,\"openWorldHint\":false}}")
+    out.push("]}")
+    out
+}
+
+priv fn mcp_tool_call(mut store: Store, mut obs: McpObservations, config: McpObjectConfig, name: str, args: std.json.Cursor, args_len: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if name.len > 128u64 || args_len > MCP_MAX_RESPONSE_BYTES {
+        return mcp_envelope_err("unknown", false, "payload_too_large")
+    }
+    if name == "stow_object_read_for_save" { return mcp_read_tool(mut store, mut obs, config, args) }
+    if name == "stow_object_save" { return mcp_save_tool(mut store, mut obs, config, args) }
+    if name == "stow_object_resolve_save" { return mcp_resolve_tool(store, config, args) }
+    if name == "stow_object_release_observation" { return mcp_release_tool(mut obs, args) }
+    if name == "stow_object_capabilities" { return mcp_capabilities_tool(config) }
+    mcp_envelope_err("unknown", false, "invalid")
+}
+
+priv fn mcp_handle_line(mut store: Store, mut obs: McpObservations, config: McpObjectConfig, line: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let root: std.json.Cursor = std.json.Cursor.new(line)
+    let id_field: Option<std.json.Cursor> = try { root.opt_field("id")? }
+        catch { std.json.Bad { .. } => return Option<str>.Some(mcp_json_error_response("null", -32700i64, "parse error")) }
+    let id_raw: str = match id_field {
+        .Some(cursor) => {
+            let raw: [u8] = try { cursor.raw()? } catch { std.json.Bad { .. } => return Option<str>.Some(mcp_json_error_response("null", -32700i64, "parse error")) }
+            std.text.from_utf8_lossy(raw)
+        },
+        .None => "null",
+    }
+    let method: str = try { root.str_or("method", "")? }
+        catch { std.json.Bad { .. } => return Option<str>.None }
+    if method == "" {
+        return Option<str>.None
+    }
+    let params_field: Option<std.json.Cursor> = try { root.opt_field("params")? }
+        catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+    if method == "initialize" {
+        let protocol: str = "2025-11-25"
+        match params_field {
+            .Some(params) => {
+                let requested: str = mcp_arg_str(params, "protocolVersion")
+                if requested != "" { protocol = requested }
+            },
+            .None => {},
+        }
+        let result: str = "{\"protocolVersion\":"
+        result.push(json_string(protocol))
+        result.push(",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"stow-objects\",\"version\":\"1\"},\"instructions\":")
+        result.push(json_string(MCP_OBJECT_GUIDE))
+        result.push("}")
+        return Option<str>.Some(mcp_simple_result(id_raw, result))
+    }
+    if method.starts_with("notifications/") {
+        return Option<str>.None
+    }
+    if method == "ping" {
+        return Option<str>.Some(mcp_simple_result(id_raw, "{}"))
+    }
+    if method == "tools/list" {
+        return Option<str>.Some(mcp_simple_result(id_raw, mcp_tools_json()))
+    }
+    if method == "tools/call" {
+        let params: std.json.Cursor = match params_field {
+            .Some(value) => value,
+            .None => return Option<str>.Some(mcp_json_error_response(id_raw, -32602i64, "invalid params")),
+        }
+        let name: str = try { params.str_or("name", "")? }
+            catch { std.json.Bad { .. } => return Option<str>.Some(mcp_json_error_response(id_raw, -32602i64, "invalid params")) }
+        let args_cursor: std.json.Cursor = match try { params.opt_field("arguments")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None } {
+            .Some(value) => value,
+            .None => std.json.Cursor.new(std.bytes.of_str("{}")),
+        }
+        let args_len: u64 = try { args_cursor.raw()?.len }
+            catch { std.json.Bad { .. } => 0u64 }
+        let body: str = mcp_tool_call(mut store, mut obs, config, name, args_cursor, args_len)
+        let response: str = mcp_json_response(id_raw, body)
+        if response.len > MCP_MAX_RESPONSE_BYTES {
+            let minimal: str = mcp_minimal_envelope("unknown", false, "response_too_large")
+            return Option<str>.Some(mcp_json_response(id_raw, minimal))
+        }
+        return Option<str>.Some(response)
+    }
+    if method == "resources/list" {
+        return Option<str>.Some(mcp_simple_result(id_raw, "{\"resources\":[]}"))
+    }
+    if method == "prompts/list" {
+        return Option<str>.Some(mcp_simple_result(id_raw, "{\"prompts\":[]}"))
+    }
+    if id_field is .None {
+        return Option<str>.None
+    }
+    Option<str>.Some(mcp_json_error_response(id_raw, -32601i64, "method not found"))
+}
+
+priv fn mcp_print_help() needs { std.sys.Stdio } {
+    print_out("usage: stow-s3 mcp [flags]\n")
+    print_out("  --object-dir DIR --bucket NAME   object-store profile (Blood-supported)\n")
+    print_out("  --max-bytes N --max-objects N --max-object-bytes N --max-observations N\n")
+    print_out("  --create-bucket --read-only --browser\n")
+    print_out("  --registry-dir DIR --workspace-id ID --timeout DUR   workspace profile (Go server only for now)\n")
+    print_out("  --http-addr HOST:PORT --mcp-token TOKEN --workspace-files --resources-only --workspace-edit\n")
+}
+
+pub fn run_mcp(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
+    let flags: McpFlags = mcp_parse_flags(args, start)
+    if flags.version {
+        print_out("stow-s3 ${STOW_VERSION}\n")
+        return 0u8
+    }
+    if flags.help {
+        mcp_print_help()
+        return 0u8
+    }
+    if flags.parse_error != "" {
+        std.sys.Stdio.eprintln("mcp: ${flags.parse_error}")
+        return 1u8
+    }
+    if !(flags.visited_object_dir || flags.visited_bucket) {
+        std.sys.Stdio.eprintln("stow_blood: workspace MCP mode is not available in this Blood build yet (use --object-dir and --bucket)")
+        return 1u8
+    }
+    let config: McpObjectConfig = match mcp_validate_flags(flags) {
+        .Some(value) => value,
+        .None => {
+            std.sys.Stdio.eprintln("mcp: invalid object profile flags")
+            return 1u8
+        },
+    }
+    let lock_fd: i32 = lock_dir(config.dir)
+    if lock_fd < 0i32 {
+        std.sys.Stdio.eprintln("mcp: data directory is already in use: ${config.dir}")
+        return 1u8
+    }
+    defer unlock_dir(lock_fd)
+    let store: Store = match Store.open_filesystem(config.dir) {
+        .Ok(value) => value,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("mcp: open configured object storage: ${e.message}")
+            return 1u8
+        },
+    }
+    let found_bucket: bool = false
+    let buckets: Vec<(str, str)> = store.list_buckets()
+    for b in buckets {
+        if b.0 == config.bucket {
+            found_bucket = true
+            break
+        }
+    }
+    if !found_bucket {
+        if !config.create_bucket {
+            std.sys.Stdio.eprintln("mcp: configured object bucket does not exist")
+            return 1u8
+        }
+        match store.create_bucket(config.bucket) {
+            .Ok(_) => {},
+            .Err(e) => {
+                std.sys.Stdio.eprintln("mcp: create configured bucket: ${e.message}")
+                return 1u8
+            },
+        }
+    }
+    let obs: McpObservations = McpObservations { entries: Vec.new<McpObservation>() }
+    let buffer: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+        let got: u64 = try { std.sys.Stdio.read_in(mut chunk)? }
+        catch { std.sys.IoError { .. } => return 1u8 }
+        if got == 0u64 {
+            break
+        }
+        buffer.push_bytes(chunk.view_of())
+        loop {
+            let view: [u8] = buffer.view_of()
+            let newline: Option<u64> = Option<u64>.None
+            for i in 0..view.len {
+                if view[i] == 10u8 {
+                    newline = Option<u64>.Some(i)
+                    break
+                }
+            }
+            match newline {
+                .None => break,
+                .Some(nl) => {
+                    let line: Vec<u8> = view[0..nl].to_vec()
+                    buffer.consume(nl + 1u64)
+                    if line.len() > 0u64 {
+                        match mcp_handle_line(mut store, mut obs, config, line) {
+                            .Some(response) => {
+                                let wire: str = response.clone()
+                                wire.push("\n")
+                                try { std.sys.Stdio.write_out(std.bytes.of_str(wire))? }
+                                catch { std.sys.IoError { .. } => return 1u8 }
+                            },
+                            .None => {},
+                        }
+                    }
+                },
+            }
+        }
+    }
+    0u8
+}

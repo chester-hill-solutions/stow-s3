@@ -298,7 +298,7 @@ priv fn backend_kind(name: str) -> Option<str> {
 }
 
 priv fn print_help() needs { std.sys.Stdio } {
-    print_out("usage: stow-s3 <command> [flags]\n\ncommands:\n  serve       start the S3-compatible server\n  doctor      report whether this machine can run a stow-s3 session\n\n")
+    print_out("usage: stow-s3 <command> [flags]\n\ncommands:\n  serve       start the S3-compatible server\n  doctor      report whether this machine can run a stow-s3 session\n  mcp         expose scoped storage tools over stdio (object profile)\n\n")
     print_out("serve flags: [--port N] [--data-dir DIR] [--backend blood|filesystem|memory]\n")
     print_out("       [--access-key KEY] [--secret-key SECRET] [--region REGION] [--tls-cert FILE --tls-key FILE]\n")
     print_out("       [--admin-token TOKEN] [--cors-origin ORIGIN]...\n")
@@ -381,7 +381,10 @@ priv fn dispatch_before_serve() -> Option<u8> needs { std.sys.Stdio, std.sys.Env
         if cmd == "doctor" {
             return Option<u8>.Some(run_doctor(args, 1u64))
         }
-        if cmd == "workspace" || cmd == "mcp" || cmd == "prewarm" {
+        if cmd == "mcp" {
+            return Option<u8>.Some(run_mcp(args, 1u64))
+        }
+        if cmd == "workspace" || cmd == "prewarm" {
             std.sys.Stdio.eprintln("stow_blood: command `${cmd}` is not available in this Blood build yet")
             return Option<u8>.Some(1u8)
         }

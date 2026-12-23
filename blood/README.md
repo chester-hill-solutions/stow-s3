@@ -29,7 +29,8 @@ Everything below is implemented in Blood, under `namespace stow_blood`:
 | `app/sigv4.blood` | AWS Signature Version 4 verification for header auth and presigned query URLs, including canonical request construction, payload hashes, credential scope, time skew and signature comparison. |
 | `app/admin_cors.blood` | CORS allowlist/preflight handling and `/_stow/*` admin routes: loopback-or-token authorization, `health`, `status`, `inspect`, Prometheus `metrics`, and local-mode outbox responses. |
 | `app/doctor.blood` | `stow-s3 doctor [--json]`: binary path/version, platform, writable temp directory, memory/filesystem backend round-trip, upstream configuration redaction, and loopback bind/health checks. |
-| `app/main.blood` | `stow_blood.main`: CLI dispatch (`serve`, `doctor`), flags (`--port`, `--data-dir`, `--backend`, `--memory`, `--tls-cert`, `--tls-key`, `--admin-token`, `--cors-origin`, `--ready-fd`, `--help`, `--version`), opens the Blood store, prints the readiness line and serves the HTTP API. |
+| `app/mcp.blood` | `stow-s3 mcp` object profile: newline-delimited JSON-RPC 2.0 on stdio with the five bounded object tools (`stow_object_read_for_save`, `stow_object_save`, `stow_object_resolve_save`, `stow_object_release_observation`, `stow_object_capabilities`), guarded saves, request-key replay/resolve and observation tokens. |
+| `app/main.blood` | `stow_blood.main`: CLI dispatch (`serve`, `doctor`, `mcp`), flags (`--port`, `--data-dir`, `--backend`, `--memory`, `--tls-cert`, `--tls-key`, `--admin-token`, `--cors-origin`, `--ready-fd`, `--help`, `--version`), opens the Blood store, prints the readiness line and serves the HTTP API. |
 | `plain/main.blood` | `stow_plain.main`: entry point for the TLS-less build; same flags and storage, plain HTTP only. |
 
 The Go side (`internal/storage/blood`) only translates between Go's
@@ -176,12 +177,15 @@ method persists automatically. For the HTTP surface, pass `store.shared()` and
 ## Go server feature coverage
 
 Ported to the Blood application: `serve`, `doctor`, CORS configuration,
-`--admin-token`, and the local `/_stow/*` admin routes (`health`, `status`,
-`inspect`, `metrics`). The remaining Go-only features are explicitly refused by
-the Blood app with an error rather than silently accepted:
+`--admin-token`, the local `/_stow/*` admin routes (`health`, `status`,
+`inspect`, `metrics`), and the MCP stdio **object profile** (`mcp --object-dir
+DIR --bucket NAME`, including guarded saves, observation tokens, request-key
+replay/resolve, bounds, `--create-bucket` and `--read-only`). The remaining
+Go-only features are explicitly refused by the Blood app with an error rather
+than silently accepted:
 
 - `workspace` (workspace backend, checkpoints, delta, handoff, archive, serve)
-- `mcp` (stdio/HTTP MCP server and workspace editing tools)
+- `mcp` workspace profile, streamable HTTP transport, browser UI and workspace editing tools
 - `prewarm` and `--mode run-through` (upstream proxy, cache and outbox)
 
 Until those are ported, use the Go server (`go build ./cmd/stow-s3`) for them.
