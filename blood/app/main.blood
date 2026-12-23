@@ -26,6 +26,8 @@ priv struct CliOptions {
     base_host: str,
     allow_insecure_remote: bool,
     allow_live_writes: bool,
+    access_key_set: bool,
+    secret_key_set: bool,
     parent_pid: i32,
     ready_fd: i32,
     tls_cert: str,
@@ -144,6 +146,8 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env } {
         base_host: "",
         allow_insecure_remote: false,
         allow_live_writes: false,
+        access_key_set: false,
+        secret_key_set: false,
         parent_pid: 0i32,
         ready_fd: -1i32,
         tls_cert: "",
@@ -180,14 +184,18 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env } {
             cli.data_dir = arg[11u64..arg.len()].clone()
         } else if arg == "--access-key" && i + 1u64 < args.len() {
             cli.access_key = args[i + 1u64].clone()
+            cli.access_key_set = true
             i += 1u64
         } else if arg.starts_with("--access-key=") {
             cli.access_key = arg[13u64..arg.len()].clone()
+            cli.access_key_set = true
         } else if arg == "--secret-key" && i + 1u64 < args.len() {
             cli.secret_key = args[i + 1u64].clone()
+            cli.secret_key_set = true
             i += 1u64
         } else if arg.starts_with("--secret-key=") {
             cli.secret_key = arg[13u64..arg.len()].clone()
+            cli.secret_key_set = true
         } else if arg == "--region" && i + 1u64 < args.len() {
             cli.signing_region = args[i + 1u64].clone()
             i += 1u64
@@ -340,6 +348,18 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env } {
             if cli.max_concurrent_requests <= 0i64 { cli.parse_error = "--max-concurrent-requests must be positive" }
         }
         i += 1u64
+    }
+    if !cli.access_key_set {
+        match std.sys.Env.var("STOW_LOCAL_ACCESS_KEY_ID") {
+            .Some(value) => if std.text.trim(value) != "" { cli.access_key = std.text.trim(value); cli.access_key_set = true },
+            .None => {},
+        }
+    }
+    if !cli.secret_key_set {
+        match std.sys.Env.var("STOW_LOCAL_SECRET_ACCESS_KEY") {
+            .Some(value) => if std.text.trim(value) != "" { cli.secret_key = std.text.trim(value); cli.secret_key_set = true },
+            .None => {},
+        }
     }
     if !cli.allow_live_writes {
         match std.sys.Env.var("STOW_ALLOW_LIVE_WRITES") {
@@ -686,6 +706,16 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
         std.sys.Stdio.eprintln("stow_blood: refusing to serve on ${cli.host}: pass --allow-insecure-remote to accept a non-loopback listener")
         return 1u8
     }
+    if !host_is_loopback(cli.host) {
+        if !cli.access_key_set || !cli.secret_key_set {
+            std.sys.Stdio.eprintln("stow_blood: serving on ${cli.host} requires --access-key and --secret-key (or STOW_LOCAL_ACCESS_KEY_ID and STOW_LOCAL_SECRET_ACCESS_KEY)")
+            return 1u8
+        }
+        if std.text.trim(cli.admin_token) == "" {
+            std.sys.Stdio.eprintln("stow_blood: serving on ${cli.host} requires --admin-token (or STOW_ADMIN_TOKEN)")
+            return 1u8
+        }
+    }
     if cli.version {
         print_out("stow-s3 0.4.4\n")
         return 0u8
@@ -741,6 +771,16 @@ pub fn run_plain() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys
     if parse_ipv4_bits(cli.host) is .None || (!host_is_loopback(cli.host) && !cli.allow_insecure_remote) {
         std.sys.Stdio.eprintln("stow_blood: refusing to serve on ${cli.host}: pass --allow-insecure-remote to accept a non-loopback listener")
         return 1u8
+    }
+    if !host_is_loopback(cli.host) {
+        if !cli.access_key_set || !cli.secret_key_set {
+            std.sys.Stdio.eprintln("stow_blood: serving on ${cli.host} requires --access-key and --secret-key (or STOW_LOCAL_ACCESS_KEY_ID and STOW_LOCAL_SECRET_ACCESS_KEY)")
+            return 1u8
+        }
+        if std.text.trim(cli.admin_token) == "" {
+            std.sys.Stdio.eprintln("stow_blood: serving on ${cli.host} requires --admin-token (or STOW_ADMIN_TOKEN)")
+            return 1u8
+        }
     }
     if cli.version {
         print_out("stow-s3 0.4.4\n")

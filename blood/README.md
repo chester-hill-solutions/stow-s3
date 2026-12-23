@@ -186,7 +186,7 @@ with a durable JSON outbox, `/_stow/outbox/retry` and `/_stow/outbox/discard`,
 `--mode run-through` read-through GET/HEAD with cache reuse, revalidation,
 stale-if-error fallback, `--offline`, cache limits/TTL, local-mutation
 invalidation and cache counters/cached-key listing in admin status/inspect/metrics, the upstream S3 client and read-through cache runtime,
-`--read-only`, `--host`, `--base-host` virtual-hosted routing, `--allow-insecure-remote`, `--parent-pid` (plain and TLS server watch), TLS host binding, storage quotas (`--max-bytes`, `--max-objects`),
+`--read-only`, `--host`, `--base-host` virtual-hosted routing, `--allow-insecure-remote` (requires explicit credentials and admin token), `STOW_LOCAL_ACCESS_KEY_ID`/`STOW_LOCAL_SECRET_ACCESS_KEY`, `--parent-pid` (plain and TLS server watch), TLS host binding, storage quotas (`--max-bytes`, `--max-objects`),
 request limits (`--max-request-bytes`, `--max-concurrent-requests`), the local
 `/_stow/*` admin routes (`health`, `status`, `inspect`, `metrics`), and the MCP
 stdio **object profile** (`mcp --object-dir
