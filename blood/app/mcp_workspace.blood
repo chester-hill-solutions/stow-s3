@@ -7,13 +7,15 @@ priv struct McpWorkspaceFlags {
     timeout: str,
     workspace_files: bool,
     workspace_edit: bool,
+    export_root: str,
+    adopt_root: str,
     help: bool,
     version: bool,
     error: str,
 }
 
 priv fn mcpw_parse_flags(args: Vec<str>, start: u64) -> McpWorkspaceFlags {
-    let flags: McpWorkspaceFlags = McpWorkspaceFlags { registry_dir: "", workspace_id: "", timeout: "", workspace_files: false, workspace_edit: false, help: false, version: false, error: "" }
+    let flags: McpWorkspaceFlags = McpWorkspaceFlags { registry_dir: "", workspace_id: "", timeout: "", workspace_files: false, workspace_edit: false, export_root: "", adopt_root: "", help: false, version: false, error: "" }
     let i: u64 = start
     while i < args.len() {
         let arg: str = args[i]
@@ -25,6 +27,10 @@ priv fn mcpw_parse_flags(args: Vec<str>, start: u64) -> McpWorkspaceFlags {
         else if arg.starts_with("--workspace-id=") { flags.workspace_id = arg[15u64..arg.len()].clone() }
         else if arg == "--timeout" && i + 1u64 < args.len() { flags.timeout = args[i + 1u64].clone(); i += 1u64 }
         else if arg.starts_with("--timeout=") { flags.timeout = arg[10u64..arg.len()].clone() }
+        else if arg == "--export-root" && i + 1u64 < args.len() { flags.export_root = args[i + 1u64].clone(); i += 1u64 }
+        else if arg.starts_with("--export-root=") { flags.export_root = arg[14u64..arg.len()].clone() }
+        else if arg == "--adopt-root" && i + 1u64 < args.len() { flags.adopt_root = args[i + 1u64].clone(); i += 1u64 }
+        else if arg.starts_with("--adopt-root=") { flags.adopt_root = arg[13u64..arg.len()].clone() }
         else if arg == "--workspace-files" { flags.workspace_files = true }
         else if arg == "--workspace-edit" { flags.workspace_edit = true; flags.workspace_files = true }
         else if arg == "--resources-only" || arg == "--checkpoint-id" || arg == "--read-root" || arg == "--write-root" || arg == "--coordination" || arg == "--recover-file-saves" || arg == "--max-file-bytes" {
@@ -57,16 +63,23 @@ priv fn mcpw_receipt_path(registry: str, key: str) -> str {
     std.path.join(std.path.join(registry, "mcp-receipts"), "${key}.json")
 }
 
-priv fn mcpw_tools_json(edit: bool) -> str {
+priv fn mcpw_tools_json(edit: bool, export_root: str, adopt_root: str) -> str {
     let out: str = "{\"tools\":["
     out.push("{\"name\":\"stow_workspace_inspect\",\"title\":\"Inspect a workspace\",\"description\":\"Inspect the configured workspace: identity, working directory, bucket and limits.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"workspace_id\":{\"type\":\"string\"}},\"additionalProperties\":false}},")
     out.push("{\"name\":\"stow_checkpoint_create\",\"title\":\"Create a checkpoint\",\"description\":\"Capture the workspace's current files into a new checkpoint using a persisted request key.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"workspace_id\":{\"type\":\"string\"},\"request_key\":{\"type\":\"string\"},\"parent_checkpoint_id\":{\"type\":\"string\"}},\"required\":[\"request_key\"],\"additionalProperties\":false}},")
     out.push("{\"name\":\"stow_checkpoint_resolve\",\"title\":\"Resolve a checkpoint capture\",\"description\":\"Return the result of a previous checkpoint capture using its original key without capturing again.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"workspace_id\":{\"type\":\"string\"},\"request_key\":{\"type\":\"string\"}},\"required\":[\"request_key\"],\"additionalProperties\":false}},")
     out.push("{\"name\":\"stow_checkpoint_inspect\",\"title\":\"Inspect a checkpoint\",\"description\":\"Inspect a saved checkpoint manifest and entry counts.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"workspace_id\":{\"type\":\"string\"},\"checkpoint_id\":{\"type\":\"string\"}},\"required\":[\"checkpoint_id\"],\"additionalProperties\":false}},")
     out.push("{\"name\":\"stow_checkpoint_diff\",\"title\":\"Compare checkpoints\",\"description\":\"Compare two checkpoints in the configured workspace and report added, changed and deleted paths.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"workspace_id\":{\"type\":\"string\"},\"from\":{\"type\":\"string\"},\"to\":{\"type\":\"string\"}},\"required\":[\"from\",\"to\"],\"additionalProperties\":false}}")
-    if edit {
+    let fragment: str = ""
+    if edit { fragment.push(mcpwf_tools_json_fragment()) }
+    let handoff: str = mcpwh_tools_fragment(export_root, adopt_root)
+    if handoff != "" {
+        if fragment != "" { fragment.push(",") }
+        fragment.push(handoff)
+    }
+    if fragment != "" {
         out.push(",")
-        out.push(mcpwf_tools_json_fragment())
+        out.push(fragment)
     }
     out.push("]}")
     out
@@ -85,7 +98,7 @@ priv fn mcpw_read_receipt(registry: str, key: str) -> Option<str> needs { std.sy
     ws_read_text(mcpw_receipt_path(registry, key))
 }
 
-priv fn mcpw_tool_call(registry: str, wid: str, name: str, args: std.json.Cursor) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn mcpw_tool_call(registry: str, wid: str, export_root: str, adopt_root: str, name: str, args: std.json.Cursor) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let requested_id: str = mcp_arg_str(args, "workspace_id")
     if requested_id != "" && requested_id != wid {
         return mcpw_error_result("invalid_request", "workspace is outside the configured scope")
@@ -216,10 +229,14 @@ priv fn mcpw_tool_call(registry: str, wid: str, name: str, args: std.json.Cursor
         .Some(value) => return value,
         .None => {},
     }
+    match mcpwh_tool_call(registry, wid, export_root, adopt_root, name, args) {
+        .Some(value) => return value,
+        .None => {},
+    }
     mcpw_error_result("invalid_request", "unknown workspace tool")
 }
 
-priv fn mcpw_handle_line(registry: str, wid: str, edit: bool, files: bool, line: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn mcpw_handle_line(registry: str, wid: str, edit: bool, files: bool, export_root: str, adopt_root: str, line: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let root: std.json.Cursor = std.json.Cursor.new(line)
     let id_field: Option<std.json.Cursor> = try { root.opt_field("id")? } catch { std.json.Bad { .. } => return Option<str>.Some(mcp_json_error_response("null", -32700i64, "parse error")) }
     let id_raw: str = match id_field {
@@ -245,7 +262,7 @@ priv fn mcpw_handle_line(registry: str, wid: str, edit: bool, files: bool, line:
     }
     if method.starts_with("notifications/") { return Option<str>.None }
     if method == "ping" { return Option<str>.Some(mcp_simple_result(id_raw, "{}")) }
-    if method == "tools/list" { return Option<str>.Some(mcp_simple_result(id_raw, mcpw_tools_json(edit))) }
+    if method == "tools/list" { return Option<str>.Some(mcp_simple_result(id_raw, mcpw_tools_json(edit, export_root, adopt_root))) }
     if method == "resources/list" {
         let out: str = "{\"resources\":[{\"uri\":\"stow://guides/checkpoints/v1\",\"name\":\"Checkpoint workflow\",\"mimeType\":\"text/plain\"}"
         if files {
@@ -277,7 +294,7 @@ priv fn mcpw_handle_line(registry: str, wid: str, edit: bool, files: bool, line:
             .Some(v) => v,
             .None => std.json.Cursor.new(std.bytes.of_str("{}")),
         }
-        let body: str = mcpw_tool_call(registry, wid, name, args_cursor)
+        let body: str = mcpw_tool_call(registry, wid, export_root, adopt_root, name, args_cursor)
         return Option<str>.Some(mcp_json_response(id_raw, body))
     }
     if id_field is .None { return Option<str>.None }
@@ -316,7 +333,7 @@ pub fn run_mcp_workspace(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio
                     let line: Vec<u8> = view[0..nl].to_vec()
                     buffer.consume(nl + 1u64)
                     if line.len() > 0u64 {
-                        match mcpw_handle_line(flags.registry_dir, flags.workspace_id, flags.workspace_edit, flags.workspace_files, line) {
+                        match mcpw_handle_line(flags.registry_dir, flags.workspace_id, flags.workspace_edit, flags.workspace_files, flags.export_root, flags.adopt_root, line) {
                             .Some(response) => {
                                 let wire: str = response.clone()
                                 wire.push("\n")
