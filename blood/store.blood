@@ -309,6 +309,22 @@ pub fn check_copy_source_conditions(opts: CopyOptions, etag: str, last_modified:
     Result<(), StoreError>.Ok(())
 }
 
+/// Resolves a bucket name already validated by the caller.
+pub fn bucket_index_or_fail(s: StoreState, bucket: str) -> Result<u64, StoreError> {
+    match find_bucket(s, bucket) {
+        .Some(i) => Result<u64, StoreError>.Ok(i),
+        .None => Result<u64, StoreError>.Err(StoreError { code: "BucketNotFound", message: "bucket not found" }),
+    }
+}
+
+/// Resolves an object key inside a bucket, returning `ObjectNotFound`.
+pub fn object_index_or_fail(b: BucketEntry, key: str) -> Result<u64, StoreError> {
+    match find_object(b, key) {
+        .Some(i) => Result<u64, StoreError>.Ok(i),
+        .None => Result<u64, StoreError>.Err(StoreError { code: "ObjectNotFound", message: "object not found" }),
+    }
+}
+
 pub fn create_bucket(mut s: StoreState, name: str) -> Result<(), StoreError> needs { std.sys.Clock } {
     validate_bucket_name(name)?
     check_mutable(s)?
@@ -358,7 +374,7 @@ pub fn list_buckets(s: StoreState) -> Vec<(str, str)> {
     out
 }
 
-pub fn put_object(mut s: StoreState, bucket: str, key: str, data: Vec<u8>, opts: PutOptions) -> Result<ObjectMeta, StoreError> needs { std.sys.Clock, std.sys.Random } {
+pub fn put_object_owned(mut s: StoreState, bucket: str, key: str, move data: Vec<u8>, opts: PutOptions) -> Result<ObjectMeta, StoreError> needs { std.sys.Clock, std.sys.Random } {
     validate_bucket_name(bucket)?
     validate_key(key)?
     check_mutable(s)?
@@ -411,13 +427,14 @@ pub fn put_object(mut s: StoreState, bucket: str, key: str, data: Vec<u8>, opts:
         }
     }
     let etag: str = etag_for(data)
+    let size: u64 = data.len()
     let version_id: str = random_hex_32()
     let now: str = now_rfc3339()
     let meta: ObjectMeta = ObjectMeta {
         bucket: bucket.clone(),
         key: key.clone(),
         version_id: version_id,
-        size: data.len(),
+        size: size,
         etag: etag,
         content_type: opts.content_type.clone(),
         last_modified: now,
@@ -425,7 +442,7 @@ pub fn put_object(mut s: StoreState, bucket: str, key: str, data: Vec<u8>, opts:
         checksum_algorithm: algorithm,
         checksum_value: checksum_value,
     }
-    let entry: ObjectEntry = ObjectEntry { data: data.clone(), meta: clone_meta(meta) }
+    let entry: ObjectEntry = ObjectEntry { data: move data, meta: clone_meta(meta) }
     match existing_idx {
         .Some(oi) => { s.buckets[bi].objects[oi] = entry },
         .None => { s.buckets[bi].objects.push(entry) },
@@ -445,17 +462,17 @@ pub fn put_object(mut s: StoreState, bucket: str, key: str, data: Vec<u8>, opts:
     Result<ObjectMeta, StoreError>.Ok(meta)
 }
 
+/// Borrowing wrapper for callers that still need their buffer; the S3 and wire
+/// paths call [[put_object_owned]] to avoid this copy.
+pub fn put_object(mut s: StoreState, bucket: str, key: str, data: Vec<u8>, opts: PutOptions) -> Result<ObjectMeta, StoreError> needs { std.sys.Clock, std.sys.Random } {
+    put_object_owned(mut s, bucket, key, data.clone(), opts)
+}
+
 pub fn get_object(s: StoreState, bucket: str, key: str) -> Result<ObjectEntry, StoreError> {
     validate_bucket_name(bucket)?
     validate_key(key)?
-    let bi: u64 = match find_bucket(s, bucket) {
-        .Some(i) => i,
-        .None => return Result<ObjectEntry, StoreError>.Err(StoreError { code: "BucketNotFound", message: "bucket not found" }),
-    }
-    let oi: u64 = match find_object(s.buckets[bi], key) {
-        .Some(i) => i,
-        .None => return Result<ObjectEntry, StoreError>.Err(StoreError { code: "ObjectNotFound", message: "object not found" }),
-    }
+    let bi: u64 = bucket_index_or_fail(s, bucket)?
+    let oi: u64 = object_index_or_fail(s.buckets[bi], key)?
     Result<ObjectEntry, StoreError>.Ok(ObjectEntry {
         data: s.buckets[bi].objects[oi].data.clone(),
         meta: clone_meta(s.buckets[bi].objects[oi].meta),
@@ -465,14 +482,8 @@ pub fn get_object(s: StoreState, bucket: str, key: str) -> Result<ObjectEntry, S
 pub fn head_object(s: StoreState, bucket: str, key: str) -> Result<ObjectMeta, StoreError> {
     validate_bucket_name(bucket)?
     validate_key(key)?
-    let bi: u64 = match find_bucket(s, bucket) {
-        .Some(i) => i,
-        .None => return Result<ObjectMeta, StoreError>.Err(StoreError { code: "BucketNotFound", message: "bucket not found" }),
-    }
-    let oi: u64 = match find_object(s.buckets[bi], key) {
-        .Some(i) => i,
-        .None => return Result<ObjectMeta, StoreError>.Err(StoreError { code: "ObjectNotFound", message: "object not found" }),
-    }
+    let bi: u64 = bucket_index_or_fail(s, bucket)?
+    let oi: u64 = object_index_or_fail(s.buckets[bi], key)?
     Result<ObjectMeta, StoreError>.Ok(clone_meta(s.buckets[bi].objects[oi].meta))
 }
 
@@ -480,14 +491,8 @@ pub fn delete_object(mut s: StoreState, bucket: str, key: str) -> Result<(), Sto
     validate_bucket_name(bucket)?
     validate_key(key)?
     check_mutable(s)?
-    let bi: u64 = match find_bucket(s, bucket) {
-        .Some(i) => i,
-        .None => return Result<(), StoreError>.Err(StoreError { code: "BucketNotFound", message: "bucket not found" }),
-    }
-    let oi: u64 = match find_object(s.buckets[bi], key) {
-        .Some(i) => i,
-        .None => return Result<(), StoreError>.Err(StoreError { code: "ObjectNotFound", message: "object not found" }),
-    }
+    let bi: u64 = bucket_index_or_fail(s, bucket)?
+    let oi: u64 = object_index_or_fail(s.buckets[bi], key)?
     let _ = s.buckets[bi].objects.try_remove(oi)
     s.revision += 1u64
     Result<(), StoreError>.Ok(())
@@ -530,19 +535,10 @@ pub fn copy_object(mut s: StoreState, req: CopyRequest) -> Result<ObjectMeta, St
     validate_bucket_name(req.dest_bucket)?
     validate_key(req.dest_key)?
     check_mutable(s)?
-    let sbi: u64 = match find_bucket(s, req.source_bucket) {
-        .Some(i) => i,
-        .None => return Result<ObjectMeta, StoreError>.Err(StoreError { code: "BucketNotFound", message: "bucket not found" }),
-    }
-    let soi: u64 = match find_object(s.buckets[sbi], req.source_key) {
-        .Some(i) => i,
-        .None => return Result<ObjectMeta, StoreError>.Err(StoreError { code: "ObjectNotFound", message: "object not found" }),
-    }
+    let sbi: u64 = bucket_index_or_fail(s, req.source_bucket)?
+    let soi: u64 = object_index_or_fail(s.buckets[sbi], req.source_key)?
     check_copy_source_conditions(req.options, s.buckets[sbi].objects[soi].meta.etag, s.buckets[sbi].objects[soi].meta.last_modified)?
-    let dbi: u64 = match find_bucket(s, req.dest_bucket) {
-        .Some(i) => i,
-        .None => return Result<ObjectMeta, StoreError>.Err(StoreError { code: "BucketNotFound", message: "bucket not found" }),
-    }
+    let dbi: u64 = bucket_index_or_fail(s, req.dest_bucket)?
     let version_id: str = random_hex_32()
     let now: str = now_rfc3339()
     let src_meta: ObjectMeta = clone_meta(s.buckets[sbi].objects[soi].meta)
@@ -591,10 +587,7 @@ priv fn common_prefix_for(key: str, prefix: str, delimiter: str) -> str {
 
 pub fn list_objects(s: StoreState, bucket: str, opts: ListOptions) -> Result<ListResult, StoreError> {
     validate_bucket_name(bucket)?
-    let bi: u64 = match find_bucket(s, bucket) {
-        .Some(i) => i,
-        .None => return Result<ListResult, StoreError>.Err(StoreError { code: "BucketNotFound", message: "bucket not found" }),
-    }
+    let bi: u64 = bucket_index_or_fail(s, bucket)?
     let items: Vec<ObjectMeta> = Vec.new<ObjectMeta>()
     for o in s.buckets[bi].objects {
         if opts.prefix != "" && !o.meta.key.starts_with(opts.prefix) {
@@ -722,10 +715,7 @@ pub fn create_multipart(mut s: StoreState, bucket: str, key: str, content_type: 
     validate_bucket_name(bucket)?
     validate_key(key)?
     check_mutable(s)?
-    let bi: u64 = match find_bucket(s, bucket) {
-        .Some(i) => i,
-        .None => return Result<UploadEntry, StoreError>.Err(StoreError { code: "BucketNotFound", message: "bucket not found" }),
-    }
+    let bi: u64 = bucket_index_or_fail(s, bucket)?
     let upload_id: str = random_hex_32()
     let upload: UploadEntry = UploadEntry {
         upload_id: upload_id,
@@ -752,7 +742,7 @@ pub fn get_multipart(s: StoreState, upload_id: str) -> Result<UploadEntry, Store
     Result<UploadEntry, StoreError>.Ok(clone_upload(s.buckets[bi].uploads[ui]))
 }
 
-pub fn upload_part(mut s: StoreState, upload_id: str, part_number: u64, data: Vec<u8>) -> Result<PartEntry, StoreError> needs { std.sys.Clock } {
+pub fn upload_part(mut s: StoreState, upload_id: str, part_number: u64, move data: Vec<u8>) -> Result<PartEntry, StoreError> needs { std.sys.Clock } {
     check_mutable(s)?
     if part_number < 1u64 || part_number > 10000u64 {
         return Result<PartEntry, StoreError>.Err(StoreError { code: "InvalidPart", message: "invalid multipart part" })
@@ -762,36 +752,33 @@ pub fn upload_part(mut s: StoreState, upload_id: str, part_number: u64, data: Ve
         .Some(loc) => loc,
         .None => return Result<PartEntry, StoreError>.Err(StoreError { code: "UploadNotFound", message: "multipart upload not found" }),
     }
-    let part: PartEntry = PartEntry {
-        part_number: part_number,
-        etag: etag_for(data),
-        size: data.len(),
-        last_modified: now_rfc3339(),
-        data: data.clone(),
-    }
-    let replaced: bool = for i in 0..s.buckets[bi].uploads[ui].parts.len() {
+    let etag: str = etag_for(data)
+    let size: u64 = data.len()
+    let last_modified: str = now_rfc3339()
+    let existing: Option<u64> = for i in 0..s.buckets[bi].uploads[ui].parts.len() {
         if s.buckets[bi].uploads[ui].parts[i].part_number == part_number {
-            s.buckets[bi].uploads[ui].parts[i] = PartEntry {
-                part_number: part.part_number,
-                etag: part.etag.clone(),
-                size: part.size,
-                last_modified: part.last_modified.clone(),
-                data: data.clone(),
-            }
-            break true
+            break Option<u64>.Some(i)
         }
-    } else { false }
-    if !replaced {
-        s.buckets[bi].uploads[ui].parts.push(PartEntry {
-            part_number: part.part_number,
-            etag: part.etag.clone(),
-            size: part.size,
-            last_modified: part.last_modified.clone(),
-            data: data.clone(),
-        })
+    } else { Option<u64>.None }
+    let stored: PartEntry = PartEntry {
+        part_number: part_number,
+        etag: etag.clone(),
+        size: size,
+        last_modified: last_modified.clone(),
+        data: move data,
+    }
+    match existing {
+        .Some(i) => { s.buckets[bi].uploads[ui].parts[i] = stored },
+        .None => { s.buckets[bi].uploads[ui].parts.push(stored) },
     }
     s.revision += 1u64
-    Result<PartEntry, StoreError>.Ok(part)
+    Result<PartEntry, StoreError>.Ok(PartEntry {
+        part_number: part_number,
+        etag: etag,
+        size: size,
+        last_modified: last_modified,
+        data: Vec.new<u8>(),
+    })
 }
 
 pub fn abort_multipart(mut s: StoreState, upload_id: str) -> Result<(), StoreError> {
@@ -947,10 +934,7 @@ pub fn complete_multipart(mut s: StoreState, upload_id: str, parts: Vec<PartRef>
 
 pub fn list_multipart_uploads(s: StoreState, bucket: str, opts: ListUploadsOptions) -> Result<ListUploadsResult, StoreError> {
     validate_bucket_name(bucket)?
-    let bi: u64 = match find_bucket(s, bucket) {
-        .Some(i) => i,
-        .None => return Result<ListUploadsResult, StoreError>.Err(StoreError { code: "BucketNotFound", message: "bucket not found" }),
-    }
+    let bi: u64 = bucket_index_or_fail(s, bucket)?
     let uploads: Vec<UploadEntry> = Vec.new<UploadEntry>()
     for i in 0..s.buckets[bi].uploads.len() {
         let u: UploadEntry = clone_upload(s.buckets[bi].uploads[i])
@@ -1022,10 +1006,7 @@ pub struct Usage { bytes: u64, objects: u64 }
 
 pub fn scan_object_usage(s: StoreState, bucket: str) -> Result<Usage, StoreError> {
     validate_bucket_name(bucket)?
-    let bi: u64 = match find_bucket(s, bucket) {
-        .Some(i) => i,
-        .None => return Result<Usage, StoreError>.Err(StoreError { code: "BucketNotFound", message: "bucket not found" }),
-    }
+    let bi: u64 = bucket_index_or_fail(s, bucket)?
     let bytes: u64 = 0u64
     let objects: u64 = s.buckets[bi].objects.len()
     for i in 0..s.buckets[bi].objects.len() {

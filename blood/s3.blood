@@ -283,14 +283,14 @@ priv fn with_checksum_header(move resp: http.Response, meta: ObjectMeta) -> http
     resp.with_header("x-amz-checksum-${alg}", meta.checksum_value)
 }
 
-priv fn meta_headers(status: u16, body: Vec<u8>, meta: ObjectMeta, is_head: bool) -> http.Response {
+priv fn meta_headers(status: u16, move body: Vec<u8>, meta: ObjectMeta, is_head: bool) -> http.Response {
     let resp: http.Response = if is_head {
         // The app HTTP layer drops HEAD bodies but derives Content-Length from the
         // body length, so a placeholder of the object's size keeps HEAD honest.
         let placeholder: Vec<u8> = Vec.filled<u8>(meta.size, 0u8)
         http.Response.bytes(status, move placeholder)
     } else {
-        http.Response.bytes(status, body.clone())
+        http.Response.bytes(status, move body)
     }
     let ct: str = if meta.content_type != "" { meta.content_type.clone() } else { DEFAULT_CONTENT_TYPE }
     resp = resp.with_content_type(ct)
@@ -722,7 +722,7 @@ priv fn check_read_preconditions(info: S3Request, meta: ObjectMeta, resource: st
     }
     Option<http.Response>.None
 }
-priv fn op_put_object(mut s: StoreState, info: S3Request) -> http.Response needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+priv fn op_put_object(mut s: StoreState, move info: S3Request) -> http.Response needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
     if info.copy_source == "" {
         match check_content_md5(info.content_md5, info.body, resource_of(info.bucket, info.key)) {
             .Some(err_resp) => return err_resp,
@@ -732,7 +732,7 @@ priv fn op_put_object(mut s: StoreState, info: S3Request) -> http.Response needs
     let upload_id: str = query_str(info.query, "uploadId")
     if upload_id != "" {
         let part_number: u64 = query_u64(info.query, "partNumber", 0u64)
-        match upload_part(mut s, upload_id, part_number, info.body) {
+        match upload_part(mut s, upload_id, part_number, move info.body) {
             .Ok(part) => {
                 match persist_or_error(s) {
                     .Some(err_resp) => err_resp,
@@ -765,7 +765,7 @@ priv fn op_put_object(mut s: StoreState, info: S3Request) -> http.Response needs
             guard_fingerprint: "",
             request_key: "",
         }
-        match put_object(mut s, info.bucket, info.key, info.body, opts) {
+        match put_object_owned(mut s, info.bucket, info.key, move info.body, opts) {
             .Ok(meta) => {
                 match persist_or_error(s) {
                     .Some(err_resp) => err_resp,
@@ -792,14 +792,14 @@ priv fn op_get_object(s: StoreState, info: S3Request) -> http.Response {
                 if parse_range(info.range_header, total) is .Some(range) {
                     let (start, end) = range
                     let body: Vec<u8> = entry.data.slice(start, end)
-                    let resp: http.Response = meta_headers(206u16, body, entry.meta, false)
+                    let resp: http.Response = meta_headers(206u16, move body, entry.meta, false)
                     let content_range: str = "bytes ${start}-${end - 1u64}/${total}"
                     return resp.with_header("Content-Range", content_range)
                 }
                 let out_of_range: http.Response = error_response(416u16, "InvalidRange", "The requested range is not satisfiable", resource_of(info.bucket, info.key))
                 return out_of_range.with_header("Content-Range", "bytes */${total}")
             }
-            meta_headers(200u16, entry.data, entry.meta, false)
+            meta_headers(200u16, move entry.data, entry.meta, false)
         },
         .Err(e) => store_error_response(e, resource_of(info.bucket, info.key)),
     }
@@ -958,7 +958,7 @@ priv fn op_post_object(mut s: StoreState, info: S3Request) -> http.Response need
     error_response(400u16, "InvalidRequest", "unsupported POST operation", resource_of(info.bucket, info.key))
 }
 
-priv fn handle_s3(mut s: StoreState, info: S3Request) -> http.Response needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+priv fn handle_s3(mut s: StoreState, move info: S3Request) -> http.Response needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
     if info.method == METHOD_GET && info.path == "/_stow/health" {
         return http.Response.text(200u16, "{\"status\":\"ok\"}").with_content_type("application/json")
     }
@@ -1000,7 +1000,7 @@ priv fn handle_s3(mut s: StoreState, info: S3Request) -> http.Response needs { s
         return op_head_object(s, info)
     }
     if info.method == METHOD_PUT {
-        return op_put_object(mut s, info)
+        return op_put_object(mut s, move info)
     }
     if info.method == METHOD_POST {
         return op_post_object(mut s, info)
@@ -1082,7 +1082,7 @@ pub layer StowApp(state: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Cre
             body,
         }
         std.sync.Shared.with_mutex<StoreState, http.Response>(state, |mut state: StoreState| -> http.Response {
-            handle_s3(mut state, info)
+            handle_s3(mut state, move info)
         })
     }
 }

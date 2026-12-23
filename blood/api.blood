@@ -137,8 +137,8 @@ pub fn Store.get_multipart_upload(s: Store, upload_id: str) -> Result<UploadEntr
     stow_blood.get_multipart(s.state, upload_id)
 }
 
-pub fn Store.upload_part(mut s: Store, upload_id: str, part_number: u64, data: Vec<u8>) -> Result<PartEntry, StoreError> needs { std.sys.Clock, std.sys.Fs } {
-    let result: Result<PartEntry, StoreError> = stow_blood.upload_part(mut s.state, upload_id, part_number, data)
+pub fn Store.upload_part(mut s: Store, upload_id: str, part_number: u64, move data: Vec<u8>) -> Result<PartEntry, StoreError> needs { std.sys.Clock, std.sys.Fs } {
+    let result: Result<PartEntry, StoreError> = stow_blood.upload_part(mut s.state, upload_id, part_number, move data)
     persist_part(s.state, move result)
 }
 

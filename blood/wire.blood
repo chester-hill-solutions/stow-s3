@@ -439,7 +439,7 @@ priv fn dispatch_inner(mut s: StoreState, req: [u8], raw_body: [u8]) -> str need
     if op == "put_object" {
         let data: Vec<u8> = read_request_body(c, raw_body)?
         let opts: PutOptions = parse_put_options(c)?
-        let meta: ObjectMeta = put_object(mut s, fstr(c, "bucket")?, key_text(c, "key")?, data, opts)?
+        let meta: ObjectMeta = put_object_owned(mut s, fstr(c, "bucket")?, key_text(c, "key")?, move data, opts)?
         persist_state(s)?
         return ok_envelope(json_meta(meta))
     }
@@ -536,7 +536,7 @@ priv fn dispatch_inner(mut s: StoreState, req: [u8], raw_body: [u8]) -> str need
     }
     if op == "upload_part" {
         let data: Vec<u8> = read_request_body(c, raw_body)?
-        let part: PartEntry = upload_part(mut s, fstr(c, "upload_id")?, fu64(c, "part_number")?, data)?
+        let part: PartEntry = upload_part(mut s, fstr(c, "upload_id")?, fu64(c, "part_number")?, move data)?
         persist_state(s)?
         return ok_envelope(json_part(part))
     }
