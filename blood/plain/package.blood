@@ -1,0 +1,9 @@
+/// Plain-HTTP-only entry point for Stow. Depends on `stow_app` but never
+/// references its TLS path, so building `stow_plain.main` prunes the TLS stack.
+Package {
+    name: "stow_plain"
+    entry: "stow_plain.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    ffi: Ffi {}
+    deps: [Dep { name: "stow_app", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }]
+}

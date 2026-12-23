@@ -48,8 +48,8 @@ export PATH="$HOME/.blood/bin:$PATH"
 # Blood checks and tests
 cd blood && blood check && blood lint && blood test
 
-# Build the static library used by cgo
-cd blood && blood build stow_blood --emit staticlib -o target/libstow_blood.a
+# Build the static library used by cgo (stow_core + stow_cabi only, no HTTP/TLS)
+cd blood && blood build stow_cabi --emit staticlib -o target/libstow_blood.a
 
 # Go tests against the Blood backend (from the repository root)
 go test ./internal/storage/blood ./internal/storage ./internal/runtime ./internal/embedded ./cmd/stow-s3 ./pkg/stow -count=1
@@ -70,6 +70,7 @@ The root `Makefile` wraps these as `make blood-check`, `make blood-lint`,
 
 ```sh
 make build              # builds bin/stow-s3 and bin/stow-blood from Blood only
+make blood-app-plain    # builds bin/stow-blood-plain without TLS (smaller binary)
 ./bin/stow-s3 --port 9000 --data-dir .stow --backend filesystem
 ./bin/stow-s3 --port 9000 --memory
 ./bin/stow-s3 --port 9443 --memory --tls-cert cert.pem --tls-key key.pem
@@ -134,29 +135,21 @@ surface.
 
 ## Persistence format
 
-The filesystem kind writes `state.json` in the data directory:
+The filesystem kind keeps metadata in `state.json` (version 3) and raw bodies
+in sibling directories:
 
-```json
-{
-  "version": 2,
-  "store_id": "<32 hex>",
-  "buckets": [
-    {
-      "name": "...",
-      "created": "2026-01-01T00:00:00Z",
-      "objects": [{"meta": { ... }, "data": "<base64>"}],
-      "uploads": [{"upload_id": "...", "parts": [{"part_number": 1, "data": "<base64>"}]}]
-    }
-  ],
-  "saves": [
-    {"request_key": "...", "meaning": "<64 hex>", "phase": "committed", "meta": { ... }}
-  ]
-}
+```text
+<data-dir>/state.json                  metadata, save receipts, upload descriptors
+<data-dir>/bodies/<sha256>             raw object bodies
+<data-dir>/parts/<upload-id>/<n>.bin   raw multipart part bodies
 ```
 
-Writes are atomic replacements through `std.sys.Fs.write_atomic`, so a
-`state.json` on disk is always either the previous complete snapshot or the
-next one. Newer versions are rejected at load time with `CorruptState`.
+`state.json` stores only metadata (`PersistObject.data` and `PersistPart.data`
+are empty), so mutations stay small and object reads load the body lazily via
+`bodies/` or `read_at` for byte ranges. Version 2 snapshots with inline base64
+bodies are still read and are rewritten as version 3 on the next mutation.
+Writes are atomic replacements through `std.sys.Fs.write_atomic`. Newer
+versions are rejected at load time with `CorruptState`.
 
 ## Blood embedding API
 

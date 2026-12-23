@@ -15,7 +15,7 @@ build: blood-app
 BLOOD ?= $(HOME)/.blood/bin/blood
 blood-build:
 	mkdir -p blood/target
-	cd blood && $(BLOOD) build stow_blood --emit staticlib --emit-header target/stow_blood.h -o target/libstow_blood.a
+	cd blood && $(BLOOD) build stow_cabi --emit staticlib --emit-header target/stow_blood.h -o target/libstow_blood.a
 blood-check:
 	cd blood && $(BLOOD) check
 blood-lint:
@@ -30,6 +30,9 @@ BLOOD_TARGET ?=
 blood-app:
 	mkdir -p bin
 	cd blood && $(BLOOD) build stow_blood.main --release --opt z --lto full $(if $(BLOOD_TARGET),--target $(BLOOD_TARGET)) -o ../bin/stow-blood
+blood-app-plain:
+	mkdir -p bin
+	cd blood && $(BLOOD) build stow_plain.main --release --opt z --lto full $(if $(BLOOD_TARGET),--target $(BLOOD_TARGET)) -o ../bin/stow-blood-plain
 blood-app-dev:
 	mkdir -p bin
 	cd blood && $(BLOOD) build stow_blood.main --dev -o ../bin/stow-blood
@@ -43,12 +46,13 @@ blood-perf: blood-app blood-build
 	CGO_ENABLED=0 $(PINNED_GO) build -trimpath -ldflags "-s -w" -o bin/stow-s3-go ./cmd/stow-s3
 	$(PINNED_GO) test -run '^$$' -bench 'BenchmarkStore' -benchmem -benchtime=1s ./internal/storage/blood
 	$(PINNED_GO) run ./tools/bloodperf --blood bin/stow-blood --go-binary bin/stow-s3-go --ops $(PERF_OPS)
-test-blood: blood-check blood-lint blood-test blood-build blood-app-dev
+test-blood: blood-check blood-lint blood-test blood-build blood-app-dev blood-app-plain
 	$(PINNED_GO) test ./internal/storage/blood ./internal/storage ./internal/runtime ./internal/embedded ./cmd/stow-s3 ./pkg/stow -count=1
 	STOW_CONFORMANCE_BACKEND=blood-memory $(PINNED_GO) test ./conformance -count=1
 	STOW_CONFORMANCE_BACKEND=blood $(PINNED_GO) test ./conformance -count=1
 	STOW_CONFORMANCE_BACKEND=runtime STOW_CONFORMANCE_RUNTIME_BACKEND=blood $(PINNED_GO) test ./conformance -count=1
 	STOW_CONFORMANCE_EXTERNAL=blood $(PINNED_GO) test ./conformance -count=1
+	STOW_CONFORMANCE_EXTERNAL=blood STOW_BLOOD_APP=$(CURDIR)/bin/stow-blood-plain $(PINNED_GO) test ./conformance -count=1
 
 # -trimpath matches the native build and is what makes the artifact reproducible
 # across directories. Without it the wasm embeds its source path, so the

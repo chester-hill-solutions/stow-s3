@@ -1,0 +1,10 @@
+/// C ABI exported to the Go adapter (`internal/storage/blood`).
+///
+/// This package depends on `stow_core` only, so the static library carries no
+/// HTTP or TLS code.
+Package {
+    name: "stow_cabi"
+    caps: [.Clock, .Fs, .Random]
+    deps: [Dep { name: "stow_core", caps: [.Clock, .Fs, .Random] }]
+    ffi: Ffi { symbols: ["stow_blood_*"] }
+}

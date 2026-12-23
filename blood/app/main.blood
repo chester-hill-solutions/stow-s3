@@ -221,54 +221,46 @@ priv fn run_tls(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreSta
     }
 }
 
-priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc } {
-    let cli: CliOptions = parse_args()
-    if cli.version {
-        print_out("stow-blood 0.4.4\n")
-        return 0u8
+priv fn backend_kind(name: str) -> Option<str> {
+    if name == "memory" {
+        return Option<str>.Some("memory")
     }
-    if cli.help {
-        print_out("usage: stow_blood [serve] [--port N] [--data-dir DIR] [--backend blood|filesystem|memory]\n")
-        print_out("       [--access-key KEY] [--secret-key SECRET] [--region REGION] [--tls-cert FILE --tls-key FILE]\n")
-        print_out("  S3-compatible storage server on 127.0.0.1 (default --port 9000, --data-dir .stow, --backend filesystem, --region us-east-1).\n")
-        return 0u8
+    if name == "filesystem" || name == "blood" {
+        return Option<str>.Some("filesystem")
     }
-    let kind: str = if cli.backend == "memory" { "memory" } else if cli.backend == "filesystem" || cli.backend == "blood" { "filesystem" } else {
-        std.sys.Stdio.eprintln("stow_blood: unknown backend ${cli.backend} (want blood, filesystem or memory)")
-        return 1u8
+    Option<str>.None
+}
+
+priv fn print_help() needs { std.sys.Stdio } {
+    print_out("usage: stow_blood [serve] [--port N] [--data-dir DIR] [--backend blood|filesystem|memory]\n")
+    print_out("       [--access-key KEY] [--secret-key SECRET] [--region REGION] [--tls-cert FILE --tls-key FILE]\n")
+    print_out("  S3-compatible storage server on 127.0.0.1 (default --port 9000, --data-dir .stow, --backend filesystem, --region us-east-1).\n")
+}
+
+priv fn open_cli_store(cli: CliOptions) -> Option<(StoreState, i32)> needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
+    let kind: str = match backend_kind(cli.backend) {
+        .Some(value) => value,
+        .None => {
+            std.sys.Stdio.eprintln("stow_blood: unknown backend ${cli.backend} (want blood, filesystem or memory)")
+            return Option<(StoreState, i32)>.None
+        },
     }
     let lock_fd: i32 = if kind == "filesystem" { lock_dir(cli.data_dir) } else { -1i32 }
     if kind == "filesystem" && lock_fd < 0i32 {
         std.sys.Stdio.eprintln("stow_blood: data directory is already in use: ${cli.data_dir}")
-        return 1u8
+        return Option<(StoreState, i32)>.None
     }
-    defer unlock_dir(lock_fd)
-    let loaded: Result<StoreState, StoreError> = load_state(kind, cli.data_dir)
-    let state: StoreState = match loaded {
-        .Ok(value) => value,
+    match load_state(kind, cli.data_dir) {
+        .Ok(state) => Option<(StoreState, i32)>.Some((state, lock_fd)),
         .Err(e) => {
             std.sys.Stdio.eprintln("stow_blood: ${e.message}")
-            return 1u8
+            unlock_dir(lock_fd)
+            Option<(StoreState, i32)>.None
         },
     }
-    let shared: std.sync.Shared<std.sync.Mutex<StoreState>> = std.sync.Shared.new_mutex<StoreState>(state)
-    defer std.sync.Shared.release_mutex<StoreState>(move shared)
+}
 
-    let creds: Credentials = Credentials {
-        access_key: cli.access_key.clone(),
-        secret_key: cli.secret_key.clone(),
-        signing_region: cli.signing_region.clone(),
-    }
-
-    if cli.tls_cert != "" || cli.tls_key != "" {
-        let tls_code: u8 = try { run_tls(cli, shared, creds)? }
-        catch { std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("stow_blood: failed to listen on 127.0.0.1:${cli.port}")
-            1u8
-        } }
-        return tls_code
-    }
-
+priv fn serve_plain(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, kind: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let listener: std.os.Fd = try { http.listen_on(http.LOOPBACK, cli.port)? }
     catch { std.sys.IoError { .. } => {
         std.sys.Stdio.eprintln("stow_blood: failed to listen on 127.0.0.1:${cli.port}")
@@ -309,8 +301,76 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
     }
 }
 
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc } {
+    let cli: CliOptions = parse_args()
+    if cli.version {
+        print_out("stow-blood 0.4.4\n")
+        return 0u8
+    }
+    if cli.help {
+        print_help()
+        return 0u8
+    }
+    let opened: Option<(StoreState, i32)> = open_cli_store(cli)
+    let (state, lock_fd) = match opened {
+        .Some(pair) => pair,
+        .None => return 1u8,
+    }
+    defer unlock_dir(lock_fd)
+    let shared: std.sync.Shared<std.sync.Mutex<StoreState>> = std.sync.Shared.new_mutex<StoreState>(state)
+    defer std.sync.Shared.release_mutex<StoreState>(move shared)
+    let creds: Credentials = Credentials {
+        access_key: cli.access_key.clone(),
+        secret_key: cli.secret_key.clone(),
+        signing_region: cli.signing_region.clone(),
+    }
+    let kind: str = if cli.backend == "memory" { "memory" } else { "filesystem" }
+    if cli.tls_cert != "" || cli.tls_key != "" {
+        let tls_code: u8 = try { run_tls(cli, shared, creds)? }
+        catch { std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("stow_blood: failed to listen on 127.0.0.1:${cli.port}")
+            1u8
+        } }
+        return tls_code
+    }
+    serve_plain(cli, shared, creds, kind)
+}
+
+/// Entry for a build without TLS code linked in: same flags and storage, plain HTTP only.
+pub fn run_plain() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc } {
+    let cli: CliOptions = parse_args()
+    if cli.version {
+        print_out("stow-blood 0.4.4\n")
+        return 0u8
+    }
+    if cli.help {
+        print_help()
+        return 0u8
+    }
+    if cli.tls_cert != "" || cli.tls_key != "" {
+        std.sys.Stdio.eprintln("stow_blood: TLS is not available in this build")
+        return 1u8
+    }
+    let opened: Option<(StoreState, i32)> = open_cli_store(cli)
+    let (state, lock_fd) = match opened {
+        .Some(pair) => pair,
+        .None => return 1u8,
+    }
+    defer unlock_dir(lock_fd)
+    let shared: std.sync.Shared<std.sync.Mutex<StoreState>> = std.sync.Shared.new_mutex<StoreState>(state)
+    defer std.sync.Shared.release_mutex<StoreState>(move shared)
+    let creds: Credentials = Credentials {
+        access_key: cli.access_key.clone(),
+        secret_key: cli.secret_key.clone(),
+        signing_region: cli.signing_region.clone(),
+    }
+    let kind: str = if cli.backend == "memory" { "memory" } else { "filesystem" }
+    serve_plain(cli, shared, creds, kind)
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc } {
         run()
     }
 }
+
