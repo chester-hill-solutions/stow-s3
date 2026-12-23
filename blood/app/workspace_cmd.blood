@@ -87,6 +87,28 @@ pub fn run_workspace_cmd(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio
         ws_resume(args, start + 1u64)
     } else if first == "destroy" {
         ws_destroy(args, start + 1u64)
+    } else if first == "checkpoint" {
+        ws_checkpoint_cmd(args, start + 1u64)
+    } else if first == "preview" {
+        ws_preview_cmd(args, start + 1u64)
+    } else if first == "restore" {
+        ws_restore_cmd(args, start + 1u64)
+    } else if first == "diff" {
+        ws_diff_cmd(args, start + 1u64)
+    } else if first == "export" {
+        ws_export_cmd(args, start + 1u64)
+    } else if first == "import" {
+        ws_import_cmd(args, start + 1u64)
+    } else if first == "handoff" {
+        ws_handoff_cmd(args, start + 1u64)
+    } else if first == "adopt" {
+        ws_adopt_cmd(args, start + 1u64)
+    } else if first == "delta" {
+        ws_delta_cmd(args, start + 1u64)
+    } else if first == "apply" {
+        ws_apply_cmd(args, start + 1u64)
+    } else if first == "prune" || first == "collect" {
+        ws_prune_cmd(args, start + 1u64)
     } else {
         std.sys.Stdio.eprintln("stow_blood: workspace ${first} backend is not ported to Blood yet")
         false

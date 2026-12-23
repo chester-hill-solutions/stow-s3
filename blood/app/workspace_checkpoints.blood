@@ -1,0 +1,399 @@
+/// Workspace checkpoint, archive, delta, handoff and maintenance verbs.
+namespace stow_blood;
+
+priv fn wc_make_dir(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn wc_now() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+}
+
+priv fn wc_walk(root: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let dir: str = if rel == "" { root.clone() } else { std.path.join(root, rel) }
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        let name: str = entry.name.clone()
+        if name == "." || name == ".." { continue }
+        let child: str = if rel == "" { name.clone() } else { "${rel}/${name}" }
+        if entry.kind is std.sys.FileKind.Dir {
+            wc_walk(root, child, mut out)
+        } else if entry.kind is std.sys.FileKind.File {
+            out.push(child)
+        }
+    }
+}
+
+priv fn wc_cp_dir(registry: str, id: str) -> str { std.path.join(std.path.join(registry, "checkpoints"), id) }
+
+priv fn wc_cp_files_dir(registry: str, id: str) -> str { std.path.join(wc_cp_dir(registry, id), "files") }
+
+priv fn wc_cp_manifest(registry: str, id: str) -> str { std.path.join(wc_cp_dir(registry, id), "manifest.json") }
+
+priv fn wc_file_list(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new<str>()
+    wc_walk(root, "", mut out)
+    out
+}
+
+priv fn wc_checkpoint_json(id: str, workspace_id: str, parent: str, created: str, files: u64, bytes: u64) -> str {
+    let out: str = "{\"version\":1,\"checkpoint_id\":"
+    out.push(json_string(id))
+    out.push(",\"workspace_id\":")
+    out.push(json_string(workspace_id))
+    if parent != "" {
+        out.push(",\"parent_checkpoint_id\":")
+        out.push(json_string(parent))
+    }
+    out.push(",\"created\":")
+    out.push(json_string(created))
+    out.push(",\"files\":${files},\"bytes\":${bytes}}")
+    out
+}
+
+pub fn ws_checkpoint_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+    let id: str = ws_flag(args, start, "id")
+    if id == "" { std.sys.Stdio.eprintln("workspace checkpoint requires --id"); return false }
+    let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), ws_flag(args, start, "team"))
+    let record: str = match ws_read_text(ws_record_path(registry, id)) { .Some(v) => v, .None => { std.sys.Stdio.eprintln("workspace not found: ${id}"); return false } }
+    let working: str = ws_field(record, "working_directory")
+    let cp_id: str = "cp_${random_hex_32()}"
+    let parent: str = ws_flag(args, start, "parent")
+    let dest: str = wc_cp_files_dir(registry, cp_id)
+    wc_make_dir(dest)
+    let files: Vec<str> = wc_file_list(working)
+    let bytes: u64 = 0u64
+    let count: u64 = 0u64
+    for rel in files {
+        match ws_read_bytes(std.path.join(working, rel)) {
+            .Some(data) => {
+                let target: str = std.path.join(dest, rel)
+                if ws_write(target, data) { bytes += data.len(); count += 1u64 }
+            },
+            .None => {},
+        }
+    }
+    let created: str = wc_now()
+    let manifest: str = wc_checkpoint_json(cp_id, id, parent, created, count, bytes)
+    let _ = ws_write(wc_cp_manifest(registry, cp_id), std.bytes.of_str(manifest))
+    print_out("${manifest}\n")
+    true
+}
+
+pub fn ws_preview_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let cp_id: str = if ws_flag(args, start, "checkpoint-id") != "" { ws_flag(args, start, "checkpoint-id") } else { ws_flag(args, start, "id") }
+    if cp_id == "" { std.sys.Stdio.eprintln("workspace preview requires --checkpoint-id"); return false }
+    let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), ws_flag(args, start, "team"))
+    match ws_read_text(wc_cp_manifest(registry, cp_id)) {
+        .Some(text) => { print_out("${text}\n"); true },
+        .None => { std.sys.Stdio.eprintln("checkpoint not found: ${cp_id}"); false },
+    }
+}
+
+pub fn ws_restore_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let cp_id: str = ws_flag(args, start, "checkpoint-id")
+    let ws_id: str = if ws_flag(args, start, "workspace-id") != "" { ws_flag(args, start, "workspace-id") } else { ws_flag(args, start, "id") }
+    if cp_id == "" || ws_id == "" { std.sys.Stdio.eprintln("workspace restore requires --checkpoint-id and --workspace-id"); return false }
+    let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), ws_flag(args, start, "team"))
+    let manifest: str = match ws_read_text(wc_cp_manifest(registry, cp_id)) { .Some(v) => v, .None => { std.sys.Stdio.eprintln("checkpoint not found: ${cp_id}"); return false } }
+    let record: str = match ws_read_text(ws_record_path(registry, ws_id)) { .Some(v) => v, .None => { std.sys.Stdio.eprintln("workspace not found: ${ws_id}"); return false } }
+    let working: str = ws_field(record, "working_directory")
+    wc_make_dir(working)
+    let files_root: str = wc_cp_files_dir(registry, cp_id)
+    for rel in wc_file_list(files_root) {
+        match ws_read_bytes(std.path.join(files_root, rel)) {
+            .Some(data) => { let _ = ws_write(std.path.join(working, rel), data) },
+            .None => {},
+        }
+    }
+    print_out("${manifest}\n")
+    true
+}
+
+priv fn wc_cp_file_bytes(registry: str, cp_id: str, rel: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    ws_read_bytes(std.path.join(wc_cp_files_dir(registry, cp_id), rel))
+}
+
+pub fn ws_diff_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let from_id: str = ws_flag(args, start, "from")
+    let to_id: str = ws_flag(args, start, "to")
+    if from_id == "" || to_id == "" { std.sys.Stdio.eprintln("workspace diff requires --from and --to"); return false }
+    let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), ws_flag(args, start, "team"))
+    let from_files: Vec<str> = wc_file_list(wc_cp_files_dir(registry, from_id))
+    let to_files: Vec<str> = wc_file_list(wc_cp_files_dir(registry, to_id))
+    let added: Vec<str> = Vec.new<str>()
+    let changed: Vec<str> = Vec.new<str>()
+    let deleted: Vec<str> = Vec.new<str>()
+    for rel in to_files {
+        let found: bool = false
+        for old in from_files {
+            if old == rel { found = true; break }
+        }
+        if !found {
+            added.push(rel.clone())
+        } else {
+            let a: Option<Vec<u8>> = wc_cp_file_bytes(registry, from_id, rel)
+            let b: Option<Vec<u8>> = wc_cp_file_bytes(registry, to_id, rel)
+            if a is .Some(old_data) && b is .Some(new_data) {
+                if !std.bytes.eq(old_data, new_data) { changed.push(rel.clone()) }
+            }
+        }
+    }
+    for rel in from_files {
+        let found: bool = false
+        for new_rel in to_files {
+            if new_rel == rel { found = true; break }
+        }
+        if !found { deleted.push(rel.clone()) }
+    }
+    let out: str = "{\"version\":1,\"from_checkpoint_id\":"
+    out.push(json_string(from_id))
+    out.push(",\"to_checkpoint_id\":")
+    out.push(json_string(to_id))
+    out.push(",\"added\":[")
+    for i in 0..added.len() { if i > 0u64 { out.push(",") }; out.push(json_string(added[i])) }
+    out.push("],\"changed\":[")
+    for i in 0..changed.len() { if i > 0u64 { out.push(",") }; out.push(json_string(changed[i])) }
+    out.push("],\"deleted\":[")
+    for i in 0..deleted.len() { if i > 0u64 { out.push(",") }; out.push(json_string(deleted[i])) }
+    out.push("]}")
+    print_out("${out}\n")
+    true
+}
+
+pub fn ws_export_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let cp_id: str = ws_flag(args, start, "checkpoint-id")
+    let output: str = ws_flag(args, start, "output")
+    if cp_id == "" || output == "" { std.sys.Stdio.eprintln("workspace export requires --checkpoint-id and --output"); return false }
+    let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), ws_flag(args, start, "team"))
+    let manifest: str = match ws_read_text(wc_cp_manifest(registry, cp_id)) { .Some(v) => v, .None => { std.sys.Stdio.eprintln("checkpoint not found: ${cp_id}"); return false } }
+    let out: str = "{\"version\":1,\"checkpoint_id\":"
+    out.push(json_string(cp_id))
+    out.push(",\"workspace_id\":")
+    out.push(json_string(ws_field(manifest, "workspace_id")))
+    out.push(",\"files\":[")
+    let files: Vec<str> = wc_file_list(wc_cp_files_dir(registry, cp_id))
+    for i in 0..files.len() {
+        if i > 0u64 { out.push(",") }
+        out.push("{\"path\":")
+        out.push(json_string(files[i]))
+        out.push(",\"data_base64\":")
+        match wc_cp_file_bytes(registry, cp_id, files[i]) {
+            .Some(data) => out.push(json_string(std.enc.base64_str(data, std.enc.Base64.Standard))),
+            .None => out.push("\"\""),
+        }
+        out.push("}")
+    }
+    out.push("]}")
+    if !ws_write(output, std.bytes.of_str(out)) { return false }
+    let resp: str = "{\"version\":1,\"checkpoint_id\":"
+    resp.push(json_string(cp_id))
+    resp.push(",\"archive\":")
+    resp.push(json_string(output))
+    resp.push("}")
+    print_out("${resp}\n")
+    true
+}
+
+pub fn ws_import_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+    let input: str = if ws_flag(args, start, "input") != "" { ws_flag(args, start, "input") } else { ws_flag(args, start, "archive") }
+    if input == "" { std.sys.Stdio.eprintln("workspace import requires --input"); return false }
+    let text: str = match ws_read_text(input) { .Some(v) => v, .None => { std.sys.Stdio.eprintln("read archive: failed"); return false } }
+    let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), ws_flag(args, start, "team"))
+    let cp_id: str = "cp_${random_hex_32()}"
+    let dest: str = wc_cp_files_dir(registry, cp_id)
+    wc_make_dir(dest)
+    let bytes: u64 = 0u64
+    let count: u64 = 0u64
+    let bytes_text: Vec<u8> = std.bytes.of_str(text)
+    let root: std.json.Cursor = std.json.Cursor.new(bytes_text)
+    let files_field: Option<std.json.Cursor> = try { root.opt_field("files")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+    match files_field {
+        .Some(start_cursor) => {
+            let arr: std.json.Cursor = start_cursor
+            loop {
+                let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+                match next {
+                    .None => break,
+                    .Some(item) => {
+                        let path_opt: Option<str> = try { Option<str>.Some(item.str_or("path", "")?) } catch { std.json.Bad { .. } => Option<str>.None }
+                        let data_opt: Option<str> = try { Option<str>.Some(item.str_or("data_base64", "")?) } catch { std.json.Bad { .. } => Option<str>.None }
+                        let rel: str = match path_opt { .Some(v) => v, .None => "" }
+                        let encoded: str = match data_opt { .Some(v) => v, .None => "" }
+                        if rel != "" {
+                            let decoded: Vec<u8> = try { std.enc.base64_decode_vec(std.bytes.of_str(encoded), std.enc.Base64.Standard)? } catch { std.Malformed { .. } => Vec.new<u8>() }
+                            if ws_write(std.path.join(dest, rel), decoded) { bytes += decoded.len(); count += 1u64 }
+                        }
+                    },
+                }
+            }
+        },
+        .None => {},
+    }
+    let created: str = wc_now()
+    let manifest: str = wc_checkpoint_json(cp_id, ws_field(text, "workspace_id"), "", created, count, bytes)
+    let _ = ws_write(wc_cp_manifest(registry, cp_id), std.bytes.of_str(manifest))
+    print_out("${manifest}\n")
+    true
+}
+
+pub fn ws_handoff_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let id: str = ws_flag(args, start, "id")
+    if id == "" { std.sys.Stdio.eprintln("workspace handoff requires --id"); return false }
+    let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), ws_flag(args, start, "team"))
+    let record: str = match ws_read_text(ws_record_path(registry, id)) { .Some(v) => v, .None => { std.sys.Stdio.eprintln("workspace not found: ${id}"); return false } }
+    let doc: str = "{\"version\":1,\"workspace_id\":"
+    doc.push(json_string(id))
+    doc.push(",\"registry_dir\":")
+    doc.push(json_string(registry))
+    let cp_id: str = ws_flag(args, start, "checkpoint-id")
+    if cp_id != "" {
+        doc.push(",\"checkpoint_id\":")
+        doc.push(json_string(cp_id))
+    }
+    doc.push(",\"bucket\":")
+    doc.push(json_string(ws_field(record, "bucket")))
+    doc.push("}")
+    let output: str = ws_flag(args, start, "output")
+    if output != "" { let _ = ws_write(output, std.bytes.of_str(doc)) }
+    print_out("${doc}\n")
+    true
+}
+
+pub fn ws_adopt_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+    let input: str = ws_flag(args, start, "input")
+    let root: str = ws_flag(args, start, "root")
+    if input == "" || root == "" { std.sys.Stdio.eprintln("workspace adopt requires --input and --root"); return false }
+    let doc: str = match ws_read_text(input) { .Some(v) => v, .None => { std.sys.Stdio.eprintln("read handoff: failed"); return false } }
+    let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), ws_flag(args, start, "team"))
+    let id: str = "ws_${random_hex_32()}"
+    let working: str = root.clone()
+    wc_make_dir(working)
+    let cp_id: str = ws_field(doc, "checkpoint_id")
+    let cp_registry: str = ws_field(doc, "registry_dir")
+    if cp_id != "" && cp_registry != "" {
+        let files_root: str = wc_cp_files_dir(cp_registry, cp_id)
+        for rel in wc_file_list(files_root) {
+            match ws_read_bytes(std.path.join(files_root, rel)) {
+                .Some(data) => { let _ = ws_write(std.path.join(working, rel), data) },
+                .None => {},
+            }
+        }
+    }
+    let bucket: str = ws_field(doc, "bucket")
+    let created: str = wc_now()
+    let record: str = ws_record_json(id, root, working, bucket, registry, created)
+    wc_make_dir(ws_workspaces_dir(registry))
+    let _ = ws_write(ws_record_path(registry, id), std.bytes.of_str(record))
+    print_out("${ws_result_json(id, root, working, bucket)}\n")
+    true
+}
+
+pub fn ws_delta_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let from_id: str = ws_flag(args, start, "from")
+    let to_id: str = ws_flag(args, start, "to")
+    let output: str = ws_flag(args, start, "output")
+    if from_id == "" || to_id == "" || output == "" { std.sys.Stdio.eprintln("workspace delta requires --from, --to, and --output"); return false }
+    let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), ws_flag(args, start, "team"))
+    let out: str = "{\"version\":1,\"from_checkpoint_id\":"
+    out.push(json_string(from_id))
+    out.push(",\"to_checkpoint_id\":")
+    out.push(json_string(to_id))
+    out.push(",\"changes\":[")
+    let first_change: bool = true
+    let files: Vec<str> = wc_file_list(wc_cp_files_dir(registry, to_id))
+    let from_files: Vec<str> = wc_file_list(wc_cp_files_dir(registry, from_id))
+    for rel in files {
+        let exists_before: bool = false
+        for old in from_files { if old == rel { exists_before = true; break } }
+        let changed: bool = true
+        if exists_before {
+            let a: Option<Vec<u8>> = wc_cp_file_bytes(registry, from_id, rel)
+            let b: Option<Vec<u8>> = wc_cp_file_bytes(registry, to_id, rel)
+            if a is .Some(x) && b is .Some(y) { if std.bytes.eq(x, y) { changed = false } }
+        }
+        if changed {
+            let item: str = "{\"path\":"
+            item.push(json_string(rel))
+            item.push(",\"op\":\"put\",\"data_base64\":")
+            match wc_cp_file_bytes(registry, to_id, rel) {
+                .Some(data) => item.push(json_string(std.enc.base64_str(data, std.enc.Base64.Standard))),
+                .None => item.push("\"\""),
+            }
+            item.push("}")
+            if !first_change { out.push(",") }
+            first_change = false
+            out.push(item)
+        }
+    }
+    out.push("]}")
+    if !ws_write(output, std.bytes.of_str(out)) { return false }
+    let resp: str = "{\"version\":1,\"delta\":"
+    resp.push(json_string(output))
+    resp.push("}")
+    print_out("${resp}\n")
+    true
+}
+
+pub fn ws_apply_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let input: str = ws_flag(args, start, "input")
+    let id: str = ws_flag(args, start, "id")
+    if input == "" || id == "" { std.sys.Stdio.eprintln("workspace apply requires --input and --id"); return false }
+    let text: str = match ws_read_text(input) { .Some(v) => v, .None => { std.sys.Stdio.eprintln("read delta: failed"); return false } }
+    let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), ws_flag(args, start, "team"))
+    let record: str = match ws_read_text(ws_record_path(registry, id)) { .Some(v) => v, .None => { std.sys.Stdio.eprintln("workspace not found: ${id}"); return false } }
+    let working: str = ws_field(record, "working_directory")
+    let bytes_text: Vec<u8> = std.bytes.of_str(text)
+    let root: std.json.Cursor = std.json.Cursor.new(bytes_text)
+    let changes: Option<std.json.Cursor> = try { root.opt_field("changes")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+    let applied: u64 = 0u64
+    match changes {
+        .Some(start_cursor) => {
+            let arr: std.json.Cursor = start_cursor
+            loop {
+                let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+                match next {
+                    .None => break,
+                    .Some(item) => {
+                        let rel_opt: Option<str> = try { Option<str>.Some(item.str_or("path", "")?) } catch { std.json.Bad { .. } => Option<str>.None }
+                        let data_opt: Option<str> = try { Option<str>.Some(item.str_or("data_base64", "")?) } catch { std.json.Bad { .. } => Option<str>.None }
+                        let rel: str = match rel_opt { .Some(v) => v, .None => "" }
+                        let encoded: str = match data_opt { .Some(v) => v, .None => "" }
+                        if rel != "" {
+                            let decoded: Vec<u8> = try { std.enc.base64_decode_vec(std.bytes.of_str(encoded), std.enc.Base64.Standard)? } catch { std.Malformed { .. } => Vec.new<u8>() }
+                            if ws_write(std.path.join(working, rel), decoded) { applied += 1u64 }
+                        }
+                    },
+                }
+            }
+        },
+        .None => {},
+    }
+    print_out("{\"version\":1,\"workspace_id\":${json_string(id)},\"applied\":${applied}}\n")
+    true
+}
+
+pub fn ws_prune_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), ws_flag(args, start, "team"))
+    let dir: str = ws_workspaces_dir(registry)
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+    let removed: u64 = 0u64
+    for entry in entries {
+        let name: str = entry.name.clone()
+        if !name.ends_with(".json") { continue }
+        let path: str = ws_join(dir, name)
+        match ws_read_text(path) {
+            .Some(record) => {
+                let root: str = ws_field(record, "root")
+                let exists: bool = try { std.sys.Fs.exists(root)? } catch { std.sys.IoError { .. } => false }
+                if !exists {
+                    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+                    removed += 1u64
+                }
+            },
+            .None => {},
+        }
+    }
+    print_out("{\"version\":1,\"removed\":${removed}}\n")
+    true
+}
