@@ -714,6 +714,9 @@ priv fn dispatch_before_serve() -> Option<u8> needs { std.sys.Stdio, std.sys.Env
             return Option<u8>.Some(run_doctor(args, 1u64))
         }
         if cmd == "mcp" {
+            if mcp_args_are_workspace(args, 1u64) {
+                return Option<u8>.Some(run_mcp_workspace(args, 1u64))
+            }
             return Option<u8>.Some(run_mcp(args, 1u64))
         }
         if cmd == "prewarm" {
