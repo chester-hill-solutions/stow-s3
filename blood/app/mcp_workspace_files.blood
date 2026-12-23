@@ -2,8 +2,18 @@
 namespace stow_blood;
 
 priv fn mcpwf_safe_path(root: str, path: str) -> Option<str> {
-    if path == "" || path.starts_with("/") || path.contains("..") { return Option<str>.None }
+    if !wca_valid_path(path) { return Option<str>.None }
     Option<str>.Some(std.path.join(root, path))
+}
+
+priv fn mcpwf_in_roots(path: str, roots: Vec<str>) -> bool {
+    if roots.len() == 0u64 { return true }
+    for root in roots {
+        if path == root { return true }
+        let prefix: str = "${root}/"
+        if path.starts_with(prefix) { return true }
+    }
+    false
 }
 
 priv fn mcpwf_obs_path(registry: str, token: str) -> str { std.path.join(std.path.join(registry, "mcp-observations"), "${token}.json") }
@@ -13,10 +23,15 @@ priv fn mcpwf_receipt_path(registry: str, path: str, key: str) -> str {
     std.path.join(std.path.join(registry, "mcp-file-receipts"), "${std.enc.hex_str(digest)}.json")
 }
 
+priv fn mcpwf_has_field(args: std.json.Cursor, key: str) -> bool {
+    let field: Option<std.json.Cursor> = try { args.opt_field(key)? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+    field is .Some(_)
+}
+
 priv fn mcpwf_error(code: str) -> str {
-    let out: str = "{\"version\":1,\"outcome\":\"unknown\",\"available\":false,\"absent\":false,\"released\":false,\"error\":{\"code\":"
+    let out: str = "{\"version\":1,\"outcome\":\"not_committed\",\"available\":false,\"absent\":false,\"released\":false,\"error\":{\"code\":"
     out.push(json_string(code))
-    out.push(",\"message\":\"workspace file request ${code}\"}}")
+    out.push(",\"message\":\"workspace file operation ${code}\"}}")
     out
 }
 
@@ -28,12 +43,13 @@ pub fn mcpwf_tools_json_fragment() -> str {
     out
 }
 
-pub fn mcpwf_tool_call(registry: str, wid: str, name: str, args: std.json.Cursor) -> Option<str> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+pub fn mcpwf_tool_call(registry: str, wid: str, name: str, max_file_bytes_cfg: i64, edit: bool, read_roots: Vec<str>, write_roots: Vec<str>, args: std.json.Cursor) -> Option<str> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     if !(name == "stow_workspace_file_read_for_save" || name == "stow_workspace_file_save" || name == "stow_workspace_file_resolve_save" || name == "stow_workspace_file_release_observation") {
         return Option<str>.None
     }
-    let record: str = match ws_read_text(ws_record_path(registry, wid)) { .Some(v) => v, .None => return Option<str>.Some(mcpwf_error("invalid")) }
+    let record: str = match ws_read_text(ws_record_path(registry, wid)) { .Some(v) => v, .None => return Option<str>.Some(mcpwf_error("unavailable")) }
     let working: str = ws_field(record, "working_directory")
+    if working == "" { working = ws_field(record, "root") }
     if name == "stow_workspace_file_release_observation" {
         let token: str = mcp_arg_str(args, "observation_token")
         if token == "" { return Option<str>.Some(mcpwf_error("invalid")) }
@@ -46,6 +62,9 @@ pub fn mcpwf_tool_call(registry: str, wid: str, name: str, args: std.json.Cursor
     let rel: str = mcp_arg_str(args, "path")
     let full: str = match mcpwf_safe_path(working, rel) { .Some(v) => v, .None => return Option<str>.Some(mcpwf_error("invalid")) }
     if name == "stow_workspace_file_read_for_save" {
+        if !mcpwf_in_roots(rel, read_roots) {
+            return Option<str>.Some(mcpwf_error("unavailable"))
+        }
         let token: str = random_hex_32()
         let data: Option<Vec<u8>> = ws_read_bytes(full)
         let obs: str = "{\"path\":"
@@ -58,14 +77,16 @@ pub fn mcpwf_tool_call(registry: str, wid: str, name: str, args: std.json.Cursor
         out.push(json_string(rel))
         match data {
             .None => {
-                out.push(",\"absent\":true,\"sha256\":\"\",\"observation_token\":")
+                out.push(",\"absent\":true,\"sha256\":\"\",\"mode\":0,\"observation_token\":")
                 out.push(json_string(token))
                 out.push("}")
             },
             .Some(bytes) => {
-                let digest: [u8; 32] = std.crypto.sha256(bytes)
+                let digest: [u8; 32] = std.crypto.sha256(bytes.view_of())
                 out.push(",\"absent\":false,\"data_base64\":")
-                out.push(json_string(std.enc.base64_str(bytes, std.enc.Base64.Standard)))
+                out.push(json_string(std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)))
+                out.push(",\"text\":")
+                out.push(json_string(std.text.from_utf8_lossy(bytes.view_of())))
                 out.push(",\"sha256\":")
                 out.push(json_string(std.enc.hex_str(digest)))
                 out.push(",\"mode\":420,\"observation_token\":")
@@ -88,16 +109,33 @@ pub fn mcpwf_tool_call(registry: str, wid: str, name: str, args: std.json.Cursor
         }
     }
     // save
-    let text_val: str = mcp_arg_str(args, "text")
-    let b64_val: str = mcp_arg_str(args, "data_base64")
+    if !edit {
+        return Option<str>.Some(mcpwf_error("unavailable"))
+    }
+    if !mcpwf_in_roots(rel, write_roots) {
+        return Option<str>.Some(mcpwf_error("unavailable"))
+    }
+    let has_text: bool = mcpwf_has_field(args, "text")
+    let has_b64: bool = mcpwf_has_field(args, "data_base64")
     let replace: bool = mcp_arg_bool(args, "replace")
     let token: str = mcp_arg_str(args, "observation_token")
-    if (text_val == "" && b64_val == "") || (token != "") == replace {
+    if !has_text && !has_b64 {
         return Option<str>.Some(mcpwf_error("invalid"))
     }
-    let data: Vec<u8> = if b64_val != "" {
-        try { std.enc.base64_decode_vec(std.bytes.of_str(b64_val), std.enc.Base64.Standard)? } catch { std.Malformed { .. } => return Option<str>.Some(mcpwf_error("invalid")) }
-    } else { std.bytes.of_str(text_val) }
+    if (token != "") == replace {
+        return Option<str>.Some(mcpwf_error("invalid"))
+    }
+    let data: Vec<u8> = if has_b64 {
+        let encoded: str = mcp_arg_str(args, "data_base64")
+        try { std.enc.base64_decode_vec(std.bytes.of_str(encoded), std.enc.Base64.Standard)? }
+            catch { std.Malformed { .. } => return Option<str>.Some(mcpwf_error("invalid")) }
+    } else {
+        let text: str = mcp_arg_str(args, "text")
+        std.bytes.of_str(text.clone())
+    }
+    if data.len().to_i64() > max_file_bytes_cfg {
+        return Option<str>.Some(mcpwf_error("payload_too_large"))
+    }
     if !replace {
         let obs_path: str = mcpwf_obs_path(registry, token)
         let obs_text: Option<str> = ws_read_text(obs_path)
@@ -105,53 +143,146 @@ pub fn mcpwf_tool_call(registry: str, wid: str, name: str, args: std.json.Cursor
         if ws_field(obs, "path") != rel { return Option<str>.Some(mcpwf_error("invalid_observation")) }
         let _ = try { std.sys.Fs.remove(obs_path)?; true } catch { std.sys.IoError { .. } => false }
     }
-    if !ws_write(full, data) { return Option<str>.Some(mcpwf_error("unavailable")) }
-    let digest: [u8; 32] = std.crypto.sha256(data)
+    if !ws_write(full, data.clone()) { return Option<str>.Some(mcpwf_error("unavailable")) }
+    let digest: [u8; 32] = std.crypto.sha256(data.view_of())
     let sha: str = std.enc.hex_str(digest)
-    let receipt: str = "{\"version\":1,\"outcome\":\"committed\",\"available\":true,\"path\":"
+    let generation: str = sha[0u64..16u64].clone()
+    let etag: str = etag_for(data.view_of())
+    let now: str = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+    let obj: str = "{\"path\":"
+    obj.push(json_string(rel))
+    obj.push(",\"size\":${data.len()},\"etag\":")
+    obj.push(json_string(etag))
+    obj.push(",\"last_modified\":")
+    obj.push(json_string(now))
+    obj.push("}")
+    let receipt: str = "{\"version\":1,\"outcome\":\"committed\",\"committed\":true,\"available\":true,\"path\":"
     receipt.push(json_string(rel))
-    receipt.push(",\"request_key\":")
-    receipt.push(json_string(key))
     receipt.push(",\"sha256\":")
     receipt.push(json_string(sha))
+    receipt.push(",\"generation\":")
+    receipt.push(json_string(generation))
+    receipt.push(",\"object\":")
+    receipt.push(obj)
     receipt.push(",\"replayed\":false}")
     let _ = ws_write(mcpwf_receipt_path(registry, rel, key), std.bytes.of_str(receipt))
     Option<str>.Some(receipt)
 }
 
-pub fn mcpwf_resource_read(registry: str, wid: str, uri: str) -> Option<str> needs { std.sys.Fs } {
+priv fn mcpwf_b64_path(path: str) -> str {
+    std.enc.base64_str(std.bytes.of_str(path), std.enc.Base64.UrlNoPad)
+}
+
+priv fn mcpwf_decode_b64_path(segment: str) -> Option<str> {
+    if segment == "" || segment.contains("=") || segment.contains("?") || segment.contains("#") || segment.contains("\\") { return Option<str>.None }
+    let decoded: Vec<u8> = try { std.enc.base64_decode_vec(std.bytes.of_str(segment), std.enc.Base64.UrlNoPad)? }
+        catch { std.Malformed { .. } => return Option<str>.None }
+    let text: str = std.text.from_utf8_lossy(decoded.view_of())
+    if mcpwf_b64_path(text) != segment { return Option<str>.None }
+    Option<str>.Some(text)
+}
+
+priv fn mcpwf_path_roots_json(roots: Vec<str>) -> str {
+    let out: str = "["
+    for i in 0..roots.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(json_string(roots[i]))
+    }
+    out.push("]")
+    out
+}
+
+pub fn mcpwf_resource_read(registry: str, wid: str, uri: str, edit: bool, max_file_bytes_cfg: i64, read_roots: Vec<str>, write_roots: Vec<str>) -> Option<str> needs { std.sys.Fs } {
     let prefix: str = "stow://workspaces/${wid}"
     if !uri.starts_with(prefix) { return Option<str>.None }
-    let record: str = match ws_read_text(ws_record_path(registry, wid)) { .Some(v) => v, .None => return Option<str>.Some("{\"error\":\"not found\"}") }
+    if uri.contains("?") || uri.contains("#") || uri.contains("\\") { return Option<str>.None }
+    let record: str = match ws_read_text(ws_record_path(registry, wid)) { .Some(v) => v, .None => return Option<str>.None }
     let working: str = ws_field(record, "working_directory")
-    let rest: str = uri[prefix.len..uri.len()]
-    if rest == "" || rest == "/" || rest == "/v1" {
-        let out: str = "{\"workspace_id\":"
+    if working == "" { working = ws_field(record, "root") }
+    let rest: str = uri[prefix.len..uri.len()].clone()
+    if rest == "/v1" {
+        let dot_b64: str = mcpwf_b64_path(".")
+        let tree_root_uri: str = "stow://workspaces/${wid}/tree/${dot_b64}"
+        let paged_root_uri: str = "stow://workspaces/${wid}/tree-pages/v1/${dot_b64}"
+        let out: str = "{\"version\":1,\"workspace_id\":"
         out.push(json_string(wid))
-        out.push(",\"root\":")
-        out.push(json_string(ws_field(record, "root")))
-        out.push(",\"working_directory\":")
-        out.push(json_string(working))
         out.push(",\"bucket\":")
         out.push(json_string(ws_field(record, "bucket")))
+        out.push(",\"view\":\"mutable working view\",\"read_only\":")
+        out.push(if edit { "false" } else { "true" })
+        out.push(",\"resources\":[")
+        out.push(json_string(tree_root_uri))
+        out.push(",")
+        out.push(json_string("stow://workspaces/${wid}/tree/{path}"))
+        out.push(",")
+        out.push(json_string("stow://workspaces/${wid}/files/{path}"))
+        out.push(",")
+        out.push(json_string(paged_root_uri))
+        out.push("],\"read_roots\":")
+        out.push(mcpwf_path_roots_json(read_roots))
+        out.push(",\"features\":[\"directory\",\"file\",\"paged_directory\",\"scoped_read_roots\"")
+        if edit { out.push(",\"workspace_file_editing\"") }
+        out.push("],\"max_file_bytes\":65536,\"max_entries\":100,\"paged_root_uri\":")
+        out.push(json_string(paged_root_uri))
+        let max_file_bytes_shown: i64 = 65536i64
+        out.push(",\"max_observation_entries\":10000,\"max_observation_bytes\":4194304,\"max_observations\":8,\"max_cache_bytes\":16777216,\"observation_ttl_seconds\":300,\"max_file_bytes_display\":${max_file_bytes_shown}")
+        if edit {
+            out.push(",\"write_roots\":")
+            out.push(mcpwf_path_roots_json(write_roots))
+            out.push(",\"coordination\":\"host_quiesced\"")
+        }
         out.push("}")
+        return Option<str>.Some(out)
+    }
+    let tree_prefix: str = "/tree/"
+    if rest.starts_with(tree_prefix) {
+        let segment: str = rest[tree_prefix.len..rest.len()].clone()
+        let rel: str = match mcpwf_decode_b64_path(segment) { .Some(v) => v, .None => return Option<str>.None }
+        if rel != "." && !wca_valid_path(rel) { return Option<str>.None }
+        let dir_path: str = if rel == "." { working.clone() } else { std.path.join(working.clone(), rel.clone()) }
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir_path.clone())? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+        let out: str = "{\"version\":1,\"workspace_id\":"
+        out.push(json_string(wid))
+        out.push(",\"path\":")
+        out.push(json_string(rel.clone()))
+        out.push(",\"view\":\"mutable working view\",\"entries\":[")
+        let first: bool = true
+        for entry in entries {
+            let name: str = entry.name.clone()
+            if rel == "." && std.text.lower(name) == ".stow" { continue }
+            let child: str = if rel == "." { name.clone() } else { "${rel}/${name}" }
+            let kind: str = if entry.kind is std.sys.FileKind.Dir { "directory" } else { "file" }
+            let size: u64 = if kind == "file" {
+                let full: str = std.path.join(working.clone(), child.clone())
+                let data: Option<Vec<u8>> = ws_read_bytes(full)
+                match data { .Some(v) => v.len(), .None => 0u64 }
+            } else { 0u64 }
+            let kind_uri: str = if kind == "directory" { "tree" } else { "files" }
+            let uri_child: str = "stow://workspaces/${wid}/${kind_uri}/${mcpwf_b64_path(child.clone())}"
+            if !first { out.push(",") }
+            first = false
+            out.push("{\"name\":")
+            out.push(json_string(name))
+            out.push(",\"path\":")
+            out.push(json_string(child))
+            out.push(",\"kind\":")
+            out.push(json_string(kind))
+            out.push(",\"size\":${size},\"uri\":")
+            out.push(json_string(uri_child))
+            out.push("}")
+        }
+        out.push("],\"complete\":true}")
         return Option<str>.Some(out)
     }
     let file_prefix: str = "/files/"
     if rest.starts_with(file_prefix) {
-        let rel: str = rest[file_prefix.len..rest.len()].clone()
-        let full: str = match mcpwf_safe_path(working, rel) { .Some(v) => v, .None => return Option<str>.Some("{\"error\":\"invalid\"}") }
-        match ws_read_bytes(full) {
-            .Some(data) => {
-                let out: str = "{\"path\":"
-                out.push(json_string(rel))
-                out.push(",\"data_base64\":")
-                out.push(json_string(std.enc.base64_str(data, std.enc.Base64.Standard)))
-                out.push("}")
-                return Option<str>.Some(out)
-            },
-            .None => return Option<str>.Some("{\"error\":\"not found\"}"),
-        }
+        let segment: str = rest[file_prefix.len..rest.len()].clone()
+        let rel: str = match mcpwf_decode_b64_path(segment) { .Some(v) => v, .None => return Option<str>.None }
+        if !wca_valid_path(rel) || wca_sensitive(rel) { return Option<str>.None }
+        let full: str = match mcpwf_safe_path(working, rel) { .Some(v) => v, .None => return Option<str>.None }
+        let bytes: Vec<u8> = match ws_read_bytes(full) { .Some(v) => v, .None => return Option<str>.None }
+        if bytes.len().to_i64() > max_file_bytes_cfg { return Option<str>.None }
+        return Option<str>.Some(std.text.from_utf8_lossy(bytes.view_of()))
     }
-    Option<str>.Some("{\"error\":\"not found\"}")
+    Option<str>.None
 }

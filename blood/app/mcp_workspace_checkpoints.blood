@@ -1,0 +1,391 @@
+/// MCP workspace checkpoint tools aligned with the Go MCP workspace profile.
+namespace stow_blood;
+
+priv fn mcpwc_arg_i64(args: std.json.Cursor, key: str, fallback: i64) -> i64 {
+    try { args.i64_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn mcpwc_window_identity(registry: str, wid: str, identity: str) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str(registry)
+    buf.push_byte(0u8)
+    buf.push_str(wid)
+    buf.push_byte(0u8)
+    buf.push_str(identity)
+    let digest: [u8; 32] = std.crypto.sha256(buf.view_of())
+    std.enc.hex_str(digest)
+}
+
+priv fn mcpwc_encode_cursor(identity: str, offset: u64) -> str {
+    let doc: str = "{\"identity\":"
+    doc.push(json_string(identity))
+    doc.push(",\"offset\":${offset}}")
+    std.enc.base64_str(std.bytes.of_str(doc), std.enc.Base64.UrlNoPad)
+}
+
+priv fn mcpwc_decode_cursor(token: str, identity: str, total: u64) -> Result<u64, str> {
+    if token == "" { return Result<u64, str>.Ok(0u64) }
+    if token.len > 256u64 { return Result<u64, str>.Err("invalid cursor") }
+    let bytes: Vec<u8> = try { std.enc.base64_decode_vec(std.bytes.of_str(token), std.enc.Base64.UrlNoPad)? }
+        catch { std.Malformed { .. } => return Result<u64, str>.Err("invalid cursor") }
+    let text: str = std.text.from_utf8_lossy(bytes.view_of())
+    let doc_bytes: Vec<u8> = std.bytes.of_str(text)
+    let cursor: std.json.Cursor = std.json.Cursor.new(doc_bytes)
+    let doc_id: str = ws_cursor_str(cursor, "identity") ?? ""
+    let offset_val: i64 = mcpwc_arg_i64(cursor, "offset", -1i64)
+    if doc_id != identity || offset_val < 0i64 || offset_val.to_u64() > total {
+        return Result<u64, str>.Err("cursor does not match this result")
+    }
+    Result<u64, str>.Ok(offset_val.to_u64())
+}
+
+priv fn mcpwc_checkpoint_json(manifest: WcManifest) -> str {
+    let out: str = "{\"version\":${manifest.version},\"id\":"
+    out.push(json_string(manifest.id))
+    out.push(",\"workspace_id\":")
+    out.push(json_string(manifest.workspace_id))
+    out.push(",\"parent_id\":")
+    out.push(json_string(manifest.parent_id))
+    out.push(",\"created\":")
+    let created: str = if manifest.created == "" { "0001-01-01T00:00:00Z" } else { manifest.created.clone() }
+    out.push(json_string(created))
+    out.push(",\"files\":${manifest.files.len()},\"bytes\":${manifest.bytes},\"excluded\":")
+    if manifest.excluded.len() == 0u64 {
+        out.push("null")
+    } else {
+        out.push("[")
+        for i in 0..manifest.excluded.len() {
+            if i > 0u64 { out.push(",") }
+            out.push(json_string(manifest.excluded[i]))
+        }
+        out.push("]")
+    }
+    out.push("}")
+    out
+}
+
+priv fn mcpwc_zero_checkpoint_json() -> str {
+    "{\"id\":\"\",\"workspace_id\":\"\",\"parent_id\":\"\",\"created\":\"0001-01-01T00:00:00Z\",\"files\":0,\"bytes\":0,\"excluded\":null}"
+}
+
+priv fn mcpwc_capture_result(manifest: WcManifest, replayed: bool, outcome: str) -> str {
+    let out: str = "{\"version\":1,\"outcome\":"
+    out.push(json_string(outcome))
+    out.push(",\"capture\":{\"checkpoint\":")
+    out.push(mcpwc_checkpoint_json(manifest))
+    out.push(",\"replayed\":")
+    out.push(if replayed { "true" } else { "false" })
+    out.push(",\"outcome\":")
+    out.push(json_string(outcome))
+    out.push("}}")
+    out
+}
+
+priv fn mcpwc_not_found_result() -> str {
+    let out: str = "{\"version\":1,\"outcome\":\"not_found\",\"capture\":{\"checkpoint\":"
+    out.push(mcpwc_zero_checkpoint_json())
+    out.push(",\"replayed\":false,\"outcome\":\"not_found\"}}")
+    out
+}
+
+priv fn mcpwc_capture_options_json(parent: str, max_bytes: i64, max_files: i64) -> str {
+    let out: str = "{\"portable_objects\":true"
+    if parent != "" {
+        out.push(",\"parent_id\":")
+        out.push(json_string(parent))
+    }
+    out.push(",\"max_bytes\":${max_bytes},\"max_files\":${max_files}}")
+    out
+}
+
+priv fn mcpwc_entries_page(entries: Vec<str>, identity: str, limit_raw: i64, token: str) -> Result<(Vec<str>, str), str> {
+    let limit: i64 = if limit_raw == 0i64 { 100i64 } else { limit_raw }
+    if limit < 1i64 || limit > 1000i64 {
+        return Result<(Vec<str>, str), str>.Err("page limit must be between 1 and 1000")
+    }
+    let offset: u64 = match mcpwc_decode_cursor(token, identity, entries.len()) {
+        .Ok(v) => v,
+        .Err(e) => return Result<(Vec<str>, str), str>.Err(e),
+    }
+    let end: u64 = offset + limit.to_u64()
+    let actual_end: u64 = if end > entries.len() { entries.len() } else { end }
+    let page: Vec<str> = Vec.new<str>()
+    for i in offset..actual_end { page.push(entries[i].clone()) }
+    let next: str = if actual_end < entries.len() { mcpwc_encode_cursor(identity, actual_end) } else { "" }
+    Result<(Vec<str>, str), str>.Ok((page, next))
+}
+
+priv fn mcpwc_entries_json(entries: Vec<str>) -> str {
+    let out: str = "["
+    for i in 0..entries.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(entries[i])
+    }
+    out.push("]")
+    out
+}
+
+priv fn mcpwc_create_or_resolve(registry: str, wid: str, max_bytes_cfg: i64, max_files_cfg: i64, args: std.json.Cursor, resolve_only: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let requested: str = mcp_arg_str(args, "workspace_id")
+    if requested != "" && requested != wid {
+        return mcpw_error_result("invalid_request", "workspace is outside the configured scope")
+    }
+    let key: str = mcp_arg_str(args, "request_key")
+    if key == "" || key.len > 256u64 || std.text.trim(key) != key {
+        return mcpw_error_result("invalid_request", "invalid workspace or request key")
+    }
+    let parent: str = mcp_arg_str(args, "parent_id")
+    if parent == "" { parent = mcp_arg_str(args, "parent_checkpoint_id") }
+    let max_bytes_in: i64 = mcpwc_arg_i64(args, "max_bytes", 0i64)
+    let max_files_in: i64 = mcpwc_arg_i64(args, "max_files", 0i64)
+    if max_bytes_in < 0i64 || max_files_in < 0i64 || max_bytes_in > max_bytes_cfg || max_files_in > max_files_cfg {
+        return mcpw_error_result("invalid_request", "capture limits must narrow the configured bounds")
+    }
+    let max_bytes: i64 = if max_bytes_in == 0i64 { max_bytes_cfg } else { max_bytes_in }
+    let max_files: i64 = if max_files_in == 0i64 { max_files_cfg } else { max_files_in }
+    let record: str = match ws_read_text(ws_record_path(registry, wid)) {
+        .Some(v) => v,
+        .None => return mcpw_error_result("invalid_request", "workspace not found"),
+    }
+    let working: str = ws_field(record, "working_directory")
+    if working == "" { working = ws_field(record, "root") }
+    if parent != "" {
+        if !wca_valid_id(parent) { return mcpw_error_result("invalid_request", "invalid parent checkpoint") }
+        match wc_load_manifest(registry, parent) {
+            .Ok(parent_manifest) => {
+                if parent_manifest.workspace_id != wid {
+                    return mcpw_error_result("invalid_request", "parent checkpoint belongs to a different workspace")
+                }
+            },
+            .Err(_) => return mcpw_error_result("invalid_request", "invalid parent checkpoint"),
+        }
+    }
+    let req_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    req_bytes.push_str("stow-checkpoint-request-v1")
+    req_bytes.push_byte(0u8)
+    req_bytes.push_str(wid)
+    req_bytes.push_byte(0u8)
+    req_bytes.push_str(key)
+    let digest: [u8; 32] = std.crypto.sha256(req_bytes.view_of())
+    let digest_hex: str = std.enc.hex_str(digest)
+    let short: str = digest_hex[0u64..24u64].clone()
+    let cp_id: str = "cp_${short}"
+    let options_json: str = mcpwc_capture_options_json(parent.clone(), max_bytes, max_files)
+    let opt_bytes: Vec<u8> = std.bytes.of_str(options_json)
+    let opt_digest: [u8; 32] = std.crypto.sha256(opt_bytes.view_of())
+    let options_hex: str = std.enc.hex_str(opt_digest)
+    let cp_dir: str = wc_cp_dir(registry, cp_id)
+    let cp_exists: bool = try { std.sys.Fs.exists(cp_dir.clone())? } catch { std.sys.IoError { .. } => false }
+    if cp_exists {
+        let receipt_text: str = match ws_read_text(std.path.join(cp_dir, "receipt.json")) {
+            .Some(v) => v,
+            .None => return mcpw_error_result("corrupt_checkpoint", "checkpoint receipt is missing"),
+        }
+        if ws_field(receipt_text, "checkpoint_id") != cp_id || ws_field(receipt_text, "workspace_id") != wid || ws_field(receipt_text, "request_digest") != digest_hex || ws_field(receipt_text, "options_digest") != options_hex {
+            return mcpw_error_result("request_conflict", "request identity or options disagree with retained receipt")
+        }
+        let manifest: WcManifest = match wc_load_manifest(registry, cp_id) {
+            .Ok(v) => v,
+            .Err(_) => return mcpw_error_result("corrupt_checkpoint", "checkpoint manifest is corrupt"),
+        }
+        if manifest.workspace_id != wid {
+            return mcpw_error_result("corrupt_checkpoint", "checkpoint workspace mismatch")
+        }
+        match wc_verify_payload(registry, manifest) {
+            .Some(_) => return mcpw_error_result("corrupt_checkpoint", "checkpoint payload failed integrity validation"),
+            .None => {},
+        }
+        return mcpwc_capture_result(manifest, true, "committed")
+    }
+    if resolve_only {
+        return mcpwc_not_found_result()
+    }
+    let scanned: Result<(Vec<WcFile>, Vec<str>), str> = ws_scan(working, false)
+    let pair: (Vec<WcFile>, Vec<str>) = match scanned {
+        .Ok(v) => v,
+        .Err(_) => return mcpw_error_result("unavailable", "scan checkpoint inputs failed"),
+    }
+    let files: Vec<WcFile> = pair.0
+    let excluded: Vec<str> = pair.1
+    let bytes: u64 = 0u64
+    for f in files { bytes += f.size }
+    if files.len().to_i64() > max_files {
+        return mcpw_error_result("capacity_exceeded", "checkpoint files exceed limit ${max_files}")
+    }
+    if bytes > max_bytes.to_u64() {
+        return mcpw_error_result("capacity_exceeded", "checkpoint bytes exceed limit ${max_bytes}")
+    }
+    let cap_count: u64 = ws_u64(record, "max_checkpoints")
+    let cap_bytes: u64 = ws_u64(record, "max_checkpoint_bytes")
+    match wc_retention_violation(registry, wid, cap_count, cap_bytes, bytes) {
+        .Some(message) => return mcpw_error_result("capacity_exceeded", message),
+        .None => {},
+    }
+    let dest: str = wc_cp_files_dir(registry, cp_id)
+    wc_make_dir(dest.clone())
+    for f in files {
+        match ws_read_bytes(std.path.join(working, f.path.clone())) {
+            .Some(data) => { let _ = ws_write(std.path.join(dest, f.path.clone()), data) },
+            .None => return mcpw_error_result("unavailable", "read workspace file failed"),
+        }
+    }
+    let created: str = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+    let manifest: WcManifest = WcManifest {
+        version: 1u64, id: cp_id.clone(), workspace_id: wid.clone(), parent_id: parent.clone(),
+        created: created.clone(), files, excluded, bytes,
+    }
+    if !ws_write(wc_cp_manifest(registry, cp_id), std.bytes.of_str(wca_manifest_json(manifest))) {
+        return mcpw_error_result("unavailable", "write checkpoint manifest failed")
+    }
+    let receipt: str = "{\"version\":1,\"checkpoint_id\":"
+    receipt.push(json_string(cp_id))
+    receipt.push(",\"workspace_id\":")
+    receipt.push(json_string(wid))
+    receipt.push(",\"request_digest\":")
+    receipt.push(json_string(digest_hex))
+    receipt.push(",\"options_digest\":")
+    receipt.push(json_string(options_hex))
+    receipt.push("}")
+    let _ = ws_write(std.path.join(wc_cp_dir(registry, cp_id), "receipt.json"), std.bytes.of_str(receipt))
+    mcpwc_capture_result(manifest, false, "committed")
+}
+
+pub fn mcpwc_tool_call(registry: str, wid: str, max_bytes_cfg: i64, max_files_cfg: i64, max_file_bytes_cfg: i64, name: str, args: std.json.Cursor) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if name == "stow_checkpoint_create" {
+        return Option<str>.Some(mcpwc_create_or_resolve(registry, wid, max_bytes_cfg, max_files_cfg, args, false))
+    }
+    if name == "stow_checkpoint_resolve" {
+        return Option<str>.Some(mcpwc_create_or_resolve(registry, wid, max_bytes_cfg, max_files_cfg, args, true))
+    }
+    if name == "stow_checkpoint_inspect" {
+        let cp_id: str = mcp_arg_str(args, "checkpoint_id")
+        if cp_id == "" { return Option<str>.Some(mcpw_error_result("invalid_request", "checkpoint_id is required")) }
+        let manifest: WcManifest = match wc_load_manifest(registry, cp_id) {
+            .Ok(v) => v,
+            .Err(_) => return Option<str>.Some(mcpw_error_result("not_found", "checkpoint not found")),
+        }
+        if manifest.workspace_id != wid {
+            return Option<str>.Some(mcpw_error_result("invalid_request", "workspace is outside the configured scope"))
+        }
+        let entries: Vec<str> = Vec.new<str>()
+        for f in manifest.files {
+            let item: str = "{\"kind\":\"file\",\"file\":"
+            item.push(wc_file_json(f))
+            item.push("}")
+            entries.push(item)
+        }
+        for path in manifest.excluded {
+            let item: str = "{\"kind\":\"excluded\",\"excluded\":"
+            item.push(json_string(path))
+            item.push("}")
+            entries.push(item)
+        }
+        let identity: str = mcpwc_window_identity(registry, wid, cp_id.clone())
+        let limit: i64 = mcpwc_arg_i64(args, "limit", 0i64)
+        let token: str = mcp_arg_str(args, "cursor")
+        let paged: (Vec<str>, str) = match mcpwc_entries_page(entries, identity, limit, token) {
+            .Ok(v) => v,
+            .Err(e) => return Option<str>.Some(mcpw_error_result("invalid_request", e)),
+        }
+        let out: str = "{\"version\":1,\"outcome\":\"ok\",\"checkpoint_id\":"
+        out.push(json_string(cp_id))
+        out.push(",\"entries\":")
+        out.push(mcpwc_entries_json(paged.0))
+        if paged.1 != "" {
+            out.push(",\"next_cursor\":")
+            out.push(json_string(paged.1))
+        }
+        out.push("}")
+        return Option<str>.Some(out)
+    }
+    if name == "stow_checkpoint_diff" {
+        let from_id: str = if mcp_arg_str(args, "from_id") != "" { mcp_arg_str(args, "from_id") } else { mcp_arg_str(args, "from") }
+        let to_id: str = if mcp_arg_str(args, "to_id") != "" { mcp_arg_str(args, "to_id") } else { mcp_arg_str(args, "to") }
+        if from_id == "" || to_id == "" { return Option<str>.Some(mcpw_error_result("invalid_request", "from_id and to_id are required")) }
+        let from_manifest: WcManifest = match wc_load_manifest(registry, from_id.clone()) {
+            .Ok(v) => v,
+            .Err(_) => return Option<str>.Some(mcpw_error_result("not_found", "checkpoint not found")),
+        }
+        let to_manifest: WcManifest = match wc_load_manifest(registry, to_id.clone()) {
+            .Ok(v) => v,
+            .Err(_) => return Option<str>.Some(mcpw_error_result("not_found", "checkpoint not found")),
+        }
+        if from_manifest.workspace_id != wid || to_manifest.workspace_id != wid {
+            return Option<str>.Some(mcpw_error_result("invalid_request", "workspace is outside the configured scope"))
+        }
+        let paths: Vec<str> = Vec.new<str>()
+        for f in from_manifest.files { paths.push(f.path.clone()) }
+        for f in to_manifest.files {
+            let found: bool = false
+            for p in paths { if p == f.path { found = true; break } }
+            if !found { paths.push(f.path.clone()) }
+        }
+        paths.sort()
+        let entries: Vec<str> = Vec.new<str>()
+        for path in paths {
+            let old: Option<WcFile> = Option<WcFile>.None
+            let new: Option<WcFile> = Option<WcFile>.None
+            for f in from_manifest.files {
+                if f.path == path { old = Option<WcFile>.Some(WcFile { path: f.path.clone(), size: f.size, mode: f.mode, sha256: f.sha256.clone() }); break }
+            }
+            for f in to_manifest.files {
+                if f.path == path { new = Option<WcFile>.Some(WcFile { path: f.path.clone(), size: f.size, mode: f.mode, sha256: f.sha256.clone() }); break }
+            }
+            let change: str = match old {
+                .None => match new {
+                    .Some(n) => {
+                        let c: str = "{\"path\":"
+                        c.push(json_string(path))
+                        c.push(",\"kind\":\"added\",\"to\":")
+                        c.push(wc_file_json(n))
+                        c.push("}")
+                        c
+                    },
+                    .None => "",
+                },
+                .Some(o) => match new {
+                    .None => {
+                        let c: str = "{\"path\":"
+                        c.push(json_string(path))
+                        c.push(",\"kind\":\"deleted\",\"from\":")
+                        c.push(wc_file_json(o))
+                        c.push("}")
+                        c
+                    },
+                    .Some(n) => if o.sha256 != n.sha256 || o.mode != n.mode {
+                        let c: str = "{\"path\":"
+                        c.push(json_string(path))
+                        c.push(",\"kind\":\"changed\",\"from\":")
+                        c.push(wc_file_json(o))
+                        c.push(",\"to\":")
+                        c.push(wc_file_json(n))
+                        c.push("}")
+                        c
+                    } else { "" },
+                },
+            }
+            if change != "" {
+                let item: str = "{\"kind\":\"change\",\"change\":"
+                item.push(change)
+                item.push("}")
+                entries.push(item)
+            }
+        }
+        let identity: str = mcpwc_window_identity(registry, wid, "${from_id}:${to_id}")
+        let limit: i64 = mcpwc_arg_i64(args, "limit", 0i64)
+        let token: str = mcp_arg_str(args, "cursor")
+        let paged: (Vec<str>, str) = match mcpwc_entries_page(entries, identity, limit, token) {
+            .Ok(v) => v,
+            .Err(e) => return Option<str>.Some(mcpw_error_result("invalid_request", e)),
+        }
+        let out: str = "{\"version\":1,\"outcome\":\"ok\",\"entries\":"
+        out.push(mcpwc_entries_json(paged.0))
+        if paged.1 != "" {
+            out.push(",\"next_cursor\":")
+            out.push(json_string(paged.1))
+        }
+        out.push("}")
+        return Option<str>.Some(out)
+    }
+    Option<str>.None
+}
