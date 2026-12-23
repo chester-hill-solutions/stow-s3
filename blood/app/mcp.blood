@@ -717,13 +717,16 @@ priv fn mcp_capabilities_tool(config: McpObjectConfig) -> str {
     mcp_envelope_ok("ok", true, "", false, "", false, false, false, mcp_capabilities_json(config))
 }
 
-priv fn mcp_tools_json() -> str {
+priv fn mcp_tools_json(browser: bool) -> str {
     let out: str = "{\"tools\":["
     out.push("{\"name\":\"stow_object_read_for_save\",\"title\":\"Read an object for saving\",\"description\":\"Read one object's bytes and metadata from the configured bucket and return a short-lived comparison token. Use it before a guarded save, or to check what a key contains; do not use it to browse the bucket, which stow_browser pages by prefix. The token expires, so save promptly. Returns outcome observed, base64 bytes, ETag and observation_token; refusals carry a next step.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"}},\"required\":[\"key\"],\"additionalProperties\":false},\"annotations\":{\"title\":\"Read an object for saving\",\"readOnlyHint\":true,\"openWorldHint\":false}},")
     out.push("{\"name\":\"stow_object_save\",\"title\":\"Save an object\",\"description\":\"Save one object using the observation token from stow_object_read_for_save, or replace true to overwrite deliberately. Persist request_key before calling: retrying with the same key returns the original receipt instead of a second write, and that is the only safe retry. Do not reuse a key for a different body or path. Returns outcome committed, not_committed or unknown, metadata, and a next step on refusal.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"data_base64\":{\"type\":\"string\"},\"content_type\":{\"type\":\"string\"},\"metadata\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"observation_token\":{\"type\":\"string\"},\"replace\":{\"type\":\"boolean\"},\"request_key\":{\"type\":\"string\"}},\"required\":[\"key\",\"data_base64\",\"request_key\"],\"additionalProperties\":false},\"annotations\":{\"title\":\"Save an object\",\"destructiveHint\":true,\"openWorldHint\":false}},")
     out.push("{\"name\":\"stow_object_resolve_save\",\"title\":\"Resolve an object save\",\"description\":\"Return the retained result of an earlier object save, identified by its original request key. Use it after a timeout, a dropped reply or outcome unknown; never use it to start a new save. It is safe to call repeatedly. Returns the same receipt with replayed true.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"request_key\":{\"type\":\"string\"}},\"required\":[\"key\",\"request_key\"],\"additionalProperties\":false},\"annotations\":{\"title\":\"Resolve an object save\",\"readOnlyHint\":true,\"openWorldHint\":false}},")
     out.push("{\"name\":\"stow_object_release_observation\",\"title\":\"Release an object observation\",\"description\":\"Release a live object observation token and stop counting it against the observation limit. Use it when the edit will not happen; an unknown or expired token is an error. Saved receipts are unaffected.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"observation_token\":{\"type\":\"string\"}},\"required\":[\"observation_token\"],\"additionalProperties\":false},\"annotations\":{\"title\":\"Release an object observation\",\"destructiveHint\":false,\"openWorldHint\":false}},")
     out.push("{\"name\":\"stow_object_capabilities\",\"title\":\"Inspect object capabilities\",\"description\":\"Report the configured object profile: allowed bucket, byte and object bounds, observation limits and whether saves are enabled. Use it when a call was refused for a bound you do not know. Read-only, and it does not disclose host paths.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false},\"annotations\":{\"title\":\"Inspect object capabilities\",\"readOnlyHint\":true,\"openWorldHint\":false}}")
+    if browser {
+        out.push(",{\"name\":\"stow_browser\",\"title\":\"Stow bucket browser\",\"description\":\"Open the read-only bucket browser through bounded resources.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false},\"annotations\":{\"title\":\"Stow bucket browser\",\"readOnlyHint\":true,\"openWorldHint\":false}}")
+    }
     out.push("]}")
     out
 }
@@ -737,6 +740,28 @@ priv fn mcp_tool_call(mut store: Store, mut obs: McpObservations, config: McpObj
     if name == "stow_object_resolve_save" { return mcp_resolve_tool(store, config, args) }
     if name == "stow_object_release_observation" { return mcp_release_tool(mut obs, args) }
     if name == "stow_object_capabilities" { return mcp_capabilities_tool(config) }
+    if name == "stow_browser" {
+        let out: str = "{\"version\":1,\"outcome\":\"ok\",\"available\":true,\"items\":["
+        match store.list_objects(config.bucket, ListOptions { prefix: "", delimiter: "", continuation_token: "", max_keys: 1000u64, start_after: "" }) {
+            .Ok(result) => {
+                for i in 0..result.objects.len() {
+                    if i > 0u64 { out.push(",") }
+                    out.push("{\"key\":")
+                    out.push(json_string(result.objects[i].key.clone()))
+                    out.push(",\"uri\":")
+                    let item_uri: str = "stow://objects/"
+                    item_uri.push(config.bucket)
+                    item_uri.push("/")
+                    item_uri.push(result.objects[i].key)
+                    out.push(json_string(item_uri))
+                    out.push("}")
+                }
+            },
+            .Err(_) => {},
+        }
+        out.push("]}")
+        return out
+    }
     mcp_envelope_err("unknown", false, "invalid")
 }
 
@@ -781,7 +806,7 @@ priv fn mcp_handle_line(mut store: Store, mut obs: McpObservations, config: McpO
         return Option<str>.Some(mcp_simple_result(id_raw, "{}"))
     }
     if method == "tools/list" {
-        return Option<str>.Some(mcp_simple_result(id_raw, mcp_tools_json()))
+        return Option<str>.Some(mcp_simple_result(id_raw, mcp_tools_json(config.browser)))
     }
     if method == "tools/call" {
         let params: std.json.Cursor = match params_field {
@@ -805,7 +830,37 @@ priv fn mcp_handle_line(mut store: Store, mut obs: McpObservations, config: McpO
         return Option<str>.Some(response)
     }
     if method == "resources/list" {
-        return Option<str>.Some(mcp_simple_result(id_raw, "{\"resources\":[]}"))
+        let res: str = "{\"resources\":[]}"
+        if config.browser {
+            res = "{\"resources\":[{\"uri\":\"ui://stow/browser-v1\",\"name\":\"Stow bucket browser\",\"mimeType\":\"text/html; profile=mcp-app\"}]}"
+        }
+        return Option<str>.Some(mcp_simple_result(id_raw, res))
+    }
+    if method == "resources/read" {
+        let uri: str = match params_field { .Some(params) => mcp_arg_str(params, "uri"), .None => "" }
+        if uri == "ui://stow/browser-v1" {
+            let result: str = "{\"contents\":[{\"uri\":\"ui://stow/browser-v1\",\"mimeType\":\"text/html; profile=mcp-app\",\"text\":\"<!doctype html><title>Stow bucket browser</title><h1>Stow bucket browser</h1>\"}]}"
+            return Option<str>.Some(mcp_simple_result(id_raw, result))
+        }
+        let prefix: str = "stow://objects/"
+        prefix.push(config.bucket)
+        prefix.push("/")
+        if uri.starts_with(prefix) {
+            let key: str = uri[prefix.len..uri.len()].clone()
+            match store.get_object(config.bucket, key) {
+                .Ok(entry) => {
+                    let text: str = std.text.from_utf8_lossy(entry.data)
+                    let result: str = "{\"contents\":[{\"uri\":"
+                    result.push(json_string(uri))
+                    result.push(",\"mimeType\":\"text/plain\",\"text\":")
+                    result.push(json_string(text))
+                    result.push("}]}")
+                    return Option<str>.Some(mcp_simple_result(id_raw, result))
+                },
+                .Err(_) => {},
+            }
+        }
+        return Option<str>.Some(mcp_json_error_response(id_raw, -32602i64, "resource not found"))
     }
     if method == "prompts/list" {
         return Option<str>.Some(mcp_simple_result(id_raw, "{\"prompts\":[]}"))
