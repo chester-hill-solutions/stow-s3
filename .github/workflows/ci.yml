@@ -26,9 +26,14 @@ jobs:
         with:
           go-version-file: .go-version
           cache: true
+      - name: Set up Blood
+        uses: ./.github/actions/setup-blood
 
       - name: Build
         run: make build
+
+      - name: Build Blood static library
+        run: make blood-build
 
       - name: Vet
         run: go vet ./...
@@ -71,6 +76,8 @@ jobs:
         with:
           go-version-file: .go-version
           cache: true
+      - name: Set up Blood
+        uses: ./.github/actions/setup-blood
 
       - name: Test with race detector
         run: make test-race
@@ -122,6 +129,8 @@ jobs:
         with:
           go-version-file: .go-version
           cache: true
+      - name: Set up Blood
+        uses: ./.github/actions/setup-blood
 
       - name: Conformance
         run: make test-conformance
@@ -145,6 +154,8 @@ jobs:
         with:
           go-version-file: .go-version
           cache: true
+      - name: Set up Blood
+        uses: ./.github/actions/setup-blood
       - name: Set up Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -175,6 +186,8 @@ jobs:
         with:
           go-version-file: .go-version
           cache: true
+      - name: Set up Blood
+        uses: ./.github/actions/setup-blood
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -239,6 +252,8 @@ jobs:
         with:
           go-version-file: .go-version
           cache: true
+      - name: Set up Blood
+        uses: ./.github/actions/setup-blood
       - name: Set up Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -278,6 +293,8 @@ jobs:
         with:
           go-version-file: .go-version
           cache: true
+      - name: Set up Blood
+        uses: ./.github/actions/setup-blood
       - name: Set up Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -317,6 +334,8 @@ jobs:
         with:
           go-version-file: .go-version
           cache: true
+      - name: Set up Blood
+        uses: ./.github/actions/setup-blood
 
       # This is the whole reason the job exists. The kill test SIGKILLs the
       # watched parent so no close handler runs, which is the only case where
@@ -328,6 +347,7 @@ jobs:
       # cross-compiled release artifact alone does not prove.
       - name: Build and vet
         run: |
+          make blood-build
           go build ./...
           go vet ./...
 
@@ -352,6 +372,8 @@ jobs:
         with:
           go-version-file: .go-version
           cache: true
+      - name: Set up Blood
+        uses: ./.github/actions/setup-blood
 
       - name: Lint
         run: make lint

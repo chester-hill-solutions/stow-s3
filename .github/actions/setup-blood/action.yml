@@ -1,0 +1,18 @@
+name: Set up Blood
+description: Install the pinned Blood compiler toolchain
+inputs:
+  version:
+    description: Blood compiler version
+    required: false
+    default: "0.0.19"
+runs:
+  using: composite
+  steps:
+    - name: Install Blood ${{ inputs.version }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        installer="$RUNNER_TEMP/blood-install.sh"
+        curl -fsSL "https://github.com/anomalyco/blood/raw/2d107f137191b2c89b36998034017627a48fbf34/tools/install/install.sh" -o "$installer"
+        sh "$installer" --version "${{ inputs.version }}"
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"

@@ -26,9 +26,10 @@ blood-build-cdylib:
 	mkdir -p blood/target
 	cd blood && $(BLOOD) build stow_blood --emit cdylib --emit-header target/stow_blood.h -o target/libstow_blood.$$(if [ "$$(uname)" = Darwin ]; then echo dylib; else echo so; fi)
 # The standalone Blood application: an S3-compatible server implemented in Blood.
+BLOOD_TARGET ?=
 blood-app:
 	mkdir -p bin
-	cd blood && $(BLOOD) build stow_blood.main --release --opt z --lto full -o ../bin/stow-blood
+	cd blood && $(BLOOD) build stow_blood.main --release --opt z --lto full $(if $(BLOOD_TARGET),--target $(BLOOD_TARGET)) -o ../bin/stow-blood
 blood-app-dev:
 	mkdir -p bin
 	cd blood && $(BLOOD) build stow_blood.main --dev -o ../bin/stow-blood
@@ -57,13 +58,13 @@ build-wasm:
 	mkdir -p bin
 	GOTOOLCHAIN=go$(GO_TOOLCHAIN) GOOS=js GOARCH=wasm go build -buildvcs=false -trimpath -ldflags "-s -w" -o bin/stow-runtime.wasm ./cmd/stow-wasm
 
-test:
+test: blood-build
 	$(PINNED_GO) test ./...
 
-test-race:
+test-race: blood-build
 	$(PINNED_GO) test -race ./...
 
-test-conformance:
+test-conformance: blood-build
 	STOW_CONFORMANCE_BACKEND=memory $(PINNED_GO) test ./conformance/... -count=1 -v
 	STOW_CONFORMANCE_BACKEND=filesystem $(PINNED_GO) test ./conformance/... -count=1 -v
 	STOW_CONFORMANCE_BACKEND=runtime STOW_CONFORMANCE_RUNTIME_BACKEND=memory $(PINNED_GO) test ./conformance/... -count=1 -v
@@ -145,7 +146,7 @@ test-benchmark:
 
 test-all: build test test-race test-conformance test-node test-python test-wasm test-agent test-benchmark
 
-lint:
+lint: blood-build
 	$(PINNED_GO) vet ./...
 
 check-generated: build-wasm
