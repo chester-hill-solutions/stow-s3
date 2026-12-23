@@ -1,5 +1,21 @@
 namespace stow_blood;
 
+priv fn put_default() -> PutOptions {
+    PutOptions {
+        content_type: "text/plain",
+        metadata: Vec.new<MetaPair>(),
+        checksum_algorithm: "",
+        checksum_value: "",
+        compute_checksum: false,
+        if_match: "",
+        if_none_match: "",
+        guard_present: false,
+        guard_absent: false,
+        guard_fingerprint: "",
+        request_key: "",
+    }
+}
+
 priv fn test_request(method: u32, bucket: str, key: str) -> S3Request {
     S3Request {
         method,
@@ -80,5 +96,60 @@ test "s3 app handles the object lifecycle" {
 
         let missing: S3Request = test_request(METHOD_GET, "app-bucket", "hello.txt")
         assert handle_s3(mut s, missing).status == 404u16
+    }
+}
+test "cors origin policy and preflight" {
+    assert origin_allowed(Vec.new<str>(), "http://localhost:5173")
+    assert origin_allowed(Vec.new<str>(), "https://127.0.0.1:8080")
+    assert origin_allowed(Vec.new<str>(), "http://[::1]:3000")
+    assert !origin_allowed(Vec.new<str>(), "https://evil.example")
+    assert !origin_allowed(Vec.new<str>(), "")
+    let allowed: Vec<str> = ["https://app.example"]
+    assert origin_allowed(allowed, "https://app.example")
+    assert !origin_allowed(allowed, "http://localhost:3000")
+    let wildcard: Vec<str> = ["*"]
+    assert origin_allowed(wildcard, "https://any.example")
+    let config: StowAppConfig = StowAppConfig.default()
+    let ok: http.Response = preflight_response(config, "http://localhost:3000")
+    assert ok.status == 200u16
+    assert ok.headers.contains("Access-Control-Allow-Origin: http://localhost:3000")
+    assert ok.headers.contains("Access-Control-Max-Age: 3000")
+    let denied: http.Response = preflight_response(config, "https://evil.example")
+    assert denied.status == 403u16
+    assert !denied.headers.contains("Access-Control-Allow-Origin")
+}
+
+test "admin routes report local state" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let s: StoreState = new_state("memory", "")
+        assert create_bucket(mut s, "admin-bucket").is_ok()
+        assert put_object(mut s, "admin-bucket", "key", std.bytes.of_str("body"), put_default()).is_ok()
+        let config: StowAppConfig = StowAppConfig.default()
+        let health: http.Response = handle_stow_admin(config, s, METHOD_GET, "/_stow/health", "")
+        assert health.status == 200u16
+        assert response_text(health) == "{\"status\":\"ok\"}"
+        let status: http.Response = handle_stow_admin(config, s, METHOD_GET, "/_stow/status", "")
+        assert status.status == 200u16
+        let status_body: str = response_text(status)
+        assert status_body.contains("\"bucket_count\":1")
+        assert status_body.contains("\"object_count\":1")
+        assert status_body.contains("\"mode\":\"local\"")
+        assert status_body.contains("\"cache_policy\":\"none\"")
+        let inspect: http.Response = handle_stow_admin(config, s, METHOD_GET, "/_stow/inspect", "bucket=admin-bucket")
+        assert inspect.status == 200u16
+        let inspect_body: str = response_text(inspect)
+        assert inspect_body.contains("\"name\":\"admin-bucket\"")
+        assert inspect_body.contains("\"object_count\":1")
+        let bad_limit: http.Response = handle_stow_admin(config, s, METHOD_GET, "/_stow/inspect", "limit=-1")
+        assert bad_limit.status == 400u16
+        let metrics: http.Response = handle_stow_admin(config, s, METHOD_GET, "/_stow/metrics", "")
+        assert metrics.status == 200u16
+        assert response_text(metrics).contains("stow_multipart_uploads 0")
+        let retry: http.Response = handle_stow_admin(config, s, METHOD_POST, "/_stow/outbox/retry", "")
+        assert retry.status == 501u16
+        let missing: http.Response = handle_stow_admin(config, s, METHOD_POST, "/_stow/outbox/discard", "")
+        assert missing.status == 400u16
+        let unknown: http.Response = handle_stow_admin(config, s, METHOD_GET, "/_stow/nope", "")
+        assert unknown.status == 404u16
     }
 }

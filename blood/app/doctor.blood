@@ -1,0 +1,318 @@
+/// `stow-s3 doctor`: reports whether this machine can run a stow session.
+namespace stow_blood;
+
+priv struct DoctorCheck {
+    name: str,
+    ok: bool,
+    required: bool,
+    detail: str,
+    error: str,
+}
+
+priv fn doctor_check(name: str, required: bool) -> DoctorCheck {
+    DoctorCheck { name: name.clone(), ok: true, required, detail: "", error: "" }
+}
+
+priv fn check_ok(check: DoctorCheck, detail: str) -> DoctorCheck {
+    DoctorCheck {
+        name: check.name.clone(),
+        ok: true,
+        required: check.required,
+        detail: detail.clone(),
+        error: "",
+    }
+}
+
+priv fn check_failed(check: DoctorCheck, detail: str, message: str) -> DoctorCheck {
+    DoctorCheck {
+        name: check.name.clone(),
+        ok: false,
+        required: check.required,
+        detail: detail.clone(),
+        error: message.clone(),
+    }
+}
+
+priv fn doctor_env_or_empty(name: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(value) => value,
+        .None => "",
+    }
+}
+
+priv fn doctor_redact_endpoint(raw: str) -> str {
+    let text: str = std.text.trim(raw)
+    let after: str = text.clone()
+    if text.starts_with("https://") {
+        after = text[8u64..text.len()].clone()
+    } else if text.starts_with("http://") {
+        after = text[7u64..text.len()].clone()
+    }
+    let end: u64 = after.len()
+    for sep in ["/", "?", "#"] {
+        let found: Option<u64> = try { Option<u64>.Some(after.find(sep)?) }
+        catch { std.NotFound { .. } => Option<u64>.None }
+        match found {
+            .Some(at) => if at < end { end = at },
+            .None => {},
+        }
+    }
+    let authority: str = after[0u64..end]
+    let at_sign: Option<u64> = try { Option<u64>.Some(authority.find("@")?) } catch { std.NotFound { .. } => Option<u64>.None }
+    match at_sign {
+        .Some(at) => authority[at + 1u64..authority.len()].clone(),
+        .None => authority.clone(),
+    }
+}
+
+priv fn doctor_binary_path() -> DoctorCheck needs { std.sys.Process } {
+    let check: DoctorCheck = doctor_check("binary.path", true)
+    let path: str = try { std.sys.Process.self_path()? }
+    catch { std.sys.IoError { .. } => return check_failed(check, "", "cannot determine own path") }
+    check_ok(check, path)
+}
+
+priv fn doctor_platform() -> DoctorCheck needs { std.sys.Env } {
+    let check: DoctorCheck = doctor_check("platform", true)
+    let os_name: str = match std.os.target() {
+        .Linux => "linux",
+        .MacOs => "darwin",
+        .Windows => "windows",
+        .Wasm => "wasm",
+    }
+    let arch: str = match std.os.host_arch() {
+        .Some(value) => match value {
+            .X86_64 => "amd64",
+            .Aarch64 => "arm64",
+        },
+        .None => "unknown",
+    }
+    let platform: str = "${os_name}/${arch}"
+    let supported: bool = platform == "darwin/amd64" || platform == "linux/amd64" || platform == "linux/arm64" || platform == "darwin/arm64"
+    if supported {
+        return check_ok(check, "${platform} (supported)")
+    }
+    let optional: DoctorCheck = check
+    optional.required = false
+    check_ok(optional, "${platform} (no published binary for this platform)")
+}
+
+priv fn doctor_temp_dir() -> DoctorCheck needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
+    let check: DoctorCheck = doctor_check("tempDir", true)
+    let base: str = doctor_env_or_empty("TMPDIR")
+    if std.text.trim(base) == "" {
+        base = "/tmp"
+    }
+    let dir: str = try { std.os.temp_dir(base, "stow-doctor-")? }
+    catch { std.os.Errno { .. } => return check_failed(check, base, "cannot create temporary directory") }
+    let path: str = std.path.join(dir, "probe")
+    let wrote: bool = try { std.sys.Fs.write_atomic(path, std.bytes.of_str("stow doctor"))?; true }
+    catch { std.sys.IoError { .. } => false }
+    let _ = try { std.os.remove_all(dir)?; true }
+    catch { std.os.Errno { .. } => false }
+    if !wrote {
+        return check_failed(check, base, "temporary directory is not writable")
+    }
+    check_ok(check, "${base} is writable")
+}
+
+priv fn doctor_backends() -> DoctorCheck needs { std.sys.Clock, std.sys.Random, std.sys.Fs, std.os.Libc } {
+    let check: DoctorCheck = doctor_check("backend", true)
+    let memory: Store = Store.open_memory()
+    if memory.create_bucket("doctor").is_err() {
+        return check_failed(check, "", "memory backend: create bucket failed")
+    }
+    if memory.put_object("doctor", "probe", std.bytes.of_str("probe"), PutOptions.default()).is_err() {
+        return check_failed(check, "", "memory backend: write object failed")
+    }
+    if memory.get_object("doctor", "probe").is_err() {
+        return check_failed(check, "", "memory backend: read object failed")
+    }
+    let base: str = "/tmp"
+    let dir: str = try { std.os.temp_dir(base, "stow-doctor-store-")? }
+    catch { std.os.Errno { .. } => return check_failed(check, "", "filesystem backend: create temporary directory failed") }
+    let outcome: Option<str> = match Store.open_filesystem(dir) {
+        .Ok(store) => {
+            if store.create_bucket("doctor").is_err() {
+                Option<str>.Some("filesystem backend: create bucket failed")
+            } else if store.put_object("doctor", "probe", std.bytes.of_str("probe"), PutOptions.default()).is_err() {
+                Option<str>.Some("filesystem backend: write object failed")
+            } else if store.get_object("doctor", "probe").is_err() {
+                Option<str>.Some("filesystem backend: read object failed")
+            } else {
+                Option<str>.None
+            }
+        },
+        .Err(e) => Option<str>.Some(e.message.clone()),
+    }
+    let _ = try { std.os.remove_all(dir)?; true }
+    catch { std.os.Errno { .. } => false }
+    match outcome {
+        .Some(message) => check_failed(check, "", message),
+        .None => check_ok(check, "memory and filesystem"),
+    }
+}
+
+priv fn doctor_s3_upstream() -> DoctorCheck needs { std.sys.Env } {
+    let check: DoctorCheck = doctor_check("s3.upstream", false)
+    let endpoint: str = doctor_env_or_empty("STOW_ENDPOINT")
+    if endpoint == "" { endpoint = doctor_env_or_empty("S3_ENDPOINT") }
+    if endpoint == "" { endpoint = doctor_env_or_empty("AWS_ENDPOINT_URL_S3") }
+    if endpoint == "" { endpoint = doctor_env_or_empty("AWS_ENDPOINT_URL") }
+    if endpoint == "" { endpoint = doctor_env_or_empty("AWS_ENDPOINT") }
+    let access: str = doctor_env_or_empty("STOW_ACCESS_KEY_ID")
+    if access == "" { access = doctor_env_or_empty("S3_ACCESS_KEY_ID") }
+    if access == "" { access = doctor_env_or_empty("AWS_ACCESS_KEY_ID") }
+    let secret: str = doctor_env_or_empty("STOW_SECRET_ACCESS_KEY")
+    if secret == "" { secret = doctor_env_or_empty("S3_SECRET_ACCESS_KEY") }
+    if secret == "" { secret = doctor_env_or_empty("AWS_SECRET_ACCESS_KEY") }
+    if std.text.trim(endpoint) == "" || std.text.trim(access) == "" || std.text.trim(secret) == "" {
+        return check_ok(check, "not configured (optional; needed only for run-through mode)")
+    }
+    check_ok(check, "configured for ${doctor_redact_endpoint(endpoint)}")
+}
+
+priv fn doctor_endpoint() -> Vec<DoctorCheck> needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } {
+    let checks: Vec<DoctorCheck> = Vec.new<DoctorCheck>()
+    let bind_check: DoctorCheck = doctor_check("endpoint.bind", true)
+    let listener: std.os.Fd = try { http.listen_on(http.LOOPBACK, 0u16)? }
+    catch { std.sys.IoError { .. } => {
+        checks.push(check_failed(bind_check, "", "could not bind a local port"))
+        return checks
+    } }
+    let port: u16 = try { std.sys.Net.local_port(listener)? }
+    catch { std.sys.IoError { .. } => {
+        std.sys.Net.close_quiet(move listener)
+        checks.push(check_failed(bind_check, "", "could not read bound port"))
+        return checks
+    } }
+    std.sys.Net.close_quiet(move listener)
+    let endpoint: str = "http://127.0.0.1:${port}"
+    checks.push(check_ok(bind_check, endpoint))
+    let health: DoctorCheck = doctor_check("endpoint.health", true)
+    let state: StoreState = new_state("memory", "")
+    let response: http.Response = handle_stow_admin(StowAppConfig.default(), state, METHOD_GET, "/_stow/health", "")
+    if response.status == 200u16 {
+        checks.push(check_ok(health, "${endpoint} answered 200"))
+    } else {
+        checks.push(check_failed(health, endpoint, "GET /_stow/health returned ${response.status}"))
+    }
+    checks
+}
+
+priv fn doctor_padding(width: u64, text: str) -> str {
+    let out: str = ""
+    let len: u64 = text.len
+    let i: u64 = 0u64
+    if len < width {
+        while i < width - len {
+            out.push(" ")
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn doctor_one_line(text: str) -> str {
+    text.replace("\n", " ").replace("\r", " ").trim().clone()
+}
+
+priv fn doctor_render_text(checks: Vec<DoctorCheck>, ok: bool) -> str {
+    let out: str = "stow doctor (protocol 1, binary ${STOW_VERSION})\n\n"
+    let width: u64 = 0u64
+    for c in checks {
+        if c.name.len > width { width = c.name.len }
+    }
+    let failures: u64 = 0u64
+    for c in checks {
+        let status: str = "ok  "
+        if !c.ok {
+            if c.required {
+                status = "FAIL"
+                failures += 1u64
+            } else {
+                status = "warn"
+            }
+        }
+        out.push("  ${status}  ${c.name}${doctor_padding(width, c.name)}  ${doctor_one_line(c.detail)}")
+        if c.error != "" {
+            out.push(": ${doctor_one_line(c.error)}")
+        }
+        out.push("\n")
+    }
+    out.push("\n")
+    if failures == 0u64 {
+        out.push("No required checks failed.\n")
+    } else {
+        out.push("${failures} required check(s) failed.\n")
+    }
+    out
+}
+
+priv fn doctor_render_json(checks: Vec<DoctorCheck>, ok: bool) -> str {
+    let out: str = "{\"protocolVersion\":1,\"binaryVersion\":${json_string(STOW_VERSION)},\"ok\":${json_bool(ok)},\"checks\":["
+    let first: bool = true
+    for c in checks {
+        if !first { out.push(",") }
+        first = false
+        out.push("{\"name\":")
+        out.push(json_string(c.name))
+        out.push(",\"ok\":${json_bool(c.ok)},\"required\":${json_bool(c.required)}")
+        if c.detail != "" {
+            out.push(",\"detail\":")
+            out.push(json_string(c.detail))
+        }
+        if c.error != "" {
+            out.push(",\"error\":")
+            out.push(json_string(c.error))
+        }
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}
+
+pub fn run_doctor(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.os.Libc } {
+    let as_json: bool = false
+    let i: u64 = start
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--json" || arg == "-json" {
+            as_json = true
+        } else if arg == "--version" || arg == "-version" || arg == "version" {
+            print_out("stow-s3 ${STOW_VERSION}\n")
+            return 0u8
+        } else if arg == "-h" || arg == "--help" || arg == "help" {
+            print_out("usage: stow-s3 doctor [--json] [--version]\n")
+            return 0u8
+        } else {
+            std.sys.Stdio.eprintln("stow doctor: unknown flag ${arg}")
+            return 2u8
+        }
+        i += 1u64
+    }
+    let checks: Vec<DoctorCheck> = Vec.new<DoctorCheck>()
+    checks.push(doctor_binary_path())
+    let version_check: DoctorCheck = doctor_check("binary.version", true)
+    checks.push(check_ok(version_check, STOW_VERSION))
+    checks.push(doctor_platform())
+    checks.push(doctor_temp_dir())
+    checks.push(doctor_backends())
+    checks.push(doctor_s3_upstream())
+    let endpoint_checks: Vec<DoctorCheck> = doctor_endpoint()
+    for i in 0..endpoint_checks.len() {
+        checks.push(endpoint_checks[i].clone())
+    }
+    let ok: bool = true
+    for c in checks {
+        if c.required && !c.ok {
+            ok = false
+        }
+    }
+    if as_json {
+        print_out("${doctor_render_json(checks, ok)}\n")
+    } else {
+        print_out(doctor_render_text(checks, ok))
+    }
+    if ok { 0u8 } else { 1u8 }
+}

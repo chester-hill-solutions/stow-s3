@@ -5,7 +5,8 @@ priv const METHOD_GET: u32 = 1u32;
 priv const METHOD_PUT: u32 = 2u32;
 priv const METHOD_POST: u32 = 3u32;
 priv const METHOD_HEAD: u32 = 4u32;
-priv const METHOD_DELETE: u32 = 5u32;
+priv const METHOD_DELETE: u32 = 5u32
+priv const METHOD_OPTIONS: u32 = 6u32;
 
 priv const XML_DECL: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
 priv const S3_XMLNS: str = "http://s3.amazonaws.com/doc/2006-03-01/"
@@ -41,6 +42,7 @@ priv fn method_id_of(method: http.Method) -> u32 {
         .Post => METHOD_POST,
         .Head => METHOD_HEAD,
         .Delete => METHOD_DELETE,
+        .Options => METHOD_OPTIONS,
         _ => 0u32,
     }
 }
@@ -1014,6 +1016,85 @@ priv fn handle_s3(mut s: StoreState, move info: S3Request) -> http.Response need
     error_response(405u16, "MethodNotAllowed", "method not allowed", resource_of(info.bucket, info.key))
 }
 
+pub fn stow_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(http.Method.Get, "/*rest", METHOD_GET)?
+    b.add(http.Method.Put, "/*rest", METHOD_PUT)?
+    b.add(http.Method.Post, "/*rest", METHOD_POST)?
+    b.add(http.Method.Head, "/*rest", METHOD_HEAD)?
+    b.add(http.Method.Delete, "/*rest", METHOD_DELETE)?
+    b.add(http.Method.Options, "/*rest", METHOD_OPTIONS)?
+}
+
+pub fn handle_stow_http(state: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, config: StowAppConfig, mut req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let path_text: str = std.text.from_utf8_lossy(http.Request.path(req))
+    let query_text: str = std.text.from_utf8_lossy(http.Request.query(req))
+    let origin: str = header(req, "Origin")
+    if req.head.method is http.Method.Options {
+        return preflight_response(config, origin)
+    }
+    let host_text: str = header(req, "Host")
+    let (path_bucket, path_key) = parse_object_path(path_text)
+    let (bucket, key) = match bucket_from_virtual_host(host_text) {
+        .Some(virtual_bucket) => {
+            if path_text == "/" {
+                (virtual_bucket.clone(), "")
+            } else if path_text.starts_with("/") {
+                (virtual_bucket.clone(), path_text[1u64..path_text.len()].clone())
+            } else {
+                (virtual_bucket.clone(), path_text.clone())
+            }
+        },
+        .None => (path_bucket, path_key),
+    }
+    let method_id: u32 = method_id_of(req.head.method)
+    if is_admin_path(path_text) {
+        if !admin_authorized(config, req, path_text) {
+            return with_cors(http.Response.text(404u16, "404 page not found\n").with_content_type("text/plain; charset=utf-8"), config, origin)
+        }
+        let admin_response: http.Response = std.sync.Shared.with_mutex<StoreState, http.Response>(state, |mut admin_state: StoreState| -> http.Response {
+            handle_stow_admin(config, admin_state, method_id, path_text.clone(), query_text.clone())
+        })
+        return with_cors(admin_response, config, origin)
+    }
+    let body: Vec<u8> = Vec.new<u8>()
+    body.push_bytes(http.Request.body_bytes(req))
+    match verify_request(req, body, creds) {
+        .Some(auth_err) => {
+            let status: u16 = if auth_err.code == "NotImplemented" { 501u16 } else { 403u16 }
+            return with_cors(error_response(status, auth_err.code, auth_err.message, path_text.clone()), config, origin)
+        },
+        .None => {},
+    }
+    let checksums: (str, str) = checksum_pair(req)
+    let (checksum_algorithm, checksum_value) = checksums
+    let info: S3Request = S3Request {
+        method: method_id,
+        path: path_text.clone(),
+        query: query_text.clone(),
+        bucket,
+        key,
+        content_type: header(req, "Content-Type"),
+        copy_source: header(req, "x-amz-copy-source"),
+        if_match: header(req, "If-Match"),
+        if_none_match: header(req, "If-None-Match"),
+        copy_if_match: header(req, "x-amz-copy-source-if-match"),
+        copy_if_none_match: header(req, "x-amz-copy-source-if-none-match"),
+        copy_if_modified_since: header(req, "x-amz-copy-source-if-modified-since"),
+        copy_if_unmodified_since: header(req, "x-amz-copy-source-if-unmodified-since"),
+        checksum_algorithm,
+        checksum_value,
+        range_header: header(req, "Range"),
+        metadata: extract_metadata(req),
+        metadata_directive: header(req, "x-amz-metadata-directive"),
+        content_md5: header(req, "Content-MD5"),
+        body,
+    }
+    let response: http.Response = std.sync.Shared.with_mutex<StoreState, http.Response>(state, |mut state: StoreState| -> http.Response {
+        handle_s3(mut state, move info)
+    })
+    with_cors(response, config, origin)
+}
+
 /// Mounts the S3-compatible HTTP surface over a shared Blood store.
 ///
 /// A Blood host passes this layer to `http.serve` / `http.serve_on` together
@@ -1021,68 +1102,22 @@ priv fn handle_s3(mut s: StoreState, move info: S3Request) -> http.Response need
 /// HTTP surface and direct Blood callers.
 pub layer StowApp(state: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(http.Method.Get, "/*rest", METHOD_GET)?
-        b.add(http.Method.Put, "/*rest", METHOD_PUT)?
-        b.add(http.Method.Post, "/*rest", METHOD_POST)?
-        b.add(http.Method.Head, "/*rest", METHOD_HEAD)?
-        b.add(http.Method.Delete, "/*rest", METHOD_DELETE)?
+        stow_routes(mut b)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        let path_text: str = std.text.from_utf8_lossy(http.Request.path(req))
-        let query_text: str = std.text.from_utf8_lossy(http.Request.query(req))
-        let host_text: str = header(req, "Host")
-        let (path_bucket, path_key) = parse_object_path(path_text)
-        let (bucket, key) = match bucket_from_virtual_host(host_text) {
-            .Some(virtual_bucket) => {
-                if path_text == "/" {
-                    (virtual_bucket.clone(), "")
-                } else if path_text.starts_with("/") {
-                    (virtual_bucket.clone(), path_text[1u64..path_text.len()].clone())
-                } else {
-                    (virtual_bucket.clone(), path_text.clone())
-                }
-            },
-            .None => (path_bucket, path_key),
-        }
-        let body: Vec<u8> = Vec.new<u8>()
-        body.push_bytes(http.Request.body_bytes(req))
-        let method_id: u32 = method_id_of(req.head.method)
-        if path_text != "/_stow/health" {
-            match verify_request(req, body, creds) {
-                .Some(auth_err) => {
-                    let status: u16 = if auth_err.code == "NotImplemented" { 501u16 } else { 403u16 }
-                    return error_response(status, auth_err.code, auth_err.message, path_text.clone())
-                },
-                .None => {},
-            }
-        }
-        let checksums: (str, str) = checksum_pair(req)
-        let (checksum_algorithm, checksum_value) = checksums
-        let info: S3Request = S3Request {
-            method: method_id,
-            path: path_text.clone(),
-            query: query_text.clone(),
-            bucket,
-            key,
-            content_type: header(req, "Content-Type"),
-            copy_source: header(req, "x-amz-copy-source"),
-            if_match: header(req, "If-Match"),
-            if_none_match: header(req, "If-None-Match"),
-            copy_if_match: header(req, "x-amz-copy-source-if-match"),
-            copy_if_none_match: header(req, "x-amz-copy-source-if-none-match"),
-            copy_if_modified_since: header(req, "x-amz-copy-source-if-modified-since"),
-            copy_if_unmodified_since: header(req, "x-amz-copy-source-if-unmodified-since"),
-            checksum_algorithm,
-            checksum_value,
-            range_header: header(req, "Range"),
-            metadata: extract_metadata(req),
-            metadata_directive: header(req, "x-amz-metadata-directive"),
-            content_md5: header(req, "Content-MD5"),
-            body,
-        }
-        std.sync.Shared.with_mutex<StoreState, http.Response>(state, |mut state: StoreState| -> http.Response {
-            handle_s3(mut state, move info)
-        })
+        handle_stow_http(state, creds, StowAppConfig.default(), mut req)
+    }
+}
+
+/// Configured S3 application used by the standalone server (CORS allowlist,
+/// admin token and status metadata).
+pub layer StowAppConfigured(state: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, config: StowAppConfig): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        stow_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        handle_stow_http(state, creds, config, mut req)
     }
 }

@@ -15,17 +15,22 @@ Everything below is implemented in Blood, under `namespace stow_blood`:
 
 | File | Responsibility |
 |---|---|
-| `core.blood` | Store data model (`StoreState`, buckets, objects, multipart uploads, save requests, metadata), bucket-name and key validation, RFC 3339 timestamps, ETag and version/upload ID generation, metadata cloning. |
-| `checksum.blood` | S3 checksum computation and verification: CRC32, CRC32C, CRC64NVME, SHA1 and SHA256, plus the `PutOptions` and multipart checksum rules. |
-| `fingerprint.blood` | Go-compatible JSON quoting and object fingerprints for guarded writes. |
-| `save_requests.blood` | Durable save-request meaning digests, replay and resolution (`RequestKey` semantics). |
-| `store.blood` | The in-memory object store: bucket CRUD, object put/get/head/delete/batch-delete, conditional writes, conditional copy, ListObjectsV2 pagination and delimiters, multipart initiation/upload/list/abort/completion, minimum part size rules, completion ETags, upload listing, usage scan and guarded-put precheck. |
-| `filesystem.blood` | Durable persistence: a versioned JSON snapshot (`<data-dir>/state.json`, version 2) written with `std.sys.Fs.write_atomic` after every mutation and loaded on open. |
-| `wire.blood` | The JSON request/response protocol and operation dispatcher, including raw base64 key decoding and JSON encoding of metadata, objects, parts and uploads. |
-| `abi.blood` | The exported C ABI: `stow_blood_abi_version`, `stow_blood_open`, `stow_blood_call`, `stow_blood_call_body`, `stow_blood_get_object`, `stow_blood_close`. |
-| `s3.blood` | The Blood-native S3 HTTP application: routing, SigV4-authenticated request handling, bucket/object/multipart/delete/copy/list handlers, range reads, XML responses and header/metadata mapping. Uses Blood's `pkg/http` server. |
-| `sigv4.blood` | AWS Signature Version 4 verification for header auth and presigned query URLs, including canonical request construction, payload hashes, credential scope, time skew and signature comparison. |
-| `main.blood` | `stow_blood.main`: CLI flags (`--port`, `--data-dir`, `--backend`, `--memory`, `--help`), opens the Blood store, prints the readiness line and serves the HTTP API.
+| `core/core.blood` | Store data model (`StoreState`, buckets, objects, multipart uploads, save requests, metadata), validation, timestamps, ETags and metadata cloning. |
+| `core/checksum.blood` | S3 checksum computation and verification: CRC32, CRC32C, CRC64NVME, SHA1 and SHA256, plus the `PutOptions` and multipart checksum rules. |
+| `core/fingerprint.blood` | Go-compatible JSON quoting and object fingerprints for guarded writes. |
+| `core/save_requests.blood` | Durable save-request meaning digests, replay and resolution (`RequestKey` semantics). |
+| `core/store.blood` | The in-memory object store: bucket CRUD, object put/get/head/range/delete/batch-delete, conditional writes, conditional copy, ListObjectsV2 pagination and delimiters, multipart lifecycle, completion ETags, upload listing, usage scan and guarded-put precheck. `SecureMap` indexes resolve buckets, objects and uploads without linear scans. |
+| `core/filesystem.blood` | Durable persistence: `state.json` (version 3) holds metadata, save receipts and upload descriptors, while object and part bodies live as raw byte files under `<data-dir>/bodies` and `<data-dir>/parts`, loaded lazily on read and served by range with `read_at`. Version 2 snapshots with inline base64 bodies still load and migrate on the next write. |
+| `core/wire.blood` | The JSON request/response protocol and operation dispatcher, including raw base64 key decoding, raw object/range reads and JSON encoding of metadata, objects, parts and uploads. |
+| `core/api.blood` | Public Blood embedding API (`stow_blood.Store`). |
+| `core/lock.blood` | Advisory exclusive directory lock for filesystem stores. |
+| `cabi/abi.blood` | The exported C ABI: `stow_blood_abi_version`, `stow_blood_open`, `stow_blood_call`, `stow_blood_call_body`, `stow_blood_get_object`, `stow_blood_get_object_range`, `stow_blood_close`. |
+| `app/s3.blood` | The Blood-native S3 HTTP application: routing, SigV4-authenticated request handling, bucket/object/multipart/delete/copy/list handlers, range reads, XML responses and header/metadata mapping. Uses Blood's `pkg/http` server. |
+| `app/sigv4.blood` | AWS Signature Version 4 verification for header auth and presigned query URLs, including canonical request construction, payload hashes, credential scope, time skew and signature comparison. |
+| `app/admin_cors.blood` | CORS allowlist/preflight handling and `/_stow/*` admin routes: loopback-or-token authorization, `health`, `status`, `inspect`, Prometheus `metrics`, and local-mode outbox responses. |
+| `app/doctor.blood` | `stow-s3 doctor [--json]`: binary path/version, platform, writable temp directory, memory/filesystem backend round-trip, upstream configuration redaction, and loopback bind/health checks. |
+| `app/main.blood` | `stow_blood.main`: CLI dispatch (`serve`, `doctor`), flags (`--port`, `--data-dir`, `--backend`, `--memory`, `--tls-cert`, `--tls-key`, `--admin-token`, `--cors-origin`, `--ready-fd`, `--help`, `--version`), opens the Blood store, prints the readiness line and serves the HTTP API. |
+| `plain/main.blood` | `stow_plain.main`: entry point for the TLS-less build; same flags and storage, plain HTTP only. |
 
 The Go side (`internal/storage/blood`) only translates between Go's
 `storage.Store` interface and the JSON wire protocol and maps Blood error codes
@@ -167,6 +172,19 @@ provide { std.sys.Host } {
 For a durable store use `Store.open_filesystem(dir)`; every mutating `Store`
 method persists automatically. For the HTTP surface, pass `store.shared()` and
 `Credentials` to the public `stow_blood.StowApp` layer.
+
+## Go server feature coverage
+
+Ported to the Blood application: `serve`, `doctor`, CORS configuration,
+`--admin-token`, and the local `/_stow/*` admin routes (`health`, `status`,
+`inspect`, `metrics`). The remaining Go-only features are explicitly refused by
+the Blood app with an error rather than silently accepted:
+
+- `workspace` (workspace backend, checkpoints, delta, handoff, archive, serve)
+- `mcp` (stdio/HTTP MCP server and workspace editing tools)
+- `prewarm` and `--mode run-through` (upstream proxy, cache and outbox)
+
+Until those are ported, use the Go server (`go build ./cmd/stow-s3`) for them.
 
 ## Why any code is not Blood
 

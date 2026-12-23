@@ -8,11 +8,14 @@ priv struct CliOptions {
     access_key: str,
     secret_key: str,
     signing_region: str,
+    admin_token: str,
+    cors_origins: Vec<str>,
     ready_fd: i32,
     tls_cert: str,
     tls_key: str,
     help: bool,
     version: bool,
+    parse_error: str,
 }
 
 priv fn print_out(text: str) needs { std.sys.Stdio } {
@@ -62,11 +65,14 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env } {
         access_key: "STOWBLOODACCESSKEY",
         secret_key: "STOWBLOODSECRETKEY0123456789ABCDEF",
         signing_region: "us-east-1",
+        admin_token: "",
+        cors_origins: Vec.new<str>(),
         ready_fd: -1i32,
         tls_cert: "",
         tls_key: "",
         help: false,
         version: false,
+        parse_error: "",
     }
     let args: Vec<str> = std.os.args()
     let i: u64 = 0u64
@@ -74,7 +80,7 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env } {
         let arg: str = args[i]
         if arg == "--help" || arg == "-h" {
             cli.help = true
-        } else if arg == "--version" || arg == "-version" {
+        } else if arg == "--version" || arg == "-version" || arg == "-v" {
             cli.version = true
         } else if arg == "--memory" {
             cli.backend = "memory"
@@ -124,10 +130,69 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env } {
             i += 1u64
         } else if arg.starts_with("--tls-key=") {
             cli.tls_key = arg[10u64..arg.len()].clone()
+        } else if arg == "--admin-token" && i + 1u64 < args.len() {
+            cli.admin_token = args[i + 1u64].clone()
+            i += 1u64
+        } else if arg.starts_with("--admin-token=") {
+            cli.admin_token = arg[14u64..arg.len()].clone()
+        } else if arg == "--cors-origin" && i + 1u64 < args.len() {
+            let origin: str = args[i + 1u64].clone()
+            if std.text.trim(origin) == "" {
+                cli.parse_error = "--cors-origin must not be empty"
+            }
+            cli.cors_origins.push(origin)
+            i += 1u64
+        } else if arg.starts_with("--cors-origin=") {
+            let origin: str = arg[13u64..arg.len()].clone()
+            if std.text.trim(origin) == "" {
+                cli.parse_error = "--cors-origin must not be empty"
+            }
+            cli.cors_origins.push(origin)
+        } else if arg == "--mode" && i + 1u64 < args.len() {
+            let mode: str = std.text.lower(args[i + 1u64])
+            if mode == "run-through" {
+                cli.parse_error = "run-through mode is not available in this Blood build yet"
+            } else if mode != "" && mode != "local" {
+                cli.parse_error = "invalid --mode (want local or run-through)"
+            }
+            i += 1u64
+        } else if arg.starts_with("--mode=") {
+            let mode: str = std.text.lower(arg[7u64..arg.len()])
+            if mode == "run-through" {
+                cli.parse_error = "run-through mode is not available in this Blood build yet"
+            } else if mode != "" && mode != "local" {
+                cli.parse_error = "invalid --mode (want local or run-through)"
+            }
         }
         i += 1u64
     }
+    if cli.admin_token == "" {
+        match std.sys.Env.var("STOW_ADMIN_TOKEN") {
+            .Some(value) => cli.admin_token = std.text.trim(value),
+            .None => {},
+        }
+    }
     cli
+}
+
+priv fn app_config(cli: CliOptions, listen: str) -> StowAppConfig needs { std.sys.Clock } {
+    let origins: Vec<str> = Vec.new<str>()
+    for origin in cli.cors_origins {
+        origins.push(origin.clone())
+    }
+    StowAppConfig {
+        cors_origins: origins,
+        admin_token: cli.admin_token.clone(),
+        trust_loopback_admin: true,
+        listen: listen.clone(),
+        mode: "local",
+        signing_region: cli.signing_region.clone(),
+        cache_policy: "none",
+        write_policy: "local-only",
+        upstream_host: "",
+        version: STOW_VERSION,
+        started_ns: std.time.wall_ns(),
+    }
 }
 
 priv fn run_tls(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc } fails { std.sys.IoError } {
@@ -190,8 +255,9 @@ priv fn run_tls(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreSta
         tls_server.close()
         return 1u8
     }
+    let tls_config: StowAppConfig = app_config(cli, "127.0.0.1:${tls_port}")
     let tls_outcome: Result<(), str> = provide {
-        StowApp(shared, creds),
+        StowAppConfigured(shared, creds, tls_config),
         http.Exchange.FromApp,
         http.Ticker.None,
         http.SseHub.None,
@@ -232,8 +298,10 @@ priv fn backend_kind(name: str) -> Option<str> {
 }
 
 priv fn print_help() needs { std.sys.Stdio } {
-    print_out("usage: stow_blood [serve] [--port N] [--data-dir DIR] [--backend blood|filesystem|memory]\n")
+    print_out("usage: stow-s3 <command> [flags]\n\ncommands:\n  serve       start the S3-compatible server\n  doctor      report whether this machine can run a stow-s3 session\n\n")
+    print_out("serve flags: [--port N] [--data-dir DIR] [--backend blood|filesystem|memory]\n")
     print_out("       [--access-key KEY] [--secret-key SECRET] [--region REGION] [--tls-cert FILE --tls-key FILE]\n")
+    print_out("       [--admin-token TOKEN] [--cors-origin ORIGIN]...\n")
     print_out("  S3-compatible storage server on 127.0.0.1 (default --port 9000, --data-dir .stow, --backend filesystem, --region us-east-1).\n")
 }
 
@@ -277,7 +345,8 @@ priv fn serve_plain(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<Stor
         config: http.Config { max_body: 8_388_608u64 },
         max_conns: 1024u64,
     }
-    let outcome: Result<(), str> = provide { StowApp(shared, creds) } {
+    let plain_config: StowAppConfig = app_config(cli, "127.0.0.1:${actual_port}")
+    let outcome: Result<(), str> = provide { StowAppConfigured(shared, creds, plain_config) } {
         try {
             http.serve_on(listener, options, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
             Result<(), str>.Ok(())
@@ -301,10 +370,41 @@ priv fn serve_plain(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<Stor
     }
 }
 
-priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc } {
+priv fn dispatch_before_serve() -> Option<u8> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.os.Libc } {
+    let args: Vec<str> = std.os.args()
+    if args.len() > 0u64 {
+        let cmd: str = args[0u64]
+        if cmd == "--version" || cmd == "-version" || cmd == "-v" || cmd == "version" {
+            print_out("stow-s3 0.4.4\n")
+            return Option<u8>.Some(0u8)
+        }
+        if cmd == "doctor" {
+            return Option<u8>.Some(run_doctor(args, 1u64))
+        }
+        if cmd == "workspace" || cmd == "mcp" || cmd == "prewarm" {
+            std.sys.Stdio.eprintln("stow_blood: command `${cmd}` is not available in this Blood build yet")
+            return Option<u8>.Some(1u8)
+        }
+        if !cmd.starts_with("-") && cmd != "serve" {
+            std.sys.Stdio.eprintln("stow_blood: unknown command ${cmd}")
+            return Option<u8>.Some(1u8)
+        }
+    }
+    Option<u8>.None
+}
+
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.os.Libc } {
+    match dispatch_before_serve() {
+        .Some(code) => return code,
+        .None => {},
+    }
     let cli: CliOptions = parse_args()
+    if cli.parse_error != "" {
+        std.sys.Stdio.eprintln("stow_blood: ${cli.parse_error}")
+        return 1u8
+    }
     if cli.version {
-        print_out("stow-blood 0.4.4\n")
+        print_out("stow-s3 0.4.4\n")
         return 0u8
     }
     if cli.help {
@@ -337,10 +437,18 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
 }
 
 /// Entry for a build without TLS code linked in: same flags and storage, plain HTTP only.
-pub fn run_plain() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc } {
+pub fn run_plain() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.os.Libc } {
+    match dispatch_before_serve() {
+        .Some(code) => return code,
+        .None => {},
+    }
     let cli: CliOptions = parse_args()
+    if cli.parse_error != "" {
+        std.sys.Stdio.eprintln("stow_blood: ${cli.parse_error}")
+        return 1u8
+    }
     if cli.version {
-        print_out("stow-blood 0.4.4\n")
+        print_out("stow-s3 0.4.4\n")
         return 0u8
     }
     if cli.help {

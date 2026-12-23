@@ -552,10 +552,12 @@ Blood's `pkg/http` and the Blood object store, and all three local backend names
 (`filesystem`, `memory` and `blood`) are served by Blood. The `blood/` workspace
 splits storage (`stow_core`), the HTTP app (`stow_app`), the C ABI library
 (`stow_cabi`) and a TLS-less entry (`stow_plain`); `make blood-app-plain` builds
-`bin/stow-blood-plain` without the TLS stack. The Blood app supports `serve`, `--port`, `--data-dir`,
-`--backend`, `--memory`, `--access-key`, `--secret-key`, `--region`,
-`--ready-fd`, `--tls-cert`, `--tls-key`, `--version` and `--help`; the Go server also carries workspace,
-MCP, run-through, parent-death and CORS features. See
+`bin/stow-blood-plain` without the TLS stack. The Blood app supports `serve` and
+`doctor`, `--port`, `--data-dir`, `--backend`, `--memory`, `--access-key`,
+`--secret-key`, `--region`, `--ready-fd`, `--tls-cert`, `--tls-key`,
+`--admin-token`, `--cors-origin`, CORS preflight and the local `/_stow/*` admin
+routes (`health`, `status`, `inspect`, `metrics`). The Go server still carries
+`workspace`, `mcp`, `prewarm`, run-through mode and parent-death features. See
 [blood/README.md](blood/README.md) for the architecture, wire protocol and test
 commands.
 
