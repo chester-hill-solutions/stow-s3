@@ -107,16 +107,58 @@ priv fn write_ready_fd(fd: i32, payload: str) -> bool needs { std.os.Libc } {
     catch { std.os.Errno { .. } => false }
 }
 
-priv fn announce_ready(cli: CliOptions, kind: str, port: u16, scheme: str) -> bool needs { std.sys.Stdio, std.os.Libc } {
-    std.sys.Stdio.eprintln("stow-blood mode=local backend=${kind} data-dir=${cli.data_dir} scheme=${scheme}")
+priv fn startup_banner(cli: CliOptions) -> str needs { std.sys.Env } {
+    let mode: str = if cli.mode == "run-through" { "run-through" } else { "local" }
+    let out: str = "stow mode: ${mode}\n"
+    if mode == "run-through" {
+        let upstream: UpstreamConfig = upstream_from_env()
+        let host: str = upstream_redact_endpoint(upstream.endpoint)
+        if host == "" { host = "(not set)" }
+        out.push("  upstream: ${host} (credentials redacted)\n")
+        if upstream.bucket_filter != "" {
+            out.push("  upstream bucket filter: ${upstream.bucket_filter}\n")
+        }
+        out.push("  cache policy: ${policy_from_env()}\n")
+        out.push("  revalidation: enabled (ETag/Last-Modified)\n")
+        if cli.cache_dir != "" {
+            out.push("  cache dir: ${cli.cache_dir}\n")
+        }
+    } else {
+        out.push("  cache policy: none\n")
+    }
+    let write_policy: str = if mode == "run-through" {
+        if cli.allow_live_writes { "allowLiveWrites" } else if policy_from_env() == "mirrorWrites" { "mirrorWrites-disabled" } else { "local-only" }
+    } else { "local-only" }
+    if write_policy == "mirrorWrites" {
+        out.push("  WARNING: mirrorWrites propagates supported mutations upstream\n")
+    } else if write_policy == "mirrorWrites-disabled" {
+        out.push("  WARNING: mirrorWrites is configured but upstream writes are not authorized; mutations are refused when upstream use is enabled for the object and stay local otherwise\n")
+    }
+    out.push("  write policy: ${write_policy}\n")
+    if mode == "local" {
+        out.push("  upstream: not in use; run-through requires --mode run-through or STOW_MODE=run-through\n")
+    } else {
+        out.push("  override: --mode local or STOW_MODE=local forces local-only\n")
+        if !cli.allow_live_writes {
+            out.push("  hint: set STOW_ALLOW_LIVE_WRITES=true to propagate writes upstream\n")
+        }
+    }
+    out
+}
+
+priv fn announce_ready(cli: CliOptions, kind: str, port: u16, scheme: str) -> bool needs { std.sys.Stdio, std.sys.Env, std.os.Libc } {
+    let mode: str = if cli.mode == "run-through" { "run-through" } else { "local" }
+    print_out(startup_banner(cli.clone()))
+    print_out("stow listening on ${scheme}://127.0.0.1:${port} (mode=${mode})\n")
+    std.sys.Stdio.eprintln("stow-blood mode=${mode} backend=${kind} data-dir=${cli.data_dir} scheme=${scheme}")
     if cli.ready_fd >= 0i32 {
         let persistent: str = if kind == "filesystem" { "true" } else { "false" }
         let max_bytes_ready: i64 = if cli.max_bytes > 0i64 { cli.max_bytes } else { 0i64 }
         let max_objects_ready: i64 = if cli.max_objects > 0i64 { cli.max_objects } else { 0i64 }
-        let ready_json: str = "{\"protocolVersion\":1,\"binaryVersion\":\"0.4.4\",\"endpoint\":\"${scheme}://127.0.0.1:${port}\",\"region\":\"${cli.signing_region}\",\"accessKeyId\":\"${cli.access_key}\",\"secretAccessKey\":\"${cli.secret_key}\",\"mode\":\"local\",\"backend\":\"${cli.backend}\",\"capabilities\":{\"persistent\":${persistent},\"multipart\":true,\"upstream\":false,\"conditionalWrites\":true,\"presignedUrls\":true,\"maxBytes\":${max_bytes_ready},\"maxMultipartUploads\":1024,\"maxObjects\":${max_objects_ready},\"maxRequestBytes\":${cli.max_request_bytes},\"maxConcurrentRequests\":${cli.max_concurrent_requests}}}\n"
+        let ready_json: str = "{\"protocolVersion\":1,\"binaryVersion\":\"0.4.4\",\"endpoint\":\"${scheme}://127.0.0.1:${port}\",\"region\":\"${cli.signing_region}\",\"accessKeyId\":\"${cli.access_key}\",\"secretAccessKey\":\"${cli.secret_key}\",\"mode\":\"${mode}\",\"backend\":\"${cli.backend}\",\"capabilities\":{\"persistent\":${persistent},\"multipart\":true,\"upstream\":${if mode == "run-through" { "true" } else { "false" }},\"conditionalWrites\":true,\"presignedUrls\":true,\"maxBytes\":${max_bytes_ready},\"maxMultipartUploads\":1024,\"maxObjects\":${max_objects_ready},\"maxRequestBytes\":${cli.max_request_bytes},\"maxConcurrentRequests\":${cli.max_concurrent_requests}}}\n"
         return write_ready_fd(cli.ready_fd, ready_json)
     }
-    print_out("STOW_READY endpoint=${scheme}://127.0.0.1:${port} access_key=${cli.access_key} secret_key=${cli.secret_key} mode=local\n")
+    print_out("STOW_READY endpoint=${scheme}://127.0.0.1:${port} access_key=${cli.access_key} secret_key=${cli.secret_key} mode=${mode}\n")
     true
 }
 
