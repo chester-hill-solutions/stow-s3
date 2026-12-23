@@ -309,12 +309,16 @@ pub fn load_state(kind: str, dir: str) -> Result<StoreState, StoreError> needs {
                 parts,
             })
         }
+        let index_key: std.crypto.SipKey = state.index_key
         state.buckets.push(BucketEntry {
             name: pb.name.clone(),
             created: pb.created.clone(),
             objects,
             uploads,
+            object_index: std.SecureMap.with_key<str, u64>(index_key),
+            upload_index: std.SecureMap.with_key<str, u64>(index_key),
         })
     }
+    rebuild_indexes(mut state)
     Result<StoreState, StoreError>.Ok(state)
 }

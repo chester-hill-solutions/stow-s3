@@ -119,3 +119,33 @@ test "multipart lifecycle" {
         assert head_object(s, "alpha", "big").is_ok()
     }
 }
+
+test "hash indexes survive swap removal and reindexing" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.MemFs } {
+        let s: StoreState = new_state("memory", "")
+        assert create_bucket(mut s, "alpha").is_ok()
+        assert create_bucket(mut s, "beta").is_ok()
+        assert create_bucket(mut s, "gamma").is_ok()
+        for key in ["a", "b", "c"] {
+            assert put_object(mut s, "alpha", key, std.bytes.of_str(key), put_opt()).is_ok()
+        }
+        assert put_object(mut s, "alpha", "b", std.bytes.of_str("updated"), put_opt()).is_ok()
+        assert delete_object(mut s, "alpha", "a").is_ok()
+        assert head_object(s, "alpha", "b").is_ok()
+        assert head_object(s, "alpha", "c").is_ok()
+        assert get_object(s, "alpha", "b").is_err() == false
+        assert delete_object(mut s, "alpha", "b").is_ok()
+        assert delete_object(mut s, "alpha", "c").is_ok()
+        assert get_object(s, "alpha", "c").is_err()
+        assert delete_bucket(mut s, "alpha").is_ok()
+        assert head_bucket(s, "gamma").is_ok()
+        assert head_bucket(s, "beta").is_ok()
+        let first: UploadEntry = try { create_multipart(mut s, "gamma", "one", "", Vec.new<MetaPair>(), "", "")? } catch { StoreError { .. } => blank_upload() }
+        let second: UploadEntry = try { create_multipart(mut s, "gamma", "two", "", Vec.new<MetaPair>(), "", "")? } catch { StoreError { .. } => blank_upload() }
+        assert get_multipart(s, first.upload_id).is_ok()
+        assert abort_multipart(mut s, first.upload_id).is_ok()
+        assert get_multipart(s, first.upload_id).is_err()
+        assert get_multipart(s, second.upload_id).is_ok()
+        assert list_buckets(s).len() == 2u64
+    }
+}

@@ -59,6 +59,8 @@ pub struct BucketEntry {
     pub created: str,
     pub objects: Vec<ObjectEntry>,
     pub uploads: Vec<UploadEntry>,
+    pub object_index: std.SecureMap<str, u64>,
+    pub upload_index: std.SecureMap<str, u64>,
 }
 
 pub struct SaveEntry {
@@ -80,6 +82,9 @@ pub struct StoreState {
     pub buckets: Vec<BucketEntry>,
     pub saves: Vec<SaveEntry>,
     pub revision: u64,
+    pub index_key: std.crypto.SipKey,
+    pub bucket_index: std.SecureMap<str, u64>,
+    pub upload_bucket: std.SecureMap<str, u64>,
 }
 
 pub fn empty_meta() -> ObjectMeta {

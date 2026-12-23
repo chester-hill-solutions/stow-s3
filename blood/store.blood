@@ -91,7 +91,9 @@ pub struct ListResult {
     pub key_count: u64,
 }
 
-pub fn new_state(kind: str, dir: str) -> StoreState {
+pub fn new_state(kind: str, dir: str) -> StoreState needs { std.sys.Random } {
+    let index_key: std.crypto.SipKey = try { std.crypto.SipKey.random()? }
+        catch { std.os.Errno { .. } => std.crypto.SipKey.from_bytes([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]) }
     StoreState {
         kind: kind.clone(),
         dir: dir.clone(),
@@ -101,6 +103,9 @@ pub fn new_state(kind: str, dir: str) -> StoreState {
         buckets: Vec.new<BucketEntry>(),
         saves: Vec.new<SaveEntry>(),
         revision: 0u64,
+        index_key,
+        bucket_index: std.SecureMap.with_key<str, u64>(index_key),
+        upload_bucket: std.SecureMap.with_key<str, u64>(index_key),
     }
 }
 
@@ -112,41 +117,90 @@ pub fn check_mutable(s: StoreState) -> Result<(), StoreError> {
 }
 
 pub fn find_bucket(s: StoreState, name: str) -> Option<u64> {
-    for i in 0..s.buckets.len() {
-        if s.buckets[i].name == name {
-            return Option<u64>.Some(i)
-        }
-    }
-    Option<u64>.None
+    std.SecureMap.get_cloned_str(s.bucket_index, name)
 }
 
 pub fn find_object(b: BucketEntry, key: str) -> Option<u64> {
-    for i in 0..b.objects.len() {
-        if b.objects[i].meta.key == key {
-            return Option<u64>.Some(i)
-        }
-    }
-    Option<u64>.None
+    std.SecureMap.get_cloned_str(b.object_index, key)
 }
 
 pub fn find_upload_in_bucket(b: BucketEntry, upload_id: str) -> Option<u64> {
-    for i in 0..b.uploads.len() {
-        if b.uploads[i].upload_id == upload_id {
-            return Option<u64>.Some(i)
-        }
-    }
-    Option<u64>.None
+    std.SecureMap.get_cloned_str(b.upload_index, upload_id)
 }
 
 pub fn find_upload_loc(s: StoreState, upload_id: str) -> Option<(u64, u64)> {
-    for bi in 0..s.buckets.len() {
-        for ui in 0..s.buckets[bi].uploads.len() {
-            if s.buckets[bi].uploads[ui].upload_id == upload_id {
-                return Option<(u64, u64)>.Some((bi, ui))
+    match std.SecureMap.get_cloned_str(s.upload_bucket, upload_id) {
+        .Some(bi) => {
+            if bi < s.buckets.len() {
+                match find_upload_in_bucket(s.buckets[bi], upload_id) {
+                    .Some(ui) => return Option<(u64, u64)>.Some((bi, ui)),
+                    .None => {},
+                }
             }
+            Option<(u64, u64)>.None
+        },
+        .None => Option<(u64, u64)>.None,
+    }
+}
+
+/// Rebuilds every hash index from the bucket, object and upload vectors.
+pub fn rebuild_indexes(mut s: StoreState) {
+    s.bucket_index.clear()
+    s.upload_bucket.clear()
+    for bi in 0..s.buckets.len() {
+        let name: str = s.buckets[bi].name.clone()
+        s.bucket_index.insert(name, bi)
+        s.buckets[bi].object_index.clear()
+        s.buckets[bi].upload_index.clear()
+        for oi in 0..s.buckets[bi].objects.len() {
+            let key: str = s.buckets[bi].objects[oi].meta.key.clone()
+            s.buckets[bi].object_index.insert(key, oi)
+        }
+        for ui in 0..s.buckets[bi].uploads.len() {
+            let upload_id: str = s.buckets[bi].uploads[ui].upload_id.clone()
+            s.buckets[bi].upload_index.insert(upload_id.clone(), ui)
+            s.upload_bucket.insert(upload_id, bi)
         }
     }
-    Option<(u64, u64)>.None
+}
+
+priv fn put_object_entry(mut b: BucketEntry, existing_idx: Option<u64>, move entry: ObjectEntry) {
+    if existing_idx is .Some(oi) {
+        b.objects[oi] = entry
+    } else {
+        let key: str = entry.meta.key.clone()
+        let idx: u64 = b.objects.len()
+        b.objects.push(entry)
+        b.object_index.insert(key, idx)
+    }
+}
+
+priv fn remove_object_at(mut b: BucketEntry, oi: u64) {
+    if oi >= b.objects.len() {
+        return
+    }
+    let removed_key: str = b.objects[oi].meta.key.clone()
+    let _ = try { b.objects.swap_remove(oi)? } catch { std.NotFound { .. } => return }
+    let _ = std.SecureMap.remove(mut b.object_index, removed_key)
+    if oi < b.objects.len() {
+        let moved_key: str = b.objects[oi].meta.key.clone()
+        b.object_index.insert(moved_key, oi)
+    }
+}
+
+priv fn remove_upload_at(mut s: StoreState, bi: u64, ui: u64) {
+    if bi >= s.buckets.len() || ui >= s.buckets[bi].uploads.len() {
+        return
+    }
+    let removed_id: str = s.buckets[bi].uploads[ui].upload_id.clone()
+    let _ = try { s.buckets[bi].uploads.swap_remove(ui)? } catch { std.NotFound { .. } => return }
+    let _ = std.SecureMap.remove(mut s.buckets[bi].upload_index, removed_id.clone())
+    let _ = std.SecureMap.remove(mut s.upload_bucket, removed_id)
+    if ui < s.buckets[bi].uploads.len() {
+        let moved_id: str = s.buckets[bi].uploads[ui].upload_id.clone()
+        s.buckets[bi].upload_index.insert(moved_id.clone(), ui)
+        s.upload_bucket.insert(moved_id, bi)
+    }
 }
 
 pub fn validate_upload_id(upload_id: str) -> Result<(), StoreError> {
@@ -331,12 +385,17 @@ pub fn create_bucket(mut s: StoreState, name: str) -> Result<(), StoreError> nee
     if find_bucket(s, name) is .Some(_) {
         return Result<(), StoreError>.Err(StoreError { code: "BucketExists", message: "bucket already exists" })
     }
+    let index_key: std.crypto.SipKey = s.index_key
     s.buckets.push(BucketEntry {
         name: name.clone(),
         created: now_rfc3339(),
         objects: Vec.new<ObjectEntry>(),
         uploads: Vec.new<UploadEntry>(),
+        object_index: std.SecureMap.with_key<str, u64>(index_key),
+        upload_index: std.SecureMap.with_key<str, u64>(index_key),
     })
+    let bi: u64 = s.buckets.len() - 1u64
+    s.bucket_index.insert(name.clone(), bi)
     s.revision += 1u64
     Result<(), StoreError>.Ok(())
 }
@@ -351,7 +410,12 @@ pub fn delete_bucket(mut s: StoreState, name: str) -> Result<(), StoreError> {
     if s.buckets[bi].objects.len() > 0u64 || s.buckets[bi].uploads.len() > 0u64 {
         return Result<(), StoreError>.Err(StoreError { code: "BucketNotEmpty", message: "bucket not empty" })
     }
-    let _ = s.buckets.try_remove(bi)
+    let _ = try { s.buckets.swap_remove(bi)? } catch { std.NotFound { .. } => return Result<(), StoreError>.Err(StoreError { code: "BucketNotFound", message: "bucket not found" }) }
+    let _ = std.SecureMap.remove(mut s.bucket_index, name.clone())
+    if bi < s.buckets.len() {
+        let moved_name: str = s.buckets[bi].name.clone()
+        s.bucket_index.insert(moved_name, bi)
+    }
     s.revision += 1u64
     Result<(), StoreError>.Ok(())
 }
@@ -448,10 +512,7 @@ pub fn put_object_owned(mut s: StoreState, bucket: str, key: str, move data: Vec
         checksum_value: checksum_value,
     }
     let entry: ObjectEntry = ObjectEntry { data: move data, meta: clone_meta(meta) }
-    match existing_idx {
-        .Some(oi) => { s.buckets[bi].objects[oi] = entry },
-        .None => { s.buckets[bi].objects.push(entry) },
-    }
+    put_object_entry(mut s.buckets[bi], existing_idx, move entry)
     if opts.request_key != "" {
         s.saves.push(SaveEntry {
             request_key: opts.request_key.clone(),
@@ -526,7 +587,7 @@ pub fn delete_object(mut s: StoreState, bucket: str, key: str) -> Result<(), Sto
     check_mutable(s)?
     let bi: u64 = bucket_index_or_fail(s, bucket)?
     let oi: u64 = object_index_or_fail(s.buckets[bi], key)?
-    let _ = s.buckets[bi].objects.try_remove(oi)
+    remove_object_at(mut s.buckets[bi], oi)
     s.revision += 1u64
     Result<(), StoreError>.Ok(())
 }
@@ -554,7 +615,7 @@ pub fn delete_objects(mut s: StoreState, bucket: str, keys: Vec<str>) -> DeleteM
             return DeleteManyResult { deleted, error: Option<StoreError>.Some(e) }
         }
         if find_object(s.buckets[bi], key) is .Some(oi) {
-            let _ = s.buckets[bi].objects.try_remove(oi)
+            remove_object_at(mut s.buckets[bi], oi)
         }
         deleted.push(key.clone())
     }
@@ -600,10 +661,7 @@ pub fn copy_object(mut s: StoreState, req: CopyRequest) -> Result<ObjectMeta, St
     }
     let existing_idx: Option<u64> = find_object(s.buckets[dbi], req.dest_key)
     let entry: ObjectEntry = ObjectEntry { data: move data, meta: clone_meta(meta) }
-    match existing_idx {
-        .Some(oi) => { s.buckets[dbi].objects[oi] = entry },
-        .None => { s.buckets[dbi].objects.push(entry) },
-    }
+    put_object_entry(mut s.buckets[dbi], existing_idx, move entry)
     s.revision += 1u64
     Result<ObjectMeta, StoreError>.Ok(meta)
 }
@@ -766,6 +824,10 @@ pub fn create_multipart(mut s: StoreState, bucket: str, key: str, content_type: 
         parts: Vec.new<PartEntry>(),
     }
     s.buckets[bi].uploads.push(clone_upload(upload))
+    let ui: u64 = s.buckets[bi].uploads.len() - 1u64
+    let uid: str = s.buckets[bi].uploads[ui].upload_id.clone()
+    s.buckets[bi].upload_index.insert(uid.clone(), ui)
+    s.upload_bucket.insert(uid, bi)
     s.revision += 1u64
     Result<UploadEntry, StoreError>.Ok(upload)
 }
@@ -825,7 +887,7 @@ pub fn abort_multipart(mut s: StoreState, upload_id: str) -> Result<(), StoreErr
         .Some(loc) => loc,
         .None => return Result<(), StoreError>.Err(StoreError { code: "UploadNotFound", message: "multipart upload not found" }),
     }
-    let _ = s.buckets[bi].uploads.try_remove(ui)
+    remove_upload_at(mut s, bi, ui)
     s.revision += 1u64
     Result<(), StoreError>.Ok(())
 }
@@ -965,11 +1027,8 @@ pub fn complete_multipart(mut s: StoreState, upload_id: str, parts: Vec<PartRef>
     }
     let existing_idx: Option<u64> = find_object(s.buckets[bi], upload.key)
     let entry: ObjectEntry = ObjectEntry { data: combined.clone(), meta: clone_meta(meta) }
-    match existing_idx {
-        .Some(oi) => { s.buckets[bi].objects[oi] = entry },
-        .None => { s.buckets[bi].objects.push(entry) },
-    }
-    let _ = s.buckets[bi].uploads.try_remove(ui)
+    put_object_entry(mut s.buckets[bi], existing_idx, move entry)
+    remove_upload_at(mut s, bi, ui)
     s.revision += 1u64
     Result<ObjectMeta, StoreError>.Ok(meta)
 }

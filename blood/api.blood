@@ -11,7 +11,7 @@ pub struct Store {
 }
 
 /// Opens an ephemeral in-memory store.
-pub fn Store.open_memory() -> Store {
+pub fn Store.open_memory() -> Store needs { std.sys.Random } {
     Store { state: new_state("memory", "") }
 }
 
