@@ -20,6 +20,7 @@ pub struct StowAppConfig {
     pub max_objects: u64,
     pub max_request_bytes: u64,
     pub max_concurrent_requests: u64,
+    pub base_host: str,
 }
 
 pub fn StowAppConfig.default() -> StowAppConfig {
@@ -40,6 +41,7 @@ pub fn StowAppConfig.default() -> StowAppConfig {
         max_objects: 0u64,
         max_request_bytes: 8388608u64,
         max_concurrent_requests: 16u64,
+        base_host: "",
     }
 }
 

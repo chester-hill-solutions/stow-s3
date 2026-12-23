@@ -1034,7 +1034,12 @@ pub fn handle_stow_http(state: std.sync.Shared<std.sync.Mutex<StoreState>>, cred
     }
     let host_text: str = header(req, "Host")
     let (path_bucket, path_key) = parse_object_path(path_text)
-    let (bucket, key) = match bucket_from_virtual_host(host_text) {
+    let virtual_bucket: Option<str> = if config.base_host != "" {
+        bucket_from_base_host(host_text, config.base_host)
+    } else {
+        bucket_from_virtual_host(host_text)
+    }
+    let (bucket, key) = match virtual_bucket {
         .Some(virtual_bucket) => {
             if path_text == "/" {
                 (virtual_bucket.clone(), "")
@@ -1333,4 +1338,22 @@ pub fn quota_violation(config: StowAppConfig, s: StoreState, bucket: str, key: s
         return Option<http.Response>.Some(error_response(507u16, "InsufficientStorage", "The runtime storage quota was exceeded", resource_of(bucket, key)))
     }
     Option<http.Response>.None
+}
+
+
+/// Resolves `bucket.base-host` against the configured virtual-host suffix.
+pub fn bucket_from_base_host(host: str, base_host: str) -> Option<str> {
+    let colon: u64 = try { host.find(":")? } catch { std.NotFound {} => host.len() }
+    let host_only: str = host[0u64..colon].clone()
+    let base: str = std.text.trim(base_host)
+    if base == "" { return Option<str>.None }
+    let suffix: str = ".${base}"
+    if host_only == base || !host_only.ends_with(suffix) {
+        return Option<str>.None
+    }
+    let candidate: str = host_only[0u64..host_only.len() - suffix.len()].clone()
+    if candidate == "" || candidate.contains(".") || validate_bucket_name(candidate).is_err() {
+        return Option<str>.None
+    }
+    Option<str>.Some(candidate)
 }

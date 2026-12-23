@@ -22,6 +22,9 @@ priv struct CliOptions {
     cache_max_objects: i64,
     cache_ttl_ns: i64,
     allow_insecure_upstream: bool,
+    host: str,
+    base_host: str,
+    allow_insecure_remote: bool,
     ready_fd: i32,
     tls_cert: str,
     tls_key: str,
@@ -135,6 +138,9 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env } {
         cache_max_objects: 0i64,
         cache_ttl_ns: 0i64,
         allow_insecure_upstream: false,
+        host: "127.0.0.1",
+        base_host: "",
+        allow_insecure_remote: false,
         ready_fd: -1i32,
         tls_cert: "",
         tls_key: "",
@@ -248,6 +254,20 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env } {
             i += 1u64
         } else if arg.starts_with("--cache-dir=") {
             cli.cache_dir = arg[12u64..arg.len()].clone()
+        } else if arg == "--host" && i + 1u64 < args.len() {
+            cli.host = std.text.trim(args[i + 1u64]).clone()
+            i += 1u64
+        } else if arg.starts_with("--host=") {
+            cli.host = std.text.trim(arg[7u64..arg.len()]).clone()
+        } else if arg == "--base-host" && i + 1u64 < args.len() {
+            cli.base_host = std.text.trim(args[i + 1u64]).clone()
+            i += 1u64
+        } else if arg.starts_with("--base-host=") {
+            cli.base_host = std.text.trim(arg[12u64..arg.len()]).clone()
+        } else if arg == "--allow-insecure-remote" {
+            cli.allow_insecure_remote = true
+        } else if arg.starts_with("--allow-insecure-remote=") {
+            cli.allow_insecure_remote = mcp_parse_bool_flag(arg[24u64..arg.len()], false)
         } else if arg == "--cache-max-bytes" && i + 1u64 < args.len() {
             cli.cache_max_bytes = parse_i64_arg(args[i + 1u64], -1i64)
             if cli.cache_max_bytes < 0i64 { cli.parse_error = "--cache-max-bytes must not be negative" }
@@ -317,6 +337,30 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env } {
     cli
 }
 
+priv fn parse_ipv4_bits(host: str) -> Option<u32> {
+    if host == "localhost" { return Option<u32>.Some(2130706433u32) }
+    if host == "0.0.0.0" { return Option<u32>.Some(0u32) }
+    let parts: Vec<str> = host.split(".")
+    if parts.len() != 4u64 { return Option<u32>.None }
+    let value: u32 = 0u32
+    for part in parts {
+        let n: Option<u64> = try { Option<u64>.Some(std.num.parse_u64(part)?) }
+            catch { std.Malformed { .. } => Option<u64>.None, std.Overflow { .. } => Option<u64>.None }
+        match n {
+            .Some(v) => { if v > 255u64 { return Option<u32>.None }; value = (value << 8u32) | v.to_u32() },
+            .None => return Option<u32>.None,
+        }
+    }
+    Option<u32>.Some(value)
+}
+
+priv fn host_is_loopback(host: str) -> bool {
+    match parse_ipv4_bits(host) {
+        .Some(bits) => (bits >> 24u32) == 127u32,
+        .None => false,
+    }
+}
+
 priv fn app_config(cli: CliOptions, listen: str) -> StowAppConfig needs { std.sys.Clock, std.sys.Env } {
     let upstream_host_value: str = if cli.mode == "run-through" { upstream_redact_endpoint(upstream_from_env().endpoint) } else { "" }
     let origins: Vec<str> = Vec.new<str>()
@@ -326,7 +370,7 @@ priv fn app_config(cli: CliOptions, listen: str) -> StowAppConfig needs { std.sy
     StowAppConfig {
         cors_origins: origins,
         admin_token: cli.admin_token.clone(),
-        trust_loopback_admin: true,
+        trust_loopback_admin: host_is_loopback(cli.host),
         listen: listen.clone(),
         mode: if cli.mode == "run-through" { "run-through" } else { "local" },
         signing_region: cli.signing_region.clone(),
@@ -340,6 +384,7 @@ priv fn app_config(cli: CliOptions, listen: str) -> StowAppConfig needs { std.sy
         max_objects: if cli.max_objects > 0i64 { cli.max_objects.to_u64() } else { 0u64 },
         max_request_bytes: cli.max_request_bytes.to_u64(),
         max_concurrent_requests: cli.max_concurrent_requests.to_u64(),
+        base_host: cli.base_host.clone(),
     }
 }
 
@@ -498,7 +543,8 @@ priv fn open_cli_store(cli: CliOptions) -> Option<(StoreState, i32)> needs { std
 }
 
 priv fn serve_plain(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, kind: str, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, http.Client, std.sys.Env } {
-    let listener: std.os.Fd = try { http.listen_on(http.LOOPBACK, cli.port)? }
+    let bind_addr: u32 = parse_ipv4_bits(cli.host) ?? http.LOOPBACK
+    let listener: std.os.Fd = try { http.listen_on(bind_addr, cli.port)? }
     catch { std.sys.IoError { .. } => {
         std.sys.Stdio.eprintln("stow_blood: failed to listen on 127.0.0.1:${cli.port}")
         return 1u8
@@ -578,6 +624,10 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
         std.sys.Stdio.eprintln("stow_blood: ${cli.parse_error}")
         return 1u8
     }
+    if parse_ipv4_bits(cli.host) is .None || (!host_is_loopback(cli.host) && !cli.allow_insecure_remote) {
+        std.sys.Stdio.eprintln("stow_blood: refusing to serve on ${cli.host}: pass --allow-insecure-remote to accept a non-loopback listener")
+        return 1u8
+    }
     if cli.version {
         print_out("stow-s3 0.4.4\n")
         return 0u8
@@ -628,6 +678,10 @@ pub fn run_plain() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys
     let cli: CliOptions = parse_args()
     if cli.parse_error != "" {
         std.sys.Stdio.eprintln("stow_blood: ${cli.parse_error}")
+        return 1u8
+    }
+    if parse_ipv4_bits(cli.host) is .None || (!host_is_loopback(cli.host) && !cli.allow_insecure_remote) {
+        std.sys.Stdio.eprintln("stow_blood: refusing to serve on ${cli.host}: pass --allow-insecure-remote to accept a non-loopback listener")
         return 1u8
     }
     if cli.version {
