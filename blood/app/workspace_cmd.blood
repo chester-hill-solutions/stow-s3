@@ -1,0 +1,84 @@
+/// Workspace command dispatcher. The workspace backend is still being ported;
+/// this exposes the complete verb surface and per-verb help.
+namespace stow_blood;
+
+priv fn workspace_verbs() -> Vec<str> {
+    ["adopt", "apply", "checkpoint", "collect", "delta", "destroy", "diff", "export", "handoff", "import", "list", "prepare", "preview", "prune", "restore", "resume", "serve"]
+}
+
+priv fn workspace_verb_known(name: str) -> bool {
+    let verbs: Vec<str> = workspace_verbs()
+    for verb in verbs {
+        if verb == name { return true }
+    }
+    false
+}
+
+priv fn workspace_usage() -> str {
+    let verbs: Vec<str> = workspace_verbs()
+    let out: str = "usage: stow-s3 workspace <"
+    for i in 0..verbs.len() {
+        if i > 0u64 { out.push("|") }
+        out.push(verbs[i])
+    }
+    out.push(">")
+    out
+}
+
+priv fn workspace_print_help() needs { std.sys.Stdio } {
+    print_out("${workspace_usage()}\n")
+    let verbs: Vec<str> = workspace_verbs()
+    for verb in verbs {
+        print_out("  stow-s3 workspace ${verb} --help\n")
+    }
+}
+
+priv fn workspace_verb_help(verb: str) needs { std.sys.Stdio } {
+    if verb == "prepare" {
+        print_out("usage: stow-s3 workspace prepare --manifest FILE [--version]\n")
+    } else if verb == "resume" {
+        print_out("usage: stow-s3 workspace resume (--id ID | --handoff FILE) [--registry-dir DIR] [--team TEAM]\n")
+    } else if verb == "list" || verb == "collect" || verb == "prune" {
+        print_out("usage: stow-s3 workspace ${verb} [--registry-dir DIR] [--team TEAM]\n")
+    } else if verb == "checkpoint" || verb == "preview" || verb == "restore" || verb == "export" || verb == "import" || verb == "diff" {
+        print_out("usage: stow-s3 workspace ${verb} [--registry-dir DIR] [--team TEAM] [--id ID] [--workspace-id ID] [--checkpoint-id ID] [--from ID] [--to ID] [--out FILE] [--input FILE]\n")
+    } else if verb == "handoff" || verb == "adopt" {
+        print_out("usage: stow-s3 workspace ${verb} [--registry-dir DIR] [--team TEAM] [--id ID] [--workspace-id ID] [--out FILE] [--input FILE]\n")
+    } else if verb == "delta" || verb == "apply" || verb == "destroy" {
+        print_out("usage: stow-s3 workspace ${verb} [--registry-dir DIR] [--team TEAM] [--id ID] [--workspace-id ID] [--base ID] [--checkpoint-id ID] [--input FILE] [--out FILE] [--force]\n")
+    } else if verb == "serve" {
+        print_out("usage: stow-s3 workspace serve [--registry-dir DIR] [--team TEAM] [--id ID] [--port N]\n")
+    } else {
+        print_out("usage: stow-s3 workspace ${verb} [--registry-dir DIR] [--team TEAM] [--id ID] [--help] [--version]\n")
+    }
+}
+
+pub fn run_workspace_cmd(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio } {
+    if args.len() <= start {
+        std.sys.Stdio.eprintln(workspace_usage())
+        return 1u8
+    }
+    let first: str = args[start]
+    if first == "--version" || first == "-version" || first == "-v" || first == "version" {
+        print_out("stow-s3 ${STOW_VERSION}\n")
+        return 0u8
+    }
+    if first == "--help" || first == "-h" || first == "--h" || first == "-help" || first == "help" {
+        workspace_print_help()
+        return 0u8
+    }
+    if !workspace_verb_known(first) {
+        std.sys.Stdio.eprintln("unknown workspace command \"${first}\"")
+        std.sys.Stdio.eprintln(workspace_usage())
+        return 1u8
+    }
+    if start + 1u64 < args.len() {
+        let second: str = args[start + 1u64]
+        if second == "--help" || second == "-h" || second == "--h" || second == "-help" || second == "help" {
+            workspace_verb_help(first)
+            return 0u8
+        }
+    }
+    std.sys.Stdio.eprintln("stow_blood: workspace ${first} backend is not ported to Blood yet")
+    1u8
+}

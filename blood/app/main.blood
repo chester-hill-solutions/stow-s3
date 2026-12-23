@@ -720,8 +720,7 @@ priv fn dispatch_before_serve() -> Option<u8> needs { std.sys.Stdio, std.sys.Env
             return Option<u8>.Some(run_prewarm(args, 1u64))
         }
         if cmd == "workspace" {
-            std.sys.Stdio.eprintln("stow_blood: command `${cmd}` is not available in this Blood build yet")
-            return Option<u8>.Some(1u8)
+            return Option<u8>.Some(run_workspace_cmd(args, 1u64))
         }
         if !cmd.starts_with("-") && cmd != "serve" {
             std.sys.Stdio.eprintln("stow_blood: unknown command ${cmd}")
