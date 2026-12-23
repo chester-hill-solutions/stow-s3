@@ -30,7 +30,8 @@ Everything below is implemented in Blood, under `namespace stow_blood`:
 | `app/admin_cors.blood` | CORS allowlist/preflight handling and `/_stow/*` admin routes: loopback-or-token authorization, `health`, `status`, `inspect`, Prometheus `metrics`, and local-mode outbox responses. |
 | `app/doctor.blood` | `stow-s3 doctor [--json]`: binary path/version, platform, writable temp directory, memory/filesystem backend round-trip, upstream configuration redaction, and loopback bind/health checks. |
 | `app/upstream.blood` | Upstream S3 client: environment config resolution and redaction, SigV4 request signing, HeadObject/GetObject/ListObjectsV2 calls and XML list parsing. |
-| `app/runthrough.blood` | Read-through cache runtime: separate cache store, cache entries with TTL/limits/eviction, revalidation with stale-if-error fallback, and offline reads. |
+| `app/runthrough.blood` | Read-through cache runtime: separate cache store, cache entries with TTL/limits/eviction, revalidation with stale-if-error fallback, offline reads, and durable outbox ordering/retry/reconciliation. |
+| `app/outbox_proto.blood` | Framed protobuf schema-4 outbox journal codec (Go-compatible) plus Blood payload sidecar extras, with legacy JSON migration support. |
 | `app/prewarm.blood` | `stow-s3 prewarm`: exact-key list parsing (comma/file/comment/dedupe/pattern refusal), online fetch into the cache through the run-through runtime, offline cache reporting, and JSON result summary. |
 | `app/mcp.blood` | `stow-s3 mcp` object profile: newline-delimited JSON-RPC 2.0 on stdio or streamable HTTP with the five bounded object tools (`stow_object_read_for_save`, `stow_object_save`, `stow_object_resolve_save`, `stow_object_release_observation`, `stow_object_capabilities`), guarded saves, request-key replay/resolve, observation tokens and the read-only browser resource. |
 | `app/mcp_workspace.blood`, `app/mcp_workspace_files.blood`, `app/mcp_workspace_handoff.blood` | `stow-s3 mcp` workspace profile: inspect, checkpoints, file resources/editing, handoff export/adopt, browser resource and request-key receipts. |
@@ -201,7 +202,7 @@ object and workspace profiles over stdio and streamable HTTP (`--object-dir`,
 `workspace` verbs. The workspace registry, `.stow` identity, checkpoint manifests, tar.gz archives, handoff references/bundles and delta documents are Go-compatible in both directions, and the CLI contract in `conformance/workspace/cases.json` passes against the Blood binary. The remaining parity gaps are:
 
 - Workspace contract edge semantics: portable object checkpoints, capture deadline cancellation, policy/authorization decisions, live session locks and recovery holds
-- Run-through completion: native protobuf outbox journal reading and remaining cache-aware details
+- Run-through completion: rehydrating Go-origin outbox put payloads without a Blood sidecar, and remaining cache-aware details
 
 Until those are finished, use the Go server (`go build ./cmd/stow-s3`) where exact Go-format interop is required.
 

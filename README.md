@@ -565,10 +565,11 @@ streamable HTTP with resources, guarded edits, browser UI and handoff bundles.
 Workspace registries, checkpoints, tar.gz archives, handoff references and delta
 documents are Go-compatible in both directions, and `workspace serve` exposes an
 authenticated loopback S3 endpoint over the workspace directory. Live-write
-outboxes use the durable journal, per-key ordering, retry/discard routes and
-lost-reply reconciliation. The remaining parity gaps are narrow: Go protobuf
-outbox journal reading, portable object checkpoints, capture request-key/timeout
-and policy/retention edge semantics. See [blood/README.md](blood/README.md) for
+outboxes use the durable journal (framed protobuf schema 4 with Go-compatible
+legacy JSON migration), per-key ordering, retry/discard routes and lost-reply
+reconciliation. The remaining parity gaps are narrow: portable object
+checkpoints, capture deadline cancellation and policy/recovery-hold edge
+semantics. See [blood/README.md](blood/README.md) for
 the architecture, wire protocol and test commands.
 
 ## Quick start: TypeScript

@@ -31,6 +31,7 @@ pub struct OutboxEntry {
     pub claim_owner: str,
     pub claim_until: str,
     pub attempted: bool,
+    pub payload_missing: bool,
 }
 
 pub struct RunthroughRuntime {
@@ -114,7 +115,7 @@ priv fn rt_outbox_copy(e: OutboxEntry) -> OutboxEntry {
         if_match: e.if_match.clone(), if_none_match: e.if_none_match.clone(), prepared: e.prepared,
         created_at: e.created_at.clone(), attempts: e.attempts, next_attempt: e.next_attempt.clone(),
         terminal: e.terminal, last_error: e.last_error.clone(), claim_owner: e.claim_owner.clone(),
-        claim_until: e.claim_until.clone(), attempted: e.attempted,
+        claim_until: e.claim_until.clone(), attempted: e.attempted, payload_missing: e.payload_missing,
     }
 }
 
@@ -167,16 +168,24 @@ priv fn rt_parse_outbox_entry(cursor: std.json.Cursor, fallback_id: str) -> Opti
         claim_owner: rt_cstr_or(cursor, "claim_owner", ""),
         claim_until: rt_cstr_or(cursor, "claim_until", ""),
         attempted: rt_cbool(cursor, "attempted") ?? false,
+        payload_missing: false,
     })
 }
 
 priv fn rt_load_outbox(path: str) -> (Vec<OutboxEntry>, u64) needs { std.sys.Fs } {
+    let raw: Option<Vec<u8>> = ws_read_bytes(path.clone())
+    let data: Vec<u8> = match raw { .Some(v) => v, .None => return (Vec.new<OutboxEntry>(), 0u64) }
+    if op_is_proto(data.view_of()) {
+        let decoded: (Vec<OutboxEntry>, u64) = op_decode_proto(data.view_of())
+        let entries: Vec<OutboxEntry> = op_overlay_extras(path, decoded.0)
+        return (entries, decoded.1)
+    }
+    let text: str = std.text.from_utf8_lossy(data.view_of())
+    rt_load_outbox_json(text)
+}
+
+priv fn rt_load_outbox_json(raw: str) -> (Vec<OutboxEntry>, u64) {
     let loaded: Vec<OutboxEntry> = Vec.new<OutboxEntry>()
-    let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
-    if !exists { return (loaded, 0u64) }
-    let text: Option<str> = try { Option<str>.Some(std.sys.Fs.read_text(path)?) }
-        catch { std.sys.IoError { .. } => Option<str>.None, std.Malformed { .. } => Option<str>.None }
-    let raw: str = match text { .Some(v) => v, .None => return (loaded, 0u64) }
     let bytes: Vec<u8> = std.bytes.of_str(raw)
     let root: std.json.Cursor = std.json.Cursor.new(bytes)
     let seq: u64 = rt_cu64(root, "seq") ?? 0u64
@@ -553,18 +562,10 @@ priv fn outbox_entry_json(e: OutboxEntry) -> str {
 
 priv fn outbox_persist(rt: RunthroughRuntime) needs { std.sys.Fs } {
     if rt.outbox_path == "" { return }
-    let text: str = "{\"version\":3,\"entries\":{"
-    let first: bool = true
-    for e in rt.outbox {
-        if !first { text.push(",") }
-        first = false
-        text.push(json_string(e.id.clone()))
-        text.push(":")
-        text.push(outbox_entry_json(e))
-    }
-    text.push("},\"prepared\":{},\"seq\":${rt.outbox_seq}}")
-    let _ = try { std.sys.Fs.write_atomic(rt.outbox_path, std.bytes.of_str(text))?; true }
+    let encoded: Vec<u8> = op_encode_proto(rt.outbox, rt.outbox_seq)
+    let _ = try { std.sys.Fs.write_atomic(rt.outbox_path, encoded.view_of())?; true }
         catch { std.sys.IoError { .. } => false }
+    op_persist_extras(rt.outbox_path, rt.outbox)
 }
 
 priv fn outbox_find(rt: RunthroughRuntime, id: str) -> Option<u64> {
@@ -664,6 +665,11 @@ pub fn runthrough_outbox_process(mut rt: RunthroughRuntime, id: str) -> () needs
     rt.outbox_attempts += 1u64
     outbox_persist(rt)
     let result: Result<(), StoreError> = if operation == "put" {
+        if rt.outbox[index].payload_missing {
+            rt.outbox[index].last_error = "payload_unavailable"
+            outbox_persist(rt)
+            return
+        }
         let decoded: Result<Vec<u8>, std.Malformed> = try { Result<Vec<u8>, std.Malformed>.Ok(std.enc.base64_decode_vec(std.bytes.of_str(encoded), std.enc.Base64.Standard)?) }
             catch { e => Result<Vec<u8>, std.Malformed>.Err(e) }
         let data: Vec<u8> = match decoded { .Ok(v) => v, .Err(_) => { rt.outbox[index].last_error = "invalid_payload"; outbox_persist(rt); return } }
@@ -695,7 +701,7 @@ pub fn runthrough_outbox_enqueue(mut rt: RunthroughRuntime, operation: str, buck
         source_bucket: "", source_key: "", version: "", content_type: content_type.clone(),
         metadata: clone_pairs(metadata), data: encoded, if_match: if_match.clone(), if_none_match: if_none_match.clone(),
         prepared: false, created_at, attempts: 0u64, next_attempt: "", terminal: false, last_error: "",
-        claim_owner: "", claim_until: "", attempted: false,
+        claim_owner: "", claim_until: "", attempted: false, payload_missing: false,
     })
     outbox_persist(rt)
     runthrough_outbox_process(mut rt, id)

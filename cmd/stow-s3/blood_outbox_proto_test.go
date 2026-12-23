@@ -1,0 +1,168 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/chester-hill-solutions/stow-s3/internal/auth"
+	"github.com/chester-hill-solutions/stow-s3/internal/runthrough"
+	"github.com/chester-hill-solutions/stow-s3/internal/s3api"
+	"github.com/chester-hill-solutions/stow-s3/internal/storage"
+)
+
+func startTestUpstream(t *testing.T) (string, auth.Credentials) {
+	t.Helper()
+	creds := auth.Credentials{AccessKeyID: "AK", SecretAccessKey: "SK"}
+	srv, err := s3api.New(s3api.Config{Store: storage.NewMemoryStore(), Auth: s3api.SigV4Auth(auth.NewVerifier("us-east-1"), creds), Host: "127.0.0.1", Port: 0, Region: "us-east-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.ListenAndServe() }()
+	deadline := time.Now().Add(3 * time.Second)
+	for srv.Addr() == "" && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if srv.Addr() == "" {
+		t.Fatal("upstream did not bind")
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	})
+	return "http://" + srv.Addr(), creds
+}
+
+func startTestBlood(t *testing.T, extraEnv []string, args ...string) (map[string]string, *exec.Cmd) {
+	t.Helper()
+	binary := os.Getenv("STOW_BLOOD_APP")
+	if binary == "" {
+		t.Skip("STOW_BLOOD_APP not set")
+	}
+	cmd := exec.Command(binary, args...)
+	cmd.Env = append(envWithout("STOW_"), extraEnv...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd.Stderr = io.Discard
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _, _ = cmd.Process.Wait() })
+	ready := make(chan string, 1)
+	go func() {
+		sc := bufio.NewScanner(stdout)
+		for sc.Scan() {
+			if strings.HasPrefix(sc.Text(), "STOW_READY ") {
+				ready <- sc.Text()
+				return
+			}
+		}
+		close(ready)
+	}()
+	select {
+	case line, ok := <-ready:
+		if !ok {
+			t.Fatal("blood exited before ready")
+		}
+		fields := parseReadyFields(line)
+		return fields, cmd
+	case <-time.After(10 * time.Second):
+		t.Fatal("blood did not report ready")
+		return nil, nil
+	}
+}
+
+func s3TestClient(endpoint, ak, sk string) *s3.Client {
+	cfg := aws.Config{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider(ak, sk, "")}
+	return s3.NewFromConfig(cfg, func(o *s3.Options) { o.BaseEndpoint = aws.String(endpoint); o.UsePathStyle = true })
+}
+
+func TestBloodOutboxProtoReadAndWrite(t *testing.T) {
+	// Direction 1: Go writes native protobuf, Blood reads it.
+	cacheDir := t.TempDir()
+	path := filepath.Join(cacheDir, "outbox.json")
+	out, err := runthrough.NewFileOutbox(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := out.Enqueue(runthrough.OutboxEntry{ID: "outbox-7", Operation: runthrough.OutboxPut, Bucket: "bucket", Key: "key", CreatedAt: time.Now().UTC(), Attempts: 1, Attempted: true, Terminal: true, LastError: "precondition failed"}); err != nil {
+		t.Fatal(err)
+	}
+	_ = out.Close()
+	fields, _ := startTestBlood(t, []string{"STOW_ENDPOINT=http://127.0.0.1:1", "STOW_ACCESS_KEY_ID=AK", "STOW_SECRET_ACCESS_KEY=SK"}, "serve", "--port", "0", "--data-dir", t.TempDir(), "--mode", "run-through", "--cache-dir", cacheDir, "--offline")
+	endpoint := fields["endpoint"]
+	resp, err := http.Get(endpoint + "/_stow/inspect")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	var inspect struct {
+		OutboxTerminal int              `json:"outbox_terminal"`
+		OutboxEntries  []map[string]any `json:"outbox_entries"`
+	}
+	if err := json.Unmarshal(body, &inspect); err != nil {
+		t.Fatalf("inspect: %v %s", err, body)
+	}
+	if inspect.OutboxTerminal != 1 || len(inspect.OutboxEntries) != 1 || inspect.OutboxEntries[0]["id"] != "outbox-7" {
+		t.Fatalf("inspect = %+v", inspect)
+	}
+
+	// Direction 2: Blood writes native protobuf after a live-write conflict, Go reads it.
+	upstreamURL, upstreamCreds := startTestUpstream(t)
+	up := s3TestClient(upstreamURL, upstreamCreds.AccessKeyID, upstreamCreds.SecretAccessKey)
+	ctx := context.Background()
+	if _, err := up.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("bucket")}); err != nil {
+		t.Fatalf("create bucket: %v", err)
+	}
+	if _, err := up.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String("bucket"), Key: aws.String("key"), Body: strings.NewReader("upstream")}); err != nil {
+		t.Fatalf("precreate: %v", err)
+	}
+	cache2 := t.TempDir()
+	bfields, _ := startTestBlood(t, []string{
+		"STOW_ENDPOINT=" + upstreamURL, "STOW_ACCESS_KEY_ID=" + upstreamCreds.AccessKeyID, "STOW_SECRET_ACCESS_KEY=" + upstreamCreds.SecretAccessKey,
+	}, "serve", "--port", "0", "--data-dir", t.TempDir(), "--mode", "run-through", "--cache-dir", cache2, "--allow-live-writes")
+	if bfields["access_key"] == "" || bfields["secret_key"] == "" {
+		t.Fatalf("blood ready fields: %+v", bfields)
+	}
+	bloodClient := s3TestClient(bfields["endpoint"], bfields["access_key"], bfields["secret_key"])
+	if _, err := bloodClient.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("bucket")}); err != nil {
+		t.Fatalf("blood create bucket: %v", err)
+	}
+	if _, err := bloodClient.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String("bucket"), Key: aws.String("key"), Body: strings.NewReader("local")}); err != nil {
+		t.Fatalf("put through blood: %v", err)
+	}
+	protoPath := filepath.Join(cache2, "outbox.json")
+	raw, err := os.ReadFile(protoPath)
+	if err != nil {
+		t.Fatalf("read outbox: %v", err)
+	}
+	if len(raw) < 8 || string(raw[:8]) != "STOWOUT4" {
+		t.Fatalf("outbox prefix: %q", raw[:min(12, len(raw))])
+	}
+	goOut, err := runthrough.NewFileOutbox(protoPath)
+	if err != nil {
+		t.Fatalf("Go cannot open Blood protobuf outbox: %v", err)
+	}
+	entries, err := goOut.PendingSnapshot()
+	if err != nil {
+		t.Fatalf("Go snapshot: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Key != "key" || !entries[0].Terminal || entries[0].LastError == "" {
+		t.Fatalf("Go entries = %+v", entries)
+	}
+}
