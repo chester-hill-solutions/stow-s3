@@ -28,7 +28,9 @@ func benchFactories() []benchFactory {
 			name: "go-filesystem",
 			open: func(b *testing.B) storage.Store {
 				store, err := fs.NewFilesystemStore(b.TempDir())
-				if err != nil { b.Fatalf("open go filesystem: %v", err) }
+				if err != nil {
+					b.Fatalf("open go filesystem: %v", err)
+				}
 				return store
 			},
 		},
@@ -36,7 +38,9 @@ func benchFactories() []benchFactory {
 			name: "blood-memory",
 			open: func(b *testing.B) storage.Store {
 				store, err := blood.NewMemoryStore()
-				if err != nil { b.Fatalf("open blood memory: %v", err) }
+				if err != nil {
+					b.Fatalf("open blood memory: %v", err)
+				}
 				return store
 			},
 		},
@@ -44,7 +48,9 @@ func benchFactories() []benchFactory {
 			name: "blood-filesystem",
 			open: func(b *testing.B) storage.Store {
 				store, err := blood.NewFilesystemStore(b.TempDir())
-				if err != nil { b.Fatalf("open blood filesystem: %v", err) }
+				if err != nil {
+					b.Fatalf("open blood filesystem: %v", err)
+				}
 				return store
 			},
 		},
@@ -53,7 +59,9 @@ func benchFactories() []benchFactory {
 
 func benchSize(size int) []byte {
 	body := make([]byte, size)
-	for i := range body { body[i] = byte('a' + i%26) }
+	for i := range body {
+		body[i] = byte('a' + i%26)
+	}
 	return body
 }
 
@@ -64,7 +72,9 @@ func BenchmarkStorePut1KiB(b *testing.B) {
 			store := f.open(b)
 			defer store.Close()
 			ctx := context.Background()
-			if err := store.CreateBucket(ctx, "bench"); err != nil { b.Fatal(err) }
+			if err := store.CreateBucket(ctx, "bench"); err != nil {
+				b.Fatal(err)
+			}
 			b.SetBytes(int64(len(body)))
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
@@ -83,15 +93,25 @@ func BenchmarkStoreGet1KiB(b *testing.B) {
 			store := f.open(b)
 			defer store.Close()
 			ctx := context.Background()
-			if err := store.CreateBucket(ctx, "bench"); err != nil { b.Fatal(err) }
-			if _, err := store.PutObject(ctx, "bench", "object", bytes.NewReader(body), storage.PutOptions{}); err != nil { b.Fatal(err) }
+			if err := store.CreateBucket(ctx, "bench"); err != nil {
+				b.Fatal(err)
+			}
+			if _, err := store.PutObject(ctx, "bench", "object", bytes.NewReader(body), storage.PutOptions{}); err != nil {
+				b.Fatal(err)
+			}
 			b.SetBytes(int64(len(body)))
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				rc, _, err := store.GetObject(ctx, "bench", "object")
-				if err != nil { b.Fatal(err) }
-				if _, err := io.ReadAll(rc); err != nil { b.Fatal(err) }
-				if err := rc.Close(); err != nil { b.Fatal(err) }
+				if err != nil {
+					b.Fatal(err)
+				}
+				if _, err := io.ReadAll(rc); err != nil {
+					b.Fatal(err)
+				}
+				if err := rc.Close(); err != nil {
+					b.Fatal(err)
+				}
 			}
 		})
 	}
@@ -104,11 +124,17 @@ func BenchmarkStoreHead1KiB(b *testing.B) {
 			store := f.open(b)
 			defer store.Close()
 			ctx := context.Background()
-			if err := store.CreateBucket(ctx, "bench"); err != nil { b.Fatal(err) }
-			if _, err := store.PutObject(ctx, "bench", "object", bytes.NewReader(body), storage.PutOptions{}); err != nil { b.Fatal(err) }
+			if err := store.CreateBucket(ctx, "bench"); err != nil {
+				b.Fatal(err)
+			}
+			if _, err := store.PutObject(ctx, "bench", "object", bytes.NewReader(body), storage.PutOptions{}); err != nil {
+				b.Fatal(err)
+			}
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				if _, err := store.HeadObject(ctx, "bench", "object"); err != nil { b.Fatal(err) }
+				if _, err := store.HeadObject(ctx, "bench", "object"); err != nil {
+					b.Fatal(err)
+				}
 			}
 		})
 	}
@@ -121,14 +147,20 @@ func BenchmarkStoreList200(b *testing.B) {
 			store := f.open(b)
 			defer store.Close()
 			ctx := context.Background()
-			if err := store.CreateBucket(ctx, "bench"); err != nil { b.Fatal(err) }
+			if err := store.CreateBucket(ctx, "bench"); err != nil {
+				b.Fatal(err)
+			}
 			for i := 0; i < 200; i++ {
 				key := "dir/" + string(rune('a'+i%26)) + "/" + string(rune('0'+i%10)) + "/" + "key"
-				if _, err := store.PutObject(ctx, "bench", key, bytes.NewReader(body), storage.PutOptions{}); err != nil { b.Fatal(err) }
+				if _, err := store.PutObject(ctx, "bench", key, bytes.NewReader(body), storage.PutOptions{}); err != nil {
+					b.Fatal(err)
+				}
 			}
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				if _, err := store.ListObjectsV2(ctx, "bench", storage.ListOptions{MaxKeys: 1000}); err != nil { b.Fatal(err) }
+				if _, err := store.ListObjectsV2(ctx, "bench", storage.ListOptions{MaxKeys: 1000}); err != nil {
+					b.Fatal(err)
+				}
 			}
 		})
 	}
@@ -141,7 +173,9 @@ func BenchmarkStorePut1MiB(b *testing.B) {
 			store := f.open(b)
 			defer store.Close()
 			ctx := context.Background()
-			if err := store.CreateBucket(ctx, "bench"); err != nil { b.Fatal(err) }
+			if err := store.CreateBucket(ctx, "bench"); err != nil {
+				b.Fatal(err)
+			}
 			b.SetBytes(int64(len(body)))
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
@@ -160,7 +194,9 @@ func BenchmarkStorePut1KiBParallel(b *testing.B) {
 			store := f.open(b)
 			defer store.Close()
 			ctx := context.Background()
-			if err := store.CreateBucket(ctx, "bench"); err != nil { b.Fatal(err) }
+			if err := store.CreateBucket(ctx, "bench"); err != nil {
+				b.Fatal(err)
+			}
 			b.ResetTimer()
 			b.RunParallel(func(pb *testing.PB) {
 				for pb.Next() {
@@ -181,16 +217,24 @@ func BenchmarkStorePut1KiBWith200Objects(b *testing.B) {
 			store := f.open(b)
 			defer store.Close()
 			ctx := context.Background()
-			if err := store.CreateBucket(ctx, "bench"); err != nil { b.Fatal(err) }
+			if err := store.CreateBucket(ctx, "bench"); err != nil {
+				b.Fatal(err)
+			}
 			for i := 0; i < 200; i++ {
 				key := "seed/" + string(rune('a'+i%26)) + "/" + string(rune('0'+i%10))
-				if _, err := store.PutObject(ctx, "bench", key, bytes.NewReader(body), storage.PutOptions{}); err != nil { b.Fatal(err) }
+				if _, err := store.PutObject(ctx, "bench", key, bytes.NewReader(body), storage.PutOptions{}); err != nil {
+					b.Fatal(err)
+				}
 			}
-			if _, err := store.PutObject(ctx, "bench", "hot", bytes.NewReader(body), storage.PutOptions{}); err != nil { b.Fatal(err) }
+			if _, err := store.PutObject(ctx, "bench", "hot", bytes.NewReader(body), storage.PutOptions{}); err != nil {
+				b.Fatal(err)
+			}
 			b.SetBytes(int64(len(body)))
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				if _, err := store.PutObject(ctx, "bench", "hot", bytes.NewReader(body), storage.PutOptions{}); err != nil { b.Fatal(err) }
+				if _, err := store.PutObject(ctx, "bench", "hot", bytes.NewReader(body), storage.PutOptions{}); err != nil {
+					b.Fatal(err)
+				}
 			}
 		})
 	}

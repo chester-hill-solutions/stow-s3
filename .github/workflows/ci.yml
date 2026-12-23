@@ -99,6 +99,12 @@ jobs:
         with:
           go-version-file: .go-version
           cache: true
+      - name: Set up Blood
+        if: runner.os == 'macOS'
+        uses: ./.github/actions/setup-blood
+      - name: Build Blood static library
+        if: runner.os == 'macOS'
+        run: make blood-build
 
       # -v because a whole package can skip: internal/storage/workspace needs
       # an atomic regular-file open and an advisory file lock, and Windows has

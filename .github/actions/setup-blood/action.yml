@@ -16,3 +16,10 @@ runs:
         curl -fsSL "https://github.com/anomalyco/blood/raw/2d107f137191b2c89b36998034017627a48fbf34/tools/install/install.sh" -o "$installer"
         sh "$installer" --version "${{ inputs.version }}"
         echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+    - name: Fetch locked Blood packages
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd "$GITHUB_WORKSPACE/blood"
+        "$HOME/.blood/bin/blood" pkg fetch
