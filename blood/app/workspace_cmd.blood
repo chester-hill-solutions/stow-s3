@@ -40,14 +40,30 @@ priv fn workspace_verb_help(verb: str) needs { std.sys.Stdio } {
         print_out("usage: stow-s3 workspace resume (--id ID | --handoff FILE) [--registry-dir DIR] [--team TEAM]\n")
     } else if verb == "list" || verb == "collect" || verb == "prune" {
         print_out("usage: stow-s3 workspace ${verb} [--registry-dir DIR] [--team TEAM]\n")
-    } else if verb == "checkpoint" || verb == "preview" || verb == "restore" || verb == "export" || verb == "import" || verb == "diff" {
-        print_out("usage: stow-s3 workspace ${verb} [--registry-dir DIR] [--team TEAM] [--id ID] [--workspace-id ID] [--checkpoint-id ID] [--from ID] [--to ID] [--out FILE] [--input FILE]\n")
-    } else if verb == "handoff" || verb == "adopt" {
-        print_out("usage: stow-s3 workspace ${verb} [--registry-dir DIR] [--team TEAM] [--id ID] [--workspace-id ID] [--out FILE] [--input FILE]\n")
-    } else if verb == "delta" || verb == "apply" || verb == "destroy" {
-        print_out("usage: stow-s3 workspace ${verb} [--registry-dir DIR] [--team TEAM] [--id ID] [--workspace-id ID] [--base ID] [--checkpoint-id ID] [--input FILE] [--out FILE] [--force]\n")
+    } else if verb == "checkpoint" {
+        print_out("usage: stow-s3 workspace checkpoint --id ID [--parent CP] [--max-bytes N] [--max-files N] [--include-sensitive] [--registry-dir DIR] [--team TEAM]\n")
+    } else if verb == "preview" {
+        print_out("usage: stow-s3 workspace preview --archive FILE [--max-bytes N] [--max-files N]\n")
+    } else if verb == "restore" {
+        print_out("usage: stow-s3 workspace restore --checkpoint-id CP --root DIR [--registry-dir DIR] [--team TEAM]\n")
+    } else if verb == "diff" {
+        print_out("usage: stow-s3 workspace diff --from CP --to CP [--registry-dir DIR] [--team TEAM]\n")
+    } else if verb == "export" {
+        print_out("usage: stow-s3 workspace export --checkpoint-id CP --output FILE [--max-bytes N] [--max-files N] [--include-sensitive] [--registry-dir DIR] [--team TEAM]\n")
+    } else if verb == "import" {
+        print_out("usage: stow-s3 workspace import --archive FILE [--max-bytes N] [--max-files N] [--include-sensitive] [--registry-dir DIR] [--team TEAM]\n")
+    } else if verb == "handoff" {
+        print_out("usage: stow-s3 workspace handoff --id ID [--checkpoint-id CP] [--archive FILE] [--output FILE] [--registry-dir DIR] [--team TEAM]\n")
+    } else if verb == "adopt" {
+        print_out("usage: stow-s3 workspace adopt --handoff FILE --root DIR [--expect-sha256 HEX] [--include-sensitive] [--max-bytes N] [--max-files N] [--registry-dir DIR] [--team TEAM]\n")
+    } else if verb == "delta" {
+        print_out("usage: stow-s3 workspace delta --from CP1 --to CP2 --output FILE [--max-bytes N] [--max-files N] [--include-sensitive] [--registry-dir DIR] [--team TEAM]\n")
+    } else if verb == "apply" {
+        print_out("usage: stow-s3 workspace apply --delta FILE --base CP [--expect-sha256 HEX] [--include-sensitive] [--registry-dir DIR] [--team TEAM]\n")
+    } else if verb == "destroy" {
+        print_out("usage: stow-s3 workspace destroy --id ID [--registry-dir DIR] [--team TEAM]\n")
     } else if verb == "serve" {
-        print_out("usage: stow-s3 workspace serve [--registry-dir DIR] [--team TEAM] [--id ID] [--port N]\n")
+        print_out("usage: stow-s3 workspace serve --id ID [--registry-dir DIR] [--team TEAM] [--ready-fd N]\n")
     } else {
         print_out("usage: stow-s3 workspace ${verb} [--registry-dir DIR] [--team TEAM] [--id ID] [--help] [--version]\n")
     }
@@ -104,9 +120,9 @@ pub fn run_workspace_cmd(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio
     } else if first == "adopt" {
         ws_adopt_cmd(args, start + 1u64)
     } else if first == "delta" {
-        ws_delta_cmd(args, start + 1u64)
+        wd_delta_cmd(args, start + 1u64)
     } else if first == "apply" {
-        ws_apply_cmd(args, start + 1u64)
+        wd_apply_cmd(args, start + 1u64)
     } else if first == "prune" || first == "collect" {
         ws_prune_cmd(args, start + 1u64)
     } else if first == "serve" {

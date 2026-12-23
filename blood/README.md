@@ -34,6 +34,10 @@ Everything below is implemented in Blood, under `namespace stow_blood`:
 | `app/prewarm.blood` | `stow-s3 prewarm`: exact-key list parsing (comma/file/comment/dedupe/pattern refusal), online fetch into the cache through the run-through runtime, offline cache reporting, and JSON result summary. |
 | `app/mcp.blood` | `stow-s3 mcp` object profile: newline-delimited JSON-RPC 2.0 on stdio or streamable HTTP with the five bounded object tools (`stow_object_read_for_save`, `stow_object_save`, `stow_object_resolve_save`, `stow_object_release_observation`, `stow_object_capabilities`), guarded saves, request-key replay/resolve, observation tokens and the read-only browser resource. |
 | `app/mcp_workspace.blood`, `app/mcp_workspace_files.blood`, `app/mcp_workspace_handoff.blood` | `stow-s3 mcp` workspace profile: inspect, checkpoints, file resources/editing, handoff export/adopt, browser resource and request-key receipts. |
+| `app/workspace_backend.blood` | Workspace registry (Go-compatible `<registry>/<id>.json` entries, `.stow` identity manifest/index, team partitions), `prepare`/`list`/`resume`/`destroy` with task manifests, limits, TTL and handoff resume. |
+| `app/workspace_checkpoints.blood` | `workspace checkpoint`, `preview`, `restore`, `diff`, `export`, `import`, `handoff`, `adopt`, `prune`/`collect` and `serve` over Go-compatible manifests and archives. |
+| `app/workspace_archive.blood` | Go-compatible checkpoint manifests (path/size/mode/sha256), sensitive-path exclusions, gzip+tar checkpoint archives, verified preview/import and payload integrity checks. |
+| `app/workspace_delta.blood` | Go-compatible delta documents (`base_id`, `target_id`, changes, base64 content) with digest verification, precondition/conflict refusals and checkpoint-producing apply. |
 | `app/mcp_http.blood` | Streamable HTTP MCP transport for object and workspace profiles: loopback/consent/token exposure checks, bearer auth, JSON responses and signal shutdown. |
 | `app/main.blood` | `stow_blood.main`: CLI dispatch (`serve`, `doctor`, `mcp`), flags (`--port`, `--data-dir`, `--backend`, `--memory`, `--tls-cert`, `--tls-key`, `--admin-token`, `--cors-origin`, `--read-only`, `--max-bytes`, `--max-objects`, `--max-request-bytes`, `--max-concurrent-requests`, `--ready-fd`, `--help`, `--version`), opens the Blood store, prints the readiness line and serves the HTTP API. |
 | `plain/main.blood` | `stow_plain.main`: entry point for the TLS-less build; same flags and storage, plain HTTP only. |
@@ -194,9 +198,9 @@ request limits (`--max-request-bytes`, `--max-concurrent-requests`), the local
 object and workspace profiles over stdio and streamable HTTP (`--object-dir`,
 `--bucket`, `--registry-dir`, `--workspace-id`, `--workspace-files`,
 `--workspace-edit`, `--browser`, `--export-root`, `--adopt-root`), and all 17
-`workspace` verbs. The remaining parity gaps are:
+`workspace` verbs. The workspace registry, `.stow` identity, checkpoint manifests, tar.gz archives, handoff references/bundles and delta documents are Go-compatible in both directions. The remaining parity gaps are:
 
-- Go registry/checkpoint/handoff archive interop and full workspace contract edge semantics
+- Workspace contract edge semantics: portable object checkpoints, capture request keys/timeout/resolve, retention/policy/authorization decisions, live session locks and recovery holds
 - Run-through completion: outbox conflict-recovery semantics parity and cache-aware details
 
 Until those are finished, use the Go server (`go build ./cmd/stow-s3`) where exact Go-format interop is required.

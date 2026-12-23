@@ -1,4 +1,4 @@
-/// MCP workspace handoff export/adopt tools (Blood-native bundle format).
+/// MCP workspace handoff export/adopt tools using portable tar.gz bundles.
 namespace stow_blood;
 
 priv fn mcpwh_direct_child(root: str, name: str) -> Option<str> {
@@ -11,11 +11,11 @@ priv fn mcpwh_direct_child(root: str, name: str) -> Option<str> {
 pub fn mcpwh_tools_fragment(export_root: str, adopt_root: str) -> str {
     let out: str = ""
     if export_root != "" {
-        out.push("{\"name\":\"stow_handoff_export\",\"title\":\"Export a handoff bundle\",\"description\":\"Export a checkpoint into a named verified bundle under the configured transfer directory.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"workspace_id\":{\"type\":\"string\"},\"checkpoint_id\":{\"type\":\"string\"},\"bundle\":{\"type\":\"string\"}},\"required\":[\"checkpoint_id\",\"bundle\"],\"additionalProperties\":false}}")
+        out.push("{\"name\":\"stow_handoff_export\",\"title\":\"Export a handoff bundle\",\"description\":\"Export a checkpoint into a named, verified bundle under the configured transfer directory. Use it to move work to another machine or archive it; it does not delete the source checkpoint. Returns the bundle path and archive digest, which is what the receiver checks. No automatic retries.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"workspace_id\":{\"type\":\"string\"},\"checkpoint_id\":{\"type\":\"string\"},\"bundle\":{\"type\":\"string\"}},\"required\":[\"checkpoint_id\",\"bundle\"],\"additionalProperties\":false}}")
         if adopt_root != "" { out.push(",") }
     }
     if export_root != "" && adopt_root != "" {
-        out.push("{\"name\":\"stow_handoff_adopt\",\"title\":\"Adopt a handoff bundle\",\"description\":\"Adopt a named transfer bundle into a new directory under the configured destination root.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"bundle\":{\"type\":\"string\"},\"destination\":{\"type\":\"string\"},\"expect_sha256\":{\"type\":\"string\"}},\"required\":[\"bundle\",\"destination\"],\"additionalProperties\":false}}")
+        out.push("{\"name\":\"stow_handoff_adopt\",\"title\":\"Adopt a handoff bundle\",\"description\":\"Adopt a named transfer bundle into a new directory under the configured destination root. Use it on the receiving machine after export; it never runs commands and never overwrites an existing root. Returns the new workspace identity and the adopted checkpoint. The receiver grants storage access.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"bundle\":{\"type\":\"string\"},\"destination\":{\"type\":\"string\"},\"expect_sha256\":{\"type\":\"string\"}},\"required\":[\"bundle\",\"destination\"],\"additionalProperties\":false}}")
     }
     out
 }
@@ -36,41 +36,40 @@ pub fn mcpwh_tool_call(registry: str, wid: str, export_root: str, adopt_root: st
         if requested != "" && requested != wid { return Option<str>.Some(mcpwh_error("invalid_request")) }
         let cp_id: str = mcp_arg_str(args, "checkpoint_id")
         let bundle: str = mcp_arg_str(args, "bundle")
-        let target: str = match mcpwh_direct_child(export_root, bundle) { .Some(v) => v, .None => return Option<str>.Some(mcpwh_error("invalid_request")) }
-        match ws_read_text(wc_cp_manifest(registry, cp_id)) { .Some(_) => {}, .None => return Option<str>.Some(mcpwh_error("not_found")) }
-        let record: str = match ws_read_text(ws_record_path(registry, wid)) { .Some(v) => v, .None => return Option<str>.Some(mcpwh_error("not_found")) }
-        let doc: str = "{\"version\":1,\"workspace_id\":"
+        let target: str = match mcpwh_direct_child(export_root, bundle.clone()) { .Some(v) => v, .None => return Option<str>.Some(mcpwh_error("invalid_request")) }
+        match ws_read_text(ws_record_path(registry, wid)) { .Some(_) => {}, .None => return Option<str>.Some(mcpwh_error("not_found")) }
+        let manifest: WcManifest = match wc_load_manifest(registry, cp_id) {
+            .Ok(v) => v,
+            .Err(_) => return Option<str>.Some(mcpwh_error("not_found")),
+        }
+        if manifest.workspace_id != wid { return Option<str>.Some(mcpwh_error("invalid_request")) }
+        let exists: bool = try { std.sys.Fs.exists(target.clone())? } catch { std.sys.IoError { .. } => false }
+        if exists { return Option<str>.Some(mcpwh_error("already_exists")) }
+        wc_make_dir(target.clone())
+        let archive_path: str = std.path.join(target.clone(), "checkpoint.tar.gz")
+        match wca_export_archive(registry, cp_id, archive_path.clone(), 0i64, 0i64, false) {
+            .Err(_) => return Option<str>.Some(mcpwh_error("unavailable")),
+            .Ok(_) => {},
+        }
+        let raw: Option<Vec<u8>> = ws_read_bytes(archive_path)
+        let data: Vec<u8> = match raw { .Some(v) => v, .None => return Option<str>.Some(mcpwh_error("unavailable")) }
+        let sha: str = wca_sha256(data.view_of())
+        let doc: str = "{\"version\":2,\"workspace_id\":"
         doc.push(json_string(wid))
         doc.push(",\"checkpoint_id\":")
         doc.push(json_string(cp_id))
-        doc.push(",\"bucket\":")
-        doc.push(json_string(ws_field(record, "bucket")))
-        doc.push(",\"files\":[")
-        let files: Vec<str> = wc_file_list(wc_cp_files_dir(registry, cp_id))
-        for i in 0..files.len() {
-            if i > 0u64 { doc.push(",") }
-            doc.push("{\"path\":")
-            doc.push(json_string(files[i]))
-            doc.push(",\"data_base64\":")
-            match wc_cp_file_bytes(registry, cp_id, files[i]) {
-                .Some(data) => doc.push(json_string(std.enc.base64_str(data, std.enc.Base64.Standard))),
-                .None => doc.push("\"\""),
-            }
-            doc.push("}")
+        doc.push(",\"archive\":{\"path\":\"checkpoint.tar.gz\",\"sha256\":")
+        doc.push(json_string(sha))
+        doc.push(",\"bytes\":${data.len()},\"files\":${manifest.files.len()}}}")
+        let mut_doc: str = doc.clone()
+        mut_doc.push("\n")
+        if !ws_write(std.path.join(target, "handoff.json"), std.bytes.of_str(mut_doc)) {
+            return Option<str>.Some(mcpwh_error("unavailable"))
         }
-        doc.push("]}")
-        if !ws_write(target, std.bytes.of_str(doc)) { return Option<str>.Some(mcpwh_error("unavailable")) }
-        let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(doc))
-        let out: str = "{\"version\":1,\"outcome\":\"committed\",\"bundle\":"
+        let out: str = "{\"version\":1,\"outcome\":\"committed\",\"handoff\":"
+        out.push(doc)
+        out.push(",\"bundle\":")
         out.push(json_string(bundle))
-        out.push(",\"bundle_sha256\":")
-        out.push(json_string(std.enc.hex_str(digest)))
-        out.push(",\"handoff\":{\"workspace_id\":")
-        out.push(json_string(wid))
-        out.push(",\"checkpoint_id\":")
-        out.push(json_string(cp_id))
-        out.push("},\"checkpoint_id\":")
-        out.push(json_string(cp_id))
         out.push("}")
         return Option<str>.Some(out)
     }
@@ -80,45 +79,65 @@ pub fn mcpwh_tool_call(registry: str, wid: str, export_root: str, adopt_root: st
         let destination: str = mcp_arg_str(args, "destination")
         let source: str = match mcpwh_direct_child(export_root, bundle) { .Some(v) => v, .None => return Option<str>.Some(mcpwh_error("invalid_request")) }
         let root: str = match mcpwh_direct_child(adopt_root, destination) { .Some(v) => v, .None => return Option<str>.Some(mcpwh_error("invalid_request")) }
-        let exists: bool = try { std.sys.Fs.exists(root)? } catch { std.sys.IoError { .. } => false }
+        let exists: bool = try { std.sys.Fs.exists(root.clone())? } catch { std.sys.IoError { .. } => false }
         if exists { return Option<str>.Some(mcpwh_error("already_exists")) }
-        let doc: str = match ws_read_text(source) { .Some(v) => v, .None => return Option<str>.Some(mcpwh_error("not_found")) }
-        let expect: str = mcp_arg_str(args, "expect_sha256")
-        if expect != "" {
-            let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(doc))
-            if std.enc.hex_str(digest) != expect { return Option<str>.Some(mcpwh_error("checksum_mismatch")) }
+        let doc: str = match ws_read_text(std.path.join(source.clone(), "handoff.json")) {
+            .Some(v) => v,
+            .None => return Option<str>.Some(mcpwh_error("not_found")),
         }
-        let new_id: str = "ws_${random_hex_32()}"
-        let _ = try { std.sys.Fs.make_dir_all(root)?; true } catch { std.sys.IoError { .. } => false }
-        let bytes_text: Vec<u8> = std.bytes.of_str(doc)
-        let cursor: std.json.Cursor = std.json.Cursor.new(bytes_text)
-        let files_field: Option<std.json.Cursor> = try { cursor.opt_field("files")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
-        let origin_cp: str = mcp_arg_str(cursor, "checkpoint_id")
-        match files_field {
-            .Some(start_cursor) => {
-                let arr: std.json.Cursor = start_cursor
-                loop {
-                    let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
-                    match next {
-                        .None => break,
-                        .Some(item) => {
-                            let rel: str = mcp_arg_str(item, "path")
-                            let encoded: str = mcp_arg_str(item, "data_base64")
-                            if rel != "" && !rel.contains("..") {
-                                let data: Vec<u8> = try { std.enc.base64_decode_vec(std.bytes.of_str(encoded), std.enc.Base64.Standard)? } catch { std.Malformed { .. } => Vec.new<u8>() }
-                                let _ = ws_write(std.path.join(root, rel), data)
-                            }
-                        },
-                    }
-                }
-            },
+        let doc_bytes: Vec<u8> = std.bytes.of_str(doc)
+        let cursor: std.json.Cursor = std.json.Cursor.new(doc_bytes)
+        let version: u64 = ws_cursor_u64(cursor, "version") ?? 0u64
+        let doc_workspace_id: str = ws_cursor_str(cursor, "workspace_id") ?? ""
+        let origin_cp: str = ws_cursor_str(cursor, "checkpoint_id") ?? ""
+        let doc_team: str = ws_cursor_str(cursor, "team") ?? ""
+        if version != 2u64 || doc_workspace_id == "" { return Option<str>.Some(mcpwh_error("invalid_request")) }
+        if doc_team != "" { return Option<str>.Some(mcpwh_error("invalid_request")) }
+        let archive_field: Option<std.json.Cursor> = try { cursor.opt_field("archive")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+        let archive_cursor: std.json.Cursor = match archive_field {
+            .Some(v) => v,
+            .None => return Option<str>.Some(mcpwh_error("invalid_request")),
+        }
+        let archive_rel: str = ws_cursor_str(archive_cursor, "path") ?? ""
+        let archive_sha: str = ws_cursor_str(archive_cursor, "sha256") ?? ""
+        let archive_bytes_expected: u64 = ws_cursor_u64(archive_cursor, "bytes") ?? 0u64
+        if archive_rel != "checkpoint.tar.gz" || archive_sha == "" {
+            return Option<str>.Some(mcpwh_error("invalid_request"))
+        }
+        let archive_path: str = std.path.join(source, archive_rel)
+        let raw: Option<Vec<u8>> = ws_read_bytes(archive_path.clone())
+        let data: Vec<u8> = match raw { .Some(v) => v, .None => return Option<str>.Some(mcpwh_error("not_found")) }
+        let digest: str = wca_sha256(data.view_of())
+        if digest != archive_sha { return Option<str>.Some(mcpwh_error("checksum_mismatch")) }
+        if archive_bytes_expected > 0u64 && data.len() != archive_bytes_expected {
+            return Option<str>.Some(mcpwh_error("checksum_mismatch"))
+        }
+        let expect: str = mcp_arg_str(args, "expect_sha256")
+        if expect != "" && digest != expect { return Option<str>.Some(mcpwh_error("checksum_mismatch")) }
+        let manifest: WcManifest = match wca_import_archive(registry, archive_path, 0i64, 0i64, false) {
+            .Ok(v) => v,
+            .Err(_) => return Option<str>.Some(mcpwh_error("invalid_request")),
+        }
+        if manifest.workspace_id != doc_workspace_id || (origin_cp != "" && manifest.id != origin_cp) {
+            return Option<str>.Some(mcpwh_error("invalid_request"))
+        }
+        match wc_restore_manifest_files(registry, manifest, root.clone()) {
+            .Some(_) => return Option<str>.Some(mcpwh_error("unavailable")),
             .None => {},
         }
-        let bucket: str = mcp_arg_str(cursor, "bucket")
+        let new_id: str = "ws_${random_hex_32()}"
+        let hexid: str = random_hex_32()
+        let suffix: str = hexid[0u64..16u64].clone()
+        let bucket: str = "stow-workspace-${suffix}"
         let created: str = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
-        let record: str = ws_record_json(new_id, root, root, bucket, registry, created)
-        let _ = try { std.sys.Fs.make_dir_all(ws_workspaces_dir(registry))?; true } catch { std.sys.IoError { .. } => false }
-        let _ = ws_write(ws_record_path(registry, new_id), std.bytes.of_str(record))
+        if !ws_write_stow_identity(root.clone(), new_id.clone(), bucket.clone(), created.clone(), 0u64) {
+            return Option<str>.Some(mcpwh_error("unavailable"))
+        }
+        let record: str = ws_record_json(new_id.clone(), root.clone(), root.clone(), bucket.clone(), registry.clone(), created)
+        wc_make_dir(ws_workspaces_dir(registry))
+        if !ws_write(ws_record_path(registry, new_id.clone()), std.bytes.of_str(record)) {
+            return Option<str>.Some(mcpwh_error("unavailable"))
+        }
         let out: str = "{\"version\":1,\"outcome\":\"committed\",\"workspace\":{\"workspace_id\":"
         out.push(json_string(new_id))
         out.push(",\"directory\":")
@@ -126,7 +145,7 @@ pub fn mcpwh_tool_call(registry: str, wid: str, export_root: str, adopt_root: st
         out.push(",\"bucket\":")
         out.push(json_string(bucket))
         out.push(",\"max_checkpoint_bytes\":0,\"max_checkpoints\":0,\"max_file_bytes\":65536},\"origin_checkpoint_id\":")
-        out.push(json_string(origin_cp))
+        out.push(json_string(manifest.id))
         out.push("}")
         return Option<str>.Some(out)
     }

@@ -145,23 +145,45 @@ priv fn mcpw_tool_call(registry: str, wid: str, export_root: str, adopt_root: st
             return existing.clone()
         }
         let working: str = ws_field(rec, "working_directory")
-        let cp_id: str = "cp_${random_hex_32()}"
+        if working == "" { working = ws_field(rec, "root") }
+        let parent_id: str = mcp_arg_str(args, "parent_checkpoint_id")
+        if parent_id != "" {
+            match wc_load_manifest(registry, parent_id) {
+                .Ok(parent_manifest) => {
+                    if parent_manifest.workspace_id != wid {
+                        return mcpw_error_result("invalid_request", "parent checkpoint belongs to a different workspace")
+                    }
+                },
+                .Err(_) => return mcpw_error_result("not_found", "parent checkpoint not found"),
+            }
+        }
+        let scanned: Result<(Vec<WcFile>, Vec<str>), str> = ws_scan(working, false)
+        let pair: (Vec<WcFile>, Vec<str>) = match scanned {
+            .Ok(v) => v,
+            .Err(_) => return mcpw_error_result("unavailable", "scan checkpoint inputs failed"),
+        }
+        let files: Vec<WcFile> = pair.0
+        let excluded: Vec<str> = pair.1
+        let bytes: u64 = 0u64
+        for f in files { bytes += f.size }
+        let hexid: str = random_hex_32()
+        let short: str = hexid[0u64..24u64].clone()
+        let cp_id: str = "cp_${short}"
         let dest: str = wc_cp_files_dir(registry, cp_id)
         let _ = try { std.sys.Fs.make_dir_all(dest)?; true } catch { std.sys.IoError { .. } => false }
-        let files: Vec<str> = wc_file_list(working)
-        let bytes: u64 = 0u64
-        let count: u64 = 0u64
-        for rel in files {
-            match ws_read_bytes(std.path.join(working, rel)) {
-                .Some(data) => {
-                    if ws_write(std.path.join(dest, rel), data) { bytes += data.len(); count += 1u64 }
-                },
-                .None => {},
+        for f in files {
+            match ws_read_bytes(std.path.join(working, f.path.clone())) {
+                .Some(data) => { let _ = ws_write(std.path.join(dest, f.path.clone()), data) },
+                .None => return mcpw_error_result("unavailable", "read workspace file failed"),
             }
         }
         let created: str = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
-        let manifest: str = wc_checkpoint_json(cp_id, wid, mcp_arg_str(args, "parent_checkpoint_id"), created, count, bytes)
-        let _ = ws_write(wc_cp_manifest(registry, cp_id), std.bytes.of_str(manifest))
+        let manifest: WcManifest = WcManifest {
+            version: 1u64, id: cp_id.clone(), workspace_id: wid.clone(), parent_id: parent_id.clone(),
+            created: created.clone(), files, excluded, bytes,
+        }
+        let _ = ws_write(wc_cp_manifest(registry, cp_id), std.bytes.of_str(wca_manifest_json(manifest)))
+        let count: u64 = manifest.files.len()
         let result: str = "{\"version\":1,\"outcome\":\"committed\",\"checkpoint_id\":"
         result.push(json_string(cp_id))
         result.push(",\"workspace_id\":")
@@ -191,18 +213,16 @@ priv fn mcpw_tool_call(registry: str, wid: str, export_root: str, adopt_root: st
     if name == "stow_checkpoint_inspect" {
         let cp_id: str = mcp_arg_str(args, "checkpoint_id")
         if cp_id == "" { return mcpw_error_result("invalid_request", "checkpoint_id is required") }
-        match ws_read_text(wc_cp_manifest(registry, cp_id)) {
-            .Some(manifest) => {
+        match wc_load_manifest(registry, cp_id) {
+            .Ok(manifest) => {
                 let out: str = "{\"version\":1,\"outcome\":\"ok\",\"checkpoint_id\":"
                 out.push(json_string(cp_id))
                 out.push(",\"workspace_id\":")
-                out.push(json_string(ws_field(manifest, "workspace_id")))
-                let file_count: u64 = ws_u64(manifest, "files")
-                let byte_count: u64 = ws_u64(manifest, "bytes")
-                out.push(",\"files\":${file_count},\"bytes\":${byte_count},\"entries\":[]}")
+                out.push(json_string(manifest.workspace_id))
+                out.push(",\"files\":${manifest.files.len()},\"bytes\":${manifest.bytes},\"entries\":[]}")
                 return out
             },
-            .None => return mcpw_error_result("not_found", "checkpoint not found"),
+            .Err(_) => return mcpw_error_result("not_found", "checkpoint not found"),
         }
     }
     if name == "stow_checkpoint_diff" {
