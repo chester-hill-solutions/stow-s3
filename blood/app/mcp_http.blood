@@ -1,0 +1,228 @@
+/// Streamable HTTP transport for the MCP object and workspace profiles.
+namespace stow_blood;
+
+pub struct McpHttpAddress {
+    host: str,
+    port: u16,
+    bind_addr: u32,
+    loopback: bool,
+}
+
+priv fn mcp_http_ipv4(host: str) -> Option<u32> {
+    if host == "localhost" { return Option<u32>.Some(2130706433u32) }
+    let parts: Vec<str> = host.split(".")
+    if parts.len() != 4u64 { return Option<u32>.None }
+    let value: u32 = 0u32
+    for part in parts {
+        if part.len() == 0u64 { return Option<u32>.None }
+        let n: Option<u64> = try { Option<u64>.Some(std.num.parse_u64(part)?) }
+            catch { std.Malformed { .. } => Option<u64>.None, std.Overflow { .. } => Option<u64>.None }
+        match n {
+            .Some(v) => {
+                if v > 255u64 { return Option<u32>.None }
+                value = (value << 8u32) | v.to_u32()
+            },
+            .None => return Option<u32>.None,
+        }
+    }
+    Option<u32>.Some(value)
+}
+
+pub fn mcp_http_validate(addr: str, token: str, allow_remote: bool) -> Result<McpHttpAddress, str> {
+    let colon: Option<u64> = Option<u64>.None
+    for i in 0..addr.len() {
+        if addr.byte(i) == 58u8 { colon = Option<u64>.Some(i) }
+    }
+    let colon_pos: u64 = match colon {
+        .Some(value) => value,
+        .None => return Result<McpHttpAddress, str>.Err("invalid --http-addr \"${addr}\": want host:port"),
+    }
+    let host: str = addr[0u64..colon_pos].clone()
+    if host.contains("[") || host.contains("]") {
+        return Result<McpHttpAddress, str>.Err("invalid --http-addr \"${addr}\": want host:port")
+    }
+    let port_text: str = addr[colon_pos + 1u64..addr.len()].clone()
+    if port_text == "" || port_text.contains(":") {
+        return Result<McpHttpAddress, str>.Err("invalid --http-addr \"${addr}\": want host:port")
+    }
+    let port_value: Option<u64> = try { Option<u64>.Some(std.num.parse_u64(port_text)?) }
+        catch { std.Malformed { .. } => Option<u64>.None, std.Overflow { .. } => Option<u64>.None }
+    let port_num: u64 = match port_value {
+        .Some(value) => { if value > 65535u64 { return Result<McpHttpAddress, str>.Err("invalid --http-addr \"${addr}\": want host:port") }; value },
+        .None => return Result<McpHttpAddress, str>.Err("invalid --http-addr \"${addr}\": want host:port"),
+    }
+    let bits: u32 = if host == "" {
+        0u32
+    } else {
+        match mcp_http_ipv4(host) {
+            .Some(value) => value,
+            .None => return Result<McpHttpAddress, str>.Err("invalid --http-addr \"${addr}\": want host:port"),
+        }
+    }
+    let loopback: bool = host == "localhost" || ((bits >> 24u32) == 127u32 && host != "")
+    if !loopback {
+        if !allow_remote {
+            return Result<McpHttpAddress, str>.Err("refusing to serve MCP on \"${addr}\": it is not a loopback address; terminate TLS in front of this process and pass --allow-insecure-remote to accept that, or use --http-addr 127.0.0.1:PORT")
+        }
+        if std.text.trim(token) == "" {
+            return Result<McpHttpAddress, str>.Err("serving MCP on \"${addr}\" requires --mcp-token (or STOW_MCP_TOKEN): without one every caller that is not loopback is refused, so nothing could use it")
+        }
+    }
+    Result<McpHttpAddress, str>.Ok(McpHttpAddress {
+        host: host.clone(),
+        port: port_num.to_u16(),
+        bind_addr: bits,
+        loopback,
+    })
+}
+
+priv fn mcp_http_authorized(req: http.Request, token: str) -> bool {
+    if token == "" { return true }
+    match http.Request.bearer(req) {
+        .Some(presented) => std.crypto.ct_eq(std.bytes.of_str(presented), std.bytes.of_str(token)),
+        .None => false,
+    }
+}
+
+priv fn mcp_http_unauthorized() -> http.Response {
+    let response: http.Response = http.Response.text(401u16, "unauthorized\n").with_content_type("text/plain; charset=utf-8")
+    response.with_header("WWW-Authenticate", "Bearer realm=\"stow-mcp\"")
+}
+
+priv fn mcp_http_json(status: u16, move body: str) -> http.Response {
+    http.Response.text(status, body).with_content_type("application/json")
+}
+
+priv fn mcp_http_method_not_allowed() -> http.Response {
+    http.Response.status(405u16).with_header("Allow", "POST")
+}
+
+priv fn mcp_http_bad_request(message: str) -> http.Response {
+    http.Response.text(400u16, "${message}\n").with_content_type("text/plain; charset=utf-8")
+}
+
+priv fn mcp_object_http_route(config: McpObjectConfig, obs: std.sync.Shared<std.sync.Mutex<McpObservations>>, token: str, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if !mcp_http_authorized(req, token) { return mcp_http_unauthorized() }
+    if !(req.head.method is http.Method.Post) { return mcp_http_method_not_allowed() }
+    let body_vec: Vec<u8> = http.Request.body_bytes(req).to_vec()
+    if body_vec.len() == 0u64 { return mcp_http_bad_request("empty request body") }
+    let response: Option<str> = std.sync.Shared.with_mutex<McpObservations, Option<str>>(obs, |mut current: McpObservations| -> Option<str> {
+        mcp_http_object_exchange(config, mut current, body_vec.view_of())
+    })
+    match response {
+        .Some(text) => mcp_http_json(200u16, text),
+        .None => http.Response.empty(202u16),
+    }
+}
+
+priv fn mcp_workspace_http_route(registry: str, wid: str, edit: bool, files: bool, browser: bool, export_root: str, adopt_root: str, token: str, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if !mcp_http_authorized(req, token) { return mcp_http_unauthorized() }
+    if !(req.head.method is http.Method.Post) { return mcp_http_method_not_allowed() }
+    let body_vec: Vec<u8> = http.Request.body_bytes(req).to_vec()
+    if body_vec.len() == 0u64 { return mcp_http_bad_request("empty request body") }
+    let response: Option<str> = mcpw_handle_body(registry, wid, edit, files, browser, export_root, adopt_root, body_vec.view_of())
+    match response {
+        .Some(text) => mcp_http_json(200u16, text),
+        .None => http.Response.empty(202u16),
+    }
+}
+
+pub layer McpObjectHttp(config: McpObjectConfig, obs: std.sync.Shared<std.sync.Mutex<McpObservations>>, token: str): http.App needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/*rest", 1u32)?
+        b.add(http.Method.Post, "/*rest", 2u32)?
+        b.add(http.Method.Delete, "/*rest", 3u32)?
+        b.add(http.Method.Options, "/*rest", 4u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        mcp_object_http_route(config, obs, token, req)
+    }
+}
+
+pub layer McpWorkspaceHttp(registry: str, wid: str, edit: bool, files: bool, browser: bool, export_root: str, adopt_root: str, token: str): http.App needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/*rest", 1u32)?
+        b.add(http.Method.Post, "/*rest", 2u32)?
+        b.add(http.Method.Delete, "/*rest", 3u32)?
+        b.add(http.Method.Options, "/*rest", 4u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        mcp_workspace_http_route(registry, wid, edit, files, browser, export_root, adopt_root, token, req)
+    }
+}
+
+priv fn mcp_http_options(bind_addr: u32) -> http.ServeOptions {
+    http.ServeOptions {
+        addr: bind_addr,
+        config: http.Config { max_body: 4194304u64 },
+        max_conns: 0u64,
+        tick_ms: Option<u64>.None,
+        drain_ms: 5000u64,
+    }
+}
+
+pub fn run_mcp_object_http(config: McpObjectConfig, addr: str, token: str, allow_remote: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals } {
+    let parsed: McpHttpAddress = match mcp_http_validate(addr, token, allow_remote) {
+        .Ok(value) => value,
+        .Err(message) => { std.sys.Stdio.eprintln("${message}"); return 1u8 },
+    }
+    let listener: std.os.Fd = try { http.listen_on(parsed.bind_addr, parsed.port)? }
+        catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("mcp: failed to listen on ${addr}"); return 1u8 } }
+    let actual_port: u16 = try { std.sys.Net.local_port(listener)? }
+        catch { std.sys.IoError { .. } => parsed.port }
+    let announce_host: str = if parsed.host == "" { "0.0.0.0" } else { parsed.host.clone() }
+    print_out("mcp http listening on http://${announce_host}:${actual_port}\n")
+    let options: http.ServeOptions = mcp_http_options(parsed.bind_addr)
+    let watcher: std.sys.SignalWatcher = try { std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])? }
+        catch { std.sys.IoError { .. } => { std.sys.Net.close_quiet(move listener); return 1u8 } }
+    let obs: std.sync.Shared<std.sync.Mutex<McpObservations>> = std.sync.Shared.new_mutex<McpObservations>(mcp_observations_empty())
+    let outcome: Result<(), str> = provide { McpObjectHttp(config, obs, token) } {
+        try {
+            http.serve_on_signals(listener, watcher, options, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
+            Result<(), str>.Ok(())
+        } catch {
+            std.sys.IoError { .. } => Result<(), str>.Err("mcp http server i/o error"),
+            _ => Result<(), str>.Err("mcp http route conflict"),
+        }
+    }
+    std.sync.Shared.release_mutex<McpObservations>(move obs)
+    std.sys.Net.close_quiet(move listener)
+    std.sys.SignalWatcher.close(move watcher) ?? ()
+    match outcome {
+        .Ok(_) => 0u8,
+        .Err(message) => { std.sys.Stdio.eprintln("mcp: ${message}"); 1u8 },
+    }
+}
+
+pub fn run_mcp_workspace_http(registry: str, wid: str, edit: bool, files: bool, browser: bool, export_root: str, adopt_root: str, addr: str, token: str, allow_remote: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals } {
+    let parsed: McpHttpAddress = match mcp_http_validate(addr, token, allow_remote) {
+        .Ok(value) => value,
+        .Err(message) => { std.sys.Stdio.eprintln("${message}"); return 1u8 },
+    }
+    let listener: std.os.Fd = try { http.listen_on(parsed.bind_addr, parsed.port)? }
+        catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("mcp: failed to listen on ${addr}"); return 1u8 } }
+    let actual_port: u16 = try { std.sys.Net.local_port(listener)? }
+        catch { std.sys.IoError { .. } => parsed.port }
+    let announce_host: str = if parsed.host == "" { "0.0.0.0" } else { parsed.host.clone() }
+    print_out("mcp http listening on http://${announce_host}:${actual_port}\n")
+    let options: http.ServeOptions = mcp_http_options(parsed.bind_addr)
+    let watcher: std.sys.SignalWatcher = try { std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])? }
+        catch { std.sys.IoError { .. } => { std.sys.Net.close_quiet(move listener); return 1u8 } }
+    let outcome: Result<(), str> = provide { McpWorkspaceHttp(registry, wid, edit, files, browser, export_root, adopt_root, token) } {
+        try {
+            http.serve_on_signals(listener, watcher, options, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
+            Result<(), str>.Ok(())
+        } catch {
+            std.sys.IoError { .. } => Result<(), str>.Err("mcp http server i/o error"),
+            _ => Result<(), str>.Err("mcp http route conflict"),
+        }
+    }
+    std.sys.Net.close_quiet(move listener)
+    std.sys.SignalWatcher.close(move watcher) ?? ()
+    match outcome {
+        .Ok(_) => 0u8,
+        .Err(message) => { std.sys.Stdio.eprintln("mcp: ${message}"); 1u8 },
+    }
+}

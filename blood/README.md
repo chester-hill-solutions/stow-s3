@@ -32,7 +32,9 @@ Everything below is implemented in Blood, under `namespace stow_blood`:
 | `app/upstream.blood` | Upstream S3 client: environment config resolution and redaction, SigV4 request signing, HeadObject/GetObject/ListObjectsV2 calls and XML list parsing. |
 | `app/runthrough.blood` | Read-through cache runtime: separate cache store, cache entries with TTL/limits/eviction, revalidation with stale-if-error fallback, and offline reads. |
 | `app/prewarm.blood` | `stow-s3 prewarm`: exact-key list parsing (comma/file/comment/dedupe/pattern refusal), online fetch into the cache through the run-through runtime, offline cache reporting, and JSON result summary. |
-| `app/mcp.blood` | `stow-s3 mcp` object profile: newline-delimited JSON-RPC 2.0 on stdio with the five bounded object tools (`stow_object_read_for_save`, `stow_object_save`, `stow_object_resolve_save`, `stow_object_release_observation`, `stow_object_capabilities`), guarded saves, request-key replay/resolve and observation tokens. |
+| `app/mcp.blood` | `stow-s3 mcp` object profile: newline-delimited JSON-RPC 2.0 on stdio or streamable HTTP with the five bounded object tools (`stow_object_read_for_save`, `stow_object_save`, `stow_object_resolve_save`, `stow_object_release_observation`, `stow_object_capabilities`), guarded saves, request-key replay/resolve, observation tokens and the read-only browser resource. |
+| `app/mcp_workspace.blood`, `app/mcp_workspace_files.blood`, `app/mcp_workspace_handoff.blood` | `stow-s3 mcp` workspace profile: inspect, checkpoints, file resources/editing, handoff export/adopt, browser resource and request-key receipts. |
+| `app/mcp_http.blood` | Streamable HTTP MCP transport for object and workspace profiles: loopback/consent/token exposure checks, bearer auth, JSON responses and signal shutdown. |
 | `app/main.blood` | `stow_blood.main`: CLI dispatch (`serve`, `doctor`, `mcp`), flags (`--port`, `--data-dir`, `--backend`, `--memory`, `--tls-cert`, `--tls-key`, `--admin-token`, `--cors-origin`, `--read-only`, `--max-bytes`, `--max-objects`, `--max-request-bytes`, `--max-concurrent-requests`, `--ready-fd`, `--help`, `--version`), opens the Blood store, prints the readiness line and serves the HTTP API. |
 | `plain/main.blood` | `stow_plain.main`: entry point for the TLS-less build; same flags and storage, plain HTTP only. |
 
@@ -188,18 +190,16 @@ stale-if-error fallback, `--offline`, cache limits/TTL, local-mutation
 invalidation and cache counters/cached-key listing in admin status/inspect/metrics, the upstream S3 client and read-through cache runtime,
 `--read-only`, `--host`, `--base-host` virtual-hosted routing, `--allow-insecure-remote` (requires explicit credentials and admin token), `STOW_LOCAL_ACCESS_KEY_ID`/`STOW_LOCAL_SECRET_ACCESS_KEY`, `--parent-pid` (plain and TLS server watch), TLS host binding, storage quotas (`--max-bytes`, `--max-objects`),
 request limits (`--max-request-bytes`, `--max-concurrent-requests`), the local
-`/_stow/*` admin routes (`health`, `status`, `inspect`, `metrics`), and the MCP
-stdio **object profile** (`mcp --object-dir
-DIR --bucket NAME`, including guarded saves, observation tokens, request-key
-replay/resolve, bounds, `--create-bucket` and `--read-only`). The remaining
-Go-only features are explicitly refused by the Blood app with an error rather
-than silently accepted:
+`/_stow/*` admin routes (`health`, `status`, `inspect`, `metrics`), the MCP
+object and workspace profiles over stdio and streamable HTTP (`--object-dir`,
+`--bucket`, `--registry-dir`, `--workspace-id`, `--workspace-files`,
+`--workspace-edit`, `--browser`, `--export-root`, `--adopt-root`), and all 17
+`workspace` verbs. The remaining parity gaps are:
 
-- all 17 `workspace` verbs are implemented in Blood (fresh Blood-native registry/checkpoint format); Go registry/checkpoint interop and full contract edge semantics remain
-- `mcp` streamable HTTP transport
+- Go registry/checkpoint/handoff archive interop and full workspace contract edge semantics
 - Run-through completion: outbox conflict-recovery semantics parity and cache-aware details
 
-Until those are ported, use the Go server (`go build ./cmd/stow-s3`) for them.
+Until those are finished, use the Go server (`go build ./cmd/stow-s3`) where exact Go-format interop is required.
 
 ## Why any code is not Blood
 

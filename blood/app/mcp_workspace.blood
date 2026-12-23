@@ -10,13 +10,16 @@ priv struct McpWorkspaceFlags {
     export_root: str,
     adopt_root: str,
     browser: bool,
+    http_addr: str,
+    mcp_token: str,
+    allow_insecure_remote: bool,
     help: bool,
     version: bool,
     error: str,
 }
 
 priv fn mcpw_parse_flags(args: Vec<str>, start: u64) -> McpWorkspaceFlags {
-    let flags: McpWorkspaceFlags = McpWorkspaceFlags { registry_dir: "", workspace_id: "", timeout: "", workspace_files: false, workspace_edit: false, export_root: "", adopt_root: "", browser: false, help: false, version: false, error: "" }
+    let flags: McpWorkspaceFlags = McpWorkspaceFlags { registry_dir: "", workspace_id: "", timeout: "", workspace_files: false, workspace_edit: false, export_root: "", adopt_root: "", browser: false, http_addr: "", mcp_token: "", allow_insecure_remote: false, help: false, version: false, error: "" }
     let i: u64 = start
     while i < args.len() {
         let arg: str = args[i]
@@ -35,12 +38,17 @@ priv fn mcpw_parse_flags(args: Vec<str>, start: u64) -> McpWorkspaceFlags {
         else if arg == "--workspace-files" { flags.workspace_files = true }
         else if arg == "--browser" { flags.browser = true; flags.workspace_files = true }
         else if arg == "--workspace-edit" { flags.workspace_edit = true; flags.workspace_files = true }
+        else if arg == "--http-addr" && i + 1u64 < args.len() { flags.http_addr = args[i + 1u64].clone(); i += 1u64 }
+        else if arg.starts_with("--http-addr=") { flags.http_addr = arg[12u64..arg.len()].clone() }
+        else if arg == "--mcp-token" && i + 1u64 < args.len() { flags.mcp_token = args[i + 1u64].clone(); i += 1u64 }
+        else if arg.starts_with("--mcp-token=") { flags.mcp_token = arg[12u64..arg.len()].clone() }
+        else if arg == "--allow-insecure-remote" { flags.allow_insecure_remote = true }
         else if arg == "--resources-only" || arg == "--checkpoint-id" || arg == "--read-root" || arg == "--write-root" || arg == "--coordination" || arg == "--recover-file-saves" || arg == "--max-file-bytes" {
             if i + 1u64 < args.len() && !args[i + 1u64].starts_with("--") && arg != "--workspace-files" && arg != "--resources-only" && arg != "--workspace-edit" && arg != "--recover-file-saves" {
                 i += 1u64
             }
-        } else if arg.starts_with("--object-dir=") || arg == "--object-dir" || arg == "--bucket" || arg.starts_with("--bucket=") || arg == "--http-addr" || arg.starts_with("--http-addr=") || arg == "--mcp-token" || arg.starts_with("--mcp-token=") || arg.starts_with("--browser=") {
-            flags.error = "object or HTTP MCP flags are not compatible with workspace mode"
+        } else if arg.starts_with("--object-dir=") || arg == "--object-dir" || arg == "--bucket" || arg.starts_with("--bucket=") || arg.starts_with("--browser=") {
+            flags.error = "object MCP flags are not compatible with workspace mode"
         } else {
             flags.error = "mcp takes supported flags only"
         }
@@ -321,7 +329,11 @@ priv fn mcpw_handle_line(registry: str, wid: str, edit: bool, files: bool, brows
     Option<str>.Some(mcp_json_error_response(id_raw, -32601i64, "method not found"))
 }
 
-pub fn run_mcp_workspace(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+pub fn mcpw_handle_body(registry: str, wid: str, edit: bool, files: bool, browser: bool, export_root: str, adopt_root: str, body: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    mcpw_handle_line(registry, wid, edit, files, browser, export_root, adopt_root, body)
+}
+
+pub fn run_mcp_workspace(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Poll } {
     let flags: McpWorkspaceFlags = mcpw_parse_flags(args, start)
     if flags.version { print_out("stow-s3 ${STOW_VERSION}\n"); return 0u8 }
     if flags.help {
@@ -329,6 +341,18 @@ pub fn run_mcp_workspace(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio
         return 0u8
     }
     if flags.error != "" { std.sys.Stdio.eprintln("mcp: ${flags.error}"); return 1u8 }
+    let raw_token: str = flags.mcp_token.clone()
+    if raw_token != "" && std.text.trim(raw_token) == "" {
+        std.sys.Stdio.eprintln("mcp: --mcp-token must not contain only whitespace")
+        return 1u8
+    }
+    let token: str = std.text.trim(raw_token).clone()
+    if token == "" {
+        match std.sys.Env.var("STOW_MCP_TOKEN") {
+            .Some(value) => { token = std.text.trim(value).clone() },
+            .None => {},
+        }
+    }
     if flags.registry_dir == "" || flags.workspace_id == "" || flags.timeout == "" {
         std.sys.Stdio.eprintln("MCP requires an explicit registry, workspace ID and timeout")
         return 1u8
@@ -336,6 +360,9 @@ pub fn run_mcp_workspace(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio
     if !ws_read_text(ws_record_path(flags.registry_dir, flags.workspace_id)).is_some() {
         std.sys.Stdio.eprintln("mcp: workspace not found: ${flags.workspace_id}")
         return 1u8
+    }
+    if flags.http_addr != "" {
+        return run_mcp_workspace_http(flags.registry_dir, flags.workspace_id, flags.workspace_edit, flags.workspace_files, flags.browser, flags.export_root, flags.adopt_root, flags.http_addr, token, flags.allow_insecure_remote)
     }
     let buffer: std.bytes.Bytes = std.bytes.Bytes.new()
     loop {

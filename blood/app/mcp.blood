@@ -21,11 +21,15 @@ priv struct McpObservation {
     expires_ns: i64,
 }
 
-priv struct McpObservations {
+pub struct McpObservations {
     entries: Vec<McpObservation>,
 }
 
-priv struct McpObjectConfig {
+pub fn mcp_observations_empty() -> McpObservations {
+    McpObservations { entries: Vec.new<McpObservation>() }
+}
+
+pub struct McpObjectConfig {
     dir: str,
     bucket: str,
     max_bytes: u64,
@@ -57,6 +61,9 @@ priv struct McpFlags {
     create_bucket: bool,
     read_only: bool,
     browser: bool,
+    http_addr: str,
+    mcp_token: str,
+    allow_insecure_remote: bool,
     parse_error: str,
     help: bool,
     version: bool,
@@ -83,6 +90,9 @@ priv fn mcp_flags_default() -> McpFlags {
         create_bucket: false,
         read_only: false,
         browser: false,
+        http_addr: "",
+        mcp_token: "",
+        allow_insecure_remote: false,
         parse_error: "",
         help: false,
         version: false,
@@ -174,19 +184,31 @@ priv fn mcp_parse_flags(args: Vec<str>, start: u64) -> McpFlags {
         } else if arg.starts_with("--browser=") {
             flags.browser = mcp_parse_bool_flag(arg[10u64..arg.len()], false)
             flags.visited_browser = true
+        } else if arg == "--http-addr" && i + 1u64 < args.len() {
+            flags.http_addr = args[i + 1u64].clone()
+            i += 1u64
+        } else if arg.starts_with("--http-addr=") {
+            flags.http_addr = arg[12u64..arg.len()].clone()
+        } else if arg == "--mcp-token" && i + 1u64 < args.len() {
+            flags.mcp_token = args[i + 1u64].clone()
+            i += 1u64
+        } else if arg.starts_with("--mcp-token=") {
+            flags.mcp_token = arg[12u64..arg.len()].clone()
+        } else if arg == "--allow-insecure-remote" {
+            flags.allow_insecure_remote = true
+        } else if arg.starts_with("--allow-insecure-remote=") {
+            flags.allow_insecure_remote = mcp_parse_bool_flag(arg[23u64..arg.len()], false)
         } else if arg == "--registry-dir" || arg == "--workspace-id" || arg == "--checkpoint-id"
             || arg == "--max-files" || arg == "--export-root" || arg == "--adopt-root"
             || arg == "--timeout" || arg == "--workspace-files" || arg == "--resources-only"
             || arg == "--read-root" || arg == "--workspace-edit" || arg == "--write-root"
-            || arg == "--coordination" || arg == "--recover-file-saves" || arg == "--max-file-bytes"
-            || arg == "--http-addr" || arg == "--mcp-token" || arg == "--allow-insecure-remote" {
+            || arg == "--coordination" || arg == "--recover-file-saves" || arg == "--max-file-bytes" {
             flags.visited_any_workspace = true
             if i + 1u64 < args.len() && !arg.starts_with("--") {
                 if arg == "--registry-dir" || arg == "--workspace-id" || arg == "--checkpoint-id"
                     || arg == "--max-files" || arg == "--export-root" || arg == "--adopt-root"
                     || arg == "--timeout" || arg == "--read-root" || arg == "--write-root"
-                    || arg == "--coordination" || arg == "--max-file-bytes" || arg == "--http-addr"
-                    || arg == "--mcp-token" {
+                    || arg == "--coordination" || arg == "--max-file-bytes" {
                     i += 1u64
                 }
             }
@@ -765,7 +787,7 @@ priv fn mcp_tool_call(mut store: Store, mut obs: McpObservations, config: McpObj
     mcp_envelope_err("unknown", false, "invalid")
 }
 
-priv fn mcp_handle_line(mut store: Store, mut obs: McpObservations, config: McpObjectConfig, line: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+pub fn mcp_handle_line(mut store: Store, mut obs: McpObservations, config: McpObjectConfig, line: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let root: std.json.Cursor = std.json.Cursor.new(line)
     let id_field: Option<std.json.Cursor> = try { root.opt_field("id")? }
         catch { std.json.Bad { .. } => return Option<str>.Some(mcp_json_error_response("null", -32700i64, "parse error")) }
@@ -880,7 +902,17 @@ priv fn mcp_print_help() needs { std.sys.Stdio } {
     print_out("  --http-addr HOST:PORT --mcp-token TOKEN --workspace-files --resources-only --workspace-edit\n")
 }
 
-pub fn run_mcp(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
+pub fn mcp_http_object_exchange(config: McpObjectConfig, mut obs: McpObservations, body: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    match Store.open_filesystem(config.dir) {
+        .Ok(store) => {
+            let opened: Store = store
+            mcp_handle_line(mut opened, mut obs, config, body)
+        },
+        .Err(_) => Option<str>.None,
+    }
+}
+
+pub fn run_mcp(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc, std.sys.Signals, std.sys.Net, std.sys.Poll } {
     let flags: McpFlags = mcp_parse_flags(args, start)
     if flags.version {
         print_out("stow-s3 ${STOW_VERSION}\n")
@@ -897,6 +929,18 @@ pub fn run_mcp(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.sys.
     if !(flags.visited_object_dir || flags.visited_bucket) {
         std.sys.Stdio.eprintln("stow_blood: workspace MCP mode is not available in this Blood build yet (use --object-dir and --bucket)")
         return 1u8
+    }
+    let raw_token: str = flags.mcp_token.clone()
+    if raw_token != "" && std.text.trim(raw_token) == "" {
+        std.sys.Stdio.eprintln("mcp: --mcp-token must not contain only whitespace")
+        return 1u8
+    }
+    let token: str = std.text.trim(raw_token).clone()
+    if token == "" {
+        match std.sys.Env.var("STOW_MCP_TOKEN") {
+            .Some(value) => { token = std.text.trim(value).clone() },
+            .None => {},
+        }
     }
     let config: McpObjectConfig = match mcp_validate_flags(flags) {
         .Some(value) => value,
@@ -939,7 +983,10 @@ pub fn run_mcp(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.sys.
             },
         }
     }
-    let obs: McpObservations = McpObservations { entries: Vec.new<McpObservation>() }
+    if flags.http_addr != "" {
+        return run_mcp_object_http(config, flags.http_addr, token, flags.allow_insecure_remote)
+    }
+    let obs: McpObservations = mcp_observations_empty()
     let buffer: std.bytes.Bytes = std.bytes.Bytes.new()
     loop {
         let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
