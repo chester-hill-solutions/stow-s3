@@ -446,7 +446,16 @@ priv fn make_runtime(cli: CliOptions) -> Result<std.sync.Shared<std.sync.Mutex<R
     }
 }
 
-priv fn run_tls(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, http.Client, std.sys.Env } fails { std.sys.IoError } {
+priv layer ParentTicker(pid: i32): http.Ticker needs { std.sys.Process } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        if pid <= 0i32 { return http.TickAction.Continue }
+        let alive: bool = try { std.sys.Process.kill(pid.to_u64(), 0)?; true }
+            catch { std.os.Errno { .. } => false }
+        if alive { http.TickAction.Continue } else { http.TickAction.Stop }
+    }
+}
+
+priv fn run_tls(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, http.Client, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     if cli.tls_cert == "" || cli.tls_key == "" {
         std.sys.Stdio.eprintln("stow_blood: both --tls-cert and --tls-key are required")
         return 1u8
@@ -462,7 +471,8 @@ priv fn run_tls(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreSta
         return 1u8
     } }
     let tls_bind_addr: u32 = parse_ipv4_bits(cli.host) ?? http.LOOPBACK
-    let (server, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { addr: tls_bind_addr, port: cli.port, config: http.Config { max_body: cli.max_request_bytes.to_u64() }, max_conns: cli.max_concurrent_requests.to_u64() })?
+    let tls_tick: Option<u64> = if cli.parent_pid > 0i32 { Option<u64>.Some(500u64) } else { Option<u64>.None }
+    let (server, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { addr: tls_bind_addr, port: cli.port, config: http.Config { max_body: cli.max_request_bytes.to_u64() }, max_conns: cli.max_concurrent_requests.to_u64(), tick_ms: tls_tick })?
     let names: Vec<str> = ["localhost"]
     let identity: tls.ServerIdentity = try { tls.ServerIdentity.from_pem(chain, key_pem, names)? }
     catch {
@@ -511,7 +521,7 @@ priv fn run_tls(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreSta
     let tls_outcome: Result<(), str> = provide {
         StowAppConfigured(shared, creds, tls_config, runtime),
         http.Exchange.FromApp,
-        http.Ticker.None,
+        ParentTicker(cli.parent_pid),
         http.SseHub.None,
         http.WorkerLane.None,
         http.PipeLane.None,
