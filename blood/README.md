@@ -195,7 +195,7 @@ replay/resolve, bounds, `--create-bucket` and `--read-only`). The remaining
 Go-only features are explicitly refused by the Blood app with an error rather
 than silently accepted:
 
-- `workspace` (workspace backend, checkpoints, delta, handoff, archive, serve)
+- `workspace` prepare/list/resume/destroy are in Blood; checkpoint/diff/delta/handoff/export/import/preview/restore/collect/prune/serve and Go-registry interop remain
 - `mcp` workspace profile, streamable HTTP transport, browser UI and workspace editing tools
 - Run-through completion: outbox conflict-recovery semantics parity and cache-aware details
 
