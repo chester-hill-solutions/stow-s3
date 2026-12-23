@@ -125,7 +125,7 @@ pub fn mcpwf_resource_read(registry: str, wid: str, uri: str) -> Option<str> nee
     let record: str = match ws_read_text(ws_record_path(registry, wid)) { .Some(v) => v, .None => return Option<str>.Some("{\"error\":\"not found\"}") }
     let working: str = ws_field(record, "working_directory")
     let rest: str = uri[prefix.len..uri.len()]
-    if rest == "" || rest == "/" {
+    if rest == "" || rest == "/" || rest == "/v1" {
         let out: str = "{\"workspace_id\":"
         out.push(json_string(wid))
         out.push(",\"root\":")

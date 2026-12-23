@@ -9,13 +9,14 @@ priv struct McpWorkspaceFlags {
     workspace_edit: bool,
     export_root: str,
     adopt_root: str,
+    browser: bool,
     help: bool,
     version: bool,
     error: str,
 }
 
 priv fn mcpw_parse_flags(args: Vec<str>, start: u64) -> McpWorkspaceFlags {
-    let flags: McpWorkspaceFlags = McpWorkspaceFlags { registry_dir: "", workspace_id: "", timeout: "", workspace_files: false, workspace_edit: false, export_root: "", adopt_root: "", help: false, version: false, error: "" }
+    let flags: McpWorkspaceFlags = McpWorkspaceFlags { registry_dir: "", workspace_id: "", timeout: "", workspace_files: false, workspace_edit: false, export_root: "", adopt_root: "", browser: false, help: false, version: false, error: "" }
     let i: u64 = start
     while i < args.len() {
         let arg: str = args[i]
@@ -32,12 +33,13 @@ priv fn mcpw_parse_flags(args: Vec<str>, start: u64) -> McpWorkspaceFlags {
         else if arg == "--adopt-root" && i + 1u64 < args.len() { flags.adopt_root = args[i + 1u64].clone(); i += 1u64 }
         else if arg.starts_with("--adopt-root=") { flags.adopt_root = arg[13u64..arg.len()].clone() }
         else if arg == "--workspace-files" { flags.workspace_files = true }
+        else if arg == "--browser" { flags.browser = true; flags.workspace_files = true }
         else if arg == "--workspace-edit" { flags.workspace_edit = true; flags.workspace_files = true }
         else if arg == "--resources-only" || arg == "--checkpoint-id" || arg == "--read-root" || arg == "--write-root" || arg == "--coordination" || arg == "--recover-file-saves" || arg == "--max-file-bytes" {
             if i + 1u64 < args.len() && !args[i + 1u64].starts_with("--") && arg != "--workspace-files" && arg != "--resources-only" && arg != "--workspace-edit" && arg != "--recover-file-saves" {
                 i += 1u64
             }
-        } else if arg.starts_with("--object-dir=") || arg == "--object-dir" || arg == "--bucket" || arg.starts_with("--bucket=") || arg == "--http-addr" || arg.starts_with("--http-addr=") || arg == "--mcp-token" || arg.starts_with("--mcp-token=") || arg == "--browser" || arg.starts_with("--browser=") {
+        } else if arg.starts_with("--object-dir=") || arg == "--object-dir" || arg == "--bucket" || arg.starts_with("--bucket=") || arg == "--http-addr" || arg.starts_with("--http-addr=") || arg == "--mcp-token" || arg.starts_with("--mcp-token=") || arg.starts_with("--browser=") {
             flags.error = "object or HTTP MCP flags are not compatible with workspace mode"
         } else {
             flags.error = "mcp takes supported flags only"
@@ -63,7 +65,7 @@ priv fn mcpw_receipt_path(registry: str, key: str) -> str {
     std.path.join(std.path.join(registry, "mcp-receipts"), "${key}.json")
 }
 
-priv fn mcpw_tools_json(edit: bool, export_root: str, adopt_root: str) -> str {
+priv fn mcpw_tools_json(edit: bool, browser: bool, export_root: str, adopt_root: str) -> str {
     let out: str = "{\"tools\":["
     out.push("{\"name\":\"stow_workspace_inspect\",\"title\":\"Inspect a workspace\",\"description\":\"Inspect the configured workspace: identity, working directory, bucket and limits.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"workspace_id\":{\"type\":\"string\"}},\"additionalProperties\":false}},")
     out.push("{\"name\":\"stow_checkpoint_create\",\"title\":\"Create a checkpoint\",\"description\":\"Capture the workspace's current files into a new checkpoint using a persisted request key.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"workspace_id\":{\"type\":\"string\"},\"request_key\":{\"type\":\"string\"},\"parent_checkpoint_id\":{\"type\":\"string\"}},\"required\":[\"request_key\"],\"additionalProperties\":false}},")
@@ -76,6 +78,10 @@ priv fn mcpw_tools_json(edit: bool, export_root: str, adopt_root: str) -> str {
     if handoff != "" {
         if fragment != "" { fragment.push(",") }
         fragment.push(handoff)
+    }
+    if browser {
+        if fragment != "" { fragment.push(",") }
+        fragment.push("{\"name\":\"stow_workspace_browser\",\"title\":\"Stow workspace browser\",\"description\":\"Open the read-only workspace browser through bounded resources.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false},\"annotations\":{\"title\":\"Stow workspace browser\",\"readOnlyHint\":true,\"openWorldHint\":false}}")
     }
     if fragment != "" {
         out.push(",")
@@ -98,13 +104,20 @@ priv fn mcpw_read_receipt(registry: str, key: str) -> Option<str> needs { std.sy
     ws_read_text(mcpw_receipt_path(registry, key))
 }
 
-priv fn mcpw_tool_call(registry: str, wid: str, export_root: str, adopt_root: str, name: str, args: std.json.Cursor) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn mcpw_tool_call(registry: str, wid: str, export_root: str, adopt_root: str, browser: bool, name: str, args: std.json.Cursor) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let requested_id: str = mcp_arg_str(args, "workspace_id")
     if requested_id != "" && requested_id != wid {
         return mcpw_error_result("invalid_request", "workspace is outside the configured scope")
     }
     let record: Option<str> = ws_read_text(ws_record_path(registry, wid))
     let rec: str = match record { .Some(v) => v, .None => return mcpw_error_result("invalid_request", "workspace not found") }
+    if name == "stow_workspace_browser" {
+        if !browser { return mcpw_error_result("invalid_request", "workspace browser is not enabled") }
+        let out: str = "{\"version\":1,\"outcome\":\"ok\",\"mode\":\"workspace\",\"overview_uri\":"
+        out.push(json_string("stow://workspaces/${wid}/v1"))
+        out.push("}")
+        return out
+    }
     if name == "stow_workspace_inspect" {
         let out: str = "{\"version\":1,\"outcome\":\"ok\",\"workspace\":{\"workspace_id\":"
         out.push(json_string(wid))
@@ -236,7 +249,7 @@ priv fn mcpw_tool_call(registry: str, wid: str, export_root: str, adopt_root: st
     mcpw_error_result("invalid_request", "unknown workspace tool")
 }
 
-priv fn mcpw_handle_line(registry: str, wid: str, edit: bool, files: bool, export_root: str, adopt_root: str, line: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn mcpw_handle_line(registry: str, wid: str, edit: bool, files: bool, browser: bool, export_root: str, adopt_root: str, line: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let root: std.json.Cursor = std.json.Cursor.new(line)
     let id_field: Option<std.json.Cursor> = try { root.opt_field("id")? } catch { std.json.Bad { .. } => return Option<str>.Some(mcp_json_error_response("null", -32700i64, "parse error")) }
     let id_raw: str = match id_field {
@@ -262,11 +275,14 @@ priv fn mcpw_handle_line(registry: str, wid: str, edit: bool, files: bool, expor
     }
     if method.starts_with("notifications/") { return Option<str>.None }
     if method == "ping" { return Option<str>.Some(mcp_simple_result(id_raw, "{}")) }
-    if method == "tools/list" { return Option<str>.Some(mcp_simple_result(id_raw, mcpw_tools_json(edit, export_root, adopt_root))) }
+    if method == "tools/list" { return Option<str>.Some(mcp_simple_result(id_raw, mcpw_tools_json(edit, browser, export_root, adopt_root))) }
     if method == "resources/list" {
         let out: str = "{\"resources\":[{\"uri\":\"stow://guides/checkpoints/v1\",\"name\":\"Checkpoint workflow\",\"mimeType\":\"text/plain\"}"
         if files {
-            out.push(",{\"uri\":\"stow://workspaces/${wid}\",\"name\":\"Workspace overview\",\"mimeType\":\"application/json\"}")
+            out.push(",{\"uri\":\"stow://workspaces/${wid}\\/v1\",\"name\":\"Workspace overview\",\"mimeType\":\"application/json\"}")
+        }
+        if browser {
+            out.push(",{\"uri\":\"ui://stow/workspace-browser-v1\",\"name\":\"Stow workspace browser\",\"mimeType\":\"text/html; profile=mcp-app\"}")
         }
         out.push("]}")
         return Option<str>.Some(mcp_simple_result(id_raw, out))
@@ -275,6 +291,10 @@ priv fn mcpw_handle_line(registry: str, wid: str, edit: bool, files: bool, expor
         let uri: str = match params_field {
             .Some(params) => mcp_arg_str(params, "uri"),
             .None => "",
+        }
+        if uri == "ui://stow/workspace-browser-v1" {
+            let result: str = "{\"contents\":[{\"uri\":\"ui://stow/workspace-browser-v1\",\"mimeType\":\"text/html; profile=mcp-app\",\"text\":\"<!doctype html><title>Stow workspace browser</title><h1>Stow workspace browser</h1>\"}]}"
+            return Option<str>.Some(mcp_simple_result(id_raw, result))
         }
         if uri.starts_with("stow://workspaces/") {
             let content: str = match mcpwf_resource_read(registry, wid, uri) {
@@ -294,7 +314,7 @@ priv fn mcpw_handle_line(registry: str, wid: str, edit: bool, files: bool, expor
             .Some(v) => v,
             .None => std.json.Cursor.new(std.bytes.of_str("{}")),
         }
-        let body: str = mcpw_tool_call(registry, wid, export_root, adopt_root, name, args_cursor)
+        let body: str = mcpw_tool_call(registry, wid, export_root, adopt_root, browser, name, args_cursor)
         return Option<str>.Some(mcp_json_response(id_raw, body))
     }
     if id_field is .None { return Option<str>.None }
@@ -333,7 +353,7 @@ pub fn run_mcp_workspace(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio
                     let line: Vec<u8> = view[0..nl].to_vec()
                     buffer.consume(nl + 1u64)
                     if line.len() > 0u64 {
-                        match mcpw_handle_line(flags.registry_dir, flags.workspace_id, flags.workspace_edit, flags.workspace_files, flags.export_root, flags.adopt_root, line) {
+                        match mcpw_handle_line(flags.registry_dir, flags.workspace_id, flags.workspace_edit, flags.workspace_files, flags.browser, flags.export_root, flags.adopt_root, line) {
                             .Some(response) => {
                                 let wire: str = response.clone()
                                 wire.push("\n")
