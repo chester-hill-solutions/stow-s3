@@ -15,6 +15,13 @@ priv struct CliOptions {
     max_objects: i64,
     max_request_bytes: i64,
     max_concurrent_requests: i64,
+    mode: str,
+    offline: bool,
+    cache_dir: str,
+    cache_max_bytes: i64,
+    cache_max_objects: i64,
+    cache_ttl_ns: i64,
+    allow_insecure_upstream: bool,
     ready_fd: i32,
     tls_cert: str,
     tls_key: str,
@@ -35,6 +42,39 @@ priv fn parse_port(value: str, fallback: u16) -> u16 {
         .Some(v) => if v <= 65535u64 { v.to_u16() } else { fallback },
         .None => fallback,
     }
+}
+
+priv fn parse_duration_ns(value: str, fallback: i64) -> i64 {
+    let text: str = std.text.trim(value)
+    if text == "0" { return 0i64 }
+    if text == "" { return fallback }
+    let unit: str = "s"
+    let digits: str = text.clone()
+    if text.ends_with("ns") {
+        unit = "ns"
+        digits = text[0u64..text.len() - 2u64].clone()
+    } else if text.ends_with("ms") {
+        unit = "ms"
+        digits = text[0u64..text.len() - 2u64].clone()
+    } else if text.ends_with("s") {
+        unit = "s"
+        digits = text[0u64..text.len() - 1u64].clone()
+    } else if text.ends_with("m") {
+        unit = "m"
+        digits = text[0u64..text.len() - 1u64].clone()
+    } else if text.ends_with("h") {
+        unit = "h"
+        digits = text[0u64..text.len() - 1u64].clone()
+    }
+    let number: Option<i64> = try { Option<i64>.Some(std.num.parse_i64(digits)?) }
+        catch { std.Malformed { .. } => Option<i64>.None, std.Overflow { .. } => Option<i64>.None }
+    let n: i64 = match number { .Some(v) => v, .None => return fallback }
+    if n < 0i64 { return fallback }
+    if unit == "ns" { return n }
+    if unit == "ms" { return n * 1_000_000i64 }
+    if unit == "m" { return n * 60_000_000_000i64 }
+    if unit == "h" { return n * 3_600_000_000_000i64 }
+    n * 1_000_000_000i64
 }
 
 priv fn parse_i64_arg(value: str, fallback: i64) -> i64 {
@@ -88,6 +128,13 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env } {
         max_objects: 0i64,
         max_request_bytes: 8388608i64,
         max_concurrent_requests: 16i64,
+        mode: "local",
+        offline: false,
+        cache_dir: "",
+        cache_max_bytes: 0i64,
+        cache_max_objects: 0i64,
+        cache_ttl_ns: 0i64,
+        allow_insecure_upstream: false,
         ready_fd: -1i32,
         tls_cert: "",
         tls_key: "",
@@ -170,20 +217,58 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env } {
             }
             cli.cors_origins.push(origin)
         } else if arg == "--mode" && i + 1u64 < args.len() {
-            let mode: str = std.text.lower(args[i + 1u64])
-            if mode == "run-through" {
-                cli.parse_error = "run-through mode is not available in this Blood build yet"
-            } else if mode != "" && mode != "local" {
+            let mode: str = std.text.lower(std.text.trim(args[i + 1u64]))
+            if mode == "run-through" || mode == "runthrough" {
+                cli.mode = "run-through"
+            } else if mode == "" || mode == "local" || mode == "auto" {
+                cli.mode = "local"
+            } else {
                 cli.parse_error = "invalid --mode (want local or run-through)"
             }
             i += 1u64
         } else if arg.starts_with("--mode=") {
-            let mode: str = std.text.lower(arg[7u64..arg.len()])
-            if mode == "run-through" {
-                cli.parse_error = "run-through mode is not available in this Blood build yet"
-            } else if mode != "" && mode != "local" {
+            let mode: str = std.text.lower(std.text.trim(arg[7u64..arg.len()]))
+            if mode == "run-through" || mode == "runthrough" {
+                cli.mode = "run-through"
+            } else if mode == "" || mode == "local" || mode == "auto" {
+                cli.mode = "local"
+            } else {
                 cli.parse_error = "invalid --mode (want local or run-through)"
             }
+        } else if arg == "--offline" {
+            cli.offline = true
+        } else if arg.starts_with("--offline=") {
+            cli.offline = mcp_parse_bool_flag(arg[10u64..arg.len()], false)
+        } else if arg == "--allow-insecure-upstream" {
+            cli.allow_insecure_upstream = true
+        } else if arg.starts_with("--allow-insecure-upstream=") {
+            cli.allow_insecure_upstream = mcp_parse_bool_flag(arg[26u64..arg.len()], false)
+        } else if arg == "--cache-dir" && i + 1u64 < args.len() {
+            cli.cache_dir = args[i + 1u64].clone()
+            i += 1u64
+        } else if arg.starts_with("--cache-dir=") {
+            cli.cache_dir = arg[12u64..arg.len()].clone()
+        } else if arg == "--cache-max-bytes" && i + 1u64 < args.len() {
+            cli.cache_max_bytes = parse_i64_arg(args[i + 1u64], -1i64)
+            if cli.cache_max_bytes < 0i64 { cli.parse_error = "--cache-max-bytes must not be negative" }
+            i += 1u64
+        } else if arg.starts_with("--cache-max-bytes=") {
+            cli.cache_max_bytes = parse_i64_arg(arg[18u64..arg.len()], -1i64)
+            if cli.cache_max_bytes < 0i64 { cli.parse_error = "--cache-max-bytes must not be negative" }
+        } else if arg == "--cache-max-objects" && i + 1u64 < args.len() {
+            cli.cache_max_objects = parse_i64_arg(args[i + 1u64], -1i64)
+            if cli.cache_max_objects < 0i64 { cli.parse_error = "--cache-max-objects must not be negative" }
+            i += 1u64
+        } else if arg.starts_with("--cache-max-objects=") {
+            cli.cache_max_objects = parse_i64_arg(arg[20u64..arg.len()], -1i64)
+            if cli.cache_max_objects < 0i64 { cli.parse_error = "--cache-max-objects must not be negative" }
+        } else if arg == "--cache-ttl" && i + 1u64 < args.len() {
+            cli.cache_ttl_ns = parse_duration_ns(args[i + 1u64], -1i64)
+            if cli.cache_ttl_ns < 0i64 { cli.parse_error = "invalid --cache-ttl duration" }
+            i += 1u64
+        } else if arg.starts_with("--cache-ttl=") {
+            cli.cache_ttl_ns = parse_duration_ns(arg[12u64..arg.len()], -1i64)
+            if cli.cache_ttl_ns < 0i64 { cli.parse_error = "invalid --cache-ttl duration" }
         } else if arg == "--read-only" {
             cli.read_only = true
         } else if arg.starts_with("--read-only=") {
@@ -232,7 +317,8 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env } {
     cli
 }
 
-priv fn app_config(cli: CliOptions, listen: str) -> StowAppConfig needs { std.sys.Clock } {
+priv fn app_config(cli: CliOptions, listen: str) -> StowAppConfig needs { std.sys.Clock, std.sys.Env } {
+    let upstream_host_value: str = if cli.mode == "run-through" { upstream_redact_endpoint(upstream_from_env().endpoint) } else { "" }
     let origins: Vec<str> = Vec.new<str>()
     for origin in cli.cors_origins {
         origins.push(origin.clone())
@@ -242,11 +328,11 @@ priv fn app_config(cli: CliOptions, listen: str) -> StowAppConfig needs { std.sy
         admin_token: cli.admin_token.clone(),
         trust_loopback_admin: true,
         listen: listen.clone(),
-        mode: "local",
+        mode: if cli.mode == "run-through" { "run-through" } else { "local" },
         signing_region: cli.signing_region.clone(),
-        cache_policy: "none",
+        cache_policy: if cli.mode == "run-through" { "readThroughCache" } else { "none" },
         write_policy: "local-only",
-        upstream_host: "",
+        upstream_host: upstream_host_value,
         version: STOW_VERSION,
         started_ns: std.time.wall_ns(),
         read_only: cli.read_only,
@@ -257,7 +343,28 @@ priv fn app_config(cli: CliOptions, listen: str) -> StowAppConfig needs { std.sy
     }
 }
 
-priv fn run_tls(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc } fails { std.sys.IoError } {
+priv fn make_runtime(cli: CliOptions) -> Result<std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, str> needs { std.sys.Fs, std.sys.Random, std.sys.Env } {
+    if cli.mode != "run-through" {
+        return Result<std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, str>.Ok(std.sync.Shared.new_mutex<RunthroughRuntime>(RunthroughRuntime.disabled()))
+    }
+    let config: UpstreamConfig = upstream_from_env()
+    config.allow_insecure_http = cli.allow_insecure_upstream
+    if !UpstreamConfig.configured(config) {
+        return Result<std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, str>.Err("run-through mode requires upstream credentials (set STOW_*, S3_*, or AWS_* env vars)")
+    }
+    let err: str = upstream_config_error(config)
+    if err != "" {
+        return Result<std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, str>.Err(err)
+    }
+    let offline: bool = cli.offline
+    let cache_dir: str = if cli.cache_dir != "" { cli.cache_dir.clone() } else { "${cli.data_dir}/cache" }
+    match RunthroughRuntime.open(config, cache_dir, if cli.cache_max_bytes > 0i64 { cli.cache_max_bytes.to_u64() } else { 0u64 }, if cli.cache_max_objects > 0i64 { cli.cache_max_objects.to_u64() } else { 0u64 }, if cli.cache_ttl_ns > 0i64 { cli.cache_ttl_ns } else { 0i64 }, offline, true) {
+        .Ok(rt) => Result<std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, str>.Ok(std.sync.Shared.new_mutex<RunthroughRuntime>(rt)),
+        .Err(e) => Result<std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, str>.Err(e.message.clone()),
+    }
+}
+
+priv fn run_tls(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, http.Client, std.sys.Env } fails { std.sys.IoError } {
     if cli.tls_cert == "" || cli.tls_key == "" {
         std.sys.Stdio.eprintln("stow_blood: both --tls-cert and --tls-key are required")
         return 1u8
@@ -319,7 +426,7 @@ priv fn run_tls(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreSta
     }
     let tls_config: StowAppConfig = app_config(cli, "127.0.0.1:${tls_port}")
     let tls_outcome: Result<(), str> = provide {
-        StowAppConfigured(shared, creds, tls_config),
+        StowAppConfigured(shared, creds, tls_config, runtime),
         http.Exchange.FromApp,
         http.Ticker.None,
         http.SseHub.None,
@@ -390,7 +497,7 @@ priv fn open_cli_store(cli: CliOptions) -> Option<(StoreState, i32)> needs { std
     }
 }
 
-priv fn serve_plain(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, kind: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc } {
+priv fn serve_plain(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, kind: str, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, http.Client, std.sys.Env } {
     let listener: std.os.Fd = try { http.listen_on(http.LOOPBACK, cli.port)? }
     catch { std.sys.IoError { .. } => {
         std.sys.Stdio.eprintln("stow_blood: failed to listen on 127.0.0.1:${cli.port}")
@@ -408,7 +515,7 @@ priv fn serve_plain(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<Stor
         max_conns: cli.max_concurrent_requests.to_u64(),
     }
     let plain_config: StowAppConfig = app_config(cli, "127.0.0.1:${actual_port}")
-    let outcome: Result<(), str> = provide { StowAppConfigured(shared, creds, plain_config) } {
+    let outcome: Result<(), str> = provide { StowAppConfigured(shared, creds, plain_config, runtime) } {
         try {
             http.serve_on(listener, options, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
             Result<(), str>.Ok(())
@@ -487,6 +594,14 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
     defer unlock_dir(lock_fd)
     let shared: std.sync.Shared<std.sync.Mutex<StoreState>> = std.sync.Shared.new_mutex<StoreState>(state)
     defer std.sync.Shared.release_mutex<StoreState>(move shared)
+    let runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>> = match make_runtime(cli) {
+        .Ok(value) => value,
+        .Err(message) => {
+            std.sys.Stdio.eprintln("stow_blood: ${message}")
+            return 1u8
+        },
+    }
+    defer std.sync.Shared.release_mutex<RunthroughRuntime>(move runtime)
     let creds: Credentials = Credentials {
         access_key: cli.access_key.clone(),
         secret_key: cli.secret_key.clone(),
@@ -494,14 +609,14 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
     }
     let kind: str = if cli.backend == "memory" { "memory" } else { "filesystem" }
     if cli.tls_cert != "" || cli.tls_key != "" {
-        let tls_code: u8 = try { run_tls(cli, shared, creds)? }
+        let tls_code: u8 = try { run_tls(cli, shared, creds, runtime)? }
         catch { std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("stow_blood: failed to listen on 127.0.0.1:${cli.port}")
             1u8
         } }
         return tls_code
     }
-    serve_plain(cli, shared, creds, kind)
+    serve_plain(cli, shared, creds, kind, runtime)
 }
 
 /// Entry for a build without TLS code linked in: same flags and storage, plain HTTP only.
@@ -535,13 +650,21 @@ pub fn run_plain() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys
     defer unlock_dir(lock_fd)
     let shared: std.sync.Shared<std.sync.Mutex<StoreState>> = std.sync.Shared.new_mutex<StoreState>(state)
     defer std.sync.Shared.release_mutex<StoreState>(move shared)
+    let runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>> = match make_runtime(cli) {
+        .Ok(value) => value,
+        .Err(message) => {
+            std.sys.Stdio.eprintln("stow_blood: ${message}")
+            return 1u8
+        },
+    }
+    defer std.sync.Shared.release_mutex<RunthroughRuntime>(move runtime)
     let creds: Credentials = Credentials {
         access_key: cli.access_key.clone(),
         secret_key: cli.secret_key.clone(),
         signing_region: cli.signing_region.clone(),
     }
     let kind: str = if cli.backend == "memory" { "memory" } else { "filesystem" }
-    serve_plain(cli, shared, creds, kind)
+    serve_plain(cli, shared, creds, kind, runtime)
 }
 
 pub fn main() -> u8 {

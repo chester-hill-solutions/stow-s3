@@ -216,3 +216,9 @@ pub fn runthrough_resolve(mut rt: RunthroughRuntime, bucket: str, key: str, need
         },
     }
 }
+
+
+pub fn runthrough_invalidate(mut rt: RunthroughRuntime, bucket: str, key: str) needs { std.sys.Fs } {
+    if !rt.enabled { return }
+    rt_remove_entry(mut rt, bucket, key)
+}

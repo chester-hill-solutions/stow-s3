@@ -1025,7 +1025,7 @@ pub fn stow_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(http.Method.Options, "/*rest", METHOD_OPTIONS)?
 }
 
-pub fn handle_stow_http(state: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, config: StowAppConfig, mut req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+pub fn handle_stow_http(state: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, config: StowAppConfig, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, mut req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
     let path_text: str = std.text.from_utf8_lossy(http.Request.path(req))
     let query_text: str = std.text.from_utf8_lossy(http.Request.query(req))
     let origin: str = header(req, "Origin")
@@ -1068,9 +1068,64 @@ pub fn handle_stow_http(state: std.sync.Shared<std.sync.Mutex<StoreState>>, cred
         },
         .None => {},
     }
+    let upload_id_query: str = query_str(query_text, "uploadId")
+    // Run-through read-through for GET/HEAD of an object missing locally.
+    if config.mode == "run-through" && (method_id == METHOD_GET || method_id == METHOD_HEAD) && key != "" && upload_id_query == "" {
+        let bucket_exists: bool = std.sync.Shared.with_mutex<StoreState, bool>(state, |mut state_view: StoreState| -> bool {
+            find_bucket(state_view, bucket) is .Some(_)
+        })
+        if bucket_exists {
+            let local_present: bool = std.sync.Shared.with_mutex<StoreState, bool>(state, |mut state_view: StoreState| -> bool {
+                match find_bucket(state_view, bucket) {
+                    .Some(bi) => find_object(state_view.buckets[bi], key) is .Some(_),
+                    .None => false,
+                }
+            })
+            if !local_present {
+                let need_body: bool = method_id == METHOD_GET
+                let resolved: Result<ObjectEntry, StoreError> = std.sync.Shared.with_mutex<RunthroughRuntime, Result<ObjectEntry, StoreError>>(runtime, |mut rt: RunthroughRuntime| -> Result<ObjectEntry, StoreError> {
+                    runthrough_resolve(mut rt, bucket, key, need_body)
+                })
+                match resolved {
+                    .Ok(entry) => {
+                        let range_spec: str = header(req, "Range")
+                        let body_bytes: Vec<u8> = entry.data.clone()
+                        let status: u16 = 200u16
+                        let meta: ObjectMeta = clone_meta(entry.meta)
+                        if need_body && range_spec != "" {
+                            match parse_range(range_spec, meta.size) {
+                                .Some(bounds) => {
+                                    let (start, end) = bounds
+                                    body_bytes = entry.data[start..end].to_vec()
+                                    status = 206u16
+                                },
+                                .None => return with_cors(error_response(416u16, "InvalidRange", "The requested range is not satisfiable", resource_of(bucket, key)), config, origin),
+                            }
+                        }
+                        let response: http.Response = meta_headers(status, move body_bytes, meta, method_id == METHOD_HEAD)
+                        if status == 206u16 {
+                            match parse_range(range_spec, entry.meta.size) {
+                                .Some(bounds) => {
+                                    let (start, end) = bounds
+                                    response = response.with_header("Content-Range", "bytes ${start}-${end - 1u64}/${entry.meta.size}")
+                                },
+                                .None => {},
+                            }
+                        }
+                        return with_cors(response, config, origin)
+                    },
+                    .Err(e) => {
+                        if e.code == "ObjectNotFound" {
+                            return with_cors(error_response(404u16, "NoSuchKey", "The specified key does not exist", resource_of(bucket, key)), config, origin)
+                        }
+                        return with_cors(error_response(502u16, "BadGateway", "upstream read failed", resource_of(bucket, key)), config, origin)
+                    },
+                }
+            }
+        }
+    }
     let checksums: (str, str) = checksum_pair(req)
     let (checksum_algorithm, checksum_value) = checksums
-    let upload_id_query: str = query_str(query_text, "uploadId")
     let copy_source_header: str = header(req, "x-amz-copy-source")
     let quota_key: str = key.clone()
     let quota_bucket: str = bucket.clone()
@@ -1099,6 +1154,7 @@ pub fn handle_stow_http(state: std.sync.Shared<std.sync.Mutex<StoreState>>, cred
         content_md5: header(req, "Content-MD5"),
         body,
     }
+    let mutating: bool = method_id == METHOD_PUT || method_id == METHOD_POST || method_id == METHOD_DELETE
     let response: http.Response = std.sync.Shared.with_mutex<StoreState, http.Response>(state, |mut state: StoreState| -> http.Response {
         if config.max_bytes > 0u64 || config.max_objects > 0u64 {
             let incoming: u64 = quota_incoming
@@ -1153,6 +1209,11 @@ pub fn handle_stow_http(state: std.sync.Shared<std.sync.Mutex<StoreState>>, cred
         }
         handle_s3(mut state, move info)
     })
+    if config.mode == "run-through" && mutating && quota_key != "" && response.status >= 200u16 && response.status < 300u16 {
+        let _ = std.sync.Shared.with_mutex<RunthroughRuntime, ()>(runtime, |mut rt: RunthroughRuntime| -> () {
+            runthrough_invalidate(mut rt, quota_bucket, quota_key)
+        })
+    }
     with_cors(response, config, origin)
 }
 
@@ -1161,25 +1222,28 @@ pub fn handle_stow_http(state: std.sync.Shared<std.sync.Mutex<StoreState>>, cred
 /// A Blood host passes this layer to `http.serve` / `http.serve_on` together
 /// with the machine layers it needs. The same store functions back both this
 /// HTTP surface and direct Blood callers.
-pub layer StowApp(state: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+pub layer StowApp(state: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         stow_routes(mut b)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        handle_stow_http(state, creds, StowAppConfig.default(), mut req)
+        let local_rt: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>> = std.sync.Shared.new_mutex<RunthroughRuntime>(RunthroughRuntime.disabled())
+        let out: http.Response = handle_stow_http(state, creds, StowAppConfig.default(), local_rt, mut req)
+        std.sync.Shared.release_mutex<RunthroughRuntime>(move local_rt)
+        out
     }
 }
 
 /// Configured S3 application used by the standalone server (CORS allowlist,
 /// admin token and status metadata).
-pub layer StowAppConfigured(state: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, config: StowAppConfig): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+pub layer StowAppConfigured(state: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, config: StowAppConfig, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         stow_routes(mut b)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        handle_stow_http(state, creds, config, mut req)
+        handle_stow_http(state, creds, config, runtime, mut req)
     }
 }
 
