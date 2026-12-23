@@ -26,6 +26,7 @@ priv struct CliOptions {
     base_host: str,
     allow_insecure_remote: bool,
     allow_live_writes: bool,
+    parent_pid: i32,
     ready_fd: i32,
     tls_cert: str,
     tls_key: str,
@@ -143,6 +144,7 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env } {
         base_host: "",
         allow_insecure_remote: false,
         allow_live_writes: false,
+        parent_pid: 0i32,
         ready_fd: -1i32,
         tls_cert: "",
         tls_key: "",
@@ -270,6 +272,11 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env } {
             cli.allow_insecure_remote = true
         } else if arg.starts_with("--allow-insecure-remote=") {
             cli.allow_insecure_remote = mcp_parse_bool_flag(arg[24u64..arg.len()], false)
+        } else if arg == "--parent-pid" && i + 1u64 < args.len() {
+            cli.parent_pid = parse_i32(args[i + 1u64], 0i32)
+            i += 1u64
+        } else if arg.starts_with("--parent-pid=") {
+            cli.parent_pid = parse_i32(arg[13u64..arg.len()], 0i32)
         } else if arg == "--allow-live-writes" {
             cli.allow_live_writes = true
         } else if arg.starts_with("--allow-live-writes=") {
@@ -454,7 +461,8 @@ priv fn run_tls(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreSta
         std.sys.Stdio.eprintln("stow_blood: failed to read TLS key ${cli.tls_key}")
         return 1u8
     } }
-    let (server, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { port: cli.port, config: http.Config { max_body: cli.max_request_bytes.to_u64() } })?
+    let tls_bind_addr: u32 = parse_ipv4_bits(cli.host) ?? http.LOOPBACK
+    let (server, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { addr: tls_bind_addr, port: cli.port, config: http.Config { max_body: cli.max_request_bytes.to_u64() }, max_conns: cli.max_concurrent_requests.to_u64() })?
     let names: Vec<str> = ["localhost"]
     let identity: tls.ServerIdentity = try { tls.ServerIdentity.from_pem(chain, key_pem, names)? }
     catch {
@@ -572,7 +580,7 @@ priv fn open_cli_store(cli: CliOptions) -> Option<(StoreState, i32)> needs { std
     }
 }
 
-priv fn serve_plain(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, kind: str, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, http.Client, std.sys.Env } {
+priv fn serve_plain(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, kind: str, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, http.Client, std.sys.Env, std.sys.Process } {
     let bind_addr: u32 = parse_ipv4_bits(cli.host) ?? http.LOOPBACK
     let listener: std.os.Fd = try { http.listen_on(bind_addr, cli.port)? }
     catch { std.sys.IoError { .. } => {
@@ -586,14 +594,24 @@ priv fn serve_plain(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<Stor
         std.sys.Net.close_quiet(move listener)
         return 1u8
     }
+    let tick_setting: Option<u64> = if cli.parent_pid > 0i32 { Option<u64>.Some(500u64) } else { Option<u64>.None }
     let options: http.ServeOptions = http.ServeOptions {
+        addr: bind_addr,
         config: http.Config { max_body: cli.max_request_bytes.to_u64() },
         max_conns: cli.max_concurrent_requests.to_u64(),
+        tick_ms: tick_setting,
     }
     let plain_config: StowAppConfig = app_config(cli, "127.0.0.1:${actual_port}")
     let outcome: Result<(), str> = provide { StowAppConfigured(shared, creds, plain_config, runtime) } {
         try {
-            http.serve_on(listener, options, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
+            http.serve_on(listener, options, |_ms: u64| -> http.TickAction {
+                if cli.parent_pid > 0i32 {
+                    let alive: bool = try { std.sys.Process.kill(cli.parent_pid.to_u64(), 0)?; true }
+                        catch { std.os.Errno { .. } => false }
+                    if !alive { return http.TickAction.Stop }
+                }
+                http.TickAction.Continue
+            })?
             Result<(), str>.Ok(())
         } catch {
             std.sys.IoError { .. } => Result<(), str>.Err("server i/o error"),
