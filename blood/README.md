@@ -181,7 +181,7 @@ method persists automatically. For the HTTP surface, pass `store.shared()` and
 
 Ported to the Blood application: `serve`, `doctor`, CORS configuration,
 `--admin-token`, `prewarm` (online fetch into cache and offline reporting),
-`--mode run-through` read-through GET/HEAD, cache-aware listing, `--allow-live-writes`
+`STOW_MODE`, `STOW_OFFLINE`, `STOW_CACHE_DIR`/`STOW_CACHE_MAX_BYTES`/`STOW_CACHE_MAX_OBJECTS`/`STOW_CACHE_TTL` environment defaults, `--mode run-through` read-through GET/HEAD, cache-aware listing, `--allow-live-writes`
 with a durable JSON outbox, `/_stow/outbox/retry` and `/_stow/outbox/discard`,
 `--mode run-through` read-through GET/HEAD with cache reuse, revalidation,
 stale-if-error fallback, `--offline`, cache limits/TTL, local-mutation

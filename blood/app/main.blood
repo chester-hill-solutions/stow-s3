@@ -156,6 +156,45 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env } {
         version: false,
         parse_error: "",
     }
+    match std.sys.Env.var("STOW_MODE") {
+        .Some(raw) => {
+            let value: str = std.text.lower(std.text.trim(raw))
+            if value == "run-through" || value == "runthrough" { cli.mode = "run-through" }
+        },
+        .None => {},
+    }
+    match std.sys.Env.var("STOW_OFFLINE") {
+        .Some(raw) => {
+            let value: str = std.text.lower(std.text.trim(raw))
+            if value == "1" || value == "true" || value == "yes" || value == "on" { cli.offline = true }
+        },
+        .None => {},
+    }
+    match std.sys.Env.var("STOW_CACHE_DIR") {
+        .Some(raw) => if std.text.trim(raw) != "" { cli.cache_dir = std.text.trim(raw) },
+        .None => {},
+    }
+    match std.sys.Env.var("STOW_CACHE_MAX_BYTES") {
+        .Some(raw) => {
+            let parsed: i64 = parse_i64_arg(std.text.trim(raw), -1i64)
+            if parsed >= 0i64 { cli.cache_max_bytes = parsed }
+        },
+        .None => {},
+    }
+    match std.sys.Env.var("STOW_CACHE_MAX_OBJECTS") {
+        .Some(raw) => {
+            let parsed: i64 = parse_i64_arg(std.text.trim(raw), -1i64)
+            if parsed >= 0i64 { cli.cache_max_objects = parsed }
+        },
+        .None => {},
+    }
+    match std.sys.Env.var("STOW_CACHE_TTL") {
+        .Some(raw) => {
+            let parsed: i64 = parse_duration_ns(std.text.trim(raw), -1i64)
+            if parsed >= 0i64 { cli.cache_ttl_ns = parsed }
+        },
+        .None => {},
+    }
     let args: Vec<str> = std.os.args()
     let i: u64 = 0u64
     while i < args.len() {

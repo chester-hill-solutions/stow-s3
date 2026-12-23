@@ -181,8 +181,29 @@ pub fn run_prewarm(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.
             return 1u8
         }
     }
-    let cache_dir: str = if opts.cache_dir != "" { opts.cache_dir.clone() } else if opts.data_dir != "" { "${opts.data_dir}/cache" } else { ".stow/cache" }
-    let rt: RunthroughRuntime = match RunthroughRuntime.open(config, cache_dir, 0u64, 0u64, 0i64, offline, false) {
+    let mut_cache_dir: str = if opts.cache_dir != "" { opts.cache_dir.clone() } else if opts.data_dir != "" { "${opts.data_dir}/cache" } else { ".stow/cache" }
+    match std.sys.Env.var("STOW_CACHE_DIR") {
+        .Some(raw) => if std.text.trim(raw) != "" { mut_cache_dir = std.text.trim(raw) },
+        .None => {},
+    }
+    let cache_dir: str = mut_cache_dir
+    let cache_max_bytes: i64 = match std.sys.Env.var("STOW_CACHE_MAX_BYTES") {
+        .Some(raw) => parse_i64_arg(std.text.trim(raw), 0i64),
+        .None => 0i64,
+    }
+    let cache_max_objects: i64 = match std.sys.Env.var("STOW_CACHE_MAX_OBJECTS") {
+        .Some(raw) => parse_i64_arg(std.text.trim(raw), 0i64),
+        .None => 0i64,
+    }
+    let cache_ttl_ns: i64 = match std.sys.Env.var("STOW_CACHE_TTL") {
+        .Some(raw) => parse_duration_ns(std.text.trim(raw), 0i64),
+        .None => 0i64,
+    }
+    if cache_max_bytes < 0i64 || cache_max_objects < 0i64 || cache_ttl_ns < 0i64 {
+        std.sys.Stdio.eprintln("prewarm: invalid cache limit environment")
+        return 1u8
+    }
+    let rt: RunthroughRuntime = match RunthroughRuntime.open(config, cache_dir, if cache_max_bytes > 0i64 { cache_max_bytes.to_u64() } else { 0u64 }, if cache_max_objects > 0i64 { cache_max_objects.to_u64() } else { 0u64 }, cache_ttl_ns, offline, false) {
         .Ok(value) => value,
         .Err(e) => {
             std.sys.Stdio.eprintln("prewarm: ${e.message}")
