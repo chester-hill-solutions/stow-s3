@@ -196,7 +196,7 @@ Go-only features are explicitly refused by the Blood app with an error rather
 than silently accepted:
 
 - all 17 `workspace` verbs are implemented in Blood (fresh Blood-native registry/checkpoint format); Go registry/checkpoint interop and full contract edge semantics remain
-- `mcp` workspace file resources, editing tools, streamable HTTP transport and browser UI
+- `mcp` workspace handoff tools, streamable HTTP transport and browser UI
 - Run-through completion: outbox conflict-recovery semantics parity and cache-aware details
 
 Until those are ported, use the Go server (`go build ./cmd/stow-s3`) for them.

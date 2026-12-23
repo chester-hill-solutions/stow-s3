@@ -5,13 +5,15 @@ priv struct McpWorkspaceFlags {
     registry_dir: str,
     workspace_id: str,
     timeout: str,
+    workspace_files: bool,
+    workspace_edit: bool,
     help: bool,
     version: bool,
     error: str,
 }
 
 priv fn mcpw_parse_flags(args: Vec<str>, start: u64) -> McpWorkspaceFlags {
-    let flags: McpWorkspaceFlags = McpWorkspaceFlags { registry_dir: "", workspace_id: "", timeout: "", help: false, version: false, error: "" }
+    let flags: McpWorkspaceFlags = McpWorkspaceFlags { registry_dir: "", workspace_id: "", timeout: "", workspace_files: false, workspace_edit: false, help: false, version: false, error: "" }
     let i: u64 = start
     while i < args.len() {
         let arg: str = args[i]
@@ -23,7 +25,9 @@ priv fn mcpw_parse_flags(args: Vec<str>, start: u64) -> McpWorkspaceFlags {
         else if arg.starts_with("--workspace-id=") { flags.workspace_id = arg[15u64..arg.len()].clone() }
         else if arg == "--timeout" && i + 1u64 < args.len() { flags.timeout = args[i + 1u64].clone(); i += 1u64 }
         else if arg.starts_with("--timeout=") { flags.timeout = arg[10u64..arg.len()].clone() }
-        else if arg == "--workspace-files" || arg == "--resources-only" || arg == "--checkpoint-id" || arg == "--read-root" || arg == "--workspace-edit" || arg == "--write-root" || arg == "--coordination" || arg == "--recover-file-saves" || arg == "--max-file-bytes" {
+        else if arg == "--workspace-files" { flags.workspace_files = true }
+        else if arg == "--workspace-edit" { flags.workspace_edit = true; flags.workspace_files = true }
+        else if arg == "--resources-only" || arg == "--checkpoint-id" || arg == "--read-root" || arg == "--write-root" || arg == "--coordination" || arg == "--recover-file-saves" || arg == "--max-file-bytes" {
             if i + 1u64 < args.len() && !args[i + 1u64].starts_with("--") && arg != "--workspace-files" && arg != "--resources-only" && arg != "--workspace-edit" && arg != "--recover-file-saves" {
                 i += 1u64
             }
@@ -53,13 +57,17 @@ priv fn mcpw_receipt_path(registry: str, key: str) -> str {
     std.path.join(std.path.join(registry, "mcp-receipts"), "${key}.json")
 }
 
-priv fn mcpw_tools_json() -> str {
+priv fn mcpw_tools_json(edit: bool) -> str {
     let out: str = "{\"tools\":["
     out.push("{\"name\":\"stow_workspace_inspect\",\"title\":\"Inspect a workspace\",\"description\":\"Inspect the configured workspace: identity, working directory, bucket and limits.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"workspace_id\":{\"type\":\"string\"}},\"additionalProperties\":false}},")
     out.push("{\"name\":\"stow_checkpoint_create\",\"title\":\"Create a checkpoint\",\"description\":\"Capture the workspace's current files into a new checkpoint using a persisted request key.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"workspace_id\":{\"type\":\"string\"},\"request_key\":{\"type\":\"string\"},\"parent_checkpoint_id\":{\"type\":\"string\"}},\"required\":[\"request_key\"],\"additionalProperties\":false}},")
     out.push("{\"name\":\"stow_checkpoint_resolve\",\"title\":\"Resolve a checkpoint capture\",\"description\":\"Return the result of a previous checkpoint capture using its original key without capturing again.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"workspace_id\":{\"type\":\"string\"},\"request_key\":{\"type\":\"string\"}},\"required\":[\"request_key\"],\"additionalProperties\":false}},")
     out.push("{\"name\":\"stow_checkpoint_inspect\",\"title\":\"Inspect a checkpoint\",\"description\":\"Inspect a saved checkpoint manifest and entry counts.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"workspace_id\":{\"type\":\"string\"},\"checkpoint_id\":{\"type\":\"string\"}},\"required\":[\"checkpoint_id\"],\"additionalProperties\":false}},")
     out.push("{\"name\":\"stow_checkpoint_diff\",\"title\":\"Compare checkpoints\",\"description\":\"Compare two checkpoints in the configured workspace and report added, changed and deleted paths.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"workspace_id\":{\"type\":\"string\"},\"from\":{\"type\":\"string\"},\"to\":{\"type\":\"string\"}},\"required\":[\"from\",\"to\"],\"additionalProperties\":false}}")
+    if edit {
+        out.push(",")
+        out.push(mcpwf_tools_json_fragment())
+    }
     out.push("]}")
     out
 }
@@ -204,10 +212,14 @@ priv fn mcpw_tool_call(registry: str, wid: str, name: str, args: std.json.Cursor
         out.push("]}")
         return out
     }
+    match mcpwf_tool_call(registry, wid, name, args) {
+        .Some(value) => return value,
+        .None => {},
+    }
     mcpw_error_result("invalid_request", "unknown workspace tool")
 }
 
-priv fn mcpw_handle_line(registry: str, wid: str, line: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn mcpw_handle_line(registry: str, wid: str, edit: bool, files: bool, line: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let root: std.json.Cursor = std.json.Cursor.new(line)
     let id_field: Option<std.json.Cursor> = try { root.opt_field("id")? } catch { std.json.Bad { .. } => return Option<str>.Some(mcp_json_error_response("null", -32700i64, "parse error")) }
     let id_raw: str = match id_field {
@@ -233,11 +245,28 @@ priv fn mcpw_handle_line(registry: str, wid: str, line: [u8]) -> Option<str> nee
     }
     if method.starts_with("notifications/") { return Option<str>.None }
     if method == "ping" { return Option<str>.Some(mcp_simple_result(id_raw, "{}")) }
-    if method == "tools/list" { return Option<str>.Some(mcp_simple_result(id_raw, mcpw_tools_json())) }
+    if method == "tools/list" { return Option<str>.Some(mcp_simple_result(id_raw, mcpw_tools_json(edit))) }
     if method == "resources/list" {
-        return Option<str>.Some(mcp_simple_result(id_raw, "{\"resources\":[{\"uri\":\"stow://guides/checkpoints/v1\",\"name\":\"Checkpoint workflow\",\"mimeType\":\"text/plain\"}]}"))
+        let out: str = "{\"resources\":[{\"uri\":\"stow://guides/checkpoints/v1\",\"name\":\"Checkpoint workflow\",\"mimeType\":\"text/plain\"}"
+        if files {
+            out.push(",{\"uri\":\"stow://workspaces/${wid}\",\"name\":\"Workspace overview\",\"mimeType\":\"application/json\"}")
+        }
+        out.push("]}")
+        return Option<str>.Some(mcp_simple_result(id_raw, out))
     }
     if method == "resources/read" {
+        let uri: str = match params_field {
+            .Some(params) => mcp_arg_str(params, "uri"),
+            .None => "",
+        }
+        if uri.starts_with("stow://workspaces/") {
+            let content: str = match mcpwf_resource_read(registry, wid, uri) {
+                .Some(v) => v,
+                .None => "{\"error\":\"not found\"}",
+            }
+            let result: str = "{\"contents\":[{\"uri\":\"${uri}\",\"mimeType\":\"application/json\",\"text\":${json_string(content)}}]}"
+            return Option<str>.Some(mcp_simple_result(id_raw, result))
+        }
         let result: str = "{\"contents\":[{\"uri\":\"stow://guides/checkpoints/v1\",\"mimeType\":\"text/plain\",\"text\":\"Use stow_checkpoint_create with a persisted request_key; resolve after uncertainty.\"}]}"
         return Option<str>.Some(mcp_simple_result(id_raw, result))
     }
@@ -287,7 +316,7 @@ pub fn run_mcp_workspace(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio
                     let line: Vec<u8> = view[0..nl].to_vec()
                     buffer.consume(nl + 1u64)
                     if line.len() > 0u64 {
-                        match mcpw_handle_line(flags.registry_dir, flags.workspace_id, line) {
+                        match mcpw_handle_line(flags.registry_dir, flags.workspace_id, flags.workspace_edit, flags.workspace_files, line) {
                             .Some(response) => {
                                 let wire: str = response.clone()
                                 wire.push("\n")
