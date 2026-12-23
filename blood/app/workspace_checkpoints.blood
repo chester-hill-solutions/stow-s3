@@ -248,8 +248,7 @@ pub fn ws_checkpoint_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs,
         .Some(v) => v,
         .None => { std.sys.Stdio.eprintln("workspace not found: ${id}"); return false },
     }
-    let working: str = ws_field(record, "working_directory")
-    if working == "" { working = ws_field(record, "root") }
+    let working: str = ws_field(record, "root")
     let parent: str = ws_flag(args, start, "parent")
     if parent != "" {
         match wc_load_manifest(registry, parent) {
@@ -438,7 +437,7 @@ pub fn ws_restore_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, st
             .Some(v) => v,
             .None => { std.sys.Stdio.eprintln("workspace not found: ${ws_id_old}"); return false },
         }
-        let working: str = ws_field(record, "working_directory")
+        let working: str = ws_field(record, "root")
         match wc_restore_manifest_files(registry, manifest, working) {
             .Some(message) => { std.sys.Stdio.eprintln("${message}"); return false },
             .None => {},
