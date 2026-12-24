@@ -201,9 +201,7 @@ request limits (`--max-request-bytes`, `--max-concurrent-requests`), the local
 object and workspace profiles over stdio and streamable HTTP (`--object-dir`,
 `--bucket`, `--registry-dir`, `--workspace-id`, `--workspace-files`,
 `--workspace-edit`, `--browser`, `--export-root`, `--adopt-root`), and all 17
-`workspace` verbs. The workspace registry, `.stow` identity, checkpoint manifests, tar.gz archives, handoff references/bundles and delta documents are Go-compatible in both directions, and the CLI contract in `conformance/workspace/cases.json` passes against the Blood binary. The remaining parity gap is:
-
-- MCP workspace detail: concurrent call admission/busy semantics across parallel transports (directory identity, scan caps, bounded snapshot loading and cache eviction are enforced)
+`workspace` verbs. The workspace registry, `.stow` identity, checkpoint manifests, tar.gz archives, handoff references/bundles and delta documents are Go-compatible in both directions, and the CLI contract in `conformance/workspace/cases.json` passes against the Blood binary. MCP object and workspace profiles enforce the concurrent-call admission limits and busy responses, including parallel HTTP transport calls and workspace resource/file-tool/page bounds.
 
 Persisted workspace authority masks and policy versions survive resume and gate workspace serving; direct CLI capture policy records are enforced. Go `WorkspaceOptions.Policy` and authority callback sources remain part of the Go embedding API surface.
 
@@ -211,6 +209,22 @@ The Blood binary is the only application build. The Go packages remain one publi
 API surface alongside TypeScript and Python; Go-format interop (registry,
 checkpoints, archives, outbox, cache state and provenance) is compatible in both
 directions with the Go API surface.
+
+## Upstream Blood compiler limits and local workarounds
+
+Three requests remain open upstream in `anomalyco/blood` and are worked around in
+Stow until a toolchain release includes them:
+
+- #2280 (`http` HEAD `Content-Length`): `app/s3.blood` keeps the placeholder
+  response body for HEAD metadata until the HTTP layer accepts an explicit
+  representation length.
+- #2281 (`std.hash.crc64nvme`): `core/checksum.blood` carries the local CRC-64/NVME
+  implementation used by S3 checksum headers and validation.
+- #2282 (`std.sync.RwLock<T>`): the HTTP store state uses the existing
+  `Shared<Mutex<StoreState>>` serialization until reader/writer locking lands.
+
+The pinned Blood toolchain remains 0.0.19 until those upstream changes are
+available.
 
 ## Why any code is not Blood
 

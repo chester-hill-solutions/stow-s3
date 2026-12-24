@@ -211,6 +211,28 @@ priv fn mcpw_tool_call(registry: str, wid: str, export_root: str, adopt_root: st
     mcpw_error_result("invalid_request", "unknown workspace tool")
 }
 
+priv fn mcpw_line_admission_kind(method: str, params_field: Option<std.json.Cursor>) -> u64 {
+    if method == "resources/read" {
+        match params_field {
+            .Some(params) => {
+                let uri: str = mcp_arg_str(params, "uri")
+                if uri == "ui://stow/workspace-browser-v1" || uri.starts_with("stow://workspaces/") { return 1u64 }
+            },
+            .None => {},
+        }
+    } else if method == "tools/call" {
+        match params_field {
+            .Some(params) => {
+                let name: str = mcp_arg_str(params, "name")
+                if name == "stow_workspace_browser" { return 3u64 }
+                if name.starts_with("stow_workspace_file_") { return 2u64 }
+            },
+            .None => {},
+        }
+    }
+    0u64
+}
+
 priv fn mcpw_handle_line(registry: str, wid: str, edit: bool, files: bool, browser: bool, export_root: str, adopt_root: str, resources_only: bool, max_bytes_cfg: i64, max_files_cfg: i64, max_file_bytes_cfg: i64, timeout_ns: u64, read_roots: Vec<str>, write_roots: Vec<str>, cp: McpCheckpointConfig, line: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let root: std.json.Cursor = std.json.Cursor.new(line)
     let id_field: Option<std.json.Cursor> = try { root.opt_field("id")? } catch { std.json.Bad { .. } => return Option<str>.Some(mcp_json_error_response("null", -32700i64, "parse error")) }
@@ -224,6 +246,18 @@ priv fn mcpw_handle_line(registry: str, wid: str, edit: bool, files: bool, brows
     let method: str = mcp_arg_str(root, "method")
     if method == "" { return Option<str>.None }
     let params_field: Option<std.json.Cursor> = try { root.opt_field("params")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+    let admission_kind: u64 = mcpw_line_admission_kind(method.clone(), params_field)
+    let admission_fd: i32 = if admission_kind != 0u64 { ws_lock_slots(registry, wid, "active", 8u64) } else { -1i32 }
+    if admission_kind != 0u64 && admission_fd < 0i32 {
+        if admission_kind == 2u64 {
+            return Option<str>.Some(mcp_json_response(id_raw, mcpwf_error("unavailable")))
+        }
+        if admission_kind == 3u64 {
+            return Option<str>.Some(mcp_json_response(id_raw, mcpw_error_result("unavailable", "workspace reader busy")))
+        }
+        return Option<str>.Some(mcp_json_error_response(id_raw, -32603i64, "workspace reader busy"))
+    }
+    defer unlock_dir(admission_fd)
     if method == "initialize" {
         let protocol: str = "2025-11-25"
         match params_field {
@@ -307,7 +341,19 @@ priv fn mcpw_handle_line(registry: str, wid: str, edit: bool, files: bool, brows
             return Option<str>.Some(mcp_simple_result(id_raw, result))
         }
         if uri.starts_with("stow://workspaces/") {
+            let page_kind: u64 = mcpwf_page_lock_kind(wid, uri.clone())
+            let scan_fd: i32 = if page_kind == 1u64 { ws_lock_slots(registry, wid, "scan", 1u64) } else { -1i32 }
+            if page_kind == 1u64 && scan_fd < 0i32 {
+                return Option<str>.Some(mcp_json_error_response(id_raw, -32603i64, "workspace reader busy"))
+            }
+            let scratch_fd: i32 = if page_kind > 0u64 { ws_lock_slots(registry, wid, "scratch", 8u64) } else { -1i32 }
+            if page_kind > 0u64 && scratch_fd < 0i32 {
+                unlock_dir(scan_fd)
+                return Option<str>.Some(mcp_json_error_response(id_raw, -32603i64, "workspace reader busy"))
+            }
             let content_opt: Option<McpCheckpointContent> = mcpwf_resource_read(registry, wid, uri.clone(), edit, max_file_bytes_cfg, read_roots, write_roots)
+            unlock_dir(scratch_fd)
+            unlock_dir(scan_fd)
             let content: McpCheckpointContent = match content_opt {
                 .Some(v) => v,
                 .None => return Option<str>.Some(mcp_json_error_response(id_raw, -32602i64, "resource not found")),

@@ -101,18 +101,31 @@ priv fn mcp_http_bad_request(message: str) -> http.Response {
     http.Response.text(400u16, "${message}\n").with_content_type("text/plain; charset=utf-8")
 }
 
-priv fn mcp_object_http_route(config: McpObjectConfig, obs: std.sync.Shared<std.sync.Mutex<McpObservations>>, token: str, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+priv fn mcp_http_object_response(response: Option<str>) -> http.Response {
+    match response {
+        .Some(text) => mcp_http_json(200u16, text.clone()),
+        .None => http.Response.empty(202u16),
+    }
+}
+
+priv fn mcp_object_http_route(config: McpObjectConfig, obs: std.sync.Shared<std.sync.Mutex<McpObservations>>, admission: std.sync.Shared<std.sync.Atomic<u64>>, token: str, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     if !mcp_http_authorized(req, token) { return mcp_http_unauthorized() }
     if !(req.head.method is http.Method.Post) { return mcp_http_method_not_allowed() }
     let body_vec: Vec<u8> = http.Request.body_bytes(req).to_vec()
     if body_vec.len() == 0u64 { return mcp_http_bad_request("empty request body") }
-    let response: Option<str> = std.sync.Shared.with_mutex<McpObservations, Option<str>>(obs, |mut current: McpObservations| -> Option<str> {
-        mcp_http_object_exchange(config, mut current, body_vec.view_of())
-    })
-    match response {
-        .Some(text) => mcp_http_json(200u16, text),
-        .None => http.Response.empty(202u16),
+    if mcp_http_object_is_tool_call(body_vec.view_of()) {
+        if !mcp_call_admission_try(admission) {
+            return mcp_http_json(200u16, mcp_http_object_busy_response(body_vec.view_of()))
+        }
+        let response: Option<str> = std.sync.Shared.with_mutex<McpObservations, Option<str>>(obs, |mut current: McpObservations| -> Option<str> {
+            mcp_http_object_exchange(config, mut current, body_vec.view_of())
+        })
+        mcp_call_admission_release(admission)
+        return mcp_http_object_response(response)
     }
+    let local_obs: McpObservations = mcp_observations_empty()
+    let response: Option<str> = mcp_http_object_exchange(config, mut local_obs, body_vec.view_of())
+    mcp_http_object_response(response)
 }
 
 priv fn mcp_workspace_http_route(registry: str, wid: str, cfg: McpWorkspaceProfileConfig, token: str, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
@@ -122,12 +135,12 @@ priv fn mcp_workspace_http_route(registry: str, wid: str, cfg: McpWorkspaceProfi
     if body_vec.len() == 0u64 { return mcp_http_bad_request("empty request body") }
     let response: Option<str> = mcpw_handle_body(registry, wid, cfg, body_vec.view_of())
     match response {
-        .Some(text) => mcp_http_json(200u16, text),
+        .Some(text) => mcp_http_json(200u16, text.clone()),
         .None => http.Response.empty(202u16),
     }
 }
 
-pub layer McpObjectHttp(config: McpObjectConfig, obs: std.sync.Shared<std.sync.Mutex<McpObservations>>, token: str): http.App needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+pub layer McpObjectHttp(config: McpObjectConfig, obs: std.sync.Shared<std.sync.Mutex<McpObservations>>, admission: std.sync.Shared<std.sync.Atomic<u64>>, token: str): http.App needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Get, "/*rest", 1u32)?
         b.add(http.Method.Post, "/*rest", 2u32)?
@@ -136,7 +149,7 @@ pub layer McpObjectHttp(config: McpObjectConfig, obs: std.sync.Shared<std.sync.M
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        mcp_object_http_route(config, obs, token, req)
+        mcp_object_http_route(config, obs, admission, token, req)
     }
 }
 
@@ -178,7 +191,8 @@ pub fn run_mcp_object_http(config: McpObjectConfig, addr: str, token: str, allow
     let watcher: std.sys.SignalWatcher = try { std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])? }
         catch { std.sys.IoError { .. } => { std.sys.Net.close_quiet(move listener); return 1u8 } }
     let obs: std.sync.Shared<std.sync.Mutex<McpObservations>> = std.sync.Shared.new_mutex<McpObservations>(mcp_observations_empty())
-    let outcome: Result<(), str> = provide { McpObjectHttp(config, obs, token) } {
+    let admission: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    let outcome: Result<(), str> = provide { McpObjectHttp(config, obs, admission, token) } {
         try {
             http.serve_on_signals(listener, watcher, options, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
             Result<(), str>.Ok(())
@@ -188,6 +202,7 @@ pub fn run_mcp_object_http(config: McpObjectConfig, addr: str, token: str, allow
         }
     }
     std.sync.Shared.release_mutex<McpObservations>(move obs)
+    std.sync.Shared.release_atomic<u64>(move admission)
     std.sys.Net.close_quiet(move listener)
     std.sys.SignalWatcher.close(move watcher) ?? ()
     match outcome {

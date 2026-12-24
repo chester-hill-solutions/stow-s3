@@ -77,6 +77,26 @@ pub fn ws_lock_checkpoint_removal(registry: str, checkpoint_id: str) -> i32 need
     ws_lock_nb(parent, path, std.os.FlockMode.ExclusiveNonBlocking)
 }
 
+/// Takes one of the limit exclusive non-blocking slots for a workspace-scoped
+/// in-process or cross-transport admission bound. Slot files live under the
+/// registry so separate MCP transports sharing a workspace coordinate too.
+pub fn ws_lock_slots(registry: str, workspace_id: str, kind: str, limit: u64) -> i32 needs { std.sys.Fs } {
+    if std.os.target() is .Wasm { return -1i32 }
+    if limit == 0u64 { return -1i32 }
+    let parent: str = std.path.join(std.path.join(registry, ".stow"), "mcp-locks")
+    let _ = try { std.sys.Fs.make_dir_all(parent.clone())?; true } catch { std.sys.IoError { .. } => false }
+    let base: str = "${workspace_id}-${kind}-"
+    let slot: u64 = 0u64
+    while slot < limit {
+        let path: str = std.path.join(parent, "${base}${slot}.lock")
+        let fd: i32 = ws_lock_nb(parent, path, std.os.FlockMode.ExclusiveNonBlocking)
+        if fd >= 0i32 { return fd }
+        if fd == -1i32 { return -1i32 }
+        slot += 1u64
+    }
+    -2i32
+}
+
 pub fn ws_lock_session(root: str) -> i32 needs { std.sys.Fs } {
     let meta: str = std.path.join(root, ".stow")
     let path: str = std.path.join(meta.clone(), "session.lock")

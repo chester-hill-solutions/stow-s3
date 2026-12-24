@@ -571,9 +571,10 @@ per-key ordering, retry/discard routes, lost-reply reconciliation, write-ahead
 prepared intents with startup recovery, persisted upstream provenance that
 survives cache eviction/restart, and payload rehydration from the local object
 store for Go-origin PUT entries. Portable object checkpoints, capture deadlines, checkpoint policy
-files and Go-compatible file-save barriers are also implemented. The remaining
-parity is narrow: the remaining app-level gap is concurrent MCP call admission
-semantics; Go embedding-only policy source callbacks stay on the Go API surface.
+files and Go-compatible file-save barriers are also implemented. MCP object and
+workspace profiles enforce concurrent call admission and busy responses across
+parallel HTTP transport calls. Go embedding-only policy source callbacks stay on
+the Go API surface.
 Run-through caches reconcile their index on startup, enforce TTL/limits against
 persisted entries and hold eviction during bulk prewarm. File-save journal barriers validate full Go
 record seals, integrity and phase proofs, and run-through live writes prepare

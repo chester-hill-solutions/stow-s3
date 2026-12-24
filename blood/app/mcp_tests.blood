@@ -87,3 +87,48 @@ test "mcp read-only profile refuses saves" {
         assert refused.contains("\"outcome\":\"unknown\"")
     }
 }
+
+test "mcp object call admission bounds parallel tools calls" {
+    let active: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+    let i: u64 = 0u64
+    while i < MCP_MAX_CONCURRENT_CALLS {
+        assert mcp_call_admission_try(active)
+        i += 1u64
+    }
+    assert !mcp_call_admission_try(active)
+    mcp_call_admission_release(active)
+    assert mcp_call_admission_try(active)
+    let body: Vec<u8> = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\"}")
+    assert mcp_http_object_is_tool_call(body.view_of())
+    let busy: str = mcp_http_object_busy_response(body.view_of())
+    assert busy.contains("\"id\":7")
+    assert busy.contains("\"isError\":true")
+    assert busy.contains("\"code\":\"busy\"")
+    assert busy.contains("\"outcome\":\"unknown\"")
+    std.sync.Shared.release_atomic<u64>(move active)
+}
+
+test "mcp workspace admission slots coordinate parallel bounds" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let temp = std.r#test.TempDir.with_prefix("stow-mcp-lock-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let registry: str = std.r#test.TempDir.path(temp)
+        let first: i32 = ws_lock_slots(registry, "ws", "active", 2u64)
+        assert first >= 0i32
+        let second: i32 = ws_lock_slots(registry, "ws", "active", 2u64)
+        assert second >= 0i32
+        let third: i32 = ws_lock_slots(registry, "ws", "active", 2u64)
+        assert third < 0i32
+        unlock_dir(second)
+        let fourth: i32 = ws_lock_slots(registry, "ws", "active", 2u64)
+        assert fourth >= 0i32
+        unlock_dir(first)
+        unlock_dir(fourth)
+    }
+}
+
+test "mcp workspace page admission distinguishes scans from continuations" {
+    assert mcpwf_page_lock_kind("ws", "stow://workspaces/ws/v1") == 0u64
+    assert mcpwf_page_lock_kind("ws", "stow://workspaces/ws/tree-pages/v1/QQ") == 1u64
+    assert mcpwf_page_lock_kind("ws", "stow://workspaces/ws/tree-pages/v1/QQ/MQ") == 2u64
+}

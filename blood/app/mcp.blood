@@ -29,6 +29,50 @@ pub fn mcp_observations_empty() -> McpObservations {
     McpObservations { entries: Vec.new<McpObservation>() }
 }
 
+pub const MCP_MAX_CONCURRENT_CALLS: u64 = 8u64
+
+pub fn mcp_call_admission_try(active: std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
+    active.with(|counter: std.sync.Atomic<u64>| -> bool {
+        loop {
+            let current: u64 = counter.load(std.sync.Ordering.Acquire)
+            if current >= MCP_MAX_CONCURRENT_CALLS { return false }
+            let (_, won): (u64, bool) = counter.compare_exchange(current, current + 1u64, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+            if won { return true }
+        }
+    })
+}
+
+pub fn mcp_call_admission_release(active: std.sync.Shared<std.sync.Atomic<u64>>) {
+    active.with(|counter: std.sync.Atomic<u64>| -> () {
+        let _ = counter.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+    })
+}
+
+priv fn mcp_http_request_id(body: [u8]) -> str {
+    let root: std.json.Cursor = std.json.Cursor.new(body)
+    let id_field: Option<std.json.Cursor> = try { root.opt_field("id")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+    match id_field {
+        .Some(cursor) => match try { Option<[u8]>.Some(cursor.raw()?) } catch { std.json.Bad { .. } => Option<[u8]>.None } {
+            .Some(raw) => std.text.from_utf8_lossy(raw),
+            .None => "null",
+        },
+        .None => "null",
+    }
+}
+
+pub fn mcp_http_object_is_tool_call(body: [u8]) -> bool {
+    let root: std.json.Cursor = std.json.Cursor.new(body)
+    let method_opt: Option<str> = try { Option<str>.Some(root.str_or("method", "")?) } catch { std.json.Bad { .. } => Option<str>.None }
+    match method_opt {
+        .Some(method) => method == "tools/call",
+        .None => false,
+    }
+}
+
+pub fn mcp_http_object_busy_response(body: [u8]) -> str {
+    mcp_json_response(mcp_http_request_id(body), mcp_envelope_err("unknown", false, "busy"))
+}
+
 pub struct McpObjectConfig {
     dir: str,
     bucket: str,
