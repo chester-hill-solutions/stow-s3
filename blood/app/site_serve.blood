@@ -1,0 +1,390 @@
+/// Static file server for the built Stow marketing site.
+namespace stow_blood;
+
+priv const SITE_CACHE_STATIC: str = "public, max-age=3600";
+priv const SITE_CACHE_HTML: str = "no-cache";
+priv const SITE_USAGE: str = "usage: stow-s3 site serve [--host HOST] [--port N] [--dir DIR] [--help]\n";
+
+priv fn site_print_usage() needs { std.sys.Stdio } {
+    print_out(SITE_USAGE)
+}
+
+priv fn site_with_headers(move resp: http.Response) -> http.Response {
+    let out: http.Response = resp.with_header("X-Content-Type-Options", "nosniff")
+    out.with_header("Referrer-Policy", "strict-origin-when-cross-origin")
+}
+
+priv fn site_error(status: u16, message: str) -> http.Response {
+    let resp: http.Response = http.Response.text(status, "${message}\n").with_content_type("text/plain; charset=utf-8")
+    let out: http.Response = resp.with_header("Cache-Control", "no-store")
+    site_with_headers(move out)
+}
+
+priv fn site_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    match try { Option<std.sys.Stat>.Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => Option<std.sys.Stat>.None } {
+        .Some(st) => Option<std.sys.Stat>.Some(st),
+        .None => Option<std.sys.Stat>.None,
+    }
+}
+
+priv fn site_is_file(path: str) -> bool needs { std.sys.Fs } {
+    match site_stat(path) {
+        .Some(st) => st.kind is std.sys.FileKind.File,
+        .None => false,
+    }
+}
+
+priv fn site_decode_path(raw: str) -> Option<str> {
+    let decoded: Vec<u8> = try { std.enc.percent_decode_bytes(std.bytes.of_str(raw))? }
+    catch { std.Malformed { .. } => return Option<str>.None }
+    if !std.bytes.is_valid_utf8(decoded.view_of()) {
+        return Option<str>.None
+    }
+    Option<str>.Some(std.text.from_utf8_lossy(decoded))
+}
+
+/// Maps a decoded URL path to a path under root, refusing traversal, NUL/control bytes and
+/// backslashes so a Windows host cannot treat a URL segment as a path separator.
+priv fn site_resolve(root: str, decoded: str) -> Option<str> {
+    if decoded.len() == 0u64 || decoded.byte(0u64) != 47u8 {
+        return Option<str>.None
+    }
+    let target: str = root.clone()
+    for segment in decoded.split("/") {
+        if segment == "" || segment == "." {
+            continue
+        }
+        if segment == ".." {
+            return Option<str>.None
+        }
+        for i in 0..segment.len() {
+            let b: u8 = segment.byte(i)
+            if b < 32u8 || b == 127u8 || b == 92u8 {
+                return Option<str>.None
+            }
+        }
+        target = std.path.join(target, segment)
+    }
+    Option<str>.Some(target)
+}
+
+priv fn site_extension(path: str) -> str {
+    let dot: u64 = path.len()
+    let slash: u64 = path.len()
+    for i in 0..path.len() {
+        let b: u8 = path.byte(i)
+        if b == 47u8 {
+            slash = i
+            dot = path.len()
+        } else if b == 46u8 {
+            dot = i
+        }
+    }
+    if dot >= path.len() || dot == slash + 1u64 {
+        return ""
+    }
+    std.text.lower(path[dot + 1u64..path.len()])
+}
+
+pub fn site_content_type(path: str) -> str {
+    let ext: str = site_extension(path)
+    if ext == "html" || ext == "htm" { return "text/html; charset=utf-8" }
+    if ext == "css" { return "text/css; charset=utf-8" }
+    if ext == "js" || ext == "mjs" { return "text/javascript; charset=utf-8" }
+    if ext == "json" { return "application/json" }
+    if ext == "md" { return "text/markdown; charset=utf-8" }
+    if ext == "txt" { return "text/plain; charset=utf-8" }
+    if ext == "svg" { return "image/svg+xml" }
+    if ext == "webmanifest" { return "application/manifest+json" }
+    if ext == "xml" { return "application/xml" }
+    if ext == "png" { return "image/png" }
+    if ext == "jpg" || ext == "jpeg" { return "image/jpeg" }
+    if ext == "gif" { return "image/gif" }
+    if ext == "webp" { return "image/webp" }
+    if ext == "avif" { return "image/avif" }
+    if ext == "ico" { return "image/x-icon" }
+    if ext == "woff" { return "font/woff" }
+    if ext == "woff2" { return "font/woff2" }
+    if ext == "ttf" { return "font/ttf" }
+    if ext == "otf" { return "font/otf" }
+    if ext == "wasm" { return "application/wasm" }
+    if ext == "mp4" { return "video/mp4" }
+    if ext == "webm" { return "video/webm" }
+    if ext == "pdf" { return "application/pdf" }
+    "application/octet-stream"
+}
+
+priv fn site_media_quality(accept: str, media: str) -> f64 {
+    let best: f64 = -1.0
+    for part in accept.split(",") {
+        let bits: Vec<str> = part.split(";")
+        if bits.len() == 0u64 {
+            continue
+        }
+        let token: str = std.text.lower(std.text.trim(bits[0]))
+        if token != media && token != "*/*" {
+            continue
+        }
+        let q: f64 = 1.0
+        let j: u64 = 1u64
+        while j < bits.len() {
+            let param: str = std.text.trim(bits[j])
+            let eq: u64 = try { param.find("=")? } catch { std.NotFound { .. } => param.len() }
+            if eq < param.len() {
+                let name: str = std.text.lower(std.text.trim(param[0u64..eq]))
+                if name == "q" {
+                    let raw: str = std.text.trim(param[eq + 1u64..param.len()])
+                    q = try { std.num.parse_f64(raw)? }
+                        catch { std.Malformed { .. } => 0.0 }
+                }
+            }
+            j += 1u64
+        }
+        if q > best {
+            best = q
+        }
+    }
+    best
+}
+
+pub fn site_prefers_markdown(accept: str) -> bool {
+    site_media_quality(accept, "text/markdown") > site_media_quality(accept, "text/html")
+}
+
+priv fn site_send_file(path: str, content_type: str, vary: bool) -> http.Response needs { std.sys.Fs } {
+    let data: Vec<u8> = match try { Option<Vec<u8>>.Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => Option<Vec<u8>>.None } {
+        .Some(bytes) => bytes,
+        .None => return site_error(404u16, "Not Found"),
+    }
+    let is_html: bool = content_type.starts_with("text/html")
+    let cache: str = if is_html { SITE_CACHE_HTML } else { SITE_CACHE_STATIC }
+    let resp: http.Response = http.Response.bytes(200u16, move data).with_content_type(content_type)
+    resp = resp.with_header("Cache-Control", cache)
+    if vary {
+        resp = resp.with_header("Vary", "Accept")
+    }
+    site_with_headers(move resp)
+}
+
+/// Answers GET/HEAD for one request against the static document root.
+pub fn site_handle_request(root: str, mut req: http.Request) -> http.Response needs { std.sys.Fs } {
+    if !(req.head.method is http.Method.Get) && !(req.head.method is http.Method.Head) {
+        return site_with_headers(http.Response.wrong_method("GET, HEAD"))
+    }
+    let raw_path: str = std.text.from_utf8_lossy(http.Request.path(req))
+    let query: str = std.text.from_utf8_lossy(http.Request.query(req))
+    let accept: str = http.Request.header(req, "Accept") ?? ""
+    let decoded: str = match site_decode_path(raw_path) {
+        .Some(value) => value,
+        .None => return site_error(400u16, "Bad Request"),
+    }
+    let resolved: str = match site_resolve(root, decoded) {
+        .Some(value) => value,
+        .None => return site_error(400u16, "Bad Request"),
+    }
+    let target: str = resolved
+    let stat: Option<std.sys.Stat> = site_stat(target)
+    match stat {
+        .Some(info) => {
+            if info.kind is std.sys.FileKind.Dir {
+                if !decoded.ends_with("/") {
+                    let location: str = if query == "" {
+                        "${raw_path}/"
+                    } else {
+                        "${raw_path}/?${query}"
+                    }
+                    let redirect: http.Response = http.Response.status(301u16).with_header("Location", location)
+                    return site_with_headers(move redirect)
+                }
+                let index_html: str = std.path.join(target, "index.html")
+                if site_is_file(index_html) {
+                    target = index_html
+                } else {
+                    let index_md: str = std.path.join(target, "index.md")
+                    if site_is_file(index_md) {
+                        return site_send_file(index_md, "text/markdown; charset=utf-8", false)
+                    }
+                    return site_error(404u16, "Not Found")
+                }
+            } else if !(info.kind is std.sys.FileKind.File) {
+                return site_error(404u16, "Not Found")
+            }
+        },
+        .None => return site_error(404u16, "Not Found"),
+    }
+    let file_name: Option<str> = try { Option<str>.Some(std.path.file_name(target)?) }
+        catch { std.NotFound { .. } => Option<str>.None }
+    match file_name {
+        .Some(name) => if name == "index.html" {
+            let parent: Option<str> = try { Option<str>.Some(std.path.parent(target)?) }
+                catch { std.NotFound { .. } => Option<str>.None }
+            match parent {
+                .Some(dir) => {
+                    let alternate: str = std.path.join(dir, "agent.md")
+                    if site_is_file(alternate) {
+                        if site_prefers_markdown(accept) {
+                            return site_send_file(alternate, "text/markdown; charset=utf-8", true)
+                        }
+                        return site_send_file(target, "text/html; charset=utf-8", true)
+                    }
+                },
+                .None => {},
+            }
+        },
+        .None => {},
+    }
+    let content_type: str = site_content_type(target)
+    site_send_file(target, content_type, false)
+}
+
+/// Mounts the static site document root as an HTTP application.
+pub layer SiteStatic(root: str): http.App needs { std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/*rest", 1u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        site_handle_request(root, mut req)
+    }
+}
+
+pub fn run_site_cmd(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Clock } {
+    if args.len() <= start {
+        site_print_usage()
+        return 1u8
+    }
+    let first: str = args[start]
+    if first == "--help" || first == "-h" || first == "--h" || first == "-help" || first == "help" {
+        site_print_usage()
+        return 0u8
+    }
+    if first != "serve" {
+        std.sys.Stdio.eprintln("stow_blood: unknown site command ${first}")
+        site_print_usage()
+        return 1u8
+    }
+    let host: str = "127.0.0.1"
+    let port: u16 = 8080u16
+    let dir: str = "site/.build"
+    let i: u64 = start + 1u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--help" || arg == "-h" || arg == "--h" || arg == "-help" {
+            site_print_usage()
+            return 0u8
+        } else if arg == "--host" || arg == "--host=" || arg.starts_with("--host=") {
+            let value: str = if arg == "--host" {
+                if i + 1u64 >= args.len() {
+                    std.sys.Stdio.eprintln("stow_blood: --host requires a value")
+                    return 1u8
+                }
+                i += 1u64
+                std.text.trim(args[i]).clone()
+            } else {
+                std.text.trim(arg[7u64..arg.len()]).clone()
+            }
+            if value == "" || parse_ipv4_bits(value) is .None {
+                std.sys.Stdio.eprintln("stow_blood: invalid --host ${value}")
+                return 1u8
+            }
+            host = value
+        } else if arg == "--port" || arg.starts_with("--port=") {
+            let value: str = if arg == "--port" {
+                if i + 1u64 >= args.len() {
+                    std.sys.Stdio.eprintln("stow_blood: --port requires a value")
+                    return 1u8
+                }
+                i += 1u64
+                std.text.trim(args[i]).clone()
+            } else {
+                std.text.trim(arg[7u64..arg.len()]).clone()
+            }
+            let parsed: Option<u64> = try { Option<u64>.Some(std.num.parse_u64(value)?) }
+                catch { std.Malformed { .. } => Option<u64>.None, std.Overflow { .. } => Option<u64>.None }
+            match parsed {
+                .Some(raw) => if raw <= 65535u64 {
+                    port = raw.to_u16()
+                } else {
+                    std.sys.Stdio.eprintln("stow_blood: invalid --port ${value}")
+                    return 1u8
+                },
+                .None => {
+                    std.sys.Stdio.eprintln("stow_blood: invalid --port ${value}")
+                    return 1u8
+                },
+            }
+        } else if arg == "--dir" || arg.starts_with("--dir=") {
+            let value: str = if arg == "--dir" {
+                if i + 1u64 >= args.len() {
+                    std.sys.Stdio.eprintln("stow_blood: --dir requires a value")
+                    return 1u8
+                }
+                i += 1u64
+                args[i].clone()
+            } else {
+                arg[6u64..arg.len()].clone()
+            }
+            if value == "" {
+                std.sys.Stdio.eprintln("stow_blood: --dir requires a value")
+                return 1u8
+            }
+            dir = value
+        } else {
+            std.sys.Stdio.eprintln("stow_blood: unknown site flag ${arg}")
+            site_print_usage()
+            return 1u8
+        }
+        i += 1u64
+    }
+    let root_info: Option<std.sys.Stat> = site_stat(dir)
+    match root_info {
+        .Some(info) => if !(info.kind is std.sys.FileKind.Dir) {
+            std.sys.Stdio.eprintln("stow_blood: no such directory: ${dir}")
+            return 2u8
+        },
+        .None => {
+            std.sys.Stdio.eprintln("stow_blood: no such directory: ${dir}")
+            return 2u8
+        },
+    }
+    let bind_addr: u32 = parse_ipv4_bits(host) ?? http.LOOPBACK
+    let listener: std.os.Fd = try { http.listen_on(bind_addr, port)? }
+        catch { std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("stow_blood: failed to listen on ${host}:${port}")
+            return 1u8
+        } }
+    let actual_port: u16 = try { std.sys.Net.local_port(listener)? }
+        catch { std.sys.IoError { .. } => port }
+    let shown_host: str = if host == "0.0.0.0" { "127.0.0.1" } else { host.clone() }
+    print_out("site listening on http://${shown_host}:${actual_port}\n")
+    let watcher: std.sys.SignalWatcher = try { std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])? }
+        catch { std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(move listener)
+            return 1u8
+        } }
+    let options: http.ServeOptions = http.ServeOptions {
+        addr: bind_addr,
+        config: http.Config { max_body: 65536u64 },
+        max_conns: 0u64,
+        tick_ms: Option<u64>.None,
+        drain_ms: 5000u64,
+    }
+    let outcome: Result<(), str> = provide { SiteStatic(dir.clone()) } {
+        try {
+            http.serve_on_signals(listener, watcher, options, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
+            Result<(), str>.Ok(())
+        } catch {
+            std.sys.IoError { .. } => Result<(), str>.Err("site server i/o error"),
+            _ => Result<(), str>.Err("site route conflict"),
+        }
+    }
+    std.sys.Net.close_quiet(move listener)
+    std.sys.SignalWatcher.close(move watcher) ?? ()
+    match outcome {
+        .Ok(_) => 0u8,
+        .Err(message) => {
+            std.sys.Stdio.eprintln("stow_blood: ${message}")
+            1u8
+        },
+    }
+}

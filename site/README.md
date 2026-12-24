@@ -3,7 +3,7 @@
 The static marketing site is hosted by the `stow-site` Cloudflare Worker in the
 Chester Hill Solutions account at https://stow.chesterhillsolutions.ca.
 The checked-in configuration serves only built website assets and documentation
-pages. Local preview scripts, build tools and package metadata are excluded from
+pages. Preview tooling, build tools and package metadata are excluded from
 uploads. Markdown guides are rendered from the repository sources with the
 route manifest in `docs.mjs`.
 
@@ -25,7 +25,16 @@ npx cf deploy
 
 Run `npm run build:cloudflare` again after any source change before deployment.
 It performs only a local build and needs no Cloudflare credentials. Preview the complete
-output from the repository root with `python3 -m http.server 8080 --directory site/.build`.
+output from the repository root with the Blood-native static server:
+
+```sh
+make blood-app
+bin/stow-blood site serve --dir site/.build --port 8080
+```
+
+It serves `agent.md` when a client requests `/` or an index page with an `Accept`
+header that prefers `text/markdown` over `text/html`, applies the site's cache and
+security headers, and rejects path traversal.
 Agent-readable instructions are available at `/agent.md`, and `/llms.txt` links
 to the current API contracts. Add new public guides to `docs.mjs`; the build
 rewrites links between published sources into site routes and supplies navigation,

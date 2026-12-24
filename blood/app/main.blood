@@ -674,7 +674,7 @@ priv fn backend_kind(name: str) -> Option<str> {
 }
 
 priv fn print_help() needs { std.sys.Stdio } {
-    print_out("usage: stow-s3 <command> [flags]\n\ncommands:\n  serve       start the S3-compatible server\n  doctor      report whether this machine can run a stow-s3 session\n  mcp         expose scoped storage tools over stdio and HTTP\n  prewarm     fetch exact keys into the read-through cache\n  workspace   manage workspaces, checkpoints, archives and handoffs\n\n")
+    print_out("usage: stow-s3 <command> [flags]\n\ncommands:\n  serve       start the S3-compatible server\n  doctor      report whether this machine can run a stow-s3 session\n  mcp         expose scoped storage tools over stdio and HTTP\n  prewarm     fetch exact keys into the read-through cache\n  workspace   manage workspaces, checkpoints, archives and handoffs\n  site        serve the built marketing site for local preview\n\n")
     print_out("serve flags: [--port N] [--data-dir DIR] [--backend blood|filesystem|memory] [--memory]\n")
     print_out("       [--access-key KEY] [--secret-key SECRET] [--region REGION] [--ready-fd N]\n")
     print_out("       [--tls-cert FILE --tls-key FILE] [--admin-token TOKEN] [--cors-origin ORIGIN]...\n")
@@ -784,6 +784,9 @@ priv fn dispatch_before_serve() -> Option<u8> needs { std.sys.Stdio, std.sys.Env
         }
         if cmd == "workspace" {
             return Option<u8>.Some(run_workspace_cmd(args, 1u64))
+        }
+        if cmd == "site" {
+            return Option<u8>.Some(run_site_cmd(args, 1u64))
         }
         if !cmd.starts_with("-") && cmd != "serve" {
             std.sys.Stdio.eprintln("stow_blood: unknown command ${cmd}")
