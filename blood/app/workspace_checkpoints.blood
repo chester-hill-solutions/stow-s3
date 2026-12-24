@@ -248,6 +248,19 @@ pub fn ws_checkpoint_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs,
         .Some(v) => v,
         .None => { std.sys.Stdio.eprintln("workspace not found: ${id}"); return false },
     }
+    let registry_lock: i32 = ws_lock_registry_mutation(registry.clone())
+    if registry_lock < 0i32 {
+        std.sys.Stdio.eprintln("workspace: workspace registry is busy")
+        return false
+    }
+    let capture_lock: i32 = ws_lock_capture(registry.clone(), id.clone())
+    if capture_lock < 0i32 {
+        unlock_dir(registry_lock)
+        std.sys.Stdio.eprintln("workspace: another capture of this workspace is in progress: ${id}")
+        return false
+    }
+    defer unlock_dir(registry_lock)
+    defer unlock_dir(capture_lock)
     let working: str = ws_field(record, "root")
     let parent: str = ws_flag(args, start, "parent")
     if parent != "" {
@@ -821,11 +834,34 @@ pub fn ws_collect_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, st
                 let owned: bool = ws_bool_field(record, "owned")
                 let last_used: str = if ws_field(record, "last_used") != "" { ws_field(record, "last_used") } else { ws_field(record, "created") }
                 let used_ns: i64 = ws_epoch_ns(last_used)
-                let reason: str = if ttl == 0u64 { "no-ttl" } else if !owned { "adopted" } else if now_ns <= used_ns + ttl.to_i64() * 1_000_000_000i64 { "not-expired" } else { "expired" }
-                let removed: bool = reason == "expired"
-                if removed {
-                    let _ = try { std.os.remove_all(dir.clone())?; true } catch { std.os.Errno { .. } => false }
-                    let _ = try { std.sys.Fs.remove(ws_record_path(registry, id))?; true } catch { std.sys.IoError { .. } => false }
+                let dir_present: bool = try { let st: std.sys.Stat = std.sys.Fs.stat(dir.clone())?; st.kind is std.sys.FileKind.Dir }
+                    catch { std.sys.IoError { .. } => false }
+                let live_probe: i32 = if dir_present { ws_probe_session(dir.clone()) } else { 0i32 }
+                let reason: str = if live_probe < 0i32 {
+                    "unreadable: session lock unavailable"
+                } else if live_probe == 1i32 {
+                    "in-use"
+                } else if !owned {
+                    "adopted"
+                } else if ttl == 0u64 {
+                    "no-ttl"
+                } else if now_ns <= used_ns + ttl.to_i64() * 1_000_000_000i64 {
+                    "not-expired"
+                } else {
+                    "expired"
+                }
+                let removed: bool = false
+                if reason == "expired" {
+                    match ws_remove_registered_workspace(registry, id, dir, true) {
+                        .Ok(_) => { removed = true },
+                        .Err(message) => {
+                            if message.contains("live session") {
+                                reason = "in-use"
+                            } else {
+                                reason = "unreadable: ${message}"
+                            }
+                        },
+                    }
                 }
                 let item: str = "{\"id\":"
                 item.push(json_string(id.clone()))
@@ -852,7 +888,7 @@ pub fn ws_collect_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, st
     true
 }
 
-pub fn ws_prune_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+pub fn ws_prune_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
     let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), ws_flag(args, start, "team"))
     let include_adopted: bool = ws_flag_bool(args, start, "include-adopted")
     let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(registry.clone())? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
@@ -870,10 +906,17 @@ pub fn ws_prune_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.
                 let present: bool = try { let st: std.sys.Stat = std.sys.Fs.stat(dir.clone())?; st.kind is std.sys.FileKind.Dir }
                     catch { std.sys.IoError { .. } => false }
                 let reason: str = if present { "present" } else if owned { "pruned" } else if include_adopted { "pruned-adopted" } else { "gone-adopted" }
-                let removed: bool = reason == "pruned" || reason == "pruned-adopted"
-                if removed {
-                    let _ = try { std.sys.Fs.remove(ws_record_path(registry, id))?; true } catch { std.sys.IoError { .. } => false }
-                    removed_count += 1u64
+                let removed: bool = false
+                if reason == "pruned" || reason == "pruned-adopted" {
+                    match ws_remove_registered_workspace(registry, id, dir, false) {
+                        .Ok(_) => {
+                            removed = true
+                            removed_count += 1u64
+                        },
+                        .Err(message) => {
+                            reason = "unreadable: ${message}"
+                        },
+                    }
                 }
                 let item: str = "{\"id\":"
                 item.push(json_string(id.clone()))

@@ -147,6 +147,17 @@ priv fn mcpwc_create_or_resolve(registry: str, wid: str, max_bytes_cfg: i64, max
         .Some(v) => v,
         .None => return mcpw_error_result("invalid_request", "workspace not found"),
     }
+    let registry_lock: i32 = ws_lock_registry_mutation(registry)
+    if registry_lock < 0i32 {
+        return mcpw_error_result("unavailable", "workspace registry is busy")
+    }
+    let capture_lock: i32 = ws_lock_capture(registry, wid)
+    if capture_lock < 0i32 {
+        unlock_dir(registry_lock)
+        return mcpw_error_result("unavailable", "workspace capture unavailable")
+    }
+    defer unlock_dir(registry_lock)
+    defer unlock_dir(capture_lock)
     let working: str = ws_field(record, "root")
     if parent != "" {
         if !wca_valid_id(parent) { return mcpw_error_result("invalid_request", "invalid parent checkpoint") }

@@ -26,3 +26,69 @@ pub fn unlock_dir(raw: i32) needs { std.sys.Fs } {
     let file: std.os.Fd = std.os.from_raw(raw)
     std.sys.Fs.close_quiet(move file)
 }
+priv fn ws_lock_nb(parent: str, path: str, mode: std.os.FlockMode) -> i32 needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false }
+    let file: std.os.Fd = try { std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate)? }
+        catch { std.sys.IoError { .. } => return -1i32 }
+    try { std.sys.Fs.lock(file, mode)? }
+    catch { std.sys.IoError { .. } => {
+        std.sys.Fs.close_quiet(move file)
+        return -2i32
+    } }
+    std.os.into_raw(move file)
+}
+
+pub fn ws_lock_registry_mutation(registry: str) -> i32 needs { std.sys.Fs } {
+    let parent: str = std.path.join(std.path.join(registry, ".stow"), "capture-locks")
+    let path: str = std.path.join(parent.clone(), "registry_mutation.lock")
+    ws_lock_nb(parent, path, std.os.FlockMode.ExclusiveNonBlocking)
+}
+
+pub fn ws_lock_capture(registry: str, workspace_id: str) -> i32 needs { std.sys.Fs } {
+    let parent: str = std.path.join(registry, "capture-locks")
+    let path: str = std.path.join(parent.clone(), "${workspace_id}.lock")
+    ws_lock_nb(parent, path, std.os.FlockMode.ExclusiveNonBlocking)
+}
+
+pub fn ws_lock_reader_shared(registry: str, workspace_id: str) -> i32 needs { std.sys.Fs } {
+    let parent: str = std.path.join(std.path.join(std.path.join(registry, ".stow"), "readers"), "capture-locks")
+    let path: str = std.path.join(parent.clone(), "${workspace_id}.lock")
+    ws_lock_nb(parent, path, std.os.FlockMode.SharedNonBlocking)
+}
+
+pub fn ws_lock_reader_removal(registry: str, workspace_id: str) -> i32 needs { std.sys.Fs } {
+    let parent: str = std.path.join(std.path.join(std.path.join(registry, ".stow"), "readers"), "capture-locks")
+    let path: str = std.path.join(parent.clone(), "${workspace_id}.lock")
+    ws_lock_nb(parent, path, std.os.FlockMode.ExclusiveNonBlocking)
+}
+
+pub fn ws_lock_checkpoint_shared(registry: str, checkpoint_id: str) -> i32 needs { std.sys.Fs } {
+    let parent: str = std.path.join(std.path.join(std.path.join(registry, ".stow"), "checkpoint-locks"), "capture-locks")
+    let path: str = std.path.join(parent.clone(), "${checkpoint_id}.lock")
+    ws_lock_nb(parent, path, std.os.FlockMode.SharedNonBlocking)
+}
+
+pub fn ws_lock_checkpoint_removal(registry: str, checkpoint_id: str) -> i32 needs { std.sys.Fs } {
+    let parent: str = std.path.join(std.path.join(std.path.join(registry, ".stow"), "checkpoint-locks"), "capture-locks")
+    let path: str = std.path.join(parent.clone(), "${checkpoint_id}.lock")
+    ws_lock_nb(parent, path, std.os.FlockMode.ExclusiveNonBlocking)
+}
+
+pub fn ws_lock_session(root: str) -> i32 needs { std.sys.Fs } {
+    let meta: str = std.path.join(root, ".stow")
+    let path: str = std.path.join(meta.clone(), "session.lock")
+    ws_lock_nb(meta, path, std.os.FlockMode.ExclusiveNonBlocking)
+}
+
+pub fn ws_probe_session(root: str) -> i32 needs { std.sys.Fs } {
+    let path: str = std.path.join(std.path.join(root, ".stow"), "session.lock")
+    let file: std.os.Fd = try { std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)? }
+        catch { std.sys.IoError { kind, .. } => if kind is std.sys.IoKind.NotFound { return 0i32 } else { return -1i32 } }
+    try { std.sys.Fs.lock(file, std.os.FlockMode.ExclusiveNonBlocking)? }
+    catch { std.sys.IoError { .. } => {
+        std.sys.Fs.close_quiet(move file)
+        return 1i32
+    } }
+    std.sys.Fs.close_quiet(move file)
+    0i32
+}

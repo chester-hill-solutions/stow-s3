@@ -441,9 +441,12 @@ pub fn run_mcp_workspace(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio
         return 1u8
     }
     let max_file_bytes_cfg: i64 = if flags.max_file_bytes == 0i64 { 65536i64 } else { flags.max_file_bytes }
-    if !ws_read_text(ws_record_path(flags.registry_dir, flags.workspace_id)).is_some() {
-        std.sys.Stdio.eprintln("mcp: workspace not found: ${flags.workspace_id}")
-        return 1u8
+    let workspace_record: str = match ws_read_text(ws_record_path(flags.registry_dir, flags.workspace_id)) {
+        .Some(v) => v,
+        .None => {
+            std.sys.Stdio.eprintln("mcp: workspace not found: ${flags.workspace_id}")
+            return 1u8
+        },
     }
     let checkpoint_cfg: McpCheckpointConfig = if flags.checkpoint_selected {
         let cp_roots: Vec<str> = flags.read_roots.clone()
@@ -457,6 +460,31 @@ pub fn run_mcp_workspace(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio
     } else {
         mcpwcp_inactive()
     }
+    let _reader_lock: i32 = if flags.workspace_files {
+        let lock: i32 = ws_lock_reader_shared(flags.registry_dir.clone(), flags.workspace_id.clone())
+        if lock < 0i32 {
+            std.sys.Stdio.eprintln("mcp: workspace resources unavailable")
+            return 1u8
+        }
+        lock
+    } else { -1i32 }
+    let _session_lock: i32 = if flags.workspace_edit {
+        let root: str = ws_field(workspace_record, "root")
+        let lock: i32 = ws_lock_session(root)
+        if lock < 0i32 {
+            std.sys.Stdio.eprintln("mcp: workspace editing unavailable")
+            return 1u8
+        }
+        lock
+    } else { -1i32 }
+    let _checkpoint_lock: i32 = if checkpoint_cfg.active {
+        let lock: i32 = ws_lock_checkpoint_shared(flags.registry_dir.clone(), checkpoint_cfg.checkpoint_id.clone())
+        if lock < 0i32 {
+            std.sys.Stdio.eprintln("mcp: checkpoint resources unavailable")
+            return 1u8
+        }
+        lock
+    } else { -1i32 }
     if flags.http_addr != "" {
         let profile_cfg: McpWorkspaceProfileConfig = McpWorkspaceProfileConfig {
             edit: flags.workspace_edit,

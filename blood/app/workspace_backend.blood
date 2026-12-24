@@ -472,6 +472,16 @@ pub fn ws_resume(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys
         }
     }
     let root: str = ws_field(text, "root")
+    let root_present: bool = try { let st: std.sys.Stat = std.sys.Fs.stat(root.clone())?; st.kind is std.sys.FileKind.Dir }
+        catch { std.sys.IoError { .. } => false }
+    if root_present {
+        let session_lock: i32 = ws_lock_session(root.clone())
+        if session_lock < 0i32 {
+            std.sys.Stdio.eprintln("workspace is in use by a live session: ${root}")
+            return false
+        }
+        unlock_dir(session_lock)
+    }
     let working: str = ws_field(text, "working_directory")
     if working == "" { working = root.clone() }
     let bucket: str = ws_field(text, "bucket")
@@ -491,7 +501,67 @@ pub fn ws_resume(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys
     true
 }
 
-pub fn ws_destroy(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+pub fn ws_remove_registered_workspace(registry: str, id: str, root: str, remove_directory: bool) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let registry_lock: i32 = ws_lock_registry_mutation(registry.clone())
+    if registry_lock < 0i32 {
+        return Result<(), str>.Err("workspace: workspace registry is busy")
+    }
+    let capture_lock: i32 = ws_lock_capture(registry.clone(), id.clone())
+    if capture_lock < 0i32 {
+        unlock_dir(registry_lock)
+        return Result<(), str>.Err("workspace: another capture of this workspace is in progress: ${id}")
+    }
+    let attachment_lock: i32 = ws_lock_reader_removal(registry.clone(), id.clone())
+    if attachment_lock < 0i32 {
+        unlock_dir(capture_lock)
+        unlock_dir(registry_lock)
+        return Result<(), str>.Err("workspace is in use by a live session: read attachment: ${id}")
+    }
+    defer unlock_dir(registry_lock)
+    defer unlock_dir(capture_lock)
+    defer unlock_dir(attachment_lock)
+    match ws_recovery_hold_message(registry.clone(), id.clone(), "") {
+        .Some(message) => return Result<(), str>.Err(message),
+        .None => {},
+    }
+    let root_present: bool = root != "" && (try { let st: std.sys.Stat = std.sys.Fs.stat(root.clone())?; st.kind is std.sys.FileKind.Dir }
+        catch { std.sys.IoError { .. } => false })
+    if remove_directory && root_present {
+        let session_lock: i32 = ws_lock_session(root.clone())
+        if session_lock < 0i32 {
+            return Result<(), str>.Err("workspace is in use by a live session: ${root}")
+        }
+        defer unlock_dir(session_lock)
+    }
+    let checkpoints_dir: str = ws_join(registry.clone(), "checkpoints")
+    let cp_entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(checkpoints_dir.clone())? }
+        catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+    for entry in cp_entries {
+        let name: str = entry.name.clone()
+        if name.starts_with(".") { continue }
+        let cp_dir: str = ws_join(checkpoints_dir, name)
+        match ws_read_text(ws_join(cp_dir, "manifest.json")) {
+            .Some(mtext) => {
+                if ws_field(mtext, "workspace_id") == id {
+                    let cp_lock: i32 = ws_lock_checkpoint_removal(registry, name)
+                    if cp_lock < 0i32 {
+                        return Result<(), str>.Err("workspace: checkpoint is in use: ${name}")
+                    }
+                    let _ = try { std.os.remove_all(cp_dir)?; true } catch { std.os.Errno { .. } => false }
+                    unlock_dir(cp_lock)
+                }
+            },
+            .None => {},
+        }
+    }
+    let _ = try { std.sys.Fs.remove(ws_record_path(registry.clone(), id.clone()))?; true } catch { std.sys.IoError { .. } => false }
+    if remove_directory && root != "" {
+        let _ = try { std.os.remove_all(root.clone())?; true } catch { std.os.Errno { .. } => false }
+    }
+    Result<(), str>.Ok(())
+}
+
+pub fn ws_destroy(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
     let id: str = ws_flag(args, start, "id")
     if id == "" { std.sys.Stdio.eprintln("workspace destroy requires --id"); return false }
     let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), ws_flag(args, start, "team"))
@@ -503,24 +573,9 @@ pub fn ws_destroy(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sy
         std.sys.Stdio.eprintln("workspace store: not destructible: ${root} already existed, so stow adopted it")
         return false
     }
-    let checkpoints_dir: str = ws_join(registry.clone(), "checkpoints")
-    let cp_entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(checkpoints_dir.clone())? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
-    for entry in cp_entries {
-        let name: str = entry.name.clone()
-        if name.starts_with(".") { continue }
-        let cp_dir: str = ws_join(checkpoints_dir, name)
-        match ws_read_text(ws_join(cp_dir, "manifest.json")) {
-            .Some(mtext) => {
-                if ws_field(mtext, "workspace_id") == id {
-                    let _ = try { std.os.remove_all(cp_dir)?; true } catch { std.os.Errno { .. } => false }
-                }
-            },
-            .None => {},
-        }
-    }
-    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
-    if root != "" {
-        let _ = try { std.os.remove_all(root.clone())?; true } catch { std.os.Errno { .. } => false }
+    match ws_remove_registered_workspace(registry, id.clone(), root, true) {
+        .Err(message) => { std.sys.Stdio.eprintln(message); return false },
+        .Ok(_) => {},
     }
     let destroyed: str = "{\"version\":1,\"workspace_id\":"
     destroyed.push(json_string(id))

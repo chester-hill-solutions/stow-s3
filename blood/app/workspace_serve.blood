@@ -16,11 +16,16 @@ pub fn ws_serve_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Stdio, s
         std.sys.Stdio.eprintln("max-request-bytes and max-concurrent-requests must be positive")
         return false
     }
+    let root: str = ws_field(record, "root")
+    let session_lock: i32 = ws_lock_session(root.clone())
+    if session_lock < 0i32 {
+        std.sys.Stdio.eprintln("workspace is in use by a live session: ${root}")
+        return false
+    }
     let listener: std.os.Fd = try { http.listen_on(http.LOOPBACK, 0u16)? }
         catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("workspace serve: failed to bind loopback endpoint"); return false } }
     let port: u16 = try { std.sys.Net.local_port(listener)? }
         catch { std.sys.IoError { .. } => 0u16 }
-    let root: str = ws_field(record, "root")
     let working: str = ws_field(record, "working_directory")
     if working == "" { working = root.clone() }
     let bucket: str = ws_field(record, "bucket")
