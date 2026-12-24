@@ -5,7 +5,7 @@ COPY --from=go /usr/local/go /usr/local/go
 ENV GOTOOLCHAIN=local CGO_ENABLED=0 GOPATH=/go BENCH_CLOUD_VERIFY=1 PATH=/usr/local/go/bin:/root/.blood/bin:$PATH
 RUN ln -s /usr/local/go/bin/go /usr/local/bin/go && ln -s /usr/local/go/bin/gofmt /usr/local/bin/gofmt
 WORKDIR /src
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates curl clang lld && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates curl git clang lld && rm -rf /var/lib/apt/lists/*
 RUN curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "https://github.com/anomalyco/blood/raw/2d107f137191b2c89b36998034017627a48fbf34/tools/install/install.sh" -o /tmp/blood-install.sh \
     && sh /tmp/blood-install.sh --version 0.0.19
 COPY go.mod go.sum ./
