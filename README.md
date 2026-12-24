@@ -567,14 +567,14 @@ documents are Go-compatible in both directions, and `workspace serve` exposes an
 authenticated loopback S3 endpoint over the workspace directory. Live-write
 outboxes use the durable journal (framed protobuf schema 4 with Go-compatible
 legacy JSON migration, fencing/prepared fields and retry backoff scheduling),
-per-key ordering, retry/discard routes, lost-reply reconciliation, startup
-recovery of prepared entries and payload rehydration from the local object
-store for Go-origin PUT entries. Portable object checkpoints, capture deadlines, checkpoint policy
+per-key ordering, retry/discard routes, lost-reply reconciliation, write-ahead
+prepared intents with startup recovery and payload rehydration from the local
+object store for Go-origin PUT entries. Portable object checkpoints, capture deadlines, checkpoint policy
 files and Go-compatible file-save barriers are also implemented. The remaining
-parity gaps are narrow: remaining policy/authorization surfaces, MCP observation
-concurrency semantics and run-through write-ahead prepared outbox intents.
-File-save journal barriers validate full Go record seals, integrity and phase
-proofs, and startup recovers Go-origin prepared outbox entries. See
+parity gaps are narrow: remaining policy/authorization surfaces and MCP
+observation concurrency semantics. File-save journal barriers validate full Go
+record seals, integrity and phase proofs, and run-through live writes prepare
+outbox intents write-ahead before the local mutation. See
 [blood/README.md](blood/README.md) for
 the architecture, wire protocol and test commands.
 

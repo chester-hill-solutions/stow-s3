@@ -915,6 +915,65 @@ pub fn runthrough_outbox_process(mut rt: RunthroughRuntime, id: str) -> () needs
     }
 }
 
+pub fn runthrough_outbox_prepare(mut rt: RunthroughRuntime, operation: str, bucket: str, key: str, previous_version: str, data: Vec<u8>, content_type: str, metadata: Vec<MetaPair>, if_match: str, if_none_match: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    for e in rt.outbox {
+        if e.prepared && e.bucket == bucket && e.key == key { return "" }
+    }
+    let next_seq: u64 = rt.outbox_seq + 1u64
+    let id: str = "outbox-${next_seq}"
+    rt.outbox_seq = next_seq
+    let token: u64 = rt.outbox_next_token + 1u64
+    rt.outbox_next_token = token
+    let pid: u32 = std.sys.Process.pid()
+    let suffix: Vec<u8> = std.sys.Random.bytes(8u64) ?? Vec.new<u8>()
+    let owner: str = "stow-${pid}-${std.enc.hex_str(suffix)}"
+    let now_ns: i64 = std.time.wall_ns()
+    let created_at: str = std.time.format_rfc3339(std.time.Timestamp { ns: now_ns })
+    let prepared_until: str = std.time.format_rfc3339(std.time.Timestamp { ns: now_ns + 30000000000i64 })
+    let encoded: str = if data.len() > 0u64 { std.enc.base64_str(data, std.enc.Base64.Standard) } else { "" }
+    rt.outbox.push(OutboxEntry {
+        id: id.clone(), operation: operation.clone(), bucket: bucket.clone(), key: key.clone(),
+        source_bucket: "", source_key: "", version: "", previous_version: previous_version.clone(),
+        content_type: content_type.clone(), metadata: clone_pairs(metadata), data: encoded,
+        if_match: if_match.clone(), if_none_match: if_none_match.clone(), prepared: true,
+        created_at, attempts: 0u64, next_attempt: "", terminal: false, last_error: "",
+        claim_owner: "", claim_until: "", claim_token: 0u64, attempted: false,
+        prepared_owner: owner, prepared_until, prepared_token: token, payload_missing: false,
+    })
+    outbox_persist(rt)
+    id
+}
+
+pub fn runthrough_outbox_commit_prepared(mut rt: RunthroughRuntime, id: str, version: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+    let index: u64 = match outbox_find(rt, id.clone()) {
+        .Some(value) => value,
+        .None => return false,
+    }
+    if !rt.outbox[index].prepared { return false }
+    rt.outbox[index].prepared = false
+    rt.outbox[index].version = version.clone()
+    rt.outbox[index].prepared_owner = ""
+    rt.outbox[index].prepared_until = ""
+    rt.outbox[index].prepared_token = 0u64
+    outbox_persist(rt)
+    runthrough_outbox_process(mut rt, id)
+    true
+}
+
+pub fn runthrough_outbox_discard_prepared(mut rt: RunthroughRuntime, id: str) -> () needs { std.sys.Fs } {
+    let index: u64 = match outbox_find(rt, id) {
+        .Some(value) => value,
+        .None => return,
+    }
+    if !rt.outbox[index].prepared { return }
+    let removed: Result<OutboxEntry, std.NotFound> = try { Result<OutboxEntry, std.NotFound>.Ok(rt.outbox.remove(index)?) }
+        catch { e => Result<OutboxEntry, std.NotFound>.Err(e) }
+    match removed {
+        .Ok(_) => outbox_persist(rt),
+        .Err(_) => {},
+    }
+}
+
 pub fn runthrough_outbox_enqueue(mut rt: RunthroughRuntime, operation: str, bucket: str, key: str, data: Vec<u8>, content_type: str, metadata: Vec<MetaPair>, if_match: str, if_none_match: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
     let next_seq: u64 = rt.outbox_seq + 1u64
     let id: str = "outbox-${next_seq}"

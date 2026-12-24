@@ -1034,6 +1034,15 @@ pub fn stow_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(http.Method.Options, "/*rest", METHOD_OPTIONS)?
 }
 
+priv fn local_object_version(state: std.sync.Shared<std.sync.Mutex<StoreState>>, bucket: str, key: str) -> str {
+    std.sync.Shared.with_mutex<StoreState, str>(state, |mut state_view: StoreState| -> str {
+        match head_object(state_view, bucket.clone(), key.clone()) {
+            .Ok(meta) => meta.version_id,
+            .Err(_) => "",
+        }
+    })
+}
+
 pub fn handle_stow_http(state: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, config: StowAppConfig, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, mut req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.sys.Process } {
     let path_text: str = std.text.from_utf8_lossy(http.Request.path(req))
     let query_text: str = std.text.from_utf8_lossy(http.Request.query(req))
@@ -1246,6 +1255,14 @@ pub fn handle_stow_http(state: std.sync.Shared<std.sync.Mutex<StoreState>>, cred
     } else { "" }
     let live_if_match: str = live_condition_etag.clone()
     let live_if_none_match: str = if live_precheck && live_operation == "put" && live_condition_etag == "" { "*" } else { "" }
+    let live_previous_version: str = if live_precheck && live_operation != "" {
+        local_object_version(state, quota_bucket.clone(), quota_key.clone())
+    } else { "" }
+    let live_prepared_id: str = if live_precheck && live_operation != "" {
+        std.sync.Shared.with_mutex<RunthroughRuntime, str>(runtime, |mut rt: RunthroughRuntime| -> str {
+            runthrough_outbox_prepare(mut rt, live_operation.clone(), quota_bucket.clone(), quota_key.clone(), live_previous_version.clone(), live_body.clone(), live_content_type.clone(), clone_pairs(live_metadata), live_if_match.clone(), live_if_none_match.clone())
+        })
+    } else { "" }
     let info: S3Request = S3Request {
         method: method_id,
         path: path_text.clone(),
@@ -1327,7 +1344,20 @@ pub fn handle_stow_http(state: std.sync.Shared<std.sync.Mutex<StoreState>>, cred
         let _ = std.sync.Shared.with_mutex<RunthroughRuntime, ()>(runtime, |mut rt: RunthroughRuntime| -> () {
             runthrough_invalidate(mut rt, quota_bucket, quota_key)
         })
-        if live_precheck && live_operation != "" {
+        if live_prepared_id != "" {
+            let succeeded: bool = response.status >= 200u16 && response.status < 300u16
+            let committed_version: str = if succeeded {
+                if live_operation == "delete" { live_previous_version.clone() } else { local_object_version(state, quota_bucket.clone(), quota_key.clone()) }
+            } else { "" }
+            let prepared_id: str = live_prepared_id.clone()
+            let _ = std.sync.Shared.with_mutex<RunthroughRuntime, ()>(runtime, |mut rt: RunthroughRuntime| -> () {
+                if succeeded {
+                    let _ = runthrough_outbox_commit_prepared(mut rt, prepared_id.clone(), committed_version.clone())
+                } else {
+                    runthrough_outbox_discard_prepared(mut rt, prepared_id.clone())
+                }
+            })
+        } else if live_precheck && live_operation != "" {
             let _ = std.sync.Shared.with_mutex<RunthroughRuntime, ()>(runtime, |mut rt: RunthroughRuntime| -> () {
                 runthrough_outbox_enqueue(mut rt, live_operation, quota_bucket, quota_key, live_body, live_content_type, live_metadata, live_if_match, live_if_none_match)
             })
