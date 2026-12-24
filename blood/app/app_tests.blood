@@ -179,7 +179,7 @@ test "admin cache snapshot reporting" {
         let config: StowAppConfig = StowAppConfig.default()
         let entries: Vec<CacheSnapshotEntry> = Vec.new<CacheSnapshotEntry>()
         entries.push(CacheSnapshotEntry { bucket: "cache-bucket", key: "dir/key", size: 12u64, accessed_ns: 1_700_000_000_000_000_000i64, expires_ns: 0i64, readable: true })
-        let snapshot: CacheSnapshot = CacheSnapshot { hits: 3u64, misses: 2u64, evictions: 1u64, entries, outbox_pending: 0u64, outbox_terminal: 0u64, outbox_prepared: 0u64, outbox_attempts: 0u64, outbox_last_error: "", outbox_entries: Vec.new<OutboxEntry>() }
+        let snapshot: CacheSnapshot = CacheSnapshot { hits: 3u64, misses: 2u64, evictions: 1u64, entries, outbox_pending: 0u64, outbox_terminal: 0u64, outbox_prepared: 0u64, outbox_attempts: 0u64, outbox_last_error: "", outbox_entries: Vec.new<OutboxEntry>(), watch_enabled: false, watch_scanning: false, watch_scans: 0u64, watch_entries: 0u64, watch_scanned: 0u64, watch_changed: 0u64, watch_deleted: 0u64, watch_prefetch_ok: 0u64, watch_prefetch_failed: 0u64, watch_prefetch_pending: 0u64, watch_last_ok_ns: 0i64, watch_last_error: "" }
         let inspect: http.Response = handle_stow_admin(config, s, snapshot, METHOD_GET, "/_stow/inspect", "bucket=cache-bucket&prefix=dir")
         assert inspect.status == 200u16
         let body: str = response_text(inspect)

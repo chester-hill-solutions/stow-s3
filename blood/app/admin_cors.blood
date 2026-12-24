@@ -379,7 +379,11 @@ priv fn admin_inspect(s: StoreState, query: str, snapshot: CacheSnapshot) -> htt
     out.push(prepared_json)
     out.push("],\"last_upstream_error\":")
     out.push(json_string(snapshot.outbox_last_error))
-    out.push(",\"outbox_retry_attempts\":${snapshot.outbox_attempts}}")
+    out.push(",\"outbox_retry_attempts\":${snapshot.outbox_attempts},\"watch_enabled\":${json_bool(snapshot.watch_enabled)},\"watch_scanning\":${json_bool(snapshot.watch_scanning)},\"watch_scans\":${snapshot.watch_scans},\"watch_entries\":${snapshot.watch_entries},\"watch_scanned\":${snapshot.watch_scanned},\"watch_changed\":${snapshot.watch_changed},\"watch_deleted\":${snapshot.watch_deleted},\"watch_prefetch_ok\":${snapshot.watch_prefetch_ok},\"watch_prefetch_failed\":${snapshot.watch_prefetch_failed},\"watch_prefetch_pending\":${snapshot.watch_prefetch_pending},\"watch_last_ok\":")
+    out.push(json_string(if snapshot.watch_last_ok_ns > 0i64 { rfc3339_from_ns(snapshot.watch_last_ok_ns) } else { "0001-01-01T00:00:00Z" }))
+    out.push(",\"watch_last_error\":")
+    out.push(json_string(snapshot.watch_last_error))
+    out.push("}")
     json_response(200u16, out)
 }
 
@@ -413,5 +417,11 @@ priv fn admin_metrics(s: StoreState, snapshot: CacheSnapshot) -> http.Response {
     out.push("# HELP stow_outbox_terminal_entries Terminal outbox entries.\n# TYPE stow_outbox_terminal_entries gauge\nstow_outbox_terminal_entries ${snapshot.outbox_terminal}\n")
     out.push("# HELP stow_outbox_prepared_entries Prepared outbox entries awaiting reconciliation.\n# TYPE stow_outbox_prepared_entries gauge\nstow_outbox_prepared_entries ${snapshot.outbox_prepared}\n")
     out.push("# HELP stow_outbox_retry_attempts_total Total upstream propagation attempts.\n# TYPE stow_outbox_retry_attempts_total counter\nstow_outbox_retry_attempts_total ${snapshot.outbox_attempts}\n")
+    out.push("# HELP stow_upstream_watch_scans_total Completed upstream watch scans.\n# TYPE stow_upstream_watch_scans_total counter\nstow_upstream_watch_scans_total ${snapshot.watch_scans}\n")
+    out.push("# HELP stow_upstream_watch_entries Indexed upstream metadata entries.\n# TYPE stow_upstream_watch_entries gauge\nstow_upstream_watch_entries ${snapshot.watch_entries}\n")
+    out.push("# HELP stow_upstream_watch_changed_total Added or changed keys observed by the watcher.\n# TYPE stow_upstream_watch_changed_total counter\nstow_upstream_watch_changed_total ${snapshot.watch_changed}\n")
+    out.push("# HELP stow_upstream_watch_deleted_total Deleted upstream keys observed by the watcher.\n# TYPE stow_upstream_watch_deleted_total counter\nstow_upstream_watch_deleted_total ${snapshot.watch_deleted}\n")
+    out.push("# HELP stow_upstream_watch_prefetch_ok_total Changed keys prefetched into the cache.\n# TYPE stow_upstream_watch_prefetch_ok_total counter\nstow_upstream_watch_prefetch_ok_total ${snapshot.watch_prefetch_ok}\n")
+    out.push("# HELP stow_upstream_watch_prefetch_failed_total Changed-key prefetch failures.\n# TYPE stow_upstream_watch_prefetch_failed_total counter\nstow_upstream_watch_prefetch_failed_total ${snapshot.watch_prefetch_failed}\n")
     http.Response.text(200u16, out).with_content_type("text/plain; version=0.0.4; charset=utf-8")
 }

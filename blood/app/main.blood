@@ -21,6 +21,10 @@ priv struct CliOptions {
     cache_max_bytes: i64,
     cache_max_objects: i64,
     cache_ttl_ns: i64,
+    upstream_watch: bool,
+    upstream_watch_interval_ns: i64,
+    upstream_watch_prefixes: Vec<str>,
+    upstream_watch_prefetch: bool,
     allow_insecure_upstream: bool,
     host: str,
     base_host: str,
@@ -123,6 +127,9 @@ priv fn startup_banner(cli: CliOptions) -> str needs { std.sys.Env } {
         if cli.cache_dir != "" {
             out.push("  cache dir: ${cli.cache_dir}\n")
         }
+        if cli.upstream_watch {
+            out.push("  upstream watch: enabled (interval ${cli.upstream_watch_interval_ns / 1_000_000i64}ms prefetch=${if cli.upstream_watch_prefetch { "enabled" } else { "disabled" }})\n")
+        }
     } else {
         out.push("  cache policy: none\n")
     }
@@ -188,6 +195,10 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env, std.sys.Random } {
         cache_max_bytes: 0i64,
         cache_max_objects: 0i64,
         cache_ttl_ns: 0i64,
+        upstream_watch: false,
+        upstream_watch_interval_ns: 30_000_000_000i64,
+        upstream_watch_prefixes: Vec.new<str>(),
+        upstream_watch_prefetch: false,
         allow_insecure_upstream: false,
         host: "127.0.0.1",
         base_host: "",
@@ -239,6 +250,31 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env, std.sys.Random } {
         .Some(raw) => {
             let parsed: i64 = parse_duration_ns(std.text.trim(raw), -1i64)
             if parsed >= 0i64 { cli.cache_ttl_ns = parsed }
+        },
+        .None => {},
+    }
+    match std.sys.Env.var("STOW_UPSTREAM_WATCH") {
+        .Some(raw) => {
+            let value: str = std.text.lower(std.text.trim(raw))
+            if value == "1" || value == "true" || value == "yes" || value == "on" { cli.upstream_watch = true }
+        },
+        .None => {},
+    }
+    match std.sys.Env.var("STOW_UPSTREAM_WATCH_INTERVAL") {
+        .Some(raw) => {
+            let parsed: i64 = parse_duration_ns(std.text.trim(raw), -1i64)
+            if parsed > 0i64 { cli.upstream_watch_interval_ns = parsed }
+        },
+        .None => {},
+    }
+    match std.sys.Env.var("STOW_UPSTREAM_WATCH_PREFIX") {
+        .Some(raw) => if std.text.trim(raw) != "" { cli.upstream_watch_prefixes.push(std.text.trim(raw)) },
+        .None => {},
+    }
+    match std.sys.Env.var("STOW_UPSTREAM_WATCH_PREFETCH") {
+        .Some(raw) => {
+            let value: str = std.text.lower(std.text.trim(raw))
+            if value == "1" || value == "true" || value == "yes" || value == "on" { cli.upstream_watch_prefetch = true }
         },
         .None => {},
     }
@@ -396,6 +432,32 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env, std.sys.Random } {
         } else if arg.starts_with("--cache-ttl=") {
             cli.cache_ttl_ns = parse_duration_ns(arg[12u64..arg.len()], -1i64)
             if cli.cache_ttl_ns < 0i64 { cli.parse_error = "invalid --cache-ttl duration" }
+        } else if arg == "--upstream-watch" {
+            cli.upstream_watch = true
+        } else if arg.starts_with("--upstream-watch=") {
+            cli.upstream_watch = mcp_parse_bool_flag(arg[17u64..arg.len()], false)
+        } else if arg == "--upstream-watch-interval" {
+            if i + 1u64 >= args.len() {
+                cli.parse_error = "--upstream-watch-interval requires a value"
+            } else {
+                i += 1u64
+                cli.upstream_watch_interval_ns = parse_duration_ns(args[i], -1i64)
+            }
+        } else if arg.starts_with("--upstream-watch-interval=") {
+            cli.upstream_watch_interval_ns = parse_duration_ns(arg[26u64..arg.len()], -1i64)
+        } else if arg == "--upstream-watch-prefix" {
+            if i + 1u64 >= args.len() {
+                cli.parse_error = "--upstream-watch-prefix requires a value"
+            } else {
+                i += 1u64
+                cli.upstream_watch_prefixes.push(args[i].clone())
+            }
+        } else if arg.starts_with("--upstream-watch-prefix=") {
+            cli.upstream_watch_prefixes.push(arg[24u64..arg.len()].clone())
+        } else if arg == "--upstream-watch-prefetch" {
+            cli.upstream_watch_prefetch = true
+        } else if arg.starts_with("--upstream-watch-prefetch=") {
+            cli.upstream_watch_prefetch = mcp_parse_bool_flag(arg[26u64..arg.len()], false)
         } else if arg == "--read-only" {
             cli.read_only = true
         } else if arg.starts_with("--read-only=") {
@@ -434,6 +496,12 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env, std.sys.Random } {
             if cli.max_concurrent_requests <= 0i64 { cli.parse_error = "--max-concurrent-requests must be positive" }
         }
         i += 1u64
+    }
+    if cli.upstream_watch && cli.mode != "run-through" && cli.parse_error == "" {
+        cli.parse_error = "--upstream-watch requires --mode run-through"
+    }
+    if cli.upstream_watch_interval_ns <= 0i64 && cli.parse_error == "" {
+        cli.parse_error = "--upstream-watch-interval must be a positive duration"
     }
     if !cli.access_key_set {
         match std.sys.Env.var("STOW_LOCAL_ACCESS_KEY_ID") {
@@ -553,6 +621,10 @@ priv fn make_runtime(cli: CliOptions) -> Result<std.sync.Shared<std.sync.Mutex<R
             rt.allow_live_writes = cli.allow_live_writes
             rt.local_dir = cli.data_dir.clone()
             rt.policy = policy_from_env()
+            rt.watch_enabled = cli.upstream_watch
+            rt.watch_interval_ns = cli.upstream_watch_interval_ns
+            rt.watch_prefixes = cli.upstream_watch_prefixes.clone()
+            rt.watch_prefetch = cli.upstream_watch_prefetch
             if cli.backend != "memory" { runthrough_recover_prepared(mut rt) }
             Result<std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, str>.Ok(std.sync.Shared.new_mutex<RunthroughRuntime>(rt))
         },
@@ -560,12 +632,49 @@ priv fn make_runtime(cli: CliOptions) -> Result<std.sync.Shared<std.sync.Mutex<R
     }
 }
 
-priv layer ParentTicker(pid: i32): http.Ticker needs { std.sys.Process } {
+priv fn watch_tick_enabled(cli: CliOptions) -> bool {
+    cli.upstream_watch && cli.mode == "run-through" && !cli.offline
+}
+
+priv fn watch_tick_interval_ms(cli: CliOptions) -> u64 {
+    let raw_ms: u64 = (cli.upstream_watch_interval_ns / 1_000_000i64).to_u64()
+    if raw_ms < 10u64 { 10u64 } else if raw_ms > 1000u64 { 1000u64 } else { raw_ms }
+}
+
+priv fn serve_tick_ms(cli: CliOptions) -> Option<u64> {
+    let base: Option<u64> = if cli.parent_pid > 0i32 { Option<u64>.Some(500u64) } else { Option<u64>.None }
+    if !watch_tick_enabled(cli) {
+        return base
+    }
+    let watch_ms: u64 = watch_tick_interval_ms(cli)
+    match base {
+        .Some(value) => Option<u64>.Some(if value < watch_ms { value } else { watch_ms }),
+        .None => Option<u64>.Some(watch_ms),
+    }
+}
+
+priv fn watch_bucket_names(shared: std.sync.Shared<std.sync.Mutex<StoreState>>) -> Vec<str> {
+    std.sync.Shared.with_mutex<StoreState, Vec<str>>(shared, |mut state: StoreState| -> Vec<str> {
+        let names: Vec<str> = Vec.new<str>()
+        for bucket in state.buckets { names.push(bucket.name.clone()) }
+        names
+    })
+}
+
+priv fn watch_tick(shared: std.sync.Shared<std.sync.Mutex<StoreState>>, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+    let buckets: Vec<str> = watch_bucket_names(shared)
+    runthrough_watch_tick(runtime, buckets)
+}
+
+priv layer ParentTicker(pid: i32, watch: bool, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>): http.Ticker needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
     fn on_tick(_now_ms: u64) -> http.TickAction {
-        if pid <= 0i32 { return http.TickAction.Continue }
-        let alive: bool = try { std.sys.Process.kill(pid.to_u64(), 0)?; true }
-            catch { std.os.Errno { .. } => false }
-        if alive { http.TickAction.Continue } else { http.TickAction.Stop }
+        if pid > 0i32 {
+            let alive: bool = try { std.sys.Process.kill(pid.to_u64(), 0)?; true }
+                catch { std.os.Errno { .. } => false }
+            if !alive { return http.TickAction.Stop }
+        }
+        if watch { watch_tick(shared, runtime) }
+        http.TickAction.Continue
     }
 }
 
@@ -585,7 +694,7 @@ priv fn run_tls(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreSta
         return 1u8
     } }
     let tls_bind_addr: u32 = parse_ipv4_bits(cli.host) ?? http.LOOPBACK
-    let tls_tick: Option<u64> = if cli.parent_pid > 0i32 { Option<u64>.Some(500u64) } else { Option<u64>.None }
+    let tls_tick: Option<u64> = serve_tick_ms(cli)
     let (server, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { addr: tls_bind_addr, port: cli.port, config: http.Config { max_body: cli.max_request_bytes.to_u64() + 1u64 }, max_conns: cli.max_concurrent_requests.to_u64(), tick_ms: tls_tick })?
     let names: Vec<str> = ["localhost"]
     let identity: tls.ServerIdentity = try { tls.ServerIdentity.from_pem(chain, key_pem, names)? }
@@ -635,7 +744,7 @@ priv fn run_tls(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreSta
     let tls_outcome: Result<(), str> = provide {
         StowAppConfigured(shared, creds, tls_config, runtime),
         http.Exchange.FromApp,
-        ParentTicker(cli.parent_pid),
+        ParentTicker(cli.parent_pid, watch_tick_enabled(cli), shared, runtime),
         http.SseHub.None,
         http.WorkerLane.None,
         http.PipeLane.None,
@@ -681,6 +790,7 @@ priv fn print_help() needs { std.sys.Stdio } {
     print_out("       [--mode local|run-through] [--offline] [--allow-insecure-upstream] [--cache-dir DIR]\n")
     print_out("       [--host HOST] [--base-host HOST] [--allow-insecure-remote] [--parent-pid PID]\n")
     print_out("       [--allow-live-writes] [--cache-max-bytes N] [--cache-max-objects N] [--cache-ttl DURATION]\n")
+    print_out("       [--upstream-watch] [--upstream-watch-interval DURATION] [--upstream-watch-prefix PREFIX]... [--upstream-watch-prefetch]\n")
     print_out("       [--read-only] [--allow-public-admin] [--max-bytes N] [--max-objects N]\n")
     print_out("       [--max-request-bytes N] [--max-concurrent-requests N] [--help] [--version]\n")
     print_out("  S3-compatible storage server on 127.0.0.1 (default --port 9000, --data-dir .stow, --backend filesystem, --region us-east-1).\n")
@@ -723,7 +833,7 @@ priv fn serve_plain(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<Stor
         std.sys.Net.close_quiet(move listener)
         return 1u8
     }
-    let tick_setting: Option<u64> = if cli.parent_pid > 0i32 { Option<u64>.Some(500u64) } else { Option<u64>.None }
+    let tick_setting: Option<u64> = serve_tick_ms(cli)
     let options: http.ServeOptions = http.ServeOptions {
         addr: bind_addr,
         config: http.Config { max_body: cli.max_request_bytes.to_u64() + 1u64 },
@@ -738,6 +848,9 @@ priv fn serve_plain(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<Stor
                     let alive: bool = try { std.sys.Process.kill(cli.parent_pid.to_u64(), 0)?; true }
                         catch { std.os.Errno { .. } => false }
                     if !alive { return http.TickAction.Stop }
+                }
+                if watch_tick_enabled(cli) {
+                    watch_tick(shared, runtime)
                 }
                 http.TickAction.Continue
             })?
