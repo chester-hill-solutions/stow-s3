@@ -115,7 +115,7 @@ priv fn mcp_object_http_route(config: McpObjectConfig, obs: std.sync.Shared<std.
     }
 }
 
-priv fn mcp_workspace_http_route(registry: str, wid: str, cfg: McpWorkspaceProfileConfig, token: str, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+priv fn mcp_workspace_http_route(registry: str, wid: str, cfg: McpWorkspaceProfileConfig, token: str, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
     if !mcp_http_authorized(req, token) { return mcp_http_unauthorized() }
     if !(req.head.method is http.Method.Post) { return mcp_http_method_not_allowed() }
     let body_vec: Vec<u8> = http.Request.body_bytes(req).to_vec()
@@ -140,7 +140,7 @@ pub layer McpObjectHttp(config: McpObjectConfig, obs: std.sync.Shared<std.sync.M
     }
 }
 
-pub layer McpWorkspaceHttp(registry: str, wid: str, cfg: McpWorkspaceProfileConfig, token: str): http.App needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+pub layer McpWorkspaceHttp(registry: str, wid: str, cfg: McpWorkspaceProfileConfig, token: str): http.App needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Get, "/*rest", 1u32)?
         b.add(http.Method.Post, "/*rest", 2u32)?
@@ -196,7 +196,7 @@ pub fn run_mcp_object_http(config: McpObjectConfig, addr: str, token: str, allow
     }
 }
 
-pub fn run_mcp_workspace_http(cfg: McpWorkspaceProfileConfig, registry: str, wid: str, addr: str, token: str, allow_remote: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals } {
+pub fn run_mcp_workspace_http(cfg: McpWorkspaceProfileConfig, registry: str, wid: str, addr: str, token: str, allow_remote: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.os.Libc } {
     let parsed: McpHttpAddress = match mcp_http_validate(addr, token, allow_remote) {
         .Ok(value) => value,
         .Err(message) => { std.sys.Stdio.eprintln("${message}"); return 1u8 },

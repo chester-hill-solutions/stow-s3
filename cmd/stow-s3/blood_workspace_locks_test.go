@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -53,6 +54,113 @@ func TestBloodMCPWorkspaceReaderLeaseBlocksGoDestroy(t *testing.T) {
 	}
 }
 
+func bloodJSONLine(t *testing.T, output string) []byte {
+	t.Helper()
+	for _, line := range strings.Split(output, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "{") {
+			return []byte(trimmed)
+		}
+	}
+	t.Fatalf("no JSON line in output: %s", output)
+	return nil
+}
+
+func TestBloodWorkspaceCaptureTimeoutCancelsWithoutPublishing(t *testing.T) {
+	registry, wid := prepareBloodWorkspaceFiles(t, map[string]string{"note.txt": "hello"})
+	output, err := runBloodWorkspaceCLI(t, "workspace", "checkpoint", "--id", wid, "--registry-dir", registry, "--request-key", "deadline-test", "--timeout", "1ns")
+	if err == nil {
+		t.Fatalf("timed-out capture succeeded: %s", output)
+	}
+	var failed struct {
+		Result struct {
+			Outcome string `json:"outcome"`
+		} `json:"result"`
+		Error struct {
+			Code    string `json:"code"`
+			Phase   string `json:"phase"`
+			Outcome string `json:"outcome"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(bloodJSONLine(t, output), &failed); err != nil {
+		t.Fatalf("decode cancelled capture=%s err=%v", output, err)
+	}
+	if failed.Error.Code != "cancelled" || failed.Error.Phase != "capture" || failed.Error.Outcome != "not_committed" {
+		t.Fatalf("cancelled capture error=%+v output=%s", failed.Error, output)
+	}
+	if entries, err := os.ReadDir(filepath.Join(registry, "checkpoints")); err == nil && len(entries) != 0 {
+		t.Fatalf("cancelled capture published checkpoints: %v", entries)
+	}
+	resolved, err := runBloodWorkspaceCLI(t, "workspace", "checkpoint", "--id", wid, "--registry-dir", registry, "--request-key", "deadline-test", "--resolve", "--timeout", "5s")
+	if err != nil {
+		t.Fatalf("resolve after cancelled capture: %v\n%s", err, resolved)
+	}
+	var resolvedView struct {
+		Result struct {
+			Outcome string `json:"outcome"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(bloodJSONLine(t, resolved), &resolvedView); err != nil || resolvedView.Result.Outcome != "not_found" {
+		t.Fatalf("resolve after cancelled capture=%s err=%v", resolved, err)
+	}
+}
+func TestBloodWorkspaceBarrierHonorsGoFileSaveJournal(t *testing.T) {
+	registry, wid := prepareBloodWorkspaceFiles(t, map[string]string{"docs/note.txt": "before"})
+	owner, err := stow.ResumeWith(stow.WorkspaceOptions{RegistryDir: registry}, wid)
+	if err != nil {
+		t.Fatalf("resume for file save: %v", err)
+	}
+	editor, err := owner.OpenFileEditor(stow.WorkspaceEditOptions{Coordination: "host_quiesced", ReadRoots: []string{"docs"}, WriteRoots: []string{"docs"}})
+	if err != nil {
+		t.Fatalf("open file editor: %v", err)
+	}
+	observed, err := editor.ReadForSave(context.Background(), "docs/note.txt")
+	if err != nil {
+		t.Fatalf("observe note: %v", err)
+	}
+	if _, err := editor.SaveFile(context.Background(), stow.WorkspaceFileSaveRequest{Path: observed.Path, Data: []byte("after"), RequestKey: "barrier-save", ObservationToken: observed.ObservationToken}); err != nil {
+		t.Fatalf("Go file save: %v", err)
+	}
+	if err := editor.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if output, err := runBloodWorkspaceCLI(t, "workspace", "checkpoint", "--id", wid, "--registry-dir", registry); err != nil {
+		t.Fatalf("Blood checkpoint with settled Go journal: %v\n%s", err, output)
+	}
+	pendingPath := filepath.Join(owner.Dir(), ".stow", "file-saves", "pending.json")
+	if err := os.WriteFile(pendingPath, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	output, err := runBloodWorkspaceCLI(t, "workspace", "checkpoint", "--id", wid, "--registry-dir", registry, "--request-key", "barrier-blocked", "--timeout", "5s")
+	if err == nil || !strings.Contains(output, "io_failure") {
+		t.Fatalf("Blood request capture with pending journal: err=%v output=%s", err, output)
+	}
+	if entries, err := os.ReadDir(filepath.Join(registry, "checkpoints")); err == nil {
+		for _, entry := range entries {
+			if entry.Name() != "checkpoints" && !strings.HasPrefix(entry.Name(), ".") {
+				if _, err := os.Stat(filepath.Join(registry, "checkpoints", entry.Name(), "manifest.json")); err != nil {
+					continue
+				}
+				data, _ := os.ReadFile(filepath.Join(registry, "checkpoints", entry.Name(), "manifest.json"))
+				if strings.Contains(string(data), wid) && strings.Contains(string(data), "barrier-blocked") {
+					t.Fatalf("blocked capture published checkpoint: %s", data)
+				}
+			}
+		}
+	}
+	if output, err := runBloodWorkspaceCLI(t, "workspace", "checkpoint", "--id", wid, "--registry-dir", registry); err == nil {
+		t.Fatalf("Blood direct checkpoint with pending journal succeeded: %s", output)
+	}
+	if err := os.Remove(pendingPath); err != nil {
+		t.Fatal(err)
+	}
+	if output, err := runBloodWorkspaceCLI(t, "workspace", "checkpoint", "--id", wid, "--registry-dir", registry); err != nil {
+		t.Fatalf("Blood checkpoint after clearing pending journal: %v\n%s", err, output)
+	}
+}
 func TestBloodWorkspaceSessionLockBlocksDestroyButNotCheckpoint(t *testing.T) {
 	registry, wid := prepareBloodWorkspaceFiles(t, map[string]string{"note.txt": "hello"})
 	live, err := stow.ResumeWith(stow.WorkspaceOptions{RegistryDir: registry}, wid)

@@ -134,21 +134,60 @@ priv fn wc_checkpoint_options_json(parent: str, max_bytes: i64, max_files: i64, 
     out
 }
 
-priv fn wc_positive_duration(raw: str) -> bool {
+priv fn wc_duration_ns(raw: str) -> Option<u64> {
     let value: str = std.text.trim(raw)
-    if value.len < 2u64 { return false }
-    let mut_units: str = value[value.len - 1u64..value.len].clone()
-    let number_part: str = value[0u64..value.len - 1u64].clone()
-    if mut_units == "s" || mut_units == "m" || mut_units == "h" {
-        let parsed: Option<u64> = try { Option<u64>.Some(std.num.parse_u64(number_part)?) }
-            catch { std.Malformed { .. } => Option<u64>.None, std.Overflow { .. } => Option<u64>.None }
-        match parsed { .Some(n) => n > 0u64, .None => false }
-    } else if value.len > 2u64 && value.ends_with("ms") {
-        let num: str = value[0u64..value.len - 2u64].clone()
-        let parsed: Option<u64> = try { Option<u64>.Some(std.num.parse_u64(num)?) }
-            catch { std.Malformed { .. } => Option<u64>.None, std.Overflow { .. } => Option<u64>.None }
-        match parsed { .Some(n) => n > 0u64, .None => false }
-    } else { false }
+    if value.len < 2u64 { return Option<u64>.None }
+    let digits: str = ""
+    let mult: u64 = 1u64
+    if value.ends_with("ns") {
+        digits = value[0u64..value.len - 2u64].clone()
+        mult = 1u64
+    } else if value.ends_with("us") {
+        digits = value[0u64..value.len - 2u64].clone()
+        mult = 1000u64
+    } else if value.ends_with("ms") {
+        digits = value[0u64..value.len - 2u64].clone()
+        mult = 1_000_000u64
+    } else if value.ends_with("s") {
+        digits = value[0u64..value.len - 1u64].clone()
+        mult = 1_000_000_000u64
+    } else if value.ends_with("m") {
+        digits = value[0u64..value.len - 1u64].clone()
+        mult = 60_000_000_000u64
+    } else if value.ends_with("h") {
+        digits = value[0u64..value.len - 1u64].clone()
+        mult = 3_600_000_000_000u64
+    } else {
+        return Option<u64>.None
+    }
+    if digits == "" { return Option<u64>.None }
+    let parsed: Option<u64> = try { Option<u64>.Some(std.num.parse_u64(digits)?) }
+        catch { std.Malformed { .. } => Option<u64>.None, std.Overflow { .. } => Option<u64>.None }
+    match parsed {
+        .None => Option<u64>.None,
+        .Some(n) => {
+            if n == 0u64 || n > 18_446_744_073_709_551_615u64 / mult { return Option<u64>.None }
+            Option<u64>.Some(n * mult)
+        },
+    }
+}
+
+priv fn wc_positive_duration(raw: str) -> bool {
+    wc_duration_ns(raw) is .Some(_)
+}
+
+priv fn wc_deadline_expired(deadline_ns: u64) -> bool needs { std.sys.Clock } {
+    deadline_ns != 0u64 && std.time.wall_ns().to_u64() >= deadline_ns
+}
+
+priv fn wc_capture_cancelled() -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("stow: checkpoint cancelled (capture): context deadline exceeded")
+    print_out("${wc_request_error("cancelled", "capture", "not_committed")}\n")
+    false
+}
+
+priv fn wc_remove_checkpoint_dir(registry: str, cp_id: str) needs { std.os.Libc } {
+    let _ = try { std.os.remove_all(wc_cp_dir(registry, cp_id))?; true } catch { std.os.Errno { .. } => false }
 }
 
 priv fn wc_verify_payload(registry: str, manifest: WcManifest) -> Option<str> needs { std.sys.Fs } {
@@ -240,7 +279,7 @@ priv fn wc_retention_violation(registry: str, workspace_id: str, max_count: u64,
     Option<str>.None
 }
 
-pub fn ws_checkpoint_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+pub fn ws_checkpoint_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.os.Libc } {
     let id: str = ws_flag(args, start, "id")
     if id == "" { std.sys.Stdio.eprintln("workspace checkpoint requires --id"); return false }
     let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), ws_flag(args, start, "team"))
@@ -286,16 +325,22 @@ pub fn ws_checkpoint_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs,
     let mut_request_cp_id: str = ""
     let mut_request_digest: str = ""
     let mut_options_digest: str = ""
+    let request_deadline_ns: u64 = 0u64
     if request_key != "" || resolve_only {
         if request_key == "" || request_key.len > 256u64 || std.text.trim(request_key) != request_key {
             std.sys.Stdio.eprintln("stow: checkpoint invalid_request (validate): invalid workspace or request key")
             print_out("${wc_request_error("invalid_request", "validate", "not_committed")}\n")
             return false
         }
-        if !wc_positive_duration(ws_flag(args, start, "timeout")) {
+        let timeout_ns: u64 = match wc_duration_ns(ws_flag(args, start, "timeout")) {
+            .Some(value) => value,
+            .None => 0u64,
+        }
+        if timeout_ns == 0u64 {
             std.sys.Stdio.eprintln("capture requests require --request-key and a positive --timeout")
             return false
         }
+        request_deadline_ns = std.time.wall_ns().to_u64() + timeout_ns
         let req_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
         req_bytes.push_str("stow-checkpoint-request-v1")
         req_bytes.push_byte(0u8)
@@ -342,6 +387,19 @@ pub fn ws_checkpoint_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs,
             print_out("${wc_request_not_found()}\n")
             return true
         }
+        if wc_deadline_expired(request_deadline_ns) {
+            return wc_capture_cancelled()
+        }
+    }
+    match ws_file_save_barrier_message(working.clone(), id.clone(), ws_field(record, "bucket")) {
+        .Some(_) => {
+            std.sys.Stdio.eprintln("stow: checkpoint io_failure (capture): unknown save request")
+            if request_key != "" || resolve_only {
+                print_out("${wc_request_error("io_failure", "capture", "not_committed")}\n")
+            }
+            return false
+        },
+        .None => {},
     }
     let scanned: Result<(Vec<WcFile>, Vec<str>), str> = ws_scan(working, include_sensitive)
     let pair: (Vec<WcFile>, Vec<str>) = match scanned {
@@ -350,6 +408,9 @@ pub fn ws_checkpoint_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs,
     }
     let files: Vec<WcFile> = pair.0
     let excluded: Vec<str> = pair.1
+    if wc_deadline_expired(request_deadline_ns) {
+        return wc_capture_cancelled()
+    }
     let bytes: u64 = 0u64
     for f in files { bytes += f.size }
     if max_files > 0i64 && files.len().to_i64() > max_files {
@@ -377,25 +438,39 @@ pub fn ws_checkpoint_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs,
         let short: str = hexid[0u64..24u64].clone()
         "cp_${short}"
     }
-    let dest: str = wc_cp_files_dir(registry, cp_id)
+    let dest: str = wc_cp_files_dir(registry, cp_id.clone())
     wc_make_dir(dest)
     for f in files {
+        if wc_deadline_expired(request_deadline_ns) {
+            wc_remove_checkpoint_dir(registry, cp_id)
+            return wc_capture_cancelled()
+        }
         match ws_read_bytes(std.path.join(working, f.path.clone())) {
             .Some(data) => {
                 if !ws_write(std.path.join(dest, f.path.clone()), data) {
+                    wc_remove_checkpoint_dir(registry, cp_id)
                     std.sys.Stdio.eprintln("write checkpoint file: failed")
                     return false
                 }
             },
-            .None => { std.sys.Stdio.eprintln("read workspace file: failed"); return false },
+            .None => {
+                wc_remove_checkpoint_dir(registry, cp_id)
+                std.sys.Stdio.eprintln("read workspace file: failed")
+                return false
+            },
         }
+    }
+    if wc_deadline_expired(request_deadline_ns) {
+        wc_remove_checkpoint_dir(registry, cp_id)
+        return wc_capture_cancelled()
     }
     let created: str = wc_now()
     let manifest: WcManifest = WcManifest {
         version: 1u64, id: cp_id.clone(), workspace_id: id.clone(), parent_id: parent.clone(),
         created: created.clone(), files, excluded, bytes,
     }
-    if !ws_write(wc_cp_manifest(registry, cp_id), std.bytes.of_str(wca_manifest_json(manifest))) {
+    if !ws_write(wc_cp_manifest(registry, cp_id.clone()), std.bytes.of_str(wca_manifest_json(manifest))) {
+        wc_remove_checkpoint_dir(registry, cp_id)
         std.sys.Stdio.eprintln("write checkpoint manifest: failed")
         return false
     }

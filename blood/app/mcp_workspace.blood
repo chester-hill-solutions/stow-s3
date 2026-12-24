@@ -170,7 +170,7 @@ priv fn mcpw_error_result(code: str, message: str) -> str {
     out
 }
 
-priv fn mcpw_tool_call(registry: str, wid: str, export_root: str, adopt_root: str, browser: bool, edit: bool, files: bool, max_bytes_cfg: i64, max_files_cfg: i64, max_file_bytes_cfg: i64, read_roots: Vec<str>, write_roots: Vec<str>, name: str, args: std.json.Cursor) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn mcpw_tool_call(registry: str, wid: str, export_root: str, adopt_root: str, browser: bool, edit: bool, files: bool, max_bytes_cfg: i64, max_files_cfg: i64, max_file_bytes_cfg: i64, timeout_ns: u64, read_roots: Vec<str>, write_roots: Vec<str>, name: str, args: std.json.Cursor) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let requested_id: str = mcp_arg_str(args, "workspace_id")
     if requested_id != "" && requested_id != wid {
         return mcpw_error_result("invalid_request", "workspace is outside the configured scope")
@@ -196,7 +196,7 @@ priv fn mcpw_tool_call(registry: str, wid: str, export_root: str, adopt_root: st
         out.push(",\"max_checkpoint_bytes\":${cap_bytes},\"max_checkpoints\":${cap_count},\"max_file_bytes\":${max_file_bytes_cfg}}}")
         return out
     }
-    match mcpwc_tool_call(registry, wid, max_bytes_cfg, max_files_cfg, max_file_bytes_cfg, name, args) {
+    match mcpwc_tool_call(registry, wid, max_bytes_cfg, max_files_cfg, max_file_bytes_cfg, timeout_ns, name, args) {
         .Some(value) => return value,
         .None => {},
     }
@@ -211,7 +211,7 @@ priv fn mcpw_tool_call(registry: str, wid: str, export_root: str, adopt_root: st
     mcpw_error_result("invalid_request", "unknown workspace tool")
 }
 
-priv fn mcpw_handle_line(registry: str, wid: str, edit: bool, files: bool, browser: bool, export_root: str, adopt_root: str, resources_only: bool, max_bytes_cfg: i64, max_files_cfg: i64, max_file_bytes_cfg: i64, read_roots: Vec<str>, write_roots: Vec<str>, cp: McpCheckpointConfig, line: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn mcpw_handle_line(registry: str, wid: str, edit: bool, files: bool, browser: bool, export_root: str, adopt_root: str, resources_only: bool, max_bytes_cfg: i64, max_files_cfg: i64, max_file_bytes_cfg: i64, timeout_ns: u64, read_roots: Vec<str>, write_roots: Vec<str>, cp: McpCheckpointConfig, line: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let root: std.json.Cursor = std.json.Cursor.new(line)
     let id_field: Option<std.json.Cursor> = try { root.opt_field("id")? } catch { std.json.Bad { .. } => return Option<str>.Some(mcp_json_error_response("null", -32700i64, "parse error")) }
     let id_raw: str = match id_field {
@@ -334,7 +334,7 @@ priv fn mcpw_handle_line(registry: str, wid: str, edit: bool, files: bool, brows
             .Some(v) => v,
             .None => std.json.Cursor.new(std.bytes.of_str("{}")),
         }
-        let body: str = mcpw_tool_call(registry, wid, export_root, adopt_root, browser, edit, files, max_bytes_cfg, max_files_cfg, max_file_bytes_cfg, read_roots, write_roots, name, args_cursor)
+        let body: str = mcpw_tool_call(registry, wid, export_root, adopt_root, browser, edit, files, max_bytes_cfg, max_files_cfg, max_file_bytes_cfg, timeout_ns, read_roots, write_roots, name, args_cursor)
         return Option<str>.Some(mcp_json_response(id_raw, body))
     }
     if id_field is .None { return Option<str>.None }
@@ -351,16 +351,17 @@ pub struct McpWorkspaceProfileConfig {
     max_bytes: i64,
     max_files: i64,
     max_file_bytes: i64,
+    timeout_ns: u64,
     read_roots: Vec<str>,
     write_roots: Vec<str>,
     cp: McpCheckpointConfig,
 }
 
-pub fn mcpw_handle_body(registry: str, wid: str, cfg: McpWorkspaceProfileConfig, body: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    mcpw_handle_line(registry, wid, cfg.edit, cfg.files, cfg.browser, cfg.export_root, cfg.adopt_root, cfg.resources_only, cfg.max_bytes, cfg.max_files, cfg.max_file_bytes, cfg.read_roots, cfg.write_roots, cfg.cp, body)
+pub fn mcpw_handle_body(registry: str, wid: str, cfg: McpWorkspaceProfileConfig, body: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    mcpw_handle_line(registry, wid, cfg.edit, cfg.files, cfg.browser, cfg.export_root, cfg.adopt_root, cfg.resources_only, cfg.max_bytes, cfg.max_files, cfg.max_file_bytes, cfg.timeout_ns, cfg.read_roots, cfg.write_roots, cfg.cp, body)
 }
 
-pub fn run_mcp_workspace(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Poll } {
+pub fn run_mcp_workspace(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let flags: McpWorkspaceFlags = mcpw_parse_flags(args, start)
     if flags.version { print_out("stow-s3 ${STOW_VERSION}\n"); return 0u8 }
     if flags.help {
@@ -445,6 +446,10 @@ pub fn run_mcp_workspace(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio
         return 1u8
     }
     let max_file_bytes_cfg: i64 = if flags.max_file_bytes == 0i64 { 65536i64 } else { flags.max_file_bytes }
+    let timeout_ns: u64 = match wc_duration_ns(flags.timeout.clone()) {
+        .Some(value) => value,
+        .None => 0u64,
+    }
     let workspace_record: str = match ws_read_text(ws_record_path(flags.registry_dir, flags.workspace_id)) {
         .Some(v) => v,
         .None => {
@@ -463,6 +468,16 @@ pub fn run_mcp_workspace(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio
         }
     } else {
         mcpwcp_inactive()
+    }
+    if flags.workspace_edit && !flags.recover_file_saves {
+        let root: str = ws_field(workspace_record.clone(), "root")
+        match ws_file_save_barrier_message(root, flags.workspace_id.clone(), ws_field(workspace_record.clone(), "bucket")) {
+            .Some(_) => {
+                std.sys.Stdio.eprintln("workspace editing unavailable")
+                return 1u8
+            },
+            .None => {},
+        }
     }
     let _reader_lock: i32 = if flags.workspace_files {
         let lock: i32 = ws_lock_reader_shared(flags.registry_dir.clone(), flags.workspace_id.clone())
@@ -500,6 +515,7 @@ pub fn run_mcp_workspace(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio
             max_bytes: flags.max_bytes,
             max_files: flags.max_files,
             max_file_bytes: max_file_bytes_cfg,
+            timeout_ns: timeout_ns,
             read_roots: flags.read_roots.clone(),
             write_roots: flags.write_roots.clone(),
             cp: checkpoint_cfg,
@@ -522,7 +538,7 @@ pub fn run_mcp_workspace(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio
                     let line: Vec<u8> = view[0..nl].to_vec()
                     buffer.consume(nl + 1u64)
                     if line.len() > 0u64 {
-                        match mcpw_handle_line(flags.registry_dir, flags.workspace_id, flags.workspace_edit, flags.workspace_files, flags.browser, flags.export_root, flags.adopt_root, flags.resources_only, flags.max_bytes, flags.max_files, max_file_bytes_cfg, flags.read_roots, flags.write_roots, checkpoint_cfg, line) {
+                        match mcpw_handle_line(flags.registry_dir, flags.workspace_id, flags.workspace_edit, flags.workspace_files, flags.browser, flags.export_root, flags.adopt_root, flags.resources_only, flags.max_bytes, flags.max_files, max_file_bytes_cfg, timeout_ns, flags.read_roots, flags.write_roots, checkpoint_cfg, line) {
                             .Some(response) => {
                                 let wire: str = response.clone()
                                 wire.push("\n")

@@ -489,6 +489,34 @@ func TestBloodMCPWorkspaceFileObservationCapacity(t *testing.T) {
 	}
 }
 
+func TestBloodMCPWorkspaceCheckpointTimeout(t *testing.T) {
+	fixture := startBloodWorkspaceMCPFixture(t, "--timeout", "1ns")
+	defer fixture.process.close(t)
+	result := bloodMCPRawCall(t, fixture.process, "stow_checkpoint_create", map[string]any{"workspace_id": fixture.wid, "request_key": "mcp-timeout"})
+	if !result.IsError {
+		t.Fatalf("timed-out MCP capture succeeded: %s", toolResultText(result))
+	}
+	var failed struct {
+		Outcome string `json:"outcome"`
+		Error   struct {
+			Code  string `json:"code"`
+			Phase string `json:"phase"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(toolResultText(result)), &failed); err != nil {
+		t.Fatalf("decode cancelled MCP capture=%v", err)
+	}
+	if failed.Outcome != "not_committed" || failed.Error.Code != "cancelled" || failed.Error.Phase != "capture" {
+		t.Fatalf("cancelled MCP capture=%+v", failed)
+	}
+	if entries, err := os.ReadDir(filepath.Join(fixture.registry, "checkpoints")); err == nil && len(entries) != 0 {
+		t.Fatalf("cancelled MCP capture published checkpoints: %v", entries)
+	}
+	resolved := bloodMCPCallTool(t, fixture.process, "stow_checkpoint_resolve", map[string]any{"workspace_id": fixture.wid, "request_key": "mcp-timeout"})
+	if resolved["outcome"] != "not_found" {
+		t.Fatalf("resolve after cancelled MCP capture=%+v", resolved)
+	}
+}
 func TestBloodMCPWorkspaceCheckpointResources(t *testing.T) {
 	fixture := startBloodWorkspaceMCPFixture(t, "--workspace-files", "--read-root", "docs")
 	checkpointID := bloodMCPCreateCheckpoint(t, fixture.process, fixture.wid, "sdk-checkpoint-resources")

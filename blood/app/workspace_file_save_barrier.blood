@@ -1,0 +1,162 @@
+/// Go-compatible workspace file-save journal barrier checks.
+namespace stow_blood;
+
+priv fn wfsb_lower_hex(value: str, len_required: u64) -> bool {
+    if value.len() != len_required { return false }
+    for i in 0..value.len() {
+        let c: u8 = value.byte(i)
+        if !((c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)) { return false }
+    }
+    true
+}
+
+priv fn wfsb_identity_integrity(version: u64, wid: str, bucket: str, journal_id: str, root_device: u64, root_inode: u64) -> str {
+    let canonical: str = "{\"integrity\":\"\",\"version\":${version},\"workspace_id\":"
+    canonical.push(json_string(wid))
+    canonical.push(",\"bucket\":")
+    canonical.push(json_string(bucket))
+    canonical.push(",\"journal_id\":")
+    canonical.push(json_string(journal_id))
+    canonical.push(",\"root_device\":${root_device},\"root_inode\":${root_inode}}")
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("stow-workspace-file-save-identity-v1")
+    buf.push_byte(0u8)
+    buf.push_str(canonical)
+    let digest: [u8; 32] = std.crypto.sha256(buf.view_of())
+    std.enc.hex_str(digest)
+}
+
+priv fn wfsb_read_small(path: str) -> Option<str> needs { std.sys.Fs } {
+    let raw: Option<Vec<u8>> = ws_read_bytes(path.clone())
+    let data: Vec<u8> = match raw { .Some(v) => v, .None => return Option<str>.None }
+    if data.len() > 65536u64 || !std.bytes.is_valid_utf8(data.view_of()) { return Option<str>.None }
+    match try { let st: std.sys.Stat = std.sys.Fs.stat(path)?; st.len } catch { std.sys.IoError { .. } => 999999u64 } {
+        len => if len != data.len() { return Option<str>.None },
+    }
+    Option<str>.Some(std.text.from_utf8_lossy(data.view_of()))
+}
+
+priv fn wfsb_regular_private(path: str) -> bool needs { std.sys.Fs } {
+    match try { Option<std.sys.Stat>.Some(std.sys.Fs.stat(path)?) } catch { std.sys.IoError { .. } => Option<std.sys.Stat>.None } {
+        .Some(st) => (st.kind is std.sys.FileKind.File) && (st.mode.to_u64() & 511u64) == 384u64,
+        .None => false,
+    }
+}
+
+priv fn wfsb_validate_receipt(path: str, name: str, wid: str, bucket: str, journal_id: str) -> bool needs { std.sys.Fs } {
+    if !wfsb_regular_private(path.clone()) { return false }
+    let text: str = match wfsb_read_small(path) { .Some(v) => v, .None => return false }
+    let cursor: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(text))
+    let version: u64 = ws_cursor_u64(cursor, "version") ?? 0u64
+    let record_wid: str = ws_cursor_str(cursor, "workspace_id") ?? ""
+    let record_bucket: str = ws_cursor_str(cursor, "bucket") ?? ""
+    let record_journal: str = ws_cursor_str(cursor, "journal_id") ?? ""
+    let request_key: str = ws_cursor_str(cursor, "request_key") ?? ""
+    let phase: str = ws_cursor_str(cursor, "phase") ?? ""
+    let integrity: str = ws_cursor_str(cursor, "integrity") ?? ""
+    if version != 1u64 || record_wid != wid || record_bucket != bucket || record_journal != journal_id { return false }
+    if request_key == "" || request_key.len > 256u64 || std.text.trim(request_key) != request_key { return false }
+    if phase != "committed" && phase != "not_committed" { return false }
+    if !wfsb_lower_hex(integrity, 64u64) { return false }
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(request_key))
+    let expected_name: str = "${std.enc.hex_str(digest)}.json"
+    name == expected_name
+}
+
+priv fn wfsb_validate_identity(path: str, wid: str, bucket: str, root_dev: u64, root_ino: u64) -> Option<str> needs { std.sys.Fs } {
+    if !wfsb_regular_private(path.clone()) { return Option<str>.None }
+    let text: str = match wfsb_read_small(path) { .Some(v) => v, .None => return Option<str>.None }
+    let cursor: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(text))
+    let integrity: str = ws_cursor_str(cursor, "integrity") ?? ""
+    let version: u64 = ws_cursor_u64(cursor, "version") ?? 0u64
+    let identity_wid: str = ws_cursor_str(cursor, "workspace_id") ?? ""
+    let identity_bucket: str = ws_cursor_str(cursor, "bucket") ?? ""
+    let journal_id: str = ws_cursor_str(cursor, "journal_id") ?? ""
+    let device: u64 = ws_cursor_u64(cursor, "root_device") ?? 0u64
+    let inode: u64 = ws_cursor_u64(cursor, "root_inode") ?? 0u64
+    if version != 1u64 || identity_wid != wid || identity_bucket != bucket { return Option<str>.None }
+    if !wfsb_lower_hex(journal_id, 32u64) || !wfsb_lower_hex(integrity, 64u64) { return Option<str>.None }
+    if device == 0u64 || inode == 0u64 || device != root_dev || inode != root_ino { return Option<str>.None }
+    if wfsb_identity_integrity(version, identity_wid, identity_bucket, journal_id, device, inode) != integrity { return Option<str>.None }
+    Option<str>.Some(journal_id)
+}
+
+/// Returns a refusal message when the workspace has an unprovable or pending
+/// Go file-save journal marker. Absent markers and settled journals pass.
+pub fn ws_file_save_barrier_message(root_path: str, expected_id: str, expected_bucket: str) -> Option<str> needs { std.sys.Fs } {
+    if root_path == "" { return Option<str>.None }
+    if !wca_valid_workspace_id(expected_id) { return Option<str>.Some("workspace: unknown save request") }
+    let meta: str = std.path.join(root_path.clone(), ".stow")
+    let meta_exists: bool = try { std.sys.Fs.exists(meta.clone())? } catch { std.sys.IoError { .. } => false }
+    if !meta_exists { return Option<str>.None }
+    match try { Option<std.sys.Stat>.Some(std.sys.Fs.stat(meta.clone())?) } catch { std.sys.IoError { .. } => Option<std.sys.Stat>.None } {
+        .Some(st) => if !(st.kind is std.sys.FileKind.Dir) { return Option<str>.Some("workspace: unknown save request") },
+        .None => return Option<str>.Some("workspace: unknown save request"),
+    }
+    let entries: Vec<std.sys.DirEntry> = match try { Option<Vec<std.sys.DirEntry>>.Some(std.sys.Fs.list(meta.clone())?) } catch { std.sys.IoError { .. } => Option<Vec<std.sys.DirEntry>>.None } {
+        .Some(v) => v,
+        .None => return Option<str>.Some("workspace: unknown save request"),
+    }
+    let exact: bool = false
+    let folded: bool = false
+    let marker_dir: bool = false
+    for entry in entries {
+        let name: str = entry.name.clone()
+        if name == "file-saves" {
+            exact = true
+            marker_dir = entry.kind is std.sys.FileKind.Dir
+        } else if std.text.lower(name) == "file-saves" {
+            folded = true
+        }
+    }
+    if folded { return Option<str>.Some("workspace: unknown save request") }
+    if !exact { return Option<str>.None }
+    if !marker_dir { return Option<str>.Some("workspace: unknown save request") }
+    let marker: str = std.path.join(meta, "file-saves")
+    let marker_entries: Vec<std.sys.DirEntry> = match try { Option<Vec<std.sys.DirEntry>>.Some(std.sys.Fs.list(marker.clone())?) } catch { std.sys.IoError { .. } => Option<Vec<std.sys.DirEntry>>.None } {
+        .Some(v) => v,
+        .None => return Option<str>.Some("workspace: unknown save request"),
+    }
+    if marker_entries.len() > 3u64 { return Option<str>.Some("workspace: unknown save request") }
+    let has_identity: bool = false
+    let has_receipts: bool = false
+    for entry in marker_entries {
+        let name: str = entry.name.clone()
+        if name == "pending.json" { return Option<str>.Some("workspace: unknown save request") }
+        if name == "identity.json" {
+            if !(entry.kind is std.sys.FileKind.File) { return Option<str>.Some("workspace: unknown save request") }
+            has_identity = true
+        } else if name == "receipts" {
+            if !(entry.kind is std.sys.FileKind.Dir) { return Option<str>.Some("workspace: unknown save request") }
+            has_receipts = true
+        } else {
+            return Option<str>.Some("workspace: unknown save request")
+        }
+    }
+    if !has_identity { return Option<str>.Some("workspace: unknown save request") }
+    let root_stat: std.sys.Stat = match try { Option<std.sys.Stat>.Some(std.sys.Fs.stat(root_path.clone())?) } catch { std.sys.IoError { .. } => Option<std.sys.Stat>.None } {
+        .Some(st) => st,
+        .None => return Option<str>.Some("workspace: unknown save request"),
+    }
+    if !(root_stat.kind is std.sys.FileKind.Dir) { return Option<str>.Some("workspace: unknown save request") }
+    let journal_id: str = match wfsb_validate_identity(std.path.join(marker.clone(), "identity.json"), expected_id, expected_bucket, root_stat.dev, root_stat.inode) {
+        .Some(v) => v,
+        .None => return Option<str>.Some("workspace: unknown save request"),
+    }
+    if has_receipts {
+        let receipt_dir: str = std.path.join(marker, "receipts")
+        let receipts: Vec<std.sys.DirEntry> = match try { Option<Vec<std.sys.DirEntry>>.Some(std.sys.Fs.list(receipt_dir.clone())?) } catch { std.sys.IoError { .. } => Option<Vec<std.sys.DirEntry>>.None } {
+            .Some(v) => v,
+            .None => return Option<str>.Some("workspace: unknown save request"),
+        }
+        if receipts.len() > 1024u64 { return Option<str>.Some("workspace: unknown save request") }
+        for entry in receipts {
+            if !(entry.kind is std.sys.FileKind.File) { return Option<str>.Some("workspace: unknown save request") }
+            let name: str = entry.name.clone()
+            if !wfsb_validate_receipt(std.path.join(receipt_dir.clone(), name.clone()), name, expected_id, expected_bucket, journal_id.clone()) {
+                return Option<str>.Some("workspace: unknown save request")
+            }
+        }
+    }
+    Option<str>.None
+}

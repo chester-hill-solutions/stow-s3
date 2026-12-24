@@ -142,6 +142,11 @@ pub fn mcpwf_tool_call(registry: str, wid: str, name: str, max_file_bytes_cfg: i
     }
     let record: str = match ws_read_text(ws_record_path(registry, wid)) { .Some(v) => v, .None => return Option<str>.Some(mcpwf_error("unavailable")) }
     let working: str = ws_field(record, "root")
+    if name == "stow_workspace_file_read_for_save" || name == "stow_workspace_file_save" {
+        if ws_file_save_barrier_message(working.clone(), wid.clone(), ws_field(record, "bucket")) is .Some(_) {
+            return Option<str>.Some(mcpwf_error("unavailable"))
+        }
+    }
     if name == "stow_workspace_file_release_observation" {
         let token: str = mcp_arg_str(args, "observation_token")
         let now_ns: u64 = std.time.wall_ns().to_u64()

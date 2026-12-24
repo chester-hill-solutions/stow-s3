@@ -524,6 +524,14 @@ pub fn ws_remove_registered_workspace(registry: str, id: str, root: str, remove_
         .Some(message) => return Result<(), str>.Err(message),
         .None => {},
     }
+    let barrier_bucket: str = match ws_read_text(ws_record_path(registry.clone(), id.clone())) {
+        .Some(text) => ws_field(text, "bucket"),
+        .None => "",
+    }
+    match ws_file_save_barrier_message(root.clone(), id.clone(), barrier_bucket) {
+        .Some(_) => return Result<(), str>.Err("workspace: unknown save request"),
+        .None => {},
+    }
     let root_present: bool = root != "" && (try { let st: std.sys.Stat = std.sys.Fs.stat(root.clone())?; st.kind is std.sys.FileKind.Dir }
         catch { std.sys.IoError { .. } => false })
     if remove_directory && root_present {
