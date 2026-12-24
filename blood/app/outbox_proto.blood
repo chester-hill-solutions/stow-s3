@@ -71,13 +71,30 @@ priv fn op_encode_entry(e: OutboxEntry) -> Vec<u8> {
     out
 }
 
-priv fn op_encode_proto(entries: Vec<OutboxEntry>, seq: u64, next_token: u64) -> Vec<u8> {
+priv fn op_encode_provenance(p: (str, str, bool, bool)) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    op_write_bytes_field(mut out, 1u64, p.0)
+    op_write_bytes_field(mut out, 2u64, p.1)
+    op_write_bool_field(mut out, 3u64, p.2)
+    op_write_bool_field(mut out, 4u64, p.3)
+    out
+}
+
+priv fn op_encode_proto(entries: Vec<OutboxEntry>, seq: u64, next_token: u64, provenance: Vec<(str, str, bool, bool)>) -> Vec<u8> {
     let sorted: Vec<OutboxEntry> = Vec.new<OutboxEntry>()
     for e in entries { sorted.push(rt_outbox_copy(e)) }
     sorted.sort_by(|a: OutboxEntry, b: OutboxEntry| -> std.Ordering { a.id.cmp(b.id) })
     let payload: Vec<u8> = Vec.new<u8>()
     op_write_tag(mut payload, 1u64, 0u64)
     op_write_varint(mut payload, 4u64)
+    let sorted_prov: Vec<(str, str, bool, bool)> = provenance.clone()
+    sorted_prov.sort_by(|a: (str, str, bool, bool), b: (str, str, bool, bool)| -> std.Ordering { a.0.cmp(b.0) })
+    for p in sorted_prov {
+        let encoded_p: Vec<u8> = op_encode_provenance(p)
+        op_write_tag(mut payload, 2u64, 2u64)
+        op_write_varint(mut payload, encoded_p.len())
+        payload.push_bytes(encoded_p.view_of())
+    }
     for e in sorted {
         let encoded: Vec<u8> = op_encode_entry(e)
         let field: u64 = if e.prepared { 4u64 } else { 3u64 }
@@ -211,15 +228,54 @@ priv fn op_is_proto(data: [u8]) -> bool {
     true
 }
 
-priv fn op_decode_proto(data: [u8]) -> (Vec<OutboxEntry>, u64, u64) {
+priv fn op_decode_provenance(data: [u8]) -> Option<(str, str, bool, bool)> {
+    let identity: str = ""
+    let etag: str = ""
+    let absent: bool = false
+    let unknown: bool = false
+    let at: u64 = 0u64
+    while at < data.len {
+        let tag_res: Option<(u64, u64)> = op_read_varint(data, at)
+        let (tag, next): (u64, u64) = match tag_res { .Some(v) => v, .None => return Option<(str, str, bool, bool)>.None }
+        let field: u64 = tag >> 3u64
+        let wire: u64 = tag & 7u64
+        at = next
+        if wire == 2u64 {
+            let len_res: Option<(u64, u64, u64)> = op_read_len(data, at)
+            let (start, end, next_at): (u64, u64, u64) = match len_res { .Some(v) => v, .None => return Option<(str, str, bool, bool)>.None }
+            let text: str = std.text.from_utf8_lossy(op_slice(data, start, end))
+            if field == 1u64 { identity = text }
+            else if field == 2u64 { etag = text }
+            at = next_at
+        } else if wire == 0u64 {
+            let val_res: Option<(u64, u64)> = op_read_varint(data, at)
+            let (value, next_at): (u64, u64) = match val_res { .Some(v) => v, .None => return Option<(str, str, bool, bool)>.None }
+            if field == 3u64 { absent = value != 0u64 }
+            else if field == 4u64 { unknown = value != 0u64 }
+            at = next_at
+        } else if wire == 1u64 {
+            if at + 8u64 > data.len { return Option<(str, str, bool, bool)>.None }
+            at += 8u64
+        } else if wire == 5u64 {
+            if at + 4u64 > data.len { return Option<(str, str, bool, bool)>.None }
+            at += 4u64
+        } else {
+            return Option<(str, str, bool, bool)>.None
+        }
+    }
+    Option<(str, str, bool, bool)>.Some((identity, etag, absent, unknown))
+}
+
+priv fn op_decode_proto(data: [u8]) -> (Vec<OutboxEntry>, u64, u64, Vec<(str, str, bool, bool)>) {
     let entries: Vec<OutboxEntry> = Vec.new<OutboxEntry>()
+    let provenance: Vec<(str, str, bool, bool)> = Vec.new<(str, str, bool, bool)>()
     let magic: Vec<u8> = std.bytes.of_str("STOWOUT4")
-    if data.len < 12u64 { return (entries, 0u64, 0u64) }
+    if data.len < 12u64 { return (entries, 0u64, 0u64, provenance) }
     for i in 0..8u64 {
-        if data[i] != magic[i] { return (entries, 0u64, 0u64) }
+        if data[i] != magic[i] { return (entries, 0u64, 0u64, provenance) }
     }
     let payload_len: u64 = data[8u64].to_u64() | (data[9u64].to_u64() << 8u64) | (data[10u64].to_u64() << 16u64) | (data[11u64].to_u64() << 24u64)
-    if payload_len != data.len - 12u64 { return (entries, 0u64, 0u64) }
+    if payload_len != data.len - 12u64 { return (entries, 0u64, 0u64, provenance) }
     let payload: [u8] = op_slice(data, 12u64, data.len)
     let seq: u64 = 0u64
     let next_token: u64 = 0u64
@@ -227,43 +283,49 @@ priv fn op_decode_proto(data: [u8]) -> (Vec<OutboxEntry>, u64, u64) {
     let at: u64 = 0u64
     while at < payload.len {
         let tag_res: Option<(u64, u64)> = op_read_varint(payload, at)
-        let (tag, next): (u64, u64) = match tag_res { .Some(v) => v, .None => return (Vec.new<OutboxEntry>(), 0u64, 0u64) }
+        let (tag, next): (u64, u64) = match tag_res { .Some(v) => v, .None => return (Vec.new<OutboxEntry>(), 0u64, 0u64, Vec.new<(str, str, bool, bool)>()) }
         let field: u64 = tag >> 3u64
         let wire: u64 = tag & 7u64
         at = next
         if wire == 0u64 {
             let val_res: Option<(u64, u64)> = op_read_varint(payload, at)
-            let (value, next_at): (u64, u64) = match val_res { .Some(v) => v, .None => return (Vec.new<OutboxEntry>(), 0u64, 0u64) }
+            let (value, next_at): (u64, u64) = match val_res { .Some(v) => v, .None => return (Vec.new<OutboxEntry>(), 0u64, 0u64, Vec.new<(str, str, bool, bool)>()) }
             if field == 1u64 { version_ok = value == 4u64 }
             else if field == 5u64 { seq = value }
             else if field == 6u64 { next_token = value }
             at = next_at
         } else if wire == 2u64 {
             let len_res: Option<(u64, u64, u64)> = op_read_len(payload, at)
-            let (start, end, next_at): (u64, u64, u64) = match len_res { .Some(v) => v, .None => return (Vec.new<OutboxEntry>(), 0u64, 0u64) }
-            if field == 3u64 || field == 4u64 {
+            let (start, end, next_at): (u64, u64, u64) = match len_res { .Some(v) => v, .None => return (Vec.new<OutboxEntry>(), 0u64, 0u64, Vec.new<(str, str, bool, bool)>()) }
+            if field == 2u64 {
+                let slice: [u8] = op_slice(payload, start, end)
+                match op_decode_provenance(slice) {
+                    .Some(p) => provenance.push(p),
+                    .None => return (Vec.new<OutboxEntry>(), 0u64, 0u64, Vec.new<(str, str, bool, bool)>()),
+                }
+            } else if field == 3u64 || field == 4u64 {
                 let slice: [u8] = op_slice(payload, start, end)
                 match op_decode_entry(slice) {
                     .Some(e) => {
                         if field == 4u64 { e.prepared = true }
                         entries.push(e)
                     },
-                    .None => return (Vec.new<OutboxEntry>(), 0u64, 0u64),
+                    .None => return (Vec.new<OutboxEntry>(), 0u64, 0u64, Vec.new<(str, str, bool, bool)>()),
                 }
             }
             at = next_at
         } else if wire == 1u64 {
-            if at + 8u64 > payload.len { return (Vec.new<OutboxEntry>(), 0u64, 0u64) }
+            if at + 8u64 > payload.len { return (Vec.new<OutboxEntry>(), 0u64, 0u64, Vec.new<(str, str, bool, bool)>()) }
             at += 8u64
         } else if wire == 5u64 {
-            if at + 4u64 > payload.len { return (Vec.new<OutboxEntry>(), 0u64, 0u64) }
+            if at + 4u64 > payload.len { return (Vec.new<OutboxEntry>(), 0u64, 0u64, Vec.new<(str, str, bool, bool)>()) }
             at += 4u64
         } else {
-            return (Vec.new<OutboxEntry>(), 0u64, 0u64)
+            return (Vec.new<OutboxEntry>(), 0u64, 0u64, Vec.new<(str, str, bool, bool)>())
         }
     }
-    if !version_ok { return (Vec.new<OutboxEntry>(), 0u64, 0u64) }
-    (entries, seq, next_token)
+    if !version_ok { return (Vec.new<OutboxEntry>(), 0u64, 0u64, Vec.new<(str, str, bool, bool)>()) }
+    (entries, seq, next_token, provenance)
 }
 
 priv fn op_extras_path(outbox_path: str) -> str { "${outbox_path}.extras.json" }
@@ -337,7 +399,7 @@ priv fn op_overlay_extras(outbox_path: str, entries: Vec<OutboxEntry>) -> Vec<Ou
                 break
             }
         }
-        if !mut_matched && out_entry.operation == "put" {
+        if !mut_matched && (out_entry.operation == "put" || out_entry.operation == "copy" || out_entry.operation == "multipart_complete") {
             out_entry = OutboxEntry {
                 id: out_entry.id.clone(), operation: out_entry.operation.clone(), bucket: out_entry.bucket.clone(), key: out_entry.key.clone(),
                 source_bucket: out_entry.source_bucket.clone(), source_key: out_entry.source_key.clone(), version: out_entry.version.clone(), previous_version: out_entry.previous_version.clone(),

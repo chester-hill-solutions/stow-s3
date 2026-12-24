@@ -62,6 +62,8 @@ pub struct RunthroughRuntime {
     pub hits: u64,
     pub misses: u64,
     pub evictions: u64,
+    pub evictions_held: u64,
+    pub provenance: Vec<(str, str, bool, bool)>,
 }
 
 pub fn RunthroughRuntime.disabled() -> RunthroughRuntime needs { std.sys.Random } {
@@ -88,6 +90,8 @@ pub fn RunthroughRuntime.disabled() -> RunthroughRuntime needs { std.sys.Random 
         hits: 0u64,
         misses: 0u64,
         evictions: 0u64,
+        evictions_held: 0u64,
+        provenance: Vec.new<(str, str, bool, bool)>(),
     }
 }
 
@@ -188,22 +192,44 @@ priv fn rt_parse_outbox_entry(cursor: std.json.Cursor, fallback_id: str) -> Opti
     })
 }
 
-priv fn rt_load_outbox(path: str) -> (Vec<OutboxEntry>, u64, u64) needs { std.sys.Fs } {
+priv fn rt_parse_provenance_json(root: std.json.Cursor) -> Vec<(str, str, bool, bool)> {
+    let out: Vec<(str, str, bool, bool)> = Vec.new<(str, str, bool, bool)>()
+    let field: Option<std.json.Cursor> = try { root.opt_field("provenance")? } catch { std.json.Bad { .. } => return out }
+    let cursor: std.json.Cursor = match field { .Some(v) => v, .None => return out }
+    loop {
+        let next: Option<std.json.Field> = try { cursor.next_field()? } catch { std.json.Bad { .. } => break }
+        match next {
+            .None => break,
+            .Some(item) => {
+                let key: str = match rt_key_str(item) { .Some(v) => v.clone(), .None => "" }
+                if key == "" { continue }
+                let etag: str = rt_cstr_or(item.value, "etag", "")
+                let absent: bool = rt_cbool(item.value, "absent") ?? false
+                let unknown: bool = rt_cbool(item.value, "unknown") ?? false
+                out.push((key, etag, absent, unknown))
+            },
+        }
+    }
+    out
+}
+
+priv fn rt_load_outbox(path: str) -> (Vec<OutboxEntry>, u64, u64, Vec<(str, str, bool, bool)>) needs { std.sys.Fs } {
     let raw: Option<Vec<u8>> = ws_read_bytes(path.clone())
-    let data: Vec<u8> = match raw { .Some(v) => v, .None => return (Vec.new<OutboxEntry>(), 0u64, 0u64) }
+    let data: Vec<u8> = match raw { .Some(v) => v, .None => return (Vec.new<OutboxEntry>(), 0u64, 0u64, Vec.new<(str, str, bool, bool)>()) }
     if op_is_proto(data.view_of()) {
-        let decoded: (Vec<OutboxEntry>, u64, u64) = op_decode_proto(data.view_of())
+        let decoded: (Vec<OutboxEntry>, u64, u64, Vec<(str, str, bool, bool)>) = op_decode_proto(data.view_of())
         let entries: Vec<OutboxEntry> = op_overlay_extras(path, decoded.0)
-        return (entries, decoded.1, decoded.2)
+        return (entries, decoded.1, decoded.2, decoded.3)
     }
     let text: str = std.text.from_utf8_lossy(data.view_of())
     rt_load_outbox_json(text)
 }
 
-priv fn rt_load_outbox_json(raw: str) -> (Vec<OutboxEntry>, u64, u64) {
+priv fn rt_load_outbox_json(raw: str) -> (Vec<OutboxEntry>, u64, u64, Vec<(str, str, bool, bool)>) {
     let loaded: Vec<OutboxEntry> = Vec.new<OutboxEntry>()
     let bytes: Vec<u8> = std.bytes.of_str(raw)
     let root: std.json.Cursor = std.json.Cursor.new(bytes)
+    let provenance: Vec<(str, str, bool, bool)> = rt_parse_provenance_json(root)
     let seq: u64 = rt_cu64(root, "seq") ?? 0u64
     let next_token: u64 = rt_cu64(root, "next_token") ?? 0u64
     let entries_field: Option<std.json.Cursor> = try { root.opt_field("entries")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
@@ -256,10 +282,10 @@ priv fn rt_load_outbox_json(raw: str) -> (Vec<OutboxEntry>, u64, u64) {
         if e.claim_token > max_token { max_token = e.claim_token }
         if e.prepared_token > max_token { max_token = e.prepared_token }
     }
-    (loaded, max_seq, max_token)
+    (loaded, max_seq, max_token, provenance)
 }
 
-pub fn RunthroughRuntime.open(config: UpstreamConfig, cache_dir: str, max_bytes: u64, max_objects: u64, ttl_ns: i64, offline: bool, revalidate: bool) -> Result<RunthroughRuntime, StoreError> needs { std.sys.Fs, std.sys.Random } {
+pub fn RunthroughRuntime.open(config: UpstreamConfig, cache_dir: str, max_bytes: u64, max_objects: u64, ttl_ns: i64, offline: bool, revalidate: bool) -> Result<RunthroughRuntime, StoreError> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     let cache: Store = match Store.open_filesystem(cache_dir) {
         .Ok(value) => value,
         .Err(e) => return Result<RunthroughRuntime, StoreError>.Err(e),
@@ -270,13 +296,16 @@ pub fn RunthroughRuntime.open(config: UpstreamConfig, cache_dir: str, max_bytes:
         virtual_hosted: config.virtual_hosted, allow_insecure_http: config.allow_insecure_http,
     }
     let outbox_path: str = std.path.join(cache_dir, "outbox.json")
-    let loaded: (Vec<OutboxEntry>, u64, u64) = rt_load_outbox(outbox_path.clone())
-    Result<RunthroughRuntime, StoreError>.Ok(RunthroughRuntime {
+    let loaded: (Vec<OutboxEntry>, u64, u64, Vec<(str, str, bool, bool)>) = rt_load_outbox(outbox_path.clone())
+    let mut_rt: RunthroughRuntime = RunthroughRuntime {
         enabled: true, offline, revalidate, allow_live_writes: false, policy: "readThroughCache", outbox_path, local_dir: "",
         outbox: loaded.0, outbox_seq: loaded.1, outbox_next_token: loaded.2, outbox_attempts: 0u64, outbox_last_error: "",
         upstream: upstream_copy, cache, cache_dir: cache_dir.clone(), max_bytes, max_objects, ttl_ns,
-        entries: Vec.new<CacheEntry>(), hits: 0u64, misses: 0u64, evictions: 0u64,
-    })
+        entries: Vec.new<CacheEntry>(), hits: 0u64, misses: 0u64, evictions: 0u64, evictions_held: 0u64,
+        provenance: loaded.3,
+    }
+    runthrough_reconcile_cache(mut mut_rt)
+    Result<RunthroughRuntime, StoreError>.Ok(mut_rt)
 }
 priv fn rt_entry_index(rt: RunthroughRuntime, bucket: str, key: str) -> Option<u64> {
     for i in 0..rt.entries.len() {
@@ -305,7 +334,151 @@ priv fn rt_bucket_allowed(rt: RunthroughRuntime, bucket: str) -> bool {
     UpstreamConfig.configured(rt.upstream)
 }
 
-priv fn rt_evict(mut rt: RunthroughRuntime) needs { std.sys.Fs } {
+pub fn runthrough_upstream_write_refused(rt: RunthroughRuntime, bucket: str) -> bool {
+    if rt.offline || !rt_bucket_allowed(rt, bucket) { return false }
+    rt.policy == "mirrorWrites" && !rt.allow_live_writes
+}
+
+priv fn rt_provenance_identity(bucket: str, key: str) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str(bucket.clone())
+    buf.push_byte(0u8)
+    buf.push_str(key.clone())
+    std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move buf))
+}
+
+priv fn rt_provenance_state(rt: RunthroughRuntime, bucket: str, key: str) -> Option<(str, bool, bool)> {
+    let identity: str = rt_provenance_identity(bucket, key)
+    for p in rt.provenance {
+        if p.0 == identity { return Option<(str, bool, bool)>.Some((p.1.clone(), p.2, p.3)) }
+    }
+    Option<(str, bool, bool)>.None
+}
+
+priv fn rt_provenance_save(mut rt: RunthroughRuntime, bucket: str, key: str, etag: str, absent: bool, unknown: bool) -> () {
+    let identity: str = rt_provenance_identity(bucket, key)
+    for i in 0..rt.provenance.len() {
+        if rt.provenance[i].0 == identity {
+            rt.provenance[i] = (identity.clone(), etag.clone(), absent, unknown)
+            return
+        }
+    }
+    rt.provenance.push((identity, etag.clone(), absent, unknown))
+}
+
+priv fn rt_record_upstream_state(mut rt: RunthroughRuntime, bucket: str, key: str) -> (str, bool, bool) needs { http.Client, std.sys.Clock } {
+    match rt_provenance_state(rt, bucket.clone(), key.clone()) {
+        .Some(value) => return value,
+        .None => {},
+    }
+    let etag: str = ""
+    let absent: bool = false
+    let unknown: bool = false
+    match upstream_head(rt.upstream, bucket.clone(), key.clone()) {
+        .Ok(meta) => {
+            if meta.etag == "" { unknown = true } else { etag = meta.etag.clone() }
+        },
+        .Err(e) => {
+            if e.code == "ObjectNotFound" { absent = true } else { unknown = true }
+        },
+    }
+    rt_provenance_save(mut rt, bucket, key, etag.clone(), absent, unknown)
+    (etag, absent, unknown)
+}
+
+priv fn rt_refresh_upstream_state(mut rt: RunthroughRuntime, bucket: str, key: str) -> () needs { http.Client, std.sys.Clock } {
+    let etag: str = ""
+    let absent: bool = false
+    let unknown: bool = false
+    match upstream_head(rt.upstream, bucket.clone(), key.clone()) {
+        .Ok(meta) => {
+            if meta.etag == "" { unknown = true } else { etag = meta.etag.clone() }
+        },
+        .Err(e) => {
+            if e.code == "ObjectNotFound" { absent = true } else { unknown = true }
+        },
+    }
+    rt_provenance_save(mut rt, bucket, key, etag, absent, unknown)
+}
+
+priv fn rt_upstream_changed(up: ObjectMeta, local: ObjectMeta) -> bool {
+    if up.etag != "" && local.etag != "" && up.etag != local.etag { return true }
+    match rt_parse_timestamp_ns(up.last_modified.clone()) {
+        .Some(up_ns) => match rt_parse_timestamp_ns(local.last_modified.clone()) {
+            .Some(local_ns) => up_ns > local_ns,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+pub fn runthrough_reconcile_cache(mut rt: RunthroughRuntime) -> () needs { std.sys.Fs, std.sys.Clock } {
+    let found: Vec<(str, ObjectMeta)> = Vec.new<(str, ObjectMeta)>()
+    let buckets: Vec<(str, str)> = Store.list_buckets(rt.cache)
+    for pair in buckets {
+        let bucket: str = pair.0.clone()
+        let token: str = ""
+        loop {
+            let opts: ListOptions = ListOptions {
+                prefix: "", delimiter: "", continuation_token: token.clone(), max_keys: 1000u64, start_after: "",
+            }
+            let page: ListResult = match Store.list_objects(rt.cache, bucket, opts) {
+                .Ok(value) => value,
+                .Err(_) => break,
+            }
+            for obj in page.objects {
+                found.push((bucket.clone(), clone_meta(obj)))
+            }
+            if !page.is_truncated || page.next_continuation_token == "" { break }
+            token = page.next_continuation_token.clone()
+        }
+    }
+    let kept: Vec<CacheEntry> = Vec.new<CacheEntry>()
+    for e in rt.entries {
+        let present: bool = false
+        for pair in found {
+            if pair.0 == e.bucket && pair.1.key == e.key { present = true; break }
+        }
+        if present {
+            kept.push(CacheEntry { bucket: e.bucket.clone(), key: e.key.clone(), meta: clone_meta(e.meta), accessed_ns: e.accessed_ns, expires_ns: e.expires_ns })
+        }
+    }
+    let now_ns: i64 = std.time.wall_ns()
+    for pair in found {
+        let exists: bool = false
+        for e in kept {
+            if e.bucket == pair.0 && e.key == pair.1.key { exists = true; break }
+        }
+        if exists { continue }
+        let accessed_ns: i64 = match rt_parse_timestamp_ns(pair.1.last_modified.clone()) {
+            .Some(value) => value,
+            .None => now_ns,
+        }
+        let expires_ns: i64 = if rt.ttl_ns > 0i64 { accessed_ns + rt.ttl_ns } else { 0i64 }
+        kept.push(CacheEntry {
+            bucket: pair.0.clone(), key: pair.1.key.clone(), meta: clone_meta(pair.1), accessed_ns, expires_ns,
+        })
+    }
+    rt.entries = kept
+    rt_evict(mut rt)
+}
+
+priv fn rt_purge_expired(mut rt: RunthroughRuntime) needs { std.sys.Fs, std.sys.Clock } {
+    let now_ns: i64 = std.time.wall_ns()
+    let kept: Vec<CacheEntry> = Vec.new<CacheEntry>()
+    for e in rt.entries {
+        if e.expires_ns > 0i64 && e.expires_ns <= now_ns {
+            let _ = rt.cache.delete_object(e.bucket.clone(), e.key.clone())
+            rt.evictions += 1u64
+        } else {
+            kept.push(CacheEntry { bucket: e.bucket.clone(), key: e.key.clone(), meta: clone_meta(e.meta), accessed_ns: e.accessed_ns, expires_ns: e.expires_ns })
+        }
+    }
+    rt.entries = kept
+}
+
+priv fn rt_evict(mut rt: RunthroughRuntime) needs { std.sys.Fs, std.sys.Clock } {
+    rt_purge_expired(mut rt)
     loop {
         let bytes: u64 = 0u64
         for e in rt.entries { bytes += e.meta.size }
@@ -353,7 +526,16 @@ pub fn runthrough_cache_put(mut rt: RunthroughRuntime, bucket: str, key: str, en
             rt.entries.push(CacheEntry { bucket: bucket.clone(), key: key.clone(), meta: clone_meta(entry.meta), accessed_ns: now_ns, expires_ns: expires })
         },
     }
-    rt_evict(mut rt)
+    if rt.evictions_held == 0u64 { rt_evict(mut rt) }
+}
+
+pub fn runthrough_hold_evictions(mut rt: RunthroughRuntime) -> () {
+    rt.evictions_held += 1u64
+}
+
+pub fn runthrough_release_evictions(mut rt: RunthroughRuntime) -> () needs { std.sys.Fs, std.sys.Clock } {
+    if rt.evictions_held > 0u64 { rt.evictions_held -= 1u64 }
+    if rt.evictions_held == 0u64 { rt_evict(mut rt) }
 }
 
 priv fn rt_load_cached(mut rt: RunthroughRuntime, index: u64, need_body: bool) -> Result<ObjectEntry, StoreError> needs { std.sys.Clock, std.sys.Fs } {
@@ -385,6 +567,7 @@ pub fn runthrough_resolve(mut rt: RunthroughRuntime, bucket: str, key: str, need
         let expired: bool = rt.entries[index].expires_ns > 0i64 && rt.entries[index].expires_ns <= now_ns
         if expired {
             rt_remove_entry(mut rt, bucket, key)
+            rt.evictions += 1u64
         } else {
             if rt.offline || !rt.revalidate || !rt_bucket_allowed(rt, bucket) {
                 rt.hits += 1u64
@@ -395,7 +578,7 @@ pub fn runthrough_resolve(mut rt: RunthroughRuntime, bucket: str, key: str, need
             }
             match upstream_head(rt.upstream, bucket, key) {
                 .Ok(up_meta) => {
-                    if up_meta.etag == rt.entries[index].meta.etag && up_meta.size == rt.entries[index].meta.size {
+                    if !rt_upstream_changed(up_meta, clone_meta(rt.entries[index].meta)) {
                         rt.hits += 1u64
                         match rt_load_cached(mut rt, index, need_body) {
                             .Ok(value) => return Result<ObjectEntry, StoreError>.Ok(value),
@@ -479,6 +662,11 @@ pub fn runthrough_snapshot(rt: RunthroughRuntime) -> CacheSnapshot needs { std.s
             accessed_ns: e.accessed_ns, expires_ns: e.expires_ns, readable,
         })
     }
+    entries.sort_by(|a: CacheSnapshotEntry, b: CacheSnapshotEntry| -> std.Ordering {
+        if a.accessed_ns < b.accessed_ns { return std.Ordering.Less }
+        if a.accessed_ns > b.accessed_ns { return std.Ordering.Greater }
+        a.key.cmp(b.key)
+    })
     let pending: u64 = 0u64
     let terminal: u64 = 0u64
     let prepared_count: u64 = 0u64
@@ -505,11 +693,20 @@ pub fn runthrough_list_metas(rt: RunthroughRuntime, bucket: str, prefix: str) ->
     if rt.offline || !rt_bucket_allowed(rt, bucket) {
         return cache_items
     }
-    let opts: UpstreamListOptions = UpstreamListOptions { prefix: prefix.clone(), delimiter: "", continuation_token: "", max_keys: 1000u64, start_after: "" }
-    match upstream_list(rt.upstream, bucket, opts) {
-        .Ok(result) => result.objects,
-        .Err(_) => cache_items,
+    let out: Vec<ObjectMeta> = Vec.new<ObjectMeta>()
+    let token: str = ""
+    loop {
+        let opts: UpstreamListOptions = UpstreamListOptions { prefix: prefix.clone(), delimiter: "", continuation_token: token.clone(), max_keys: 1000u64, start_after: "" }
+        match upstream_list(rt.upstream, bucket, opts) {
+            .Ok(result) => {
+                for obj in result.objects { out.push(clone_meta(obj)) }
+                if !result.is_truncated || result.next_continuation_token == "" { break }
+                token = result.next_continuation_token.clone()
+            },
+            .Err(_) => return cache_items,
+        }
     }
+    out
 }
 
 
@@ -586,7 +783,7 @@ priv fn outbox_entry_json(e: OutboxEntry) -> str {
 
 priv fn outbox_persist(rt: RunthroughRuntime) needs { std.sys.Fs } {
     if rt.outbox_path == "" { return }
-    let encoded: Vec<u8> = op_encode_proto(rt.outbox, rt.outbox_seq, rt.outbox_next_token)
+    let encoded: Vec<u8> = op_encode_proto(rt.outbox, rt.outbox_seq, rt.outbox_next_token, rt.provenance)
     let _ = try { std.sys.Fs.write_atomic(rt.outbox_path, encoded.view_of())?; true }
         catch { std.sys.IoError { .. } => false }
     op_persist_extras(rt.outbox_path, rt.outbox)
@@ -699,9 +896,9 @@ priv fn rt_outbox_error_terminal(e: StoreError) -> bool {
     }
     false
 }
-priv fn rt_outbox_reconcile(rt: RunthroughRuntime, index: u64) -> bool needs { http.Client, std.sys.Clock } {
+priv fn rt_outbox_reconcile(mut rt: RunthroughRuntime, index: u64) -> bool needs { http.Client, std.sys.Clock } {
     let entry: OutboxEntry = rt.outbox[index]
-    if entry.operation == "put" {
+    if entry.operation != "delete" {
         let decoded: Result<Vec<u8>, std.Malformed> = try { Result<Vec<u8>, std.Malformed>.Ok(std.enc.base64_decode_vec(std.bytes.of_str(entry.data), std.enc.Base64.Standard)?) }
             catch { e => Result<Vec<u8>, std.Malformed>.Err(e) }
         let wanted_len: u64 = match decoded { .Ok(v) => v.len(), .Err(_) => return false }
@@ -709,14 +906,19 @@ priv fn rt_outbox_reconcile(rt: RunthroughRuntime, index: u64) -> bool needs { h
             .Ok(remote) => {
                 if remote.size != wanted_len { return false }
                 if rt_effective_ct(remote.content_type) != rt_effective_ct(entry.content_type) { return false }
-                return rt_meta_equal(remote.metadata, entry.metadata)
+                if !rt_meta_equal(remote.metadata, entry.metadata) { return false }
+                rt_provenance_save(mut rt, entry.bucket.clone(), entry.key.clone(), remote.etag.clone(), false, false)
+                return true
             },
             .Err(_) => return false,
         }
     }
     match upstream_head(rt.upstream, entry.bucket.clone(), entry.key.clone()) {
         .Ok(_) => false,
-        .Err(e) => e.code == "ObjectNotFound",
+        .Err(e) => if e.code == "ObjectNotFound" {
+            rt_provenance_save(mut rt, entry.bucket.clone(), entry.key.clone(), "", true, false)
+            true
+        } else { false },
     }
 }
 
@@ -840,8 +1042,10 @@ pub fn runthrough_outbox_process(mut rt: RunthroughRuntime, id: str) -> () needs
         rt.outbox[index].claim_token = 0u64
     }
     let operation: str = rt.outbox[index].operation.clone()
+    let put_like: bool = operation == "put" || operation == "copy" || operation == "multipart_complete"
     let bucket: str = rt.outbox[index].bucket.clone()
     let key: str = rt.outbox[index].key.clone()
+    if rt.offline || !rt.allow_live_writes || !rt_bucket_allowed(rt, bucket) { return }
     for i in 0..index {
         if !rt.outbox[i].terminal && !rt.outbox[i].prepared && rt.outbox[i].bucket == bucket && rt.outbox[i].key == key {
             return
@@ -850,27 +1054,27 @@ pub fn runthrough_outbox_process(mut rt: RunthroughRuntime, id: str) -> () needs
     for i in 0..rt.outbox.len() {
         if rt.outbox[i].prepared && rt.outbox[i].bucket == bucket && rt.outbox[i].key == key { return }
     }
-    let prior_attempts: u64 = rt.outbox[index].attempts
-    let attempted_before: bool = rt.outbox[index].attempted
-    if attempted_before {
-        if rt_outbox_reconcile(rt, index) {
-            rt_outbox_drop(mut rt, index)
-            return
-        }
-    }
-    if operation == "put" && rt.outbox[index].payload_missing && rt.local_dir != "" {
+    if put_like && rt.outbox[index].payload_missing && rt.local_dir != "" {
         match Store.open_filesystem(rt.local_dir.clone()) {
             .Ok(local_store) => match local_store.get_object(bucket.clone(), key.clone()) {
                 .Ok(entry) => {
                     rt.outbox[index].data = std.enc.base64_str(entry.data.view_of(), std.enc.Base64.Standard)
-                    if rt.outbox[index].content_type == "" { rt.outbox[index].content_type = entry.meta.content_type.clone() }
-                    if rt.outbox[index].metadata.len() == 0u64 { rt.outbox[index].metadata = clone_pairs(entry.meta.metadata) }
+                    rt.outbox[index].content_type = entry.meta.content_type.clone()
+                    rt.outbox[index].metadata = clone_pairs(entry.meta.metadata)
                     rt.outbox[index].payload_missing = false
                     outbox_persist(rt)
                 },
                 .Err(_) => {},
             },
             .Err(_) => {},
+        }
+    }
+    let prior_attempts: u64 = rt.outbox[index].attempts
+    let attempted_before: bool = rt.outbox[index].attempted
+    if attempted_before {
+        if rt_outbox_reconcile(mut rt, index) {
+            rt_outbox_drop(mut rt, index)
+            return
         }
     }
     let content_type: str = rt.outbox[index].content_type.clone()
@@ -882,7 +1086,16 @@ pub fn runthrough_outbox_process(mut rt: RunthroughRuntime, id: str) -> () needs
     rt.outbox[index].attempted = true
     rt.outbox_attempts += 1u64
     outbox_persist(rt)
-    let result: Result<(), StoreError> = if operation == "put" {
+    let known_condition: bool = rt.outbox[index].if_match != "" || rt.outbox[index].if_none_match == "*"
+    if (put_like || operation == "delete") && !known_condition {
+        rt.outbox[index].last_error = "upstream state unknown"
+        rt.outbox[index].terminal = true
+        rt.outbox[index].next_attempt = ""
+        rt.outbox_last_error = "upstream state unknown"
+        outbox_persist(rt)
+        return
+    }
+    let result: Result<str, StoreError> = if put_like {
         if rt.outbox[index].payload_missing {
             rt.outbox[index].last_error = "payload_unavailable"
             outbox_persist(rt)
@@ -891,16 +1104,32 @@ pub fn runthrough_outbox_process(mut rt: RunthroughRuntime, id: str) -> () needs
         let decoded: Result<Vec<u8>, std.Malformed> = try { Result<Vec<u8>, std.Malformed>.Ok(std.enc.base64_decode_vec(std.bytes.of_str(encoded), std.enc.Base64.Standard)?) }
             catch { e => Result<Vec<u8>, std.Malformed>.Err(e) }
         let data: Vec<u8> = match decoded { .Ok(v) => v, .Err(_) => { rt.outbox[index].last_error = "invalid_payload"; outbox_persist(rt); return } }
-        upstream_put(rt.upstream, bucket, key, data, content_type, metadata, if_match, if_none_match)
+        upstream_put(rt.upstream, bucket.clone(), key.clone(), data, content_type, metadata, if_match, if_none_match)
+    } else if operation == "delete" {
+        if if_none_match == "*" {
+            Result<str, StoreError>.Ok("")
+        } else {
+            match upstream_delete(rt.upstream, bucket.clone(), key.clone(), if_match) {
+                .Ok(_) => Result<str, StoreError>.Ok(""),
+                .Err(e) => Result<str, StoreError>.Err(e),
+            }
+        }
     } else {
-        upstream_delete(rt.upstream, bucket, key, if_match)
+        Result<str, StoreError>.Err(StoreError { code: "InvalidRequest", message: "unsupported outbox operation" })
     }
     match result {
-        .Ok(_) => {
+        .Ok(etag) => {
+            if put_like {
+                if etag != "" { rt_provenance_save(mut rt, bucket, key, etag, false, false) }
+                else { rt_provenance_save(mut rt, bucket, key, "", false, true) }
+            } else {
+                rt_provenance_save(mut rt, bucket, key, "", true, false)
+            }
             rt_outbox_drop(mut rt, index)
         },
         .Err(e) => {
             let terminal: bool = rt_outbox_error_terminal(e)
+            if terminal { rt_refresh_upstream_state(mut rt, bucket.clone(), key.clone()) }
             rt.outbox[index].last_error = e.message.clone()
             rt.outbox[index].terminal = terminal
             if terminal {
@@ -915,7 +1144,7 @@ pub fn runthrough_outbox_process(mut rt: RunthroughRuntime, id: str) -> () needs
     }
 }
 
-pub fn runthrough_outbox_prepare(mut rt: RunthroughRuntime, operation: str, bucket: str, key: str, previous_version: str, data: Vec<u8>, content_type: str, metadata: Vec<MetaPair>, if_match: str, if_none_match: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+pub fn runthrough_outbox_prepare(mut rt: RunthroughRuntime, operation: str, bucket: str, key: str, previous_version: str, data: Vec<u8>, content_type: str, metadata: Vec<MetaPair>) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client } {
     for e in rt.outbox {
         if e.prepared && e.bucket == bucket && e.key == key { return "" }
     }
@@ -931,11 +1160,14 @@ pub fn runthrough_outbox_prepare(mut rt: RunthroughRuntime, operation: str, buck
     let created_at: str = std.time.format_rfc3339(std.time.Timestamp { ns: now_ns })
     let prepared_until: str = std.time.format_rfc3339(std.time.Timestamp { ns: now_ns + 30000000000i64 })
     let encoded: str = if data.len() > 0u64 { std.enc.base64_str(data, std.enc.Base64.Standard) } else { "" }
+    let state: (str, bool, bool) = rt_record_upstream_state(mut rt, bucket.clone(), key.clone())
+    let upstream_etag: str = if state.2 { "" } else { state.0.clone() }
+    let upstream_absent: bool = if state.2 { false } else { state.1 }
     rt.outbox.push(OutboxEntry {
         id: id.clone(), operation: operation.clone(), bucket: bucket.clone(), key: key.clone(),
         source_bucket: "", source_key: "", version: "", previous_version: previous_version.clone(),
         content_type: content_type.clone(), metadata: clone_pairs(metadata), data: encoded,
-        if_match: if_match.clone(), if_none_match: if_none_match.clone(), prepared: true,
+        if_match: upstream_etag, if_none_match: if upstream_absent { "*" } else { "" }, prepared: true,
         created_at, attempts: 0u64, next_attempt: "", terminal: false, last_error: "",
         claim_owner: "", claim_until: "", claim_token: 0u64, attempted: false,
         prepared_owner: owner, prepared_until, prepared_token: token, payload_missing: false,

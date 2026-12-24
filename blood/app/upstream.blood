@@ -446,7 +446,7 @@ pub fn upstream_get(config: UpstreamConfig, bucket: str, key: str) -> Result<Obj
     Result<ObjectEntry, StoreError>.Ok(ObjectEntry { data: body, meta })
 }
 
-pub fn upstream_put(config: UpstreamConfig, bucket: str, key: str, move data: Vec<u8>, content_type: str, metadata: Vec<MetaPair>, if_match: str, if_none_match: str) -> Result<(), StoreError> needs { http.Client, std.sys.Clock } {
+pub fn upstream_put(config: UpstreamConfig, bucket: str, key: str, move data: Vec<u8>, content_type: str, metadata: Vec<MetaPair>, if_match: str, if_none_match: str) -> Result<str, StoreError> needs { http.Client, std.sys.Clock } {
     let extra: Vec<(str, str)> = Vec.new<(str, str)>()
     if content_type != "" { extra.push(("content-type", content_type.clone())) }
     for pair in metadata {
@@ -457,12 +457,12 @@ pub fn upstream_put(config: UpstreamConfig, bucket: str, key: str, move data: Ve
     let spec: UpstreamRequestSpec = sign_upstream_request_extra(config, http.Method.Put, bucket, key, Vec.new<(str, str)>(), move data, extra)
     let resp: http.ClientResponse = match upstream_execute(spec) {
         .Ok(value) => value,
-        .Err(e) => return Result<(), StoreError>.Err(e),
+        .Err(e) => return Result<str, StoreError>.Err(e),
     }
     if resp.status >= 200u16 && resp.status < 300u16 {
-        return Result<(), StoreError>.Ok(())
+        return Result<str, StoreError>.Ok(normalize_etag(header_text(resp.headers, "etag")))
     }
-    Result<(), StoreError>.Err(upstream_error_status(resp.status))
+    Result<str, StoreError>.Err(upstream_error_status(resp.status))
 }
 
 pub fn upstream_delete(config: UpstreamConfig, bucket: str, key: str, if_match: str) -> Result<(), StoreError> needs { http.Client, std.sys.Clock } {

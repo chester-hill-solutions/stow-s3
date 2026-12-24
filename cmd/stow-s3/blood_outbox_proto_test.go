@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -161,8 +164,22 @@ func bloodOutboxBloodWritesGoReads(t *testing.T) {
 		t.Fatalf("precreate: %v", err)
 	}
 	cache2 := t.TempDir()
+	target, err := url.Parse(upstreamURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	upstreamProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			w.WriteHeader(http.StatusPreconditionFailed)
+			_, _ = w.Write([]byte("<Error><Code>PreconditionFailed</Code></Error>"))
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(upstreamProxy.Close)
 	bfields, _ := startTestBlood(t, []string{
-		"STOW_ENDPOINT=" + upstreamURL, "STOW_ACCESS_KEY_ID=" + upstreamCreds.AccessKeyID, "STOW_SECRET_ACCESS_KEY=" + upstreamCreds.SecretAccessKey,
+		"STOW_ENDPOINT=" + upstreamProxy.URL, "STOW_ACCESS_KEY_ID=" + upstreamCreds.AccessKeyID, "STOW_SECRET_ACCESS_KEY=" + upstreamCreds.SecretAccessKey,
 	}, "serve", "--port", "0", "--data-dir", t.TempDir(), "--mode", "run-through", "--cache-dir", cache2, "--allow-live-writes")
 	if bfields["access_key"] == "" || bfields["secret_key"] == "" {
 		t.Fatalf("blood ready fields: %+v", bfields)
@@ -195,6 +212,12 @@ func TestBloodOutboxProtoPreparedAndFencingRoundTrip(t *testing.T) {
 	prepared, err := out.PrepareOwned(runthrough.OutboxEntry{ID: "outbox-2", Operation: runthrough.OutboxPut, Bucket: "bucket", Key: "prepared", PreviousVersion: "previous-1"}, "owner-1", time.Hour)
 	if err != nil || prepared.PreparedToken == 0 {
 		t.Fatalf("prepare owned=%+v err=%v", prepared, err)
+	}
+	if err := out.SaveUpstreamState("bucket", "active", runthrough.UpstreamState{ETag: "etag-active"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := out.SaveUpstreamState("bucket", "absent", runthrough.UpstreamState{Absent: true}); err != nil {
+		t.Fatal(err)
 	}
 	if err := out.Close(); err != nil {
 		t.Fatal(err)
@@ -233,6 +256,14 @@ func TestBloodOutboxProtoPreparedAndFencingRoundTrip(t *testing.T) {
 	preparedEntries, err := reopened.PreparedSnapshot()
 	if err != nil || len(preparedEntries) != 1 || preparedEntries[0].ID != "outbox-2" || preparedEntries[0].PreparedToken != prepared.PreparedToken || preparedEntries[0].PreparedOwner != "owner-1" || preparedEntries[0].PreparedUntil.IsZero() || preparedEntries[0].PreviousVersion != "previous-1" {
 		t.Fatalf("prepared after Blood write=%+v err=%v", preparedEntries, err)
+	}
+	activeState, known, err := reopened.UpstreamState("bucket", "active")
+	if err != nil || !known || activeState.ETag != "etag-active" || activeState.Absent || activeState.Unknown {
+		t.Fatalf("active provenance=%+v known=%v err=%v", activeState, known, err)
+	}
+	absentState, known, err := reopened.UpstreamState("bucket", "absent")
+	if err != nil || !known || !absentState.Absent || absentState.ETag != "" {
+		t.Fatalf("absent provenance=%+v known=%v err=%v", absentState, known, err)
 	}
 	next, err := reopened.PrepareOwned(runthrough.OutboxEntry{ID: "outbox-3", Operation: runthrough.OutboxPut, Bucket: "bucket", Key: "next"}, "owner-2", time.Hour)
 	if err != nil || next.PreparedToken <= prepared.PreparedToken {
