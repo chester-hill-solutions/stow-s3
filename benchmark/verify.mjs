@@ -9,10 +9,11 @@ const out = "/out/verification";
 await mkdir(out, { recursive: true });
 const source = JSON.parse(await readFile("benchmark/source.json", "utf8"));
 const payloadHash = createHash("sha256");
+const generated = /(?:^|\/)(?:\.git|node_modules|\.blood|\.stow|target|\.cache|\.cloudflare|\.wrangler|\.env(?:\.[^/]*)?|\.aws|\.codex)(?:\/|$)/;
 async function hashPayload(path, prefix = "") {
   for (const entry of (await readdir(path, { withFileTypes: true })).sort((a,b)=>a.name.localeCompare(b.name))) {
     const relative = join(prefix, entry.name), absolute = join(path, entry.name);
-    if (relative === "benchmark/source.json") continue;
+    if (relative === "benchmark/source.json" || generated.test(relative)) continue;
     if (entry.isDirectory()) await hashPayload(absolute, relative);
     else if (entry.isFile()) payloadHash.update(relative).update(await readFile(absolute));
   }
