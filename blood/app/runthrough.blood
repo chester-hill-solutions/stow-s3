@@ -45,6 +45,7 @@ pub struct RunthroughRuntime {
     pub allow_live_writes: bool,
     pub policy: str,
     pub outbox_path: str,
+    pub local_dir: str,
     pub outbox: Vec<OutboxEntry>,
     pub outbox_seq: u64,
     pub outbox_next_token: u64,
@@ -70,6 +71,7 @@ pub fn RunthroughRuntime.disabled() -> RunthroughRuntime needs { std.sys.Random 
         allow_live_writes: false,
         policy: "readThroughCache",
         outbox_path: "",
+        local_dir: "",
         outbox: Vec.new<OutboxEntry>(),
         outbox_seq: 0u64,
         outbox_next_token: 0u64,
@@ -268,7 +270,7 @@ pub fn RunthroughRuntime.open(config: UpstreamConfig, cache_dir: str, max_bytes:
     let outbox_path: str = std.path.join(cache_dir, "outbox.json")
     let loaded: (Vec<OutboxEntry>, u64, u64) = rt_load_outbox(outbox_path.clone())
     Result<RunthroughRuntime, StoreError>.Ok(RunthroughRuntime {
-        enabled: true, offline, revalidate, allow_live_writes: false, policy: "readThroughCache", outbox_path,
+        enabled: true, offline, revalidate, allow_live_writes: false, policy: "readThroughCache", outbox_path, local_dir: "",
         outbox: loaded.0, outbox_seq: loaded.1, outbox_next_token: loaded.2, outbox_attempts: 0u64, outbox_last_error: "",
         upstream: upstream_copy, cache, cache_dir: cache_dir.clone(), max_bytes, max_objects, ttl_ns,
         entries: Vec.new<CacheEntry>(), hits: 0u64, misses: 0u64, evictions: 0u64,
@@ -726,7 +728,7 @@ priv fn rt_outbox_drop(mut rt: RunthroughRuntime, index: u64) needs { std.sys.Fs
     }
 }
 
-pub fn runthrough_outbox_process(mut rt: RunthroughRuntime, id: str) -> () needs { std.sys.Fs, std.sys.Clock, http.Client } {
+pub fn runthrough_outbox_process(mut rt: RunthroughRuntime, id: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
     let index: u64 = match outbox_find(rt, id) {
         .Some(value) => value,
         .None => return,
@@ -754,6 +756,21 @@ pub fn runthrough_outbox_process(mut rt: RunthroughRuntime, id: str) -> () needs
         if rt_outbox_reconcile(rt, index) {
             rt_outbox_drop(mut rt, index)
             return
+        }
+    }
+    if operation == "put" && rt.outbox[index].payload_missing && rt.local_dir != "" {
+        match Store.open_filesystem(rt.local_dir.clone()) {
+            .Ok(local_store) => match local_store.get_object(bucket.clone(), key.clone()) {
+                .Ok(entry) => {
+                    rt.outbox[index].data = std.enc.base64_str(entry.data.view_of(), std.enc.Base64.Standard)
+                    if rt.outbox[index].content_type == "" { rt.outbox[index].content_type = entry.meta.content_type.clone() }
+                    if rt.outbox[index].metadata.len() == 0u64 { rt.outbox[index].metadata = clone_pairs(entry.meta.metadata) }
+                    rt.outbox[index].payload_missing = false
+                    outbox_persist(rt)
+                },
+                .Err(_) => {},
+            },
+            .Err(_) => {},
         }
     }
     let content_type: str = rt.outbox[index].content_type.clone()
@@ -816,7 +833,7 @@ pub fn runthrough_outbox_enqueue(mut rt: RunthroughRuntime, operation: str, buck
     runthrough_outbox_process(mut rt, id)
 }
 
-pub fn runthrough_retry_outbox(mut rt: RunthroughRuntime) -> bool needs { std.sys.Fs, std.sys.Clock, http.Client } {
+pub fn runthrough_retry_outbox(mut rt: RunthroughRuntime) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
     let ids: Vec<str> = Vec.new<str>()
     let now_ns: i64 = std.time.wall_ns()
     for e in rt.outbox {

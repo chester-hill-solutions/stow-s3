@@ -204,7 +204,11 @@ pub fn run_prewarm(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.
         return 1u8
     }
     let rt: RunthroughRuntime = match RunthroughRuntime.open(config, cache_dir, if cache_max_bytes > 0i64 { cache_max_bytes.to_u64() } else { 0u64 }, if cache_max_objects > 0i64 { cache_max_objects.to_u64() } else { 0u64 }, cache_ttl_ns, offline, false) {
-        .Ok(value) => value,
+        .Ok(value) => {
+            let mut_rt: RunthroughRuntime = value
+            mut_rt.local_dir = if opts.data_dir != "" { opts.data_dir.clone() } else { ".stow" }
+            mut_rt
+        },
         .Err(e) => {
             std.sys.Stdio.eprintln("prewarm: ${e.message}")
             return 1u8

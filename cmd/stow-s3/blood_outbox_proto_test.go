@@ -20,6 +20,7 @@ import (
 	"github.com/chester-hill-solutions/stow-s3/internal/runthrough"
 	"github.com/chester-hill-solutions/stow-s3/internal/s3api"
 	"github.com/chester-hill-solutions/stow-s3/internal/storage"
+	"github.com/chester-hill-solutions/stow-s3/internal/storage/blood"
 )
 
 func startTestUpstream(t *testing.T) (string, auth.Credentials) {
@@ -235,5 +236,90 @@ func TestBloodOutboxProtoPreparedAndFencingRoundTrip(t *testing.T) {
 	next, err := reopened.PrepareOwned(runthrough.OutboxEntry{ID: "outbox-3", Operation: runthrough.OutboxPut, Bucket: "bucket", Key: "next"}, "owner-2", time.Hour)
 	if err != nil || next.PreparedToken <= prepared.PreparedToken {
 		t.Fatalf("fencing token not preserved: prior=%d next=%+v err=%v", prepared.PreparedToken, next, err)
+	}
+}
+
+func TestBloodOutboxRehydratesGoOriginPutPayload(t *testing.T) {
+	upstreamURL, upstreamCreds := startTestUpstream(t)
+	up := s3TestClient(upstreamURL, upstreamCreds.AccessKeyID, upstreamCreds.SecretAccessKey)
+	ctx := context.Background()
+	if _, err := up.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("bucket")}); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := t.TempDir()
+	localStore, err := blood.NewFilesystemStore(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := localStore.CreateBucket(ctx, "bucket"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := localStore.PutObject(ctx, "bucket", "key", strings.NewReader("go-local"), storage.PutOptions{ContentType: "text/plain", Metadata: map[string]string{"origin": "go"}}); err != nil {
+		t.Fatal(err)
+	}
+	if rc, _, err := localStore.GetObject(ctx, "bucket", "key"); err != nil {
+		t.Fatalf("local store get: %v", err)
+	} else {
+		data, _ := io.ReadAll(rc)
+		_ = rc.Close()
+		if string(data) != "go-local" {
+			t.Fatalf("local store round trip=%q", data)
+		}
+	}
+	if err := localStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopenedStore, err := blood.NewFilesystemStore(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rc, _, err := reopenedStore.GetObject(ctx, "bucket", "key"); err != nil {
+		t.Fatalf("reopened local get: %v", err)
+	} else {
+		data, _ := io.ReadAll(rc)
+		_ = rc.Close()
+		if string(data) != "go-local" {
+			t.Fatalf("reopened local data=%q", data)
+		}
+	}
+	_ = reopenedStore.Close()
+	cacheDir := t.TempDir()
+	outPath := filepath.Join(cacheDir, "outbox.json")
+	out, err := runthrough.NewFileOutbox(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := out.Enqueue(runthrough.OutboxEntry{ID: "outbox-1", Operation: runthrough.OutboxPut, Bucket: "bucket", Key: "key", UpstreamAbsent: true, CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := out.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fields, _ := startTestBlood(t, []string{
+		"STOW_ENDPOINT=" + upstreamURL, "STOW_ACCESS_KEY_ID=" + upstreamCreds.AccessKeyID, "STOW_SECRET_ACCESS_KEY=" + upstreamCreds.SecretAccessKey,
+	}, "serve", "--port", "0", "--data-dir", dataDir, "--cache-dir", cacheDir, "--mode", "run-through", "--allow-live-writes", "--admin-token", "admin-secret")
+	req, _ := http.NewRequest(http.MethodPost, fields["endpoint"]+"/_stow/outbox/retry", nil)
+	req.Header.Set("X-Stow-Admin", "admin-secret")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("retry response=%v err=%v", resp, err)
+	}
+	_ = resp.Body.Close()
+	got, err := up.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String("bucket"), Key: aws.String("key")})
+	if err != nil {
+		t.Fatalf("upstream get: %v", err)
+	}
+	body, _ := io.ReadAll(got.Body)
+	_ = got.Body.Close()
+	if string(body) != "go-local" {
+		t.Fatalf("upstream body=%q", body)
+	}
+	reopened, err := runthrough.NewFileOutbox(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, err := reopened.PendingSnapshot()
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("outbox pending after retry=%+v err=%v", pending, err)
 	}
 }

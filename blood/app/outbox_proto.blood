@@ -293,22 +293,27 @@ priv fn op_persist_extras(outbox_path: str, entries: Vec<OutboxEntry>) needs { s
 priv fn op_overlay_extras(outbox_path: str, entries: Vec<OutboxEntry>) -> Vec<OutboxEntry> needs { std.sys.Fs } {
     let path: str = op_extras_path(outbox_path)
     let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
-    if !exists { return entries.clone() }
-    let text_opt: Option<str> = try { Option<str>.Some(std.sys.Fs.read_text(path)?) }
-        catch { std.sys.IoError { .. } => Option<str>.None, std.Malformed { .. } => Option<str>.None }
-    let text: str = match text_opt { .Some(v) => v, .None => return entries.clone() }
-    let bytes: Vec<u8> = std.bytes.of_str(text)
-    let root: std.json.Cursor = std.json.Cursor.new(bytes)
     let extras: Vec<(str, str, Vec<MetaPair>, str, str, str)> = Vec.new<(str, str, Vec<MetaPair>, str, str, str)>()
-    loop {
-        let next: Option<std.json.Cursor> = try { root.next_elem()? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
-        match next {
-            .None => break,
-            .Some(item) => {
-                let id: str = rt_cstr_or(item, "id", "")
-                if id == "" { continue }
-                extras.push((id, rt_cstr_or(item, "content_type", ""), rt_parse_metadata(item), rt_cstr_or(item, "data", ""), rt_cstr_or(item, "if_match", ""), rt_cstr_or(item, "if_none_match", "")))
+    if exists {
+        let text_opt: Option<str> = try { Option<str>.Some(std.sys.Fs.read_text(path)?) }
+            catch { std.sys.IoError { .. } => Option<str>.None, std.Malformed { .. } => Option<str>.None }
+        match text_opt {
+            .Some(text) => {
+                let bytes: Vec<u8> = std.bytes.of_str(text)
+                let root: std.json.Cursor = std.json.Cursor.new(bytes)
+                loop {
+                    let next: Option<std.json.Cursor> = try { root.next_elem()? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+                    match next {
+                        .None => break,
+                        .Some(item) => {
+                            let id: str = rt_cstr_or(item, "id", "")
+                            if id == "" { continue }
+                            extras.push((id, rt_cstr_or(item, "content_type", ""), rt_parse_metadata(item), rt_cstr_or(item, "data", ""), rt_cstr_or(item, "if_match", ""), rt_cstr_or(item, "if_none_match", "")))
+                        },
+                    }
+                }
             },
+            .None => {},
         }
     }
     let out: Vec<OutboxEntry> = Vec.new<OutboxEntry>()

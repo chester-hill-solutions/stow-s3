@@ -551,6 +551,7 @@ priv fn make_runtime(cli: CliOptions) -> Result<std.sync.Shared<std.sync.Mutex<R
     match RunthroughRuntime.open(config, cache_dir, if cli.cache_max_bytes > 0i64 { cli.cache_max_bytes.to_u64() } else { 0u64 }, if cli.cache_max_objects > 0i64 { cli.cache_max_objects.to_u64() } else { 0u64 }, if cli.cache_ttl_ns > 0i64 { cli.cache_ttl_ns } else { 0i64 }, offline, true) {
         .Ok(rt) => {
             rt.allow_live_writes = cli.allow_live_writes
+            rt.local_dir = cli.data_dir.clone()
             rt.policy = policy_from_env()
             Result<std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, str>.Ok(std.sync.Shared.new_mutex<RunthroughRuntime>(rt))
         },
