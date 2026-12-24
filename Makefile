@@ -63,7 +63,7 @@ test: blood-build
 test-race: blood-build
 	$(PINNED_GO) test -race ./...
 
-test-conformance: blood-app
+test-conformance: build blood-build
 	STOW_CONFORMANCE_EXTERNAL=blood STOW_BLOOD_APP=$(CURDIR)/bin/stow-blood $(PINNED_GO) test ./conformance/... -count=1 -v
 
 # NPM_INSTALL installs everything, then removes exactly the thing that breaks
