@@ -60,7 +60,7 @@ pub fn mcpwh_tool_call(registry: str, wid: str, export_root: str, adopt_root: st
         doc.push(json_string(cp_id))
         doc.push(",\"archive\":{\"path\":\"checkpoint.tar.gz\",\"sha256\":")
         doc.push(json_string(sha))
-        doc.push(",\"bytes\":${data.len()},\"files\":${manifest.files.len()}}}")
+        doc.push(",\"bytes\":${data.len()},\"files\":${manifest.files.len() + manifest.payloads.len()}}}")
         let mut_doc: str = doc.clone()
         mut_doc.push("\n")
         if !ws_write(std.path.join(target, "handoff.json"), std.bytes.of_str(mut_doc)) {
@@ -121,19 +121,36 @@ pub fn mcpwh_tool_call(registry: str, wid: str, export_root: str, adopt_root: st
         if manifest.workspace_id != doc_workspace_id || (origin_cp != "" && manifest.id != origin_cp) {
             return Option<str>.Some(mcpwh_error("invalid_request"))
         }
-        match wc_restore_manifest_files(registry, manifest, root.clone()) {
+        if manifest.version == 2u64 {
+            match wp_verify_objects(registry.clone(), manifest.clone()) {
+                .Some(_) => return Option<str>.Some(mcpwh_error("invalid_request")),
+                .None => {},
+            }
+        }
+        match wc_restore_manifest_files(registry, manifest.clone(), root.clone()) {
             .Some(_) => return Option<str>.Some(mcpwh_error("unavailable")),
             .None => {},
         }
         let new_id: str = "ws_${random_hex_32()}"
         let hexid: str = random_hex_32()
         let suffix: str = hexid[0u64..16u64].clone()
-        let bucket: str = "stow-workspace-${suffix}"
+        let bucket: str = if manifest.version == 2u64 { manifest.primary_bucket.clone() } else { "stow-workspace-${suffix}" }
         let created: str = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
         if !ws_write_stow_identity(root.clone(), new_id.clone(), bucket.clone(), created.clone(), 0u64, false) {
             return Option<str>.Some(mcpwh_error("unavailable"))
         }
-        let record: str = ws_record_json_full(new_id.clone(), root.clone(), root.clone(), bucket.clone(), registry.clone(), created.clone(), created, 0u64, 67108864u64, 10000u64, 0u64, 0u64, false)
+        if manifest.version == 2u64 {
+            match wp_restore_objects(registry.clone(), manifest.clone(), root.clone()) {
+                .Some(_) => return Option<str>.Some(mcpwh_error("unavailable")),
+                .None => {},
+            }
+        }
+        let working_abs: str = if manifest.version == 2u64 && manifest.working_directory != "" && manifest.working_directory != "." {
+            let value: str = std.path.join(root.clone(), manifest.working_directory.clone())
+            wc_make_dir(value.clone())
+            value
+        } else { root.clone() }
+        let record: str = ws_record_json_full(new_id.clone(), root.clone(), working_abs, bucket.clone(), registry.clone(), created.clone(), created, 0u64, 67108864u64, 10000u64, 0u64, 0u64, false)
         wc_make_dir(ws_workspaces_dir(registry))
         if !ws_write(ws_record_path(registry, new_id.clone()), std.bytes.of_str(record)) {
             return Option<str>.Some(mcpwh_error("unavailable"))

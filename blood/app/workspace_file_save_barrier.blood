@@ -153,7 +153,7 @@ pub fn ws_file_save_barrier_message(root_path: str, expected_id: str, expected_b
         for entry in receipts {
             if !(entry.kind is std.sys.FileKind.File) { return Option<str>.Some("workspace: unknown save request") }
             let name: str = entry.name.clone()
-            if !wfsb_validate_receipt(std.path.join(receipt_dir.clone(), name.clone()), name, expected_id, expected_bucket, journal_id.clone()) {
+            if !wfsb_validate_receipt("${receipt_dir}/${name}", name, expected_id, expected_bucket, journal_id) {
                 return Option<str>.Some("workspace: unknown save request")
             }
         }

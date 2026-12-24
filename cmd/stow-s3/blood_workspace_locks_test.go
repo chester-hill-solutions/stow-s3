@@ -10,6 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/chester-hill-solutions/stow-s3/internal/authority"
+	"github.com/chester-hill-solutions/stow-s3/internal/policy"
+	"github.com/chester-hill-solutions/stow-s3/internal/policystore"
 	"github.com/chester-hill-solutions/stow-s3/internal/storage/workspace"
 	"github.com/chester-hill-solutions/stow-s3/pkg/stow"
 )
@@ -159,6 +162,108 @@ func TestBloodWorkspaceBarrierHonorsGoFileSaveJournal(t *testing.T) {
 	}
 	if output, err := runBloodWorkspaceCLI(t, "workspace", "checkpoint", "--id", wid, "--registry-dir", registry); err != nil {
 		t.Fatalf("Blood checkpoint after clearing pending journal: %v\n%s", err, output)
+	}
+}
+func bloodPersistPolicy(t *testing.T, wid string, effect policy.Effect) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "policy.json")
+	store, err := policystore.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var set policy.Set
+	set.Revision = "rev-blood-cli"
+	set.Add(policy.LocalNamespace, wid, policy.Selector{Kind: policy.KindWorkspace}, effect, authority.WorkspaceCapture)
+	record, err := policy.FromSet(set, 0, time.Now(), authority.All())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Persist(record, 0); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestBloodWorkspaceCheckpointPolicy(t *testing.T) {
+	registry, wid := prepareBloodWorkspaceFiles(t, map[string]string{"note.txt": "hello"})
+	denyPath := bloodPersistPolicy(t, wid, policy.Deny)
+	if output, err := runBloodWorkspaceCLI(t, "workspace", "checkpoint", "--id", wid, "--registry-dir", registry, "--policy", denyPath); err == nil || !strings.Contains(output, "policy in force") {
+		t.Fatalf("deny policy: err=%v output=%s", err, output)
+	}
+	if entries, err := os.ReadDir(filepath.Join(registry, "checkpoints")); err == nil && len(entries) != 0 {
+		t.Fatalf("denied capture published checkpoints: %v", entries)
+	}
+	requestPath := bloodPersistPolicy(t, wid, policy.Allow)
+	output, err := runBloodWorkspaceCLI(t, "workspace", "checkpoint", "--id", wid, "--registry-dir", registry, "--request-key", "policy-fresh", "--timeout", "5s", "--policy", requestPath)
+	if err == nil || !strings.Contains(output, "request-backed") {
+		t.Fatalf("request-backed policy refusal: err=%v output=%s", err, output)
+	}
+	if strings.Contains(output, "checkpoint_id") {
+		t.Fatalf("request-backed policy refusal exposed checkpoint output: %s", output)
+	}
+	if resolved, err := stow.ResolveCheckpoint(context.Background(), registry, wid, stow.CheckpointRequest{Key: "policy-fresh"}); err != nil || resolved.Outcome != "not_found" {
+		t.Fatalf("resolve after policy refusal=%+v err=%v", resolved, err)
+	}
+	allowPath := bloodPersistPolicy(t, wid, policy.Allow)
+	if output, err := runBloodWorkspaceCLI(t, "workspace", "checkpoint", "--id", wid, "--registry-dir", registry, "--policy", allowPath); err != nil {
+		t.Fatalf("allow policy: err=%v output=%s", err, output)
+	}
+	missingPolicy := filepath.Join(t.TempDir(), "absent-policy.json")
+	if output, err := runBloodWorkspaceCLI(t, "workspace", "checkpoint", "--id", wid, "--registry-dir", registry, "--policy", missingPolicy); err == nil || !strings.Contains(output, "no policy revision has been written") {
+		t.Fatalf("missing policy: err=%v output=%s", err, output)
+	}
+	if err := os.WriteFile(allowPath, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if output, err := runBloodWorkspaceCLI(t, "workspace", "checkpoint", "--id", wid, "--registry-dir", registry, "--policy", allowPath); err == nil || !strings.Contains(output, "policy record is damaged") {
+		t.Fatalf("damaged policy: err=%v output=%s", err, output)
+	}
+	// A revocation persisted after the first read is in force on the next capture.
+	revocable := bloodPersistPolicy(t, wid, policy.Allow)
+	if output, err := runBloodWorkspaceCLI(t, "workspace", "checkpoint", "--id", wid, "--registry-dir", registry, "--policy", revocable); err != nil {
+		t.Fatalf("initial allow policy: err=%v output=%s", err, output)
+	}
+	store, err := policystore.Open(revocable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := store.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var revokedSet policy.Set
+	revokedSet.Revision = "rev-blood-cli-revoked"
+	revokedSet.Add(policy.LocalNamespace, wid, policy.Selector{Kind: policy.KindWorkspace}, policy.Deny, authority.WorkspaceCapture)
+	revoked, err := policy.FromSet(revokedSet, current.Sequence, time.Now(), authority.All())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Persist(revoked, current.Sequence); err != nil {
+		t.Fatal(err)
+	}
+	if output, err := runBloodWorkspaceCLI(t, "workspace", "checkpoint", "--id", wid, "--registry-dir", registry, "--policy", revocable); err == nil || !strings.Contains(output, "policy in force") {
+		t.Fatalf("revoked policy: err=%v output=%s", err, output)
+	}
+	expiredPath := filepath.Join(t.TempDir(), "expired-policy.json")
+	expiredStore, err := policystore.Open(expiredPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issued := time.Now().Add(-2 * time.Hour)
+	expiredStore.SetClock(func() time.Time { return issued })
+	var expiredSet policy.Set
+	expiredSet.Revision = "rev-blood-expired"
+	expiredSet.Expires = issued.Add(time.Hour)
+	expiredSet.Add(policy.LocalNamespace, wid, policy.Selector{Kind: policy.KindWorkspace}, policy.Allow, authority.WorkspaceCapture)
+	expiredRecord, err := policy.FromSet(expiredSet, 0, issued, authority.All())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := expiredStore.Persist(expiredRecord, 0); err != nil {
+		t.Fatal(err)
+	}
+	if output, err := runBloodWorkspaceCLI(t, "workspace", "checkpoint", "--id", wid, "--registry-dir", registry, "--policy", expiredPath); err == nil || !strings.Contains(output, "freshness deadline") {
+		t.Fatalf("expired policy: err=%v output=%s", err, output)
 	}
 }
 func TestBloodWorkspaceSessionLockBlocksDestroyButNotCheckpoint(t *testing.T) {

@@ -19,6 +19,9 @@ Everything below is implemented in Blood, under `namespace stow_blood`:
 | `core/checksum.blood` | S3 checksum computation and verification: CRC32, CRC32C, CRC64NVME, SHA1 and SHA256, plus the `PutOptions` and multipart checksum rules. |
 | `core/fingerprint.blood` | Go-compatible JSON quoting and object fingerprints for guarded writes. |
 | `core/sniff.blood` | Go-compatible `net/http.DetectContentType` byte sniffing for workspace file resource MIME types. |
+| `app/workspace_portable.blood` | Portable v2 workspace checkpoint logical object capture and restore: multi-bucket object inventory, escaped keys, metadata/checksum fidelity, payload files and Go-compatible index/provenance restoration. |
+| `app/workspace_file_save_barrier.blood` | Fail-closed Go-compatible `.stow/file-saves` journal barrier checks for captures, editing, destroy, collect and prune. |
+| `app/workspace_policy.blood` | Persisted policy revision decoding, integrity checking and direct-capture authorization (`--policy`). |
 | `core/save_requests.blood` | Durable save-request meaning digests, replay and resolution (`RequestKey` semantics). |
 | `core/store.blood` | The in-memory object store: bucket CRUD, object put/get/head/range/delete/batch-delete, conditional writes, conditional copy, ListObjectsV2 pagination and delimiters, multipart lifecycle, completion ETags, upload listing, usage scan and guarded-put precheck. `SecureMap` indexes resolve buckets, objects and uploads without linear scans. |
 | `core/filesystem.blood` | Durable persistence: `state.json` (version 3) holds metadata, save receipts and upload descriptors, while object and part bodies live as raw byte files under `<data-dir>/bodies` and `<data-dir>/parts`, loaded lazily on read and served by range with `read_at`. Version 2 snapshots with inline base64 bodies still load and migrate on the next write. |
@@ -202,9 +205,9 @@ object and workspace profiles over stdio and streamable HTTP (`--object-dir`,
 `--workspace-edit`, `--browser`, `--export-root`, `--adopt-root`), and all 17
 `workspace` verbs. The workspace registry, `.stow` identity, checkpoint manifests, tar.gz archives, handoff references/bundles and delta documents are Go-compatible in both directions, and the CLI contract in `conformance/workspace/cases.json` passes against the Blood binary. The remaining parity gaps are:
 
-- Workspace contract edge semantics: portable object checkpoints, capture deadline cancellation, policy/authorization decisions, and workspace file-save barrier checks
+- Workspace contract edge semantics: remaining policy/authorization surfaces outside direct checkpoint capture and full journal record-seal validation on the file-save barrier
 - MCP workspace detail: observation busy/concurrency semantics
-- Run-through completion: prepared outbox claims/fencing/backoff, rehydrating Go-origin outbox put payloads without a Blood sidecar, and remaining cache-aware details
+- Run-through completion: prepared outbox intents/claims/fencing/backoff, rehydrating Go-origin outbox put payloads without a Blood sidecar, and remaining cache-aware details
 
 Until those are finished, use the Go server (`go build ./cmd/stow-s3`) where exact Go-format interop is required.
 

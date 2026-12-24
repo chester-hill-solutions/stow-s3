@@ -1,0 +1,504 @@
+/// Portable v2 workspace checkpoint logical object capture and restore.
+namespace stow_blood;
+
+priv struct WpIndexEntry {
+    bucket: str,
+    key: str,
+    form: str,
+    etag: str,
+    content_type: str,
+    metadata: Vec<MetaPair>,
+    checksum_algorithm: str,
+    checksum_value: str,
+}
+
+pub struct WpCapture {
+    pub primary_bucket: str,
+    pub buckets: Vec<str>,
+    pub objects: Vec<WcObject>,
+    pub payloads: Vec<WcFile>,
+    pub payload_sources: Vec<(str, str)>,
+    pub excluded: Vec<str>,
+    pub working_directory: str,
+    pub provenance_json: str,
+}
+
+priv fn wp_key_str(f: std.json.Field) -> Option<str> {
+    try { Option<str>.Some(f.key_str()?) } catch { std.json.Bad { .. } => Option<str>.None }
+}
+
+priv fn wp_parse_index_entry(bucket: str, key: str, item: std.json.Cursor) -> WpIndexEntry {
+    let metadata: Vec<MetaPair> = match wca_parse_object_metadata(item) {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<MetaPair>(),
+    }
+    WpIndexEntry {
+        bucket: bucket.clone(),
+        key: key.clone(),
+        form: ws_cursor_str(item, "form") ?? "",
+        etag: ws_cursor_str(item, "etag") ?? "",
+        content_type: ws_cursor_str(item, "content_type") ?? "",
+        metadata,
+        checksum_algorithm: ws_cursor_str(item, "checksum_algorithm") ?? "",
+        checksum_value: ws_cursor_str(item, "checksum_value") ?? "",
+    }
+}
+
+priv fn wp_parse_index_entries(root: str) -> Vec<WpIndexEntry> needs { std.sys.Fs } {
+    let entries: Vec<WpIndexEntry> = Vec.new<WpIndexEntry>()
+    let text: str = match ws_read_text(std.path.join(std.path.join(root, ".stow"), "index.json")) { .Some(v) => v, .None => return entries }
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let root_cursor: std.json.Cursor = std.json.Cursor.new(bytes)
+    let buckets_field: Option<std.json.Cursor> = try { root_cursor.opt_field("buckets")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+    let buckets_cursor: std.json.Cursor = match buckets_field { .Some(v) => v, .None => return entries }
+    loop {
+        let field: Option<std.json.Field> = try { buckets_cursor.next_field()? } catch { std.json.Bad { .. } => Option<std.json.Field>.None }
+        let bucket_field: std.json.Field = match field { .Some(v) => v, .None => break }
+        let bucket: str = match wp_key_str(bucket_field) { .Some(v) => v, .None => continue }
+        let keys_cursor: std.json.Cursor = bucket_field.value
+        loop {
+            let key_field_opt: Option<std.json.Field> = try { keys_cursor.next_field()? } catch { std.json.Bad { .. } => Option<std.json.Field>.None }
+            let key_field: std.json.Field = match key_field_opt { .Some(v) => v, .None => break }
+            let key: str = match wp_key_str(key_field) { .Some(v) => v, .None => continue }
+            entries.push(wp_parse_index_entry(bucket, key, key_field.value))
+        }
+    }
+    entries
+}
+
+priv fn wp_index_entry_for(entries: Vec<WpIndexEntry>, bucket: str, key: str) -> Option<WpIndexEntry> {
+    for entry in entries {
+        if entry.bucket == bucket && entry.key == key {
+            return Option<WpIndexEntry>.Some(WpIndexEntry {
+                bucket: entry.bucket.clone(), key: entry.key.clone(), form: entry.form.clone(), etag: entry.etag.clone(),
+                content_type: entry.content_type.clone(), metadata: clone_pairs(entry.metadata), checksum_algorithm: entry.checksum_algorithm.clone(), checksum_value: entry.checksum_value.clone(),
+            })
+        }
+    }
+    Option<WpIndexEntry>.None
+}
+
+priv fn wp_walk(root: str, rel: str, mut out: Vec<(str, str)>, mut failed: Option<str>) needs { std.sys.Fs } {
+    if failed is .Some(_) { return }
+    let dir: str = if rel == "" { root.clone() } else { std.path.join(root, rel) }
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => { failed = Option<str>.Some("scan checkpoint inputs: failed to list workspace"); return } }
+    for entry in entries {
+        let name: str = entry.name.clone()
+        if name == "." || name == ".." { continue }
+        let lower: str = std.text.lower(name.clone())
+        if lower == ".git" { continue }
+        if rel == "" && lower == ".stow" { continue }
+        let child: str = if rel == "" { name.clone() } else { "${rel}/${name}" }
+        let full: str = std.path.join(root, child)
+        if entry.kind is std.sys.FileKind.Dir {
+            wp_walk(root, child, mut out, mut failed)
+            if failed is .Some(_) { return }
+        } else if entry.kind is std.sys.FileKind.Symlink {
+            failed = Option<str>.Some("checkpoint refuses symbolic link \"${child}\"")
+            return
+        } else if entry.kind is std.sys.FileKind.File {
+            out.push((child, full))
+        } else {
+            failed = Option<str>.Some("checkpoint supports regular files only: \"${child}\"")
+            return
+        }
+    }
+}
+
+priv fn wp_discover_buckets(root: str, primary: str) -> Vec<str> needs { std.sys.Fs } {
+    let buckets: Vec<str> = Vec.new<str>()
+    buckets.push(primary.clone())
+    let dir: str = std.path.join(std.path.join(root, ".stow"), "buckets")
+    let entries: Vec<std.sys.DirEntry> = match try { Option<Vec<std.sys.DirEntry>>.Some(std.sys.Fs.list(dir)?) } catch { std.sys.IoError { .. } => Option<Vec<std.sys.DirEntry>>.None } {
+        .Some(v) => v,
+        .None => {
+            buckets.sort()
+            return buckets
+        },
+    }
+    for entry in entries {
+        let name: str = entry.name.clone()
+        if !(entry.kind is std.sys.FileKind.Dir) { continue }
+        if validate_bucket_name(name.clone()).is_err() { continue }
+        let exists: bool = false
+        for existing in buckets.clone() { if existing == name { exists = true } }
+        if !exists { buckets.push(name) }
+    }
+    buckets.sort()
+    buckets
+}
+
+pub fn wp_digest_identity(bucket: str, key: str) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str(bucket.clone())
+    buf.push_byte(0u8)
+    buf.push_str(key.clone())
+    let digest: [u8; 32] = std.crypto.sha256(buf.view_of())
+    std.enc.hex_str(digest)
+}
+
+priv fn wp_derived_content_type(data: Vec<u8>) -> str {
+    if data.len() == 0u64 { return "application/octet-stream" }
+    detect_content_type(data.view_of())
+}
+
+priv fn wp_parse_provenance(root: str) -> Result<str, str> needs { std.sys.Fs } {
+    let path: str = std.path.join(std.path.join(root, ".stow"), "provenance.json")
+    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+    if !exists { return Result<str, str>.Ok("") }
+    let raw: Vec<u8> = match ws_read_bytes(path) { .Some(v) => v, .None => return Result<str, str>.Err("stow: invalid workspace provenance file") }
+    if raw.len() > 65536u64 || !std.bytes.is_valid_utf8(raw.view_of()) {
+        return Result<str, str>.Err("stow: invalid workspace provenance file")
+    }
+    let text: str = std.text.from_utf8_lossy(raw.view_of())
+    let trimmed: str = std.text.trim(text)
+    if trimmed == "" || !trimmed.starts_with("{") { return Result<str, str>.Err("stow: invalid workspace provenance file") }
+    Result<str, str>.Ok(trimmed)
+}
+
+priv fn wp_relative_working(root: str, working: str) -> Result<str, str> {
+    if working == "" || working == root { return Result<str, str>.Ok(".") }
+    let prefix: str = "${root}/"
+    if working.starts_with(prefix) {
+        let rel: str = working[prefix.len..working.len()].clone()
+        if !wca_valid_path(rel.clone()) {
+            return Result<str, str>.Err("stow: working directory is outside portable workspace")
+        }
+        return Result<str, str>.Ok(rel)
+    }
+    Result<str, str>.Err("stow: working directory is outside portable workspace")
+}
+
+pub fn wp_metadata_pairs_equal(left: Vec<MetaPair>, right: Vec<MetaPair>) -> bool {
+    if left.len() != right.len() { return false }
+    for a in left {
+        let found: bool = false
+        for b in right {
+            if a.key == b.key && a.value == b.value { found = true; break }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+pub fn wp_clone_object(object: WcObject) -> WcObject {
+    WcObject {
+        bucket: object.bucket.clone(), key: object.key.clone(), payload: object.payload.clone(),
+        size: object.size, sha256: object.sha256.clone(), content_type: object.content_type.clone(),
+        metadata: clone_pairs(object.metadata), checksum_algorithm: object.checksum_algorithm.clone(),
+        checksum_value: object.checksum_value.clone(), checksum_type: object.checksum_type.clone(),
+    }
+}
+
+pub fn wp_object_equal(left: WcObject, right: WcObject) -> bool {
+    left.bucket == right.bucket && left.key == right.key && left.payload == right.payload &&
+        left.size == right.size && left.sha256 == right.sha256 && left.content_type == right.content_type &&
+        left.checksum_algorithm == right.checksum_algorithm && left.checksum_value == right.checksum_value &&
+        left.checksum_type == right.checksum_type && wp_metadata_pairs_equal(left.metadata, right.metadata)
+}
+pub fn wp_capture(root: str, primary_bucket: str, working: str, include_sensitive: bool, files: Vec<WcFile>) -> Result<WpCapture, str> needs { std.sys.Fs } {
+    let buckets: Vec<str> = wp_discover_buckets(root.clone(), primary_bucket.clone())
+    let index_entries: Vec<WpIndexEntry> = wp_parse_index_entries(root.clone())
+    let objects: Vec<WcObject> = Vec.new<WcObject>()
+    let payloads: Vec<WcFile> = Vec.new<WcFile>()
+    let payload_sources: Vec<(str, str)> = Vec.new<(str, str)>()
+    let excluded: Vec<str> = Vec.new<str>()
+    for bi in 0..buckets.len() {
+        let bucket: str = buckets[bi]
+        let bucket_rel: str = if bucket == primary_bucket { "" } else { "/.stow/buckets/${bucket}" }
+        let bucket_dir: str = "${root}${bucket_rel}"
+        let sources: Vec<(str, str)> = Vec.new<(str, str)>()
+        let mut_sources: Vec<(str, str)> = sources
+        let mut_failed: Option<str> = Option<str>.None
+        wp_walk(bucket_dir, "", mut mut_sources, mut mut_failed)
+        if mut_failed is .Some(message) { return Result<WpCapture, str>.Err(message) }
+        let found: Vec<(str, str)> = mut_sources
+        for ei in 0..index_entries.len() {
+            let entry: WpIndexEntry = index_entries[ei]
+            if entry.bucket != bucket || entry.form != "escaped" { continue }
+            let escaped: str = "${root}/.stow/keys/${wp_sha256_str(bucket)}/${wp_sha256_str(entry.key)}"
+            let present: bool = match try { Option<std.sys.Stat>.Some(std.sys.Fs.stat(escaped.clone())?) } catch { std.sys.IoError { .. } => Option<std.sys.Stat>.None } {
+                .Some(st) => st.kind is std.sys.FileKind.File,
+                .None => false,
+            }
+            if !present { continue }
+            let replaced: bool = false
+            for i in 0..found.len() {
+                if found[i].0 == entry.key {
+                    found[i] = (entry.key.clone(), escaped.clone())
+                    replaced = true
+                    break
+                }
+            }
+            if !replaced { found.push((entry.key.clone(), escaped.clone())) }
+        }
+        found.sort_by(|a: (str, str), b: (str, str)| -> std.Ordering { a.0.cmp(b.0) })
+        for item in found {
+            let key: str = item.0.clone()
+            let source: str = item.1.clone()
+            let normalized: str = key.replace("\\", "/")
+            let forbidden_key: bool = wca_portable_key_forbidden(key.clone()) || (!include_sensitive && wca_sensitive(normalized.clone()))
+            if forbidden_key {
+                excluded.push("s3://${bucket}/${key}")
+                continue
+            }
+            let data: Vec<u8> = match ws_read_bytes(source.clone()) { .Some(v) => v, .None => return Result<WpCapture, str>.Err("scan checkpoint inputs: failed to read \"${key}\"") }
+            let digest: [u8; 32] = std.crypto.sha256(data.view_of())
+            let sha: str = std.enc.hex_str(digest)
+            let etag: str = etag_for(data.view_of())
+            let entry_opt: Option<WpIndexEntry> = wp_index_entry_for(index_entries, bucket, key)
+            let mut_content_type: str = wp_derived_content_type(data.clone())
+            let mut_metadata: Vec<MetaPair> = Vec.new<MetaPair>()
+            let mut_checksum_algorithm: str = ""
+            let mut_checksum_value: str = ""
+            match entry_opt {
+                .Some(entry) => {
+                    if entry.etag == etag {
+                        if entry.content_type != "" { mut_content_type = entry.content_type.clone() }
+                        mut_metadata = clone_pairs(entry.metadata)
+                        if !wca_metadata_valid(mut_metadata.clone()) {
+                            return Result<WpCapture, str>.Err("scan checkpoint inputs: invalid object metadata")
+                        }
+                        if entry.checksum_algorithm != "" && entry.checksum_value != "" {
+                            let computed: Result<str, str> = compute_checksum(entry.checksum_algorithm.clone(), data.view_of())
+                            match computed {
+                                .Ok(value) => {
+                                    mut_checksum_algorithm = normalize_algorithm(entry.checksum_algorithm.clone())
+                                    mut_checksum_value = value
+                                },
+                                .Err(message) => return Result<WpCapture, str>.Err("scan checkpoint inputs: ${message}"),
+                            }
+                        }
+                    }
+                },
+                .None => {},
+            }
+            let mut_payload: str = ""
+            let file_match: bool = bucket == primary_bucket && source == "${root}/${key}"
+            let mut_file_indexed: bool = false
+            if file_match {
+                for fi in 0..files.len() {
+                    let f: WcFile = files[fi]
+                    if f.path == key && f.sha256 == sha && f.size == data.len() {
+                        mut_file_indexed = true
+                        break
+                    }
+                }
+            }
+            if mut_file_indexed {
+                mut_payload = "files/${key}"
+            } else {
+                let payload_name: str = wp_digest_identity(bucket, key)
+                mut_payload = "objects/${payload_name}"
+                let duplicate: bool = false
+                for i in 0..payloads.len() { if payloads[i].path == payload_name { duplicate = true } }
+                if !duplicate {
+                    payloads.push(WcFile { path: payload_name.clone(), size: data.len(), mode: 384u64, sha256: sha.clone() })
+                    payload_sources.push((payload_name, source.clone()))
+                }
+            }
+            let mut_checksum_type: str = if mut_checksum_algorithm != "" { "FULL_OBJECT" } else { "" }
+            objects.push(WcObject {
+                bucket: bucket.clone(), key: key.clone(), payload: mut_payload, size: data.len(), sha256: sha.clone(),
+                content_type: mut_content_type, metadata: mut_metadata,
+                checksum_algorithm: mut_checksum_algorithm, checksum_value: mut_checksum_value, checksum_type: mut_checksum_type,
+            })
+        }
+    }
+    excluded.sort()
+    let working_directory: str = match wp_relative_working(root, working) {
+        .Ok(v) => v,
+        .Err(e) => return Result<WpCapture, str>.Err(e),
+    }
+    let provenance_json: str = match wp_parse_provenance(root) {
+        .Ok(v) => v,
+        .Err(e) => return Result<WpCapture, str>.Err(e),
+    }
+    Result<WpCapture, str>.Ok(WpCapture {
+        primary_bucket: primary_bucket.clone(), buckets, objects, payloads, payload_sources, excluded, working_directory, provenance_json,
+    })
+}
+
+priv fn wp_sha256_str(value: str) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(value))
+    std.enc.hex_str(digest)
+}
+
+priv fn wp_key_natural(key: str) -> bool {
+    if key == "" || key.len > 240u64 || key.starts_with("/") || key.contains("\\") { return false }
+    let parts: Vec<str> = key.split("/")
+    for i in 0..parts.len() {
+        let part: str = parts[i].clone()
+        if part == "" || part == "." || part == ".." { return false }
+        if i == 0u64 && part == ".stow" { return false }
+        if part.contains("~") { return false }
+        if part.ends_with(".") || part.ends_with(" ") { return false }
+        for j in 0..part.len() {
+            let c: u8 = part.byte(j)
+            if c < 32u8 || c == 60u8 || c == 62u8 || c == 58u8 || c == 34u8 || c == 124u8 || c == 63u8 || c == 42u8 { return false }
+        }
+        let base: str = std.text.upper(if part.contains(".") { part.split(".")[0].clone() } else { part.clone() })
+        if base == "CON" || base == "PRN" || base == "AUX" || base == "NUL" { return false }
+        if base.len() == 4u64 && (base.starts_with("COM") || base.starts_with("LPT")) {
+            let last: u8 = base.byte(3u64)
+            if last >= 49u8 && last <= 57u8 { return false }
+        }
+    }
+    true
+}
+
+priv fn wp_set_mode(path: str, mode: u64) needs { std.sys.Fs } {
+    match try { Option<std.os.Fd>.Some(std.sys.Fs.open(path, std.sys.OpenHow.ReadWrite)?) } catch { std.sys.IoError { .. } => Option<std.os.Fd>.None } {
+        .Some(fd) => {
+            let _ = try { std.sys.set_file_mode(fd, mode.to_u32())?; true } catch { std.sys.IoError { .. } => false }
+            std.sys.Fs.close_quiet(fd)
+        },
+        .None => {},
+    }
+}
+
+pub fn wp_verify_objects(registry: str, manifest: WcManifest) -> Option<str> needs { std.sys.Fs } {
+    if manifest.version != 2u64 { return Option<str>.None }
+    let cp_dir: str = wc_cp_dir(registry, manifest.id.clone())
+    for oi in 0..manifest.objects.len() {
+        let object: WcObject = manifest.objects[oi]
+        let data: Option<Vec<u8>> = if object.payload.starts_with("files/") {
+            ws_read_bytes("${cp_dir}/files/${object.payload[6u64..object.payload.len()]}")
+        } else if object.payload.starts_with("objects/") {
+            ws_read_bytes("${cp_dir}/objects/${object.payload[8u64..object.payload.len()]}")
+        } else { Option<Vec<u8>>.None }
+        let bytes: Vec<u8> = match data { .Some(v) => v, .None => return Option<str>.Some("checkpoint payload missing: ${object.payload}") }
+        if bytes.len() != object.size || wca_sha256(bytes.view_of()) != object.sha256 {
+            return Option<str>.Some("stow: checkpoint payload failed integrity validation: ${object.key}")
+        }
+        if object.checksum_algorithm != "" {
+            match compute_checksum(object.checksum_algorithm, bytes.view_of()) {
+                .Ok(value) => if value != object.checksum_value { return Option<str>.Some("stow: checkpoint object checksum failed validation") },
+                .Err(message) => return Option<str>.Some(message),
+            }
+        }
+    }
+    Option<str>.None
+}
+
+pub fn wp_restore_objects(registry: str, manifest: WcManifest, root: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    if manifest.version != 2u64 { return Option<str>.None }
+    let cp_dir: str = wc_cp_dir(registry, manifest.id.clone())
+    for bi in 0..manifest.buckets.len() {
+        let bucket: str = manifest.buckets[bi]
+        if bucket == manifest.primary_bucket { wc_make_dir(root) } else { wc_make_dir("${root}/.stow/buckets/${bucket}") }
+    }
+    let mut_buckets: Vec<str> = manifest.buckets.clone()
+    mut_buckets.sort()
+    let index: str = "{\"version\":3,\"buckets\":{"
+    for bi in 0..mut_buckets.len() {
+        if bi > 0u64 { index.push(",") }
+        let bucket: str = mut_buckets[bi]
+        index.push(json_string(bucket))
+        index.push(":{")
+        let first_entry: bool = true
+        for oi in 0..manifest.objects.len() {
+            let object: WcObject = manifest.objects[oi]
+            if object.bucket != bucket { continue }
+            if !first_entry { index.push(",") }
+            first_entry = false
+            let data: Option<Vec<u8>> = if object.payload.starts_with("files/") {
+                ws_read_bytes("${cp_dir}/files/${object.payload[6u64..object.payload.len()]}")
+            } else {
+                ws_read_bytes("${cp_dir}/objects/${object.payload[8u64..object.payload.len()]}")
+            }
+            let bytes: Vec<u8> = match data { .Some(v) => v, .None => return Option<str>.Some("checkpoint payload missing: ${object.payload}") }
+            if bytes.len() != object.size || wca_sha256(bytes.view_of()) != object.sha256 {
+                return Option<str>.Some("stow: checkpoint payload failed integrity validation: ${object.key}")
+            }
+            if object.checksum_algorithm != "" {
+                match compute_checksum(object.checksum_algorithm, bytes.view_of()) {
+                    .Ok(value) => if value != object.checksum_value { return Option<str>.Some("stow: checkpoint object checksum failed validation") },
+                    .Err(message) => return Option<str>.Some(message),
+                }
+            }
+            let natural: bool = wp_key_natural(object.key)
+            let bucket_rel: str = if bucket == manifest.primary_bucket { "" } else { "/.stow/buckets/${bucket}" }
+            let bucket_dir: str = "${root}${bucket_rel}"
+            let target: str = if natural {
+                "${bucket_dir}/${object.key}"
+            } else {
+                "${root}/.stow/keys/${wp_sha256_str(bucket)}/${wp_sha256_str(object.key)}"
+            }
+            if !ws_write(target.clone(), bytes.clone()) {
+                return Option<str>.Some("stow: restore object failed: ${object.key}")
+            }
+            let modified_ns: i64 = match try { Option<std.sys.Stat>.Some(std.sys.Fs.stat(target.clone())?) } catch { std.sys.IoError { .. } => Option<std.sys.Stat>.None } {
+                .Some(st) => st.modified.ns,
+                .None => std.time.wall_ns(),
+            }
+            let truncated_ns: i64 = modified_ns - (modified_ns % 1_000_000_000i64)
+            let modified: str = std.time.format_rfc3339(std.time.Timestamp { ns: truncated_ns })
+            let etag: str = etag_for(bytes.view_of())
+            let content_type: str = if object.content_type != "" { object.content_type.clone() } else { wp_derived_content_type(bytes.clone()) }
+            index.push(json_string(object.key.clone()))
+            index.push(":{\"form\":")
+            index.push(json_string(if natural { "natural" } else { "escaped" }))
+            if !natural {
+                index.push(",\"digest\":")
+                index.push(json_string(wp_sha256_str(object.key.clone())))
+            }
+            index.push(",\"size\":${bytes.len()},\"etag\":")
+            index.push(json_string(etag.clone()))
+            index.push(",\"version_id\":")
+            index.push(json_string(etag.clone()))
+            index.push(",\"content_type\":")
+            index.push(json_string(content_type))
+            if object.metadata.len() > 0u64 {
+                index.push(",\"metadata\":")
+                index.push(wca_metadata_json(object.metadata.clone()))
+            }
+            if object.checksum_algorithm != "" {
+                index.push(",\"checksum_algorithm\":")
+                index.push(json_string(object.checksum_algorithm.clone()))
+                index.push(",\"checksum_value\":")
+                index.push(json_string(object.checksum_value.clone()))
+            }
+            index.push(",\"modified\":")
+            index.push(json_string(modified))
+            index.push("}")
+        }
+        index.push("}")
+    }
+    index.push("}}")
+    if !ws_write(std.path.join(std.path.join(root.clone(), ".stow"), "index.json"), std.bytes.of_str(index)) {
+        return Option<str>.Some("write workspace index: failed")
+    }
+    // Restored file modes match the file manifest entries.
+    for file in manifest.files {
+        wp_set_mode("${root}/${file.path}", file.mode)
+    }
+    // Capture provenance records where this restored workspace came from.
+    let repositories_raw: str = if manifest.provenance_json != "" {
+        let pbytes: Vec<u8> = std.bytes.of_str(manifest.provenance_json)
+        let pcursor: std.json.Cursor = std.json.Cursor.new(pbytes)
+        let repos_field: Option<std.json.Cursor> = try { pcursor.opt_field("repositories")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+        match repos_field {
+            .Some(rc) => match try { Option<str>.Some(std.text.from_utf8_lossy(rc.raw()?)) } catch { std.json.Bad { .. } => Option<str>.None } {
+                .Some(v) => if std.text.trim(v) == "null" { "" } else { std.text.trim(v) },
+                .None => "",
+            },
+            .None => "",
+        }
+    } else { "" }
+    let provenance: str = if repositories_raw != "" {
+        let value: str = "{\"repositories\":${repositories_raw},\"origin_checkpoint_id\":"
+        value.push(json_string(manifest.id.clone()))
+        value.push("}")
+        value
+    } else {
+        let value: str = "{\"origin_checkpoint_id\":"
+        value.push(json_string(manifest.id.clone()))
+        value.push("}")
+        value
+    }
+    if !ws_write(std.path.join(std.path.join(root, ".stow"), "provenance.json"), std.bytes.of_str(provenance)) {
+        return Option<str>.Some("write workspace provenance: failed")
+    }
+    Option<str>.None
+}

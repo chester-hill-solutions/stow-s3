@@ -40,7 +40,11 @@ priv fn mcpwc_decode_cursor(token: str, identity: str, total: u64) -> Result<u64
 }
 
 priv fn mcpwc_checkpoint_json(manifest: WcManifest) -> str {
-    let out: str = "{\"version\":${manifest.version},\"id\":"
+    let out: str = "{\"version\":${manifest.version}"
+    if manifest.objects.len() > 0u64 {
+        out.push(",\"objects\":${manifest.objects.len()}")
+    }
+    out.push(",\"id\":")
     out.push(json_string(manifest.id))
     out.push(",\"workspace_id\":")
     out.push(json_string(manifest.workspace_id))
@@ -246,9 +250,19 @@ priv fn mcpwc_create_or_resolve(registry: str, wid: str, max_bytes_cfg: i64, max
     if deadline_ns != 0u64 && std.time.wall_ns().to_u64() >= deadline_ns {
         return mcpwc_cancel_response()
     }
+    let captured: WpCapture = match wp_capture(working.clone(), ws_field(record, "bucket"), ws_field(record, "working_directory"), false, files.clone()) {
+        .Ok(v) => v,
+        .Err(_) => return mcpw_error_result("unavailable", "scan checkpoint inputs failed"),
+    }
+    let payloads: Vec<WcFile> = captured.payloads.clone()
+    for item in captured.excluded.clone() { excluded.push(item.clone()) }
     let bytes: u64 = 0u64
-    for f in files { bytes += f.size }
-    if files.len().to_i64() > max_files {
+    for f in files.clone() { bytes += f.size }
+    for p in payloads.clone() {
+        if p.size > std.u64.MAX - bytes { return mcpw_error_result("capacity_exceeded", "checkpoint bytes exceed supported limit") }
+        bytes += p.size
+    }
+    if (files.len() + payloads.len()).to_i64() > max_files {
         return mcpw_error_result("capacity_exceeded", "checkpoint files exceed limit ${max_files}")
     }
     if bytes > max_bytes.to_u64() {
@@ -261,18 +275,45 @@ priv fn mcpwc_create_or_resolve(registry: str, wid: str, max_bytes_cfg: i64, max
         .None => {},
     }
     let dest: str = wc_cp_files_dir(registry, cp_id.clone())
-    wc_make_dir(dest.clone())
-    for f in files {
+    wc_make_dir(dest)
+    for f in files.clone() {
         if deadline_ns != 0u64 && std.time.wall_ns().to_u64() >= deadline_ns {
             mcpwc_remove_checkpoint_dir(registry, cp_id)
             return mcpwc_cancel_response()
         }
-        match ws_read_bytes(std.path.join(working, f.path.clone())) {
-            .Some(data) => { let _ = ws_write(std.path.join(dest, f.path.clone()), data) },
+        match ws_read_bytes("${working}/${f.path}") {
+            .Some(data) => { let _ = ws_write("${dest}/${f.path}", data) },
             .None => {
                 mcpwc_remove_checkpoint_dir(registry, cp_id)
                 return mcpw_error_result("unavailable", "read workspace file failed")
             },
+        }
+    }
+    let objects_dest: str = std.path.join(wc_cp_dir(registry, cp_id), "objects")
+    for src_item in captured.payload_sources.clone() {
+        if deadline_ns != 0u64 && std.time.wall_ns().to_u64() >= deadline_ns {
+            mcpwc_remove_checkpoint_dir(registry, cp_id)
+            return mcpwc_cancel_response()
+        }
+        let data: Vec<u8> = match ws_read_bytes(src_item.1.clone()) {
+            .Some(v) => v,
+            .None => {
+                mcpwc_remove_checkpoint_dir(registry, cp_id)
+                return mcpw_error_result("unavailable", "read workspace object failed")
+            },
+        }
+        let matched: bool = false
+        for pi in 0..payloads.len() {
+            let p: WcFile = payloads[pi]
+            if p.path == src_item.0 && p.size == data.len() && p.sha256 == wca_sha256(data.view_of()) { matched = true }
+        }
+        if !matched {
+            mcpwc_remove_checkpoint_dir(registry, cp_id)
+            return mcpwc_capture_failure("workspace_changed", "stow: checkpoint workspace_changed (copy): object payload changed during checkpoint")
+        }
+        if !ws_write("${objects_dest}/${src_item.0}", data) {
+            mcpwc_remove_checkpoint_dir(registry, cp_id)
+            return mcpw_error_result("unavailable", "write checkpoint object payload failed")
         }
     }
     if deadline_ns != 0u64 && std.time.wall_ns().to_u64() >= deadline_ns {
@@ -281,8 +322,11 @@ priv fn mcpwc_create_or_resolve(registry: str, wid: str, max_bytes_cfg: i64, max
     }
     let created: str = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
     let manifest: WcManifest = WcManifest {
-        version: 1u64, id: cp_id.clone(), workspace_id: wid.clone(), parent_id: parent.clone(),
+        version: 2u64, id: cp_id.clone(), workspace_id: wid.clone(), parent_id: parent.clone(),
         created: created.clone(), files, excluded, bytes,
+        primary_bucket: captured.primary_bucket.clone(), buckets: captured.buckets.clone(),
+        objects: captured.objects.clone(), payloads: payloads.clone(),
+        working_directory: captured.working_directory.clone(), provenance_json: captured.provenance_json.clone(),
     }
     if !ws_write(wc_cp_manifest(registry, cp_id.clone()), std.bytes.of_str(wca_manifest_json(manifest))) {
         mcpwc_remove_checkpoint_dir(registry, cp_id)
@@ -319,9 +363,21 @@ pub fn mcpwc_tool_call(registry: str, wid: str, max_bytes_cfg: i64, max_files_cf
             return Option<str>.Some(mcpw_error_result("invalid_request", "workspace is outside the configured scope"))
         }
         let entries: Vec<str> = Vec.new<str>()
-        for f in manifest.files {
+        for f in manifest.files.clone() {
             let item: str = "{\"kind\":\"file\",\"file\":"
             item.push(wc_file_json(f))
+            item.push("}")
+            entries.push(item)
+        }
+        for object in manifest.objects.clone() {
+            let item: str = "{\"kind\":\"object\",\"object\":"
+            item.push(wca_object_json(object))
+            item.push("}")
+            entries.push(item)
+        }
+        for bucket in manifest.buckets.clone() {
+            let item: str = "{\"kind\":\"bucket\",\"bucket\":"
+            item.push(json_string(bucket))
             item.push("}")
             entries.push(item)
         }
@@ -421,6 +477,80 @@ pub fn mcpwc_tool_call(registry: str, wid: str, max_bytes_cfg: i64, max_files_cf
                 item.push("}")
                 entries.push(item)
             }
+        }
+        let mut_objects: Vec<(str, str)> = Vec.new<(str, str)>()
+        for obj in from_manifest.objects.clone() { mut_objects.push((obj.bucket.clone(), obj.key.clone())) }
+        for oi in 0..to_manifest.objects.len() {
+            let obj: WcObject = to_manifest.objects[oi]
+            let exists: bool = false
+            for i in 0..mut_objects.len() { if mut_objects[i].0 == obj.bucket && mut_objects[i].1 == obj.key { exists = true } }
+            if !exists { mut_objects.push((obj.bucket.clone(), obj.key.clone())) }
+        }
+        mut_objects.sort_by(|a: (str, str), b: (str, str)| -> std.Ordering {
+            let first: std.Ordering = a.0.cmp(b.0)
+            if first is std.Ordering.Equal { a.1.cmp(b.1) } else { first }
+        })
+        let old_objects: Vec<WcObject> = from_manifest.objects.clone()
+        let new_objects: Vec<WcObject> = to_manifest.objects.clone()
+        for pair in mut_objects {
+            let old: Option<WcObject> = Option<WcObject>.None
+            let new: Option<WcObject> = Option<WcObject>.None
+            for oi in 0..old_objects.len() { let obj: WcObject = old_objects[oi]; if obj.bucket == pair.0 && obj.key == pair.1 { old = Option<WcObject>.Some(wp_clone_object(obj)) } }
+            for oi in 0..new_objects.len() { let obj: WcObject = new_objects[oi]; if obj.bucket == pair.0 && obj.key == pair.1 { new = Option<WcObject>.Some(wp_clone_object(obj)) } }
+            let same: bool = match old.clone() {
+                .Some(o) => match new.clone() {
+                    .Some(n) => wp_object_equal(o, n),
+                    .None => false,
+                },
+                .None => false,
+            }
+            if same { continue }
+            let item: str = "{\"kind\":\"object_change\",\"object_change\":{\"bucket\":"
+            item.push(json_string(pair.0.clone()))
+            item.push(",\"key\":")
+            item.push(json_string(pair.1.clone()))
+            if old is .None {
+                item.push(",\"kind\":\"added\",\"to\":")
+                match new { .Some(n) => item.push(wca_object_json(n)), .None => {} }
+            } else if new is .None {
+                item.push(",\"kind\":\"deleted\",\"from\":")
+                match old { .Some(o) => item.push(wca_object_json(o)), .None => {} }
+            } else {
+                item.push(",\"kind\":\"changed\",\"from\":")
+                match old { .Some(o) => item.push(wca_object_json(o)), .None => {} }
+                item.push(",\"to\":")
+                match new { .Some(n) => item.push(wca_object_json(n)), .None => {} }
+            }
+            item.push("}}")
+            entries.push(item)
+        }
+        let mut_buckets: Vec<str> = Vec.new<str>()
+        for bi in 0..from_manifest.buckets.len() {
+            let bucket: str = from_manifest.buckets[bi]
+            let exists: bool = false
+            for i in 0..mut_buckets.len() { if mut_buckets[i] == bucket { exists = true } }
+            if !exists { mut_buckets.push(bucket.clone()) }
+        }
+        for bi in 0..to_manifest.buckets.len() {
+            let bucket: str = to_manifest.buckets[bi]
+            let exists: bool = false
+            for i in 0..mut_buckets.len() { if mut_buckets[i] == bucket { exists = true } }
+            if !exists { mut_buckets.push(bucket.clone()) }
+        }
+        mut_buckets.sort()
+        for bucket in mut_buckets {
+            let in_old: bool = false
+            let in_new: bool = false
+            for i in 0..from_manifest.buckets.len() { if from_manifest.buckets[i] == bucket { in_old = true } }
+            for i in 0..to_manifest.buckets.len() { if to_manifest.buckets[i] == bucket { in_new = true } }
+            if in_old && in_new { continue }
+            let kind: str = if in_old { "deleted" } else { "added" }
+            let item: str = "{\"kind\":\"bucket_change\",\"bucket_change\":{\"bucket\":"
+            item.push(json_string(bucket))
+            item.push(",\"kind\":\"")
+            item.push(kind)
+            item.push("\"}}")
+            entries.push(item)
         }
         let identity: str = mcpwc_window_identity(registry, wid, "${from_id}:${to_id}")
         let limit: i64 = mcpwc_arg_i64(args, "limit", 0i64)

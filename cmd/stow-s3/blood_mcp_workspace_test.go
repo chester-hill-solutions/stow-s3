@@ -332,7 +332,6 @@ func assertBloodCheckpointRefusals(t *testing.T, process *bloodMCPSession, fixtu
 	}
 }
 
-
 func TestBloodMCPWorkspaceBinaryFileResources(t *testing.T) {
 	process, wid := startBloodWorkspaceMCP(t, "--workspace-files", "--read-root", "docs")
 	defer process.close(t)
@@ -515,6 +514,49 @@ func TestBloodMCPWorkspaceCheckpointTimeout(t *testing.T) {
 	resolved := bloodMCPCallTool(t, fixture.process, "stow_checkpoint_resolve", map[string]any{"workspace_id": fixture.wid, "request_key": "mcp-timeout"})
 	if resolved["outcome"] != "not_found" {
 		t.Fatalf("resolve after cancelled MCP capture=%+v", resolved)
+	}
+}
+func TestBloodMCPWorkspacePortableCheckpointObjectsAndDiff(t *testing.T) {
+	fixture := startBloodWorkspaceMCPFixture(t, "--workspace-files", "--workspace-edit", "--read-root", "docs", "--write-root", "docs", "--coordination", "host_quiesced")
+	defer fixture.process.close(t)
+	first := bloodMCPCreateCheckpoint(t, fixture.process, fixture.wid, "mcp-portable-one")
+	observed := bloodMCPCallTool(t, fixture.process, "stow_workspace_file_read_for_save", map[string]any{"path": "docs/note.txt"})
+	token, _ := observed["observation_token"].(string)
+	saved := bloodMCPCallTool(t, fixture.process, "stow_workspace_file_save", map[string]any{"path": "docs/note.txt", "text": "later", "request_key": "mcp-portable-save", "observation_token": token})
+	if saved["outcome"] != "committed" {
+		t.Fatalf("save=%+v", saved)
+	}
+	second := bloodMCPCreateCheckpoint(t, fixture.process, fixture.wid, "mcp-portable-two")
+	inspect := bloodMCPCallTool(t, fixture.process, "stow_checkpoint_inspect", map[string]any{"checkpoint_id": first})
+	entries, _ := inspect["entries"].([]any)
+	kinds := map[string]bool{}
+	for _, raw := range entries {
+		item := raw.(map[string]any)
+		kinds[item["kind"].(string)] = true
+	}
+	if !kinds["file"] || !kinds["object"] || !kinds["bucket"] {
+		t.Fatalf("inspect kinds=%v", kinds)
+	}
+	diff := bloodMCPCallTool(t, fixture.process, "stow_checkpoint_diff", map[string]any{"from_id": first, "to_id": second})
+	diffEntries, _ := diff["entries"].([]any)
+	foundFileChange, foundObjectChange := false, false
+	for _, raw := range diffEntries {
+		item := raw.(map[string]any)
+		switch item["kind"] {
+		case "change":
+			change := item["change"].(map[string]any)
+			if change["path"] == "docs/note.txt" {
+				foundFileChange = true
+			}
+		case "object_change":
+			change := item["object_change"].(map[string]any)
+			if change["key"] == "docs/note.txt" && change["kind"] == "changed" {
+				foundObjectChange = true
+			}
+		}
+	}
+	if !foundFileChange || !foundObjectChange {
+		t.Fatalf("diff entries=%+v", diffEntries)
 	}
 }
 func TestBloodMCPWorkspaceCheckpointResources(t *testing.T) {
