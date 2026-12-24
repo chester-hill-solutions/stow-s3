@@ -54,11 +54,8 @@ func startBloodSite(t *testing.T, binary string, dir string) string {
 	}
 }
 
-func TestBloodSiteServesStaticBuildAndNegotiatesMarkdown(t *testing.T) {
-	binary := os.Getenv("STOW_BLOOD_APP")
-	if binary == "" {
-		t.Skip("STOW_BLOOD_APP not set")
-	}
+func bloodSiteFixture(t *testing.T) string {
+	t.Helper()
 	base := t.TempDir()
 	root := filepath.Join(base, "site")
 	files := map[string]string{
@@ -80,149 +77,136 @@ func TestBloodSiteServesStaticBuildAndNegotiatesMarkdown(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(base, "secret.txt"), []byte("do not serve"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	return root
+}
+
+func bloodSiteRequest(t *testing.T, client *http.Client, method, url, accept string) (*http.Response, string) {
+	t.Helper()
+	request, err := http.NewRequest(method, url, nil)
+	if err != nil {
+		t.Fatalf("build %s %s: %v", method, url, err)
+	}
+	if accept != "" {
+		request.Header.Set("Accept", accept)
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, url, err)
+	}
+	body, err := io.ReadAll(response.Body)
+	_ = response.Body.Close()
+	if err != nil {
+		t.Fatalf("read %s: %v", url, err)
+	}
+	return response, string(body)
+}
+
+func bloodSiteExpectStatus(t *testing.T, response *http.Response, want int) {
+	t.Helper()
+	if response.StatusCode != want {
+		t.Fatalf("status=%d, want %d", response.StatusCode, want)
+	}
+}
+
+func bloodSiteExpectBody(t *testing.T, got, want string) {
+	t.Helper()
+	if got != want {
+		t.Fatalf("body=%q, want %q", got, want)
+	}
+}
+
+func bloodSiteExpectHeader(t *testing.T, response *http.Response, name, want string) {
+	t.Helper()
+	if got := response.Header.Get(name); got != want {
+		t.Fatalf("%s = %q, want %q", name, got, want)
+	}
+}
+
+func bloodSiteExpectNoHeader(t *testing.T, response *http.Response, name string) {
+	t.Helper()
+	if got := response.Header.Get(name); got != "" {
+		t.Fatalf("%s = %q, want absent", name, got)
+	}
+}
+
+func bloodSiteCheckRefused(t *testing.T, client *http.Client, endpoint, target string) {
+	t.Helper()
+	response, body := bloodSiteRequest(t, client, http.MethodGet, endpoint+target, "")
+	if response.StatusCode == http.StatusOK || strings.Contains(body, "do not serve") {
+		t.Fatalf("%s leaked status=%d body=%q", target, response.StatusCode, body)
+	}
+}
+
+func TestBloodSiteServesStaticBuildAndNegotiatesMarkdown(t *testing.T) {
+	binary := os.Getenv("STOW_BLOOD_APP")
+	if binary == "" {
+		t.Skip("STOW_BLOOD_APP not set")
+	}
+	root := bloodSiteFixture(t)
 	endpoint := startBloodSite(t, binary, root)
 	client := &http.Client{Timeout: 10 * time.Second}
 	noRedirect := &http.Client{
 		Timeout:       10 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	get := func(target, accept string) (*http.Response, string) {
-		t.Helper()
-		request, err := http.NewRequest(http.MethodGet, endpoint+target, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if accept != "" {
-			request.Header.Set("Accept", accept)
-		}
-		response, err := client.Do(request)
-		if err != nil {
-			t.Fatalf("GET %s: %v", target, err)
-		}
-		body, err := io.ReadAll(response.Body)
-		_ = response.Body.Close()
-		if err != nil {
-			t.Fatalf("read %s: %v", target, err)
-		}
-		return response, string(body)
-	}
 
-	response, body := get("/", "")
-	if response.StatusCode != http.StatusOK || body != "<h1>home</h1>" {
-		t.Fatalf("root status=%d body=%q", response.StatusCode, body)
-	}
-	if got := response.Header.Get("Content-Type"); got != "text/html; charset=utf-8" {
-		t.Fatalf("root content-type = %q", got)
-	}
-	if got := response.Header.Get("Cache-Control"); got != "no-cache" {
-		t.Fatalf("root cache-control = %q", got)
-	}
-	for header, want := range map[string]string{
-		"X-Content-Type-Options": "nosniff",
-		"Referrer-Policy":        "strict-origin-when-cross-origin",
-		"Vary":                   "Accept",
-	} {
-		if got := response.Header.Get(header); got != want {
-			t.Fatalf("%s = %q, want %q", header, got, want)
-		}
-	}
+	response, body := bloodSiteRequest(t, client, http.MethodGet, endpoint+"/", "")
+	bloodSiteExpectStatus(t, response, http.StatusOK)
+	bloodSiteExpectBody(t, body, "<h1>home</h1>")
+	bloodSiteExpectHeader(t, response, "Content-Type", "text/html; charset=utf-8")
+	bloodSiteExpectHeader(t, response, "Cache-Control", "no-cache")
+	bloodSiteExpectHeader(t, response, "X-Content-Type-Options", "nosniff")
+	bloodSiteExpectHeader(t, response, "Referrer-Policy", "strict-origin-when-cross-origin")
+	bloodSiteExpectHeader(t, response, "Vary", "Accept")
 
-	response, body = get("/", "text/markdown")
-	if response.StatusCode != http.StatusOK || body != "# agent\n" {
-		t.Fatalf("markdown status=%d body=%q", response.StatusCode, body)
-	}
-	if got := response.Header.Get("Content-Type"); got != "text/markdown; charset=utf-8" {
-		t.Fatalf("markdown content-type = %q", got)
-	}
-	if got := response.Header.Get("Cache-Control"); got != "public, max-age=3600" {
-		t.Fatalf("markdown cache-control = %q", got)
-	}
+	response, body = bloodSiteRequest(t, client, http.MethodGet, endpoint+"/", "text/markdown")
+	bloodSiteExpectStatus(t, response, http.StatusOK)
+	bloodSiteExpectBody(t, body, "# agent\n")
+	bloodSiteExpectHeader(t, response, "Content-Type", "text/markdown; charset=utf-8")
+	bloodSiteExpectHeader(t, response, "Cache-Control", "public, max-age=3600")
+	bloodSiteExpectHeader(t, response, "Vary", "Accept")
 
-	response, body = get("/", "text/markdown;q=0.9, text/html;q=0.5")
-	if response.StatusCode != http.StatusOK || body != "# agent\n" {
-		t.Fatalf("weighted markdown status=%d body=%q", response.StatusCode, body)
-	}
-	response, body = get("/", "text/html, text/markdown;q=0.5")
-	if response.StatusCode != http.StatusOK || body != "<h1>home</h1>" {
-		t.Fatalf("html preference status=%d body=%q", response.StatusCode, body)
-	}
+	response, body = bloodSiteRequest(t, client, http.MethodGet, endpoint+"/", "text/markdown;q=0.9, text/html;q=0.5")
+	bloodSiteExpectStatus(t, response, http.StatusOK)
+	bloodSiteExpectBody(t, body, "# agent\n")
 
-	response, body = get("/assets/app.js", "")
-	if response.StatusCode != http.StatusOK || body != "console.log(1);" {
-		t.Fatalf("js status=%d body=%q", response.StatusCode, body)
-	}
-	if got := response.Header.Get("Content-Type"); got != "text/javascript; charset=utf-8" {
-		t.Fatalf("js content-type = %q", got)
-	}
-	if got := response.Header.Get("Cache-Control"); got != "public, max-age=3600" {
-		t.Fatalf("js cache-control = %q", got)
-	}
+	response, body = bloodSiteRequest(t, client, http.MethodGet, endpoint+"/", "text/html, text/markdown;q=0.5")
+	bloodSiteExpectStatus(t, response, http.StatusOK)
+	bloodSiteExpectBody(t, body, "<h1>home</h1>")
 
-	headRequest, err := http.NewRequest(http.MethodHead, endpoint+"/assets/logo.svg", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	headResponse, err := client.Do(headRequest)
-	if err != nil {
-		t.Fatalf("HEAD logo: %v", err)
-	}
-	headBody, _ := io.ReadAll(headResponse.Body)
-	_ = headResponse.Body.Close()
-	if headResponse.StatusCode != http.StatusOK || len(headBody) != 0 {
-		t.Fatalf("head status=%d body=%q", headResponse.StatusCode, headBody)
-	}
-	if got := headResponse.Header.Get("Content-Type"); got != "image/svg+xml" {
-		t.Fatalf("svg content-type = %q", got)
-	}
-	if got := headResponse.Header.Get("Content-Length"); got != strconv.Itoa(len("<svg/>")) {
-		t.Fatalf("svg content-length = %q", got)
-	}
+	response, body = bloodSiteRequest(t, client, http.MethodGet, endpoint+"/assets/app.js", "")
+	bloodSiteExpectStatus(t, response, http.StatusOK)
+	bloodSiteExpectBody(t, body, "console.log(1);")
+	bloodSiteExpectHeader(t, response, "Content-Type", "text/javascript; charset=utf-8")
+	bloodSiteExpectHeader(t, response, "Cache-Control", "public, max-age=3600")
+	bloodSiteExpectNoHeader(t, response, "Vary")
 
-	redirectRequest, err := http.NewRequest(http.MethodGet, endpoint+"/docs/guide?ref=nav", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	redirectResponse, err := noRedirect.Do(redirectRequest)
-	if err != nil {
-		t.Fatalf("GET redirect: %v", err)
-	}
-	redirectBody, _ := io.ReadAll(redirectResponse.Body)
-	_ = redirectResponse.Body.Close()
-	if redirectResponse.StatusCode != http.StatusMovedPermanently || len(redirectBody) == 0 {
-		t.Fatalf("redirect status=%d", redirectResponse.StatusCode)
-	}
-	if got := redirectResponse.Header.Get("Location"); got != "/docs/guide/?ref=nav" {
-		t.Fatalf("redirect location = %q", got)
-	}
-	response, body = get("/docs/guide/", "")
-	if response.StatusCode != http.StatusOK || body != "<h1>guide</h1>" {
-		t.Fatalf("guide status=%d body=%q", response.StatusCode, body)
-	}
+	response, body = bloodSiteRequest(t, client, http.MethodHead, endpoint+"/assets/logo.svg", "")
+	bloodSiteExpectStatus(t, response, http.StatusOK)
+	bloodSiteExpectBody(t, body, "")
+	bloodSiteExpectHeader(t, response, "Content-Type", "image/svg+xml")
+	bloodSiteExpectHeader(t, response, "Content-Length", strconv.Itoa(len("<svg/>")))
 
-	response, body = get("/missing", "")
-	if response.StatusCode != http.StatusNotFound {
-		t.Fatalf("missing status=%d body=%q", response.StatusCode, body)
-	}
+	response, body = bloodSiteRequest(t, noRedirect, http.MethodGet, endpoint+"/docs/guide?ref=nav", "")
+	bloodSiteExpectStatus(t, response, http.StatusMovedPermanently)
+	bloodSiteExpectHeader(t, response, "Location", "/docs/guide/?ref=nav")
+	_ = body
+
+	response, body = bloodSiteRequest(t, client, http.MethodGet, endpoint+"/docs/guide/", "")
+	bloodSiteExpectStatus(t, response, http.StatusOK)
+	bloodSiteExpectBody(t, body, "<h1>guide</h1>")
+
+	response, body = bloodSiteRequest(t, client, http.MethodGet, endpoint+"/missing", "")
+	bloodSiteExpectStatus(t, response, http.StatusNotFound)
+	_ = body
 
 	for _, target := range []string{"/%2e%2e/secret.txt", "/..%2fsecret.txt", "/assets%5capp.js"} {
-		response, body = get(target, "")
-		if response.StatusCode == http.StatusOK || strings.Contains(body, "do not serve") {
-			t.Fatalf("%s leaked status=%d body=%q", target, response.StatusCode, body)
-		}
+		bloodSiteCheckRefused(t, client, endpoint, target)
 	}
 
-	postRequest, err := http.NewRequest(http.MethodPost, endpoint+"/", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	postResponse, err := client.Do(postRequest)
-	if err != nil {
-		t.Fatalf("POST /: %v", err)
-	}
-	_ = postResponse.Body.Close()
-	if postResponse.StatusCode != http.StatusMethodNotAllowed {
-		t.Fatalf("POST status=%d", postResponse.StatusCode)
-	}
+	response, body = bloodSiteRequest(t, client, http.MethodPost, endpoint+"/", "")
+	bloodSiteExpectStatus(t, response, http.StatusMethodNotAllowed)
+	_ = body
 }
 
 func TestBloodSiteRejectsMissingDirectoryAndPrintsHelp(t *testing.T) {
