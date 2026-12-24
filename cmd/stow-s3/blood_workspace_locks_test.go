@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -133,6 +135,39 @@ func TestBloodWorkspaceBarrierHonorsGoFileSaveJournal(t *testing.T) {
 	if output, err := runBloodWorkspaceCLI(t, "workspace", "checkpoint", "--id", wid, "--registry-dir", registry); err != nil {
 		t.Fatalf("Blood checkpoint with settled Go journal: %v\n%s", err, output)
 	}
+	receiptDir := filepath.Join(owner.Dir(), ".stow", "file-saves", "receipts")
+	receipts, err := os.ReadDir(receiptDir)
+	if err != nil || len(receipts) != 1 {
+		t.Fatalf("receipts=%v err=%v", receipts, err)
+	}
+	receiptPath := filepath.Join(receiptDir, receipts[0].Name())
+	originalReceipt, err := os.ReadFile(receiptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered := strings.Replace(string(originalReceipt), "text/plain", "uext/plain", 1)
+	if tampered == string(originalReceipt) {
+		t.Fatalf("receipt did not contain content type: %s", originalReceipt)
+	}
+	if err := os.WriteFile(receiptPath, []byte(tampered), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if output, err := runBloodWorkspaceCLI(t, "workspace", "checkpoint", "--id", wid, "--registry-dir", registry); err == nil {
+		t.Fatalf("Blood accepted receipt with broken seal: %s", output)
+	}
+	resaled := resealWorkspaceFileSaveReceipt(t, strings.ReplaceAll(string(originalReceipt), "docs/note.txt", "docs/../note.txt"))
+	if err := os.WriteFile(receiptPath, []byte(resaled), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if output, err := runBloodWorkspaceCLI(t, "workspace", "checkpoint", "--id", wid, "--registry-dir", registry); err == nil {
+		t.Fatalf("Blood accepted resealed receipt with non-natural path: %s", output)
+	}
+	if err := os.WriteFile(receiptPath, originalReceipt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if output, err := runBloodWorkspaceCLI(t, "workspace", "checkpoint", "--id", wid, "--registry-dir", registry); err != nil {
+		t.Fatalf("Blood checkpoint after restoring receipt: %v\n%s", err, output)
+	}
 	pendingPath := filepath.Join(owner.Dir(), ".stow", "file-saves", "pending.json")
 	if err := os.WriteFile(pendingPath, []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
@@ -164,6 +199,22 @@ func TestBloodWorkspaceBarrierHonorsGoFileSaveJournal(t *testing.T) {
 		t.Fatalf("Blood checkpoint after clearing pending journal: %v\n%s", err, output)
 	}
 }
+func resealWorkspaceFileSaveReceipt(t *testing.T, raw string) string {
+	t.Helper()
+	const prefix = `{"integrity":"`
+	if !strings.HasPrefix(raw, prefix) {
+		t.Fatalf("receipt does not start with integrity: %s", raw)
+	}
+	rest := raw[len(prefix):]
+	quote := strings.IndexByte(rest, '"')
+	if quote <= 0 {
+		t.Fatalf("receipt integrity malformed: %s", raw)
+	}
+	empty := prefix + `"` + rest[quote+1:]
+	sum := sha256.Sum256(append([]byte("stow-workspace-file-save-record-v1\x00"), []byte(empty)...))
+	return prefix + hex.EncodeToString(sum[:]) + rest[quote:]
+}
+
 func bloodPersistPolicy(t *testing.T, wid string, effect policy.Effect) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "policy.json")

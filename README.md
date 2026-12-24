@@ -571,7 +571,8 @@ per-key ordering, retry/discard routes, lost-reply reconciliation and
 payload rehydration from the local object store for Go-origin PUT entries. Portable object checkpoints, capture deadlines, checkpoint policy
 files and Go-compatible file-save barriers are also implemented. The remaining
 parity gaps are narrow: remaining policy/authorization surfaces, MCP observation
-concurrency semantics and run-through prepared outbox recovery. See
+concurrency semantics and run-through prepared outbox recovery. File-save
+journal barriers validate full Go record seals, integrity and phase proofs. See
 [blood/README.md](blood/README.md) for
 the architecture, wire protocol and test commands.
 

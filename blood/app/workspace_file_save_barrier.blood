@@ -43,24 +43,229 @@ priv fn wfsb_regular_private(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+priv fn wfsb_json_bool(c: std.json.Cursor, key: str) -> bool {
+    try { c.bool_or(key, false)? } catch { std.json.Bad { .. } => false }
+}
+
+priv fn wfsb_json_i64(c: std.json.Cursor, key: str, fallback: i64) -> i64 {
+    try { c.i64_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn wfsb_json_u64(c: std.json.Cursor, key: str) -> u64 {
+    try { c.u64_or(key, 0u64)? } catch { std.json.Bad { .. } => 0u64 }
+}
+
+priv fn wfsb_nonnull_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let field: Option<std.json.Cursor> = try { c.opt_field(key)? } catch { std.json.Bad { .. } => return Option<std.json.Cursor>.None }
+    match field {
+        .Some(child) => match try { Option<[u8]>.Some(child.raw()?) } catch { std.json.Bad { .. } => Option<[u8]>.None } {
+            .Some(raw) => {
+                let token: str = std.text.from_utf8_lossy(raw)
+                if token == "null" { Option<std.json.Cursor>.None } else { Option<std.json.Cursor>.Some(child) }
+            },
+            .None => Option<std.json.Cursor>.None,
+        },
+        .None => Option<std.json.Cursor>.None,
+    }
+}
+
+priv fn wfsb_metadata_map(c: std.json.Cursor, key: str) -> Option<Vec<(str, str)>> {
+    let out: Vec<(str, str)> = Vec.new<(str, str)>()
+    let child: std.json.Cursor = match wfsb_nonnull_field(c, key) {
+        .Some(v) => v,
+        .None => return Option<Vec<(str, str)>>.Some(out),
+    }
+    loop {
+        let next: Option<std.json.Field> = try { child.next_field()? } catch { std.json.Bad { .. } => return Option<Vec<(str, str)>>.None }
+        match next {
+            .None => break,
+            .Some(field) => {
+                let k: str = match try { Option<str>.Some(field.key_str()?) } catch { std.json.Bad { .. } => Option<str>.None } {
+                    .Some(v) => v,
+                    .None => return Option<Vec<(str, str)>>.None,
+                }
+                let v: str = match try { Option<str>.Some(field.value.as_str()?) } catch { std.json.Bad { .. } => Option<str>.None } {
+                    .Some(v) => v,
+                    .None => return Option<Vec<(str, str)>>.None,
+                }
+                out.push((k, v))
+            },
+        }
+    }
+    Option<Vec<(str, str)>>.Some(out)
+}
+
+priv fn wfsb_maps_equal(left: Vec<(str, str)>, right: Vec<(str, str)>) -> bool {
+    if left.len() != right.len() { return false }
+    for pair in left {
+        let found: bool = false
+        for other in right {
+            if other.0 == pair.0 && other.1 == pair.1 { found = true; break }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn wfsb_valid_etag(value: str) -> bool {
+    if value.len() != 34u64 || value.byte(0u64) != 34u8 || value.byte(33u64) != 34u8 { return false }
+    wfsb_lower_hex(value[1u64..33u64].clone(), 32u64)
+}
+
+priv fn wfsb_natural_segment_ok(segment: str) -> bool {
+    if segment == "" || segment == "." || segment == ".." { return false }
+    if segment.contains("~") { return false }
+    if segment.ends_with(".") || segment.ends_with(" ") { return false }
+    for i in 0..segment.len() {
+        let c: u8 = segment.byte(i)
+        if c < 32u8 { return false }
+        if c == 60u8 || c == 62u8 || c == 58u8 || c == 34u8 || c == 124u8 || c == 63u8 || c == 42u8 { return false }
+    }
+    let lower: str = wca_lower(segment.clone())
+    let dot: u64 = try { lower.find(".")? } catch { std.NotFound { .. } => lower.len }
+    let stem: str = lower[0u64..dot].clone()
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" { return false }
+    if stem.len() == 4u64 && (stem.starts_with("com") || stem.starts_with("lpt")) {
+        let d: u8 = stem.byte(3u64)
+        if d >= 49u8 && d <= 57u8 { return false }
+    }
+    true
+}
+
+priv fn wfsb_natural_path_ok(path: str) -> bool {
+    if path == "" || path.len() > 1024u64 || path.len() > 240u64 || path.starts_with("/") { return false }
+    let parts: Vec<str> = path.split("/")
+    if parts.len() == 0u64 { return false }
+    if parts[0].clone() == ".stow" { return false }
+    for part in parts {
+        if !wfsb_natural_segment_ok(part) { return false }
+    }
+    true
+}
+
+priv fn wfsb_record_seal_ok(raw: str, integrity: str) -> bool {
+    let marker: str = "{\"integrity\":\"${integrity}\","
+    if !raw.starts_with(marker) { return false }
+    let suffix: str = raw[marker.len..raw.len()].clone()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("stow-workspace-file-save-record-v1")
+    buf.push_byte(0u8)
+    buf.push_str("{\"integrity\":\"\",")
+    buf.push_str(suffix)
+    let digest: [u8; 32] = std.crypto.sha256(buf.view_of())
+    std.enc.hex_str(digest) == integrity
+}
+
+priv fn wfsb_time_ns(text: str) -> Option<i64> {
+    match try { Option<std.time.Timestamp>.Some(std.time.parse_rfc3339(text)?) } catch { std.Malformed { .. } => Option<std.time.Timestamp>.None } {
+        .Some(ts) => Option<i64>.Some(ts.ns),
+        .None => Option<i64>.None,
+    }
+}
+
+priv fn wfsb_validate_proof(proof: std.json.Cursor, digest: str, size: i64, mode: i64, planned_ns: i64) -> bool {
+    if wfsb_json_u64(proof, "root_device") == 0u64 || wfsb_json_u64(proof, "root_inode") == 0u64 { return false }
+    if wfsb_json_u64(proof, "parent_device") == 0u64 || wfsb_json_u64(proof, "parent_inode") == 0u64 { return false }
+    if wfsb_json_u64(proof, "file_device") == 0u64 || wfsb_json_u64(proof, "file_inode") == 0u64 { return false }
+    let proof_digest: str = ws_cursor_str(proof, "digest") ?? ""
+    if !wfsb_lower_hex(proof_digest, 64u64) || proof_digest != digest { return false }
+    if wfsb_json_i64(proof, "size", -1i64) != size || wfsb_json_i64(proof, "mode", -1i64) != mode { return false }
+    let modified_ns: i64 = wfsb_json_i64(proof, "modified_ns", 0i64)
+    let truncated_ns: i64 = (modified_ns / 1000000000i64) * 1000000000i64
+    planned_ns == truncated_ns
+}
+
+priv fn wfsb_validate_record(c: std.json.Cursor, wid: str, bucket: str, journal_id: str, name: str) -> bool {
+    if wfsb_json_u64(c, "version") != 1u64 { return false }
+    if (ws_cursor_str(c, "workspace_id") ?? "") != wid || (ws_cursor_str(c, "bucket") ?? "") != bucket { return false }
+    if (ws_cursor_str(c, "journal_id") ?? "") != journal_id { return false }
+    let request_key: str = ws_cursor_str(c, "request_key") ?? ""
+    if request_key == "" || request_key.len > 256u64 || std.text.trim(request_key.clone()) != request_key { return false }
+    let phase: str = ws_cursor_str(c, "phase") ?? ""
+    if phase != "committed" && phase != "not_committed" { return false }
+    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(request_key))
+    if name != "${std.enc.hex_str(digest)}.json" { return false }
+    let meaning: str = ws_cursor_str(c, "meaning") ?? ""
+    let payload_digest: str = ws_cursor_str(c, "payload_digest") ?? ""
+    if !wfsb_lower_hex(meaning, 64u64) || !wfsb_lower_hex(payload_digest, 64u64) { return false }
+    let payload_size: i64 = wfsb_json_i64(c, "payload_size", -1i64)
+    if payload_size < 0i64 || payload_size > 1048576i64 { return false }
+    let mode: i64 = wfsb_json_i64(c, "mode", -1i64)
+    if mode < 0i64 || (mode & ~511i64) != 0i64 { return false }
+    let basis: str = ws_cursor_str(c, "basis_token_digest") ?? ""
+    if basis != "" && !wfsb_lower_hex(basis, 64u64) { return false }
+    let replace: bool = wfsb_json_bool(c, "replace")
+    if replace == (basis != "") { return false }
+    let path: str = ws_cursor_str(c, "path") ?? ""
+    if !wfsb_natural_path_ok(path.clone()) { return false }
+    let pre_entry: Option<std.json.Cursor> = wfsb_nonnull_field(c, "pre_entry")
+    let pre_indexed: bool = wfsb_json_bool(c, "pre_entry_indexed")
+    match pre_entry {
+        .Some(pre) => {
+            if !pre_indexed { return false }
+            if (ws_cursor_str(pre, "form") ?? "") != "natural" { return false }
+        },
+        .None => if pre_indexed { return false },
+    }
+    let planned: std.json.Cursor = match wfsb_nonnull_field(c, "planned_entry") {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if (ws_cursor_str(planned, "form") ?? "") != "natural" { return false }
+    let version_id: str = ws_cursor_str(planned, "version_id") ?? ""
+    if !wfsb_lower_hex(version_id, 32u64) { return false }
+    if wfsb_json_bool(planned, "multipart") { return false }
+    if (ws_cursor_str(planned, "digest") ?? "") != "" || (ws_cursor_str(planned, "content_etag") ?? "") != "" { return false }
+    let etag: str = ws_cursor_str(planned, "etag") ?? ""
+    if !wfsb_valid_etag(etag) { return false }
+    let planned_size: i64 = wfsb_json_i64(planned, "size", -1i64)
+    if planned_size != payload_size { return false }
+    let planned_modified: str = ws_cursor_str(planned, "modified") ?? ""
+    let published: Option<std.json.Cursor> = wfsb_nonnull_field(c, "published")
+    let meta: Option<std.json.Cursor> = wfsb_nonnull_field(c, "meta")
+    if phase == "not_committed" {
+        if published is .Some(_) || meta is .Some(_) { return false }
+        return planned_modified == "0001-01-01T00:00:00Z"
+    }
+    let proof: std.json.Cursor = match published { .Some(v) => v, .None => return false }
+    let meta_c: std.json.Cursor = match meta { .Some(v) => v, .None => return false }
+    let planned_ns: i64 = match wfsb_time_ns(planned_modified) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if !wfsb_validate_proof(proof, payload_digest, payload_size, mode, planned_ns) { return false }
+    if (ws_cursor_str(meta_c, "Bucket") ?? "") != bucket || (ws_cursor_str(meta_c, "Key") ?? "") != path { return false }
+    if (ws_cursor_str(meta_c, "VersionID") ?? "") != version_id { return false }
+    let meta_etag: str = ws_cursor_str(meta_c, "ETag") ?? ""
+    if meta_etag != etag || wfsb_json_i64(meta_c, "Size", -1i64) != planned_size { return false }
+    if (ws_cursor_str(meta_c, "ContentType") ?? "") != (ws_cursor_str(planned, "content_type") ?? "") { return false }
+    if (ws_cursor_str(meta_c, "ChecksumAlgorithm") ?? "") != (ws_cursor_str(planned, "checksum_algorithm") ?? "") { return false }
+    if (ws_cursor_str(meta_c, "ChecksumValue") ?? "") != (ws_cursor_str(planned, "checksum_value") ?? "") { return false }
+    let modified_ns: i64 = wfsb_json_i64(proof, "modified_ns", 0i64)
+    let meta_modified: i64 = match wfsb_time_ns(ws_cursor_str(meta_c, "LastModified") ?? "") {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if meta_modified != modified_ns { return false }
+    let planned_meta: Vec<(str, str)> = match wfsb_metadata_map(planned, "metadata") { .Some(v) => v, .None => return false }
+    let object_meta: Vec<(str, str)> = match wfsb_metadata_map(meta_c, "Metadata") { .Some(v) => v, .None => return false }
+    wfsb_maps_equal(planned_meta, object_meta)
+}
+
 priv fn wfsb_validate_receipt(path: str, name: str, wid: str, bucket: str, journal_id: str) -> bool needs { std.sys.Fs } {
     if !wfsb_regular_private(path.clone()) { return false }
-    let text: str = match wfsb_read_small(path) { .Some(v) => v, .None => return false }
-    let cursor: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(text))
-    let version: u64 = ws_cursor_u64(cursor, "version") ?? 0u64
-    let record_wid: str = ws_cursor_str(cursor, "workspace_id") ?? ""
-    let record_bucket: str = ws_cursor_str(cursor, "bucket") ?? ""
-    let record_journal: str = ws_cursor_str(cursor, "journal_id") ?? ""
-    let request_key: str = ws_cursor_str(cursor, "request_key") ?? ""
-    let phase: str = ws_cursor_str(cursor, "phase") ?? ""
+    let raw: Option<Vec<u8>> = ws_read_bytes(path.clone())
+    let data: Vec<u8> = match raw { .Some(v) => v, .None => return false }
+    if data.len() > 65536u64 || !std.bytes.is_valid_utf8(data.view_of()) { return false }
+    match try { let st: std.sys.Stat = std.sys.Fs.stat(path)?; st.len } catch { std.sys.IoError { .. } => 999999u64 } {
+        len => if len != data.len() { return false },
+    }
+    let text: str = std.text.from_utf8_lossy(data.view_of())
+    let cursor: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(text.clone()))
     let integrity: str = ws_cursor_str(cursor, "integrity") ?? ""
-    if version != 1u64 || record_wid != wid || record_bucket != bucket || record_journal != journal_id { return false }
-    if request_key == "" || request_key.len > 256u64 || std.text.trim(request_key) != request_key { return false }
-    if phase != "committed" && phase != "not_committed" { return false }
-    if !wfsb_lower_hex(integrity, 64u64) { return false }
-    let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(request_key))
-    let expected_name: str = "${std.enc.hex_str(digest)}.json"
-    name == expected_name
+    if !wfsb_lower_hex(integrity.clone(), 64u64) { return false }
+    if !wfsb_record_seal_ok(text, integrity) { return false }
+    wfsb_validate_record(cursor, wid, bucket, journal_id, name)
 }
 
 priv fn wfsb_validate_identity(path: str, wid: str, bucket: str, root_dev: u64, root_ino: u64) -> Option<str> needs { std.sys.Fs } {
@@ -150,12 +355,24 @@ pub fn ws_file_save_barrier_message(root_path: str, expected_id: str, expected_b
             .None => return Option<str>.Some("workspace: unknown save request"),
         }
         if receipts.len() > 1024u64 { return Option<str>.Some("workspace: unknown save request") }
+        let identity_path: str = std.path.join(marker.clone(), "identity.json")
+        let total_bytes: u64 = match try { Option<u64>.Some(std.sys.Fs.stat(identity_path)?.len) } catch { std.sys.IoError { .. } => Option<u64>.None } {
+            .Some(v) => v,
+            .None => return Option<str>.Some("workspace: unknown save request"),
+        }
         for entry in receipts {
             if !(entry.kind is std.sys.FileKind.File) { return Option<str>.Some("workspace: unknown save request") }
             let name: str = entry.name.clone()
-            if !wfsb_validate_receipt("${receipt_dir}/${name}", name, expected_id, expected_bucket, journal_id) {
+            let receipt_path: str = "${receipt_dir}/${name}"
+            if !wfsb_validate_receipt(receipt_path.clone(), name, expected_id, expected_bucket, journal_id) {
                 return Option<str>.Some("workspace: unknown save request")
             }
+            let receipt_len: u64 = match try { Option<u64>.Some(std.sys.Fs.stat(receipt_path)?.len) } catch { std.sys.IoError { .. } => Option<u64>.None } {
+                .Some(v) => v,
+                .None => return Option<str>.Some("workspace: unknown save request"),
+            }
+            total_bytes += receipt_len
+            if total_bytes > 8388608u64 { return Option<str>.Some("workspace: unknown save request") }
         }
     }
     Option<str>.None
