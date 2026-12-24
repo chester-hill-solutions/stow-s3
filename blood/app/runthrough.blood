@@ -637,6 +637,14 @@ priv fn rt_outbox_due(e: OutboxEntry, now_ns: i64) -> bool {
     }
 }
 
+priv fn rt_outbox_claim_held(e: OutboxEntry, now_ns: i64) -> bool {
+    if e.claim_owner == "" { return false }
+    match rt_parse_timestamp_ns(e.claim_until.clone()) {
+        .Some(ts_ns) => ts_ns > now_ns,
+        .None => true,
+    }
+}
+
 priv fn rt_outbox_delay_ns(prior_attempts: u64) -> i64 {
     let attempts: u64 = if prior_attempts < 1u64 { 1u64 } else if prior_attempts > 6u64 { 6u64 } else { prior_attempts }
     let ceiling_raw: u64 = 1_000_000_000u64 << (attempts - 1u64)
@@ -726,6 +734,12 @@ pub fn runthrough_outbox_process(mut rt: RunthroughRuntime, id: str) -> () needs
     if rt.outbox[index].prepared { return }
     let now_ns: i64 = std.time.wall_ns()
     if !rt_outbox_due(rt.outbox[index], now_ns) { return }
+    if rt_outbox_claim_held(rt.outbox[index], now_ns) { return }
+    if rt.outbox[index].claim_owner != "" {
+        rt.outbox[index].claim_owner = ""
+        rt.outbox[index].claim_until = ""
+        rt.outbox[index].claim_token = 0u64
+    }
     let operation: str = rt.outbox[index].operation.clone()
     let bucket: str = rt.outbox[index].bucket.clone()
     let key: str = rt.outbox[index].key.clone()
@@ -806,25 +820,28 @@ pub fn runthrough_retry_outbox(mut rt: RunthroughRuntime) -> bool needs { std.sy
     let ids: Vec<str> = Vec.new<str>()
     let now_ns: i64 = std.time.wall_ns()
     for e in rt.outbox {
-        if !e.terminal && !e.prepared && rt_outbox_due(e, now_ns) { ids.push(e.id.clone()) }
+        if !e.terminal && !e.prepared && rt_outbox_due(e, now_ns) && !rt_outbox_claim_held(e, now_ns) { ids.push(e.id.clone()) }
     }
     for id in ids { runthrough_outbox_process(mut rt, id) }
     true
 }
 
-pub fn runthrough_discard_outbox(mut rt: RunthroughRuntime, id: str) -> bool needs { std.sys.Fs } {
+/// Returns 0 when not found, 1 when discarded, and 2 when claimed.
+pub fn runthrough_discard_outbox(mut rt: RunthroughRuntime, id: str) -> u64 needs { std.sys.Fs } {
     match outbox_find(rt, id) {
         .Some(index) => {
+            if rt.outbox[index].prepared { return 0u64 }
+            if rt.outbox[index].claim_owner != "" { return 2u64 }
             let removed: Result<OutboxEntry, std.NotFound> = try { Result<OutboxEntry, std.NotFound>.Ok(rt.outbox.remove(index)?) }
                 catch { e => Result<OutboxEntry, std.NotFound>.Err(e) }
             match removed {
                 .Ok(_) => {
                     outbox_persist(rt)
-                    true
+                    1u64
                 },
-                .Err(_) => false,
+                .Err(_) => 0u64,
             }
         },
-        .None => false,
+        .None => 0u64,
     }
 }

@@ -1083,11 +1083,14 @@ pub fn handle_stow_http(state: std.sync.Shared<std.sync.Mutex<StoreState>>, cred
             if id == "" {
                 return with_cors(http.Response.text(400u16, "id is required\n").with_content_type("text/plain; charset=utf-8"), config, origin)
             }
-            let found: bool = std.sync.Shared.with_mutex<RunthroughRuntime, bool>(runtime, |mut rt: RunthroughRuntime| -> bool {
+            let outcome: u64 = std.sync.Shared.with_mutex<RunthroughRuntime, u64>(runtime, |mut rt: RunthroughRuntime| -> u64 {
                 runthrough_discard_outbox(mut rt, id)
             })
-            if found {
+            if outcome == 1u64 {
                 return with_cors(http.Response.text(200u16, "{\"status\":\"ok\"}\n").with_content_type("application/json"), config, origin)
+            }
+            if outcome == 2u64 {
+                return with_cors(http.Response.text(409u16, "outbox entry is currently claimed\n").with_content_type("text/plain; charset=utf-8"), config, origin)
             }
             return with_cors(http.Response.text(404u16, "outbox entry was not found\n").with_content_type("text/plain; charset=utf-8"), config, origin)
         }
