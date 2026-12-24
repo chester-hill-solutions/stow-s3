@@ -207,7 +207,7 @@ object and workspace profiles over stdio and streamable HTTP (`--object-dir`,
 
 - Workspace contract edge semantics: remaining policy/authorization surfaces outside direct checkpoint capture
 - MCP workspace detail: observation busy/concurrency semantics
-- Run-through completion: prepared outbox intents/recovery and remaining cache-aware details
+- Run-through completion: write-ahead prepared outbox intent creation and remaining cache-aware details
 
 Until those are finished, use the Go server (`go build ./cmd/stow-s3`) where exact Go-format interop is required.
 

@@ -129,7 +129,7 @@ priv fn prewarm_report(bucket: str, results: Vec<str>, warmed: u64, failed: u64,
     out
 }
 
-pub fn run_prewarm(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
+pub fn run_prewarm(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client, std.sys.Process } {
     let opts: PrewarmOptions = prewarm_parse_args(args, start)
     if opts.version {
         print_out("stow-s3 ${STOW_VERSION}\n")
@@ -207,6 +207,7 @@ pub fn run_prewarm(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.
         .Ok(value) => {
             let mut_rt: RunthroughRuntime = value
             mut_rt.local_dir = if opts.data_dir != "" { opts.data_dir.clone() } else { ".stow" }
+            runthrough_recover_prepared(mut mut_rt)
             mut_rt
         },
         .Err(e) => {

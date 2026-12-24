@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -191,7 +192,7 @@ func TestBloodOutboxProtoPreparedAndFencingRoundTrip(t *testing.T) {
 	if _, err := out.Enqueue(runthrough.OutboxEntry{ID: "outbox-1", Operation: runthrough.OutboxPut, Bucket: "bucket", Key: "active", CreatedAt: time.Now().UTC()}); err != nil {
 		t.Fatal(err)
 	}
-	prepared, err := out.PrepareOwned(runthrough.OutboxEntry{ID: "outbox-2", Operation: runthrough.OutboxPut, Bucket: "bucket", Key: "prepared"}, "owner-1", time.Hour)
+	prepared, err := out.PrepareOwned(runthrough.OutboxEntry{ID: "outbox-2", Operation: runthrough.OutboxPut, Bucket: "bucket", Key: "prepared", PreviousVersion: "previous-1"}, "owner-1", time.Hour)
 	if err != nil || prepared.PreparedToken == 0 {
 		t.Fatalf("prepare owned=%+v err=%v", prepared, err)
 	}
@@ -230,12 +231,90 @@ func TestBloodOutboxProtoPreparedAndFencingRoundTrip(t *testing.T) {
 		t.Fatalf("Go rereads Blood-written outbox: %v", err)
 	}
 	preparedEntries, err := reopened.PreparedSnapshot()
-	if err != nil || len(preparedEntries) != 1 || preparedEntries[0].ID != "outbox-2" || preparedEntries[0].PreparedToken != prepared.PreparedToken || preparedEntries[0].PreparedOwner != "owner-1" || preparedEntries[0].PreparedUntil.IsZero() {
+	if err != nil || len(preparedEntries) != 1 || preparedEntries[0].ID != "outbox-2" || preparedEntries[0].PreparedToken != prepared.PreparedToken || preparedEntries[0].PreparedOwner != "owner-1" || preparedEntries[0].PreparedUntil.IsZero() || preparedEntries[0].PreviousVersion != "previous-1" {
 		t.Fatalf("prepared after Blood write=%+v err=%v", preparedEntries, err)
 	}
 	next, err := reopened.PrepareOwned(runthrough.OutboxEntry{ID: "outbox-3", Operation: runthrough.OutboxPut, Bucket: "bucket", Key: "next"}, "owner-2", time.Hour)
 	if err != nil || next.PreparedToken <= prepared.PreparedToken {
 		t.Fatalf("fencing token not preserved: prior=%d next=%+v err=%v", prepared.PreparedToken, next, err)
+	}
+}
+
+func TestBloodOutboxRecoversGoOriginPreparedIntents(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	localStore, err := blood.NewFilesystemStore(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := localStore.CreateBucket(ctx, "bucket"); err != nil {
+		t.Fatal(err)
+	}
+	meta, err := localStore.PutObject(ctx, "bucket", "changed", strings.NewReader("changed"), storage.PutOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unchanged, err := localStore.PutObject(ctx, "bucket", "unchanged", strings.NewReader("unchanged"), storage.PutOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := localStore.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cacheDir := t.TempDir()
+	outPath := filepath.Join(cacheDir, "outbox.json")
+	out, err := runthrough.NewFileOutbox(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := out.PrepareOwned(runthrough.OutboxEntry{ID: "outbox-1", Operation: runthrough.OutboxPut, Bucket: "bucket", Key: "changed", PreviousVersion: "previous-version", UpstreamAbsent: true}, "stow-999999-dead", time.Nanosecond); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := out.PrepareOwned(runthrough.OutboxEntry{ID: "outbox-2", Operation: runthrough.OutboxPut, Bucket: "bucket", Key: "missing", PreviousVersion: "previous-version", UpstreamAbsent: true}, "stow-999999-dead", time.Nanosecond); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := out.PrepareOwned(runthrough.OutboxEntry{ID: "outbox-3", Operation: runthrough.OutboxPut, Bucket: "bucket", Key: "unchanged", PreviousVersion: unchanged.VersionID, UpstreamAbsent: true}, "stow-999999-dead", time.Nanosecond); err != nil {
+		t.Fatal(err)
+	}
+	liveOwner := "stow-" + strconv.Itoa(os.Getpid()) + "-prepared"
+	live, err := out.PrepareOwned(runthrough.OutboxEntry{ID: "outbox-4", Operation: runthrough.OutboxPut, Bucket: "bucket", Key: "live-key", UpstreamAbsent: true}, liveOwner, time.Nanosecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := out.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fields, _ := startTestBlood(t, []string{
+		"STOW_ENDPOINT=http://127.0.0.1:1", "STOW_ACCESS_KEY_ID=AK", "STOW_SECRET_ACCESS_KEY=SK",
+	}, "serve", "--port", "0", "--data-dir", dataDir, "--cache-dir", cacheDir, "--mode", "run-through", "--offline", "--admin-token", "admin-secret")
+	resp, err := http.Get(fields["endpoint"] + "/_stow/inspect")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	var inspect struct {
+		OutboxPending  int              `json:"outbox_pending"`
+		OutboxEntries  []map[string]any `json:"outbox_entries"`
+		OutboxPrepared []map[string]any `json:"outbox_prepared"`
+	}
+	if err := json.Unmarshal(body, &inspect); err != nil {
+		t.Fatalf("inspect: %v %s", err, body)
+	}
+	if inspect.OutboxPending != 1 || len(inspect.OutboxEntries) != 1 || inspect.OutboxEntries[0]["id"] != "outbox-1" || len(inspect.OutboxPrepared) != 1 || inspect.OutboxPrepared[0]["id"] != "outbox-4" {
+		t.Fatalf("inspect after recovery=%s", body)
+	}
+	reopened, err := runthrough.NewFileOutbox(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, err := reopened.PendingSnapshot()
+	if err != nil || len(pending) != 1 || pending[0].ID != "outbox-1" || pending[0].Version != meta.VersionID || pending[0].Prepared || pending[0].PreparedToken != 0 || pending[0].PreparedOwner != "" || pending[0].PreviousVersion != "previous-version" {
+		t.Fatalf("pending after recovery=%+v err=%v want version=%q", pending, err, meta.VersionID)
+	}
+	prepared, err := reopened.PreparedSnapshot()
+	if err != nil || len(prepared) != 1 || prepared[0].ID != live.ID || prepared[0].PreparedOwner != liveOwner || prepared[0].PreparedToken != live.PreparedToken {
+		t.Fatalf("prepared after recovery=%+v err=%v", prepared, err)
 	}
 }
 

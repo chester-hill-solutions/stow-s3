@@ -1034,7 +1034,7 @@ pub fn stow_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(http.Method.Options, "/*rest", METHOD_OPTIONS)?
 }
 
-pub fn handle_stow_http(state: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, config: StowAppConfig, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, mut req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+pub fn handle_stow_http(state: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, config: StowAppConfig, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, mut req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.sys.Process } {
     let path_text: str = std.text.from_utf8_lossy(http.Request.path(req))
     let query_text: str = std.text.from_utf8_lossy(http.Request.query(req))
     let origin: str = header(req, "Origin")
@@ -1341,7 +1341,7 @@ pub fn handle_stow_http(state: std.sync.Shared<std.sync.Mutex<StoreState>>, cred
 /// A Blood host passes this layer to `http.serve` / `http.serve_on` together
 /// with the machine layers it needs. The same store functions back both this
 /// HTTP surface and direct Blood callers.
-pub layer StowApp(state: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+pub layer StowApp(state: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.sys.Process } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         stow_routes(mut b)?
     }
@@ -1356,7 +1356,7 @@ pub layer StowApp(state: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Cre
 
 /// Configured S3 application used by the standalone server (CORS allowlist,
 /// admin token and status metadata).
-pub layer StowAppConfigured(state: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, config: StowAppConfig, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+pub layer StowAppConfigured(state: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, config: StowAppConfig, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.sys.Process } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         stow_routes(mut b)?
     }

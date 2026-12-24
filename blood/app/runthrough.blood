@@ -17,6 +17,7 @@ pub struct OutboxEntry {
     pub source_bucket: str,
     pub source_key: str,
     pub version: str,
+    pub previous_version: str,
     pub content_type: str,
     pub metadata: Vec<MetaPair>,
     pub data: str,
@@ -118,7 +119,7 @@ priv fn rt_parse_seq(id: str) -> u64 {
 priv fn rt_outbox_copy(e: OutboxEntry) -> OutboxEntry {
     OutboxEntry {
         id: e.id.clone(), operation: e.operation.clone(), bucket: e.bucket.clone(), key: e.key.clone(),
-        source_bucket: e.source_bucket.clone(), source_key: e.source_key.clone(), version: e.version.clone(),
+        source_bucket: e.source_bucket.clone(), source_key: e.source_key.clone(), version: e.version.clone(), previous_version: e.previous_version.clone(),
         content_type: e.content_type.clone(), metadata: clone_pairs(e.metadata), data: e.data.clone(),
         if_match: e.if_match.clone(), if_none_match: e.if_none_match.clone(), prepared: e.prepared,
         created_at: e.created_at.clone(), attempts: e.attempts, next_attempt: e.next_attempt.clone(),
@@ -164,6 +165,7 @@ priv fn rt_parse_outbox_entry(cursor: std.json.Cursor, fallback_id: str) -> Opti
         source_bucket: rt_cstr_or(cursor, "source_bucket", ""),
         source_key: rt_cstr_or(cursor, "source_key", ""),
         version: rt_cstr_or(cursor, "version", ""),
+        previous_version: rt_cstr_or(cursor, "previous_version", ""),
         content_type: rt_cstr_or(cursor, "content_type", ""),
         metadata: rt_parse_metadata(cursor),
         data: rt_cstr_or(cursor, "data", ""),
@@ -544,6 +546,8 @@ priv fn outbox_entry_json(e: OutboxEntry) -> str {
     out.push(json_string(e.source_key))
     out.push(",\"version\":")
     out.push(json_string(e.version))
+    out.push(",\"previous_version\":")
+    out.push(json_string(e.previous_version))
     out.push(",\"upstream_version\":")
     out.push(json_string(e.if_match))
     out.push(",\"upstream_absent\":")
@@ -728,6 +732,99 @@ priv fn rt_outbox_drop(mut rt: RunthroughRuntime, index: u64) needs { std.sys.Fs
     }
 }
 
+priv fn rt_owner_alive(owner: str) -> bool needs { std.sys.Process } {
+    let parts: Vec<str> = owner.split("-")
+    if parts.len() < 2u64 { return false }
+    let pid: Option<u64> = try { Option<u64>.Some(std.num.parse_u64(parts[1].clone())?) }
+        catch { std.Malformed { .. } => Option<u64>.None, std.Overflow { .. } => Option<u64>.None }
+    match pid {
+        .Some(value) => {
+            if value == 0u64 { return false }
+            try { std.sys.Process.kill(value, 0)?; true } catch { std.os.Errno { .. } => false }
+        },
+        .None => false,
+    }
+}
+
+priv fn rt_prepared_lease_held(e: OutboxEntry, now_ns: i64) -> bool needs { std.sys.Process } {
+    if e.prepared_owner == "" { return false }
+    match rt_parse_timestamp_ns(e.prepared_until.clone()) {
+        .Some(ts_ns) => if ts_ns > now_ns { return true },
+        .None => {},
+    }
+    rt_owner_alive(e.prepared_owner.clone())
+}
+
+pub fn runthrough_recover_prepared(mut rt: RunthroughRuntime) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let has_prepared: bool = false
+    for e in rt.outbox {
+        if e.prepared { has_prepared = true; break }
+    }
+    if !has_prepared { return }
+    if rt.local_dir == "" { return }
+    let local: Store = match Store.open_filesystem(rt.local_dir.clone()) {
+        .Ok(value) => value,
+        .Err(_) => return,
+    }
+    let now_ns: i64 = std.time.wall_ns()
+    let next: Vec<OutboxEntry> = Vec.new<OutboxEntry>()
+    let changed: bool = false
+    for e in rt.outbox {
+        if !e.prepared {
+            next.push(rt_outbox_copy(e))
+            continue
+        }
+        if rt_prepared_lease_held(e, now_ns) {
+            next.push(rt_outbox_copy(e))
+            continue
+        }
+        let operation: str = e.operation.clone()
+        let mut_handled: bool = false
+        let mut_committed: bool = false
+        let mut_version: str = ""
+        if operation == "put" || operation == "copy" || operation == "multipart_complete" {
+            match Store.head_object(local, e.bucket.clone(), e.key.clone()) {
+                .Ok(meta) => {
+                    if !(e.previous_version != "" && meta.version_id == e.previous_version) {
+                        mut_committed = true
+                        mut_version = meta.version_id.clone()
+                    }
+                    mut_handled = true
+                },
+                .Err(err) => if err.code == "ObjectNotFound" { mut_handled = true },
+            }
+        } else if operation == "delete" {
+            let previous: str = if e.previous_version != "" { e.previous_version.clone() } else { e.version.clone() }
+            match Store.head_object(local, e.bucket.clone(), e.key.clone()) {
+                .Ok(meta) => if previous != "" && meta.version_id == previous { mut_handled = true },
+                .Err(err) => if err.code == "ObjectNotFound" {
+                    mut_handled = true
+                    mut_committed = true
+                    mut_version = previous.clone()
+                },
+            }
+        }
+        if !mut_handled {
+            next.push(rt_outbox_copy(e))
+            continue
+        }
+        changed = true
+        if mut_committed {
+            let committed: OutboxEntry = rt_outbox_copy(e)
+            committed.prepared = false
+            committed.version = mut_version
+            committed.prepared_owner = ""
+            committed.prepared_until = ""
+            committed.prepared_token = 0u64
+            next.push(committed)
+        }
+    }
+    if changed {
+        rt.outbox = next
+        outbox_persist(rt)
+    }
+}
+
 pub fn runthrough_outbox_process(mut rt: RunthroughRuntime, id: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
     let index: u64 = match outbox_find(rt, id) {
         .Some(value) => value,
@@ -749,6 +846,9 @@ pub fn runthrough_outbox_process(mut rt: RunthroughRuntime, id: str) -> () needs
         if !rt.outbox[i].terminal && !rt.outbox[i].prepared && rt.outbox[i].bucket == bucket && rt.outbox[i].key == key {
             return
         }
+    }
+    for i in 0..rt.outbox.len() {
+        if rt.outbox[i].prepared && rt.outbox[i].bucket == bucket && rt.outbox[i].key == key { return }
     }
     let prior_attempts: u64 = rt.outbox[index].attempts
     let attempted_before: bool = rt.outbox[index].attempted
@@ -823,7 +923,7 @@ pub fn runthrough_outbox_enqueue(mut rt: RunthroughRuntime, operation: str, buck
     let created_at: str = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
     rt.outbox.push(OutboxEntry {
         id: id.clone(), operation: operation.clone(), bucket: bucket.clone(), key: key.clone(),
-        source_bucket: "", source_key: "", version: "", content_type: content_type.clone(),
+        source_bucket: "", source_key: "", version: "", previous_version: "", content_type: content_type.clone(),
         metadata: clone_pairs(metadata), data: encoded, if_match: if_match.clone(), if_none_match: if_none_match.clone(),
         prepared: false, created_at, attempts: 0u64, next_attempt: "", terminal: false, last_error: "",
         claim_owner: "", claim_until: "", claim_token: 0u64, attempted: false,
@@ -833,7 +933,8 @@ pub fn runthrough_outbox_enqueue(mut rt: RunthroughRuntime, operation: str, buck
     runthrough_outbox_process(mut rt, id)
 }
 
-pub fn runthrough_retry_outbox(mut rt: RunthroughRuntime) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+pub fn runthrough_retry_outbox(mut rt: RunthroughRuntime) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.sys.Process } {
+    runthrough_recover_prepared(mut rt)
     let ids: Vec<str> = Vec.new<str>()
     let now_ns: i64 = std.time.wall_ns()
     for e in rt.outbox {

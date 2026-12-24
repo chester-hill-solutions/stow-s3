@@ -533,7 +533,7 @@ priv fn policy_from_env() -> str needs { std.sys.Env } {
     }
 }
 
-priv fn make_runtime(cli: CliOptions) -> Result<std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, str> needs { std.sys.Fs, std.sys.Random, std.sys.Env } {
+priv fn make_runtime(cli: CliOptions) -> Result<std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, str> needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Clock, std.sys.Process } {
     if cli.mode != "run-through" {
         return Result<std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, str>.Ok(std.sync.Shared.new_mutex<RunthroughRuntime>(RunthroughRuntime.disabled()))
     }
@@ -553,6 +553,7 @@ priv fn make_runtime(cli: CliOptions) -> Result<std.sync.Shared<std.sync.Mutex<R
             rt.allow_live_writes = cli.allow_live_writes
             rt.local_dir = cli.data_dir.clone()
             rt.policy = policy_from_env()
+            if cli.backend != "memory" { runthrough_recover_prepared(mut rt) }
             Result<std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, str>.Ok(std.sync.Shared.new_mutex<RunthroughRuntime>(rt))
         },
         .Err(e) => Result<std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, str>.Err(e.message.clone()),

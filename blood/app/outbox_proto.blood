@@ -38,6 +38,7 @@ priv fn op_encode_entry(e: OutboxEntry) -> Vec<u8> {
     op_write_bytes_field(mut out, 6u64, e.source_bucket)
     op_write_bytes_field(mut out, 7u64, e.source_key)
     op_write_bytes_field(mut out, 8u64, e.version)
+    op_write_bytes_field(mut out, 9u64, e.previous_version)
     op_write_bytes_field(mut out, 10u64, e.if_match)
     if e.if_none_match == "*" {
         op_write_bool_field(mut out, 11u64, true)
@@ -134,7 +135,7 @@ priv fn op_slice(data: [u8], start: u64, end: u64) -> [u8] {
 
 priv fn op_decode_entry(data: [u8]) -> Option<OutboxEntry> {
     let entry: OutboxEntry = OutboxEntry {
-        id: "", operation: "", bucket: "", key: "", source_bucket: "", source_key: "", version: "",
+        id: "", operation: "", bucket: "", key: "", source_bucket: "", source_key: "", version: "", previous_version: "",
         content_type: "", metadata: Vec.new<MetaPair>(), data: "", if_match: "", if_none_match: "",
         prepared: false, created_at: "", attempts: 0u64, next_attempt: "", terminal: false,
         last_error: "", claim_owner: "", claim_until: "", claim_token: 0u64, attempted: false,
@@ -163,6 +164,7 @@ priv fn op_decode_entry(data: [u8]) -> Option<OutboxEntry> {
             else if field == 6u64 { entry.source_bucket = text }
             else if field == 7u64 { entry.source_key = text }
             else if field == 8u64 { entry.version = text }
+            else if field == 9u64 { entry.previous_version = text }
             else if field == 10u64 { upstream_version = text.clone() }
             else if field == 13u64 { entry.created_at = text }
             else if field == 15u64 { if text != "0001-01-01T00:00:00Z" { entry.next_attempt = text } }
@@ -325,7 +327,7 @@ priv fn op_overlay_extras(outbox_path: str, entries: Vec<OutboxEntry>) -> Vec<Ou
                 mut_matched = true
                 out_entry = OutboxEntry {
                     id: out_entry.id.clone(), operation: out_entry.operation.clone(), bucket: out_entry.bucket.clone(), key: out_entry.key.clone(),
-                    source_bucket: out_entry.source_bucket.clone(), source_key: out_entry.source_key.clone(), version: out_entry.version.clone(),
+                    source_bucket: out_entry.source_bucket.clone(), source_key: out_entry.source_key.clone(), version: out_entry.version.clone(), previous_version: out_entry.previous_version.clone(),
                     content_type: extra.1.clone(), metadata: clone_pairs(extra.2), data: extra.3.clone(), if_match: extra.4.clone(), if_none_match: extra.5.clone(),
                     prepared: out_entry.prepared, created_at: out_entry.created_at.clone(), attempts: out_entry.attempts, next_attempt: out_entry.next_attempt.clone(),
                     terminal: out_entry.terminal, last_error: out_entry.last_error.clone(), claim_owner: out_entry.claim_owner.clone(), claim_until: out_entry.claim_until.clone(),
@@ -338,7 +340,7 @@ priv fn op_overlay_extras(outbox_path: str, entries: Vec<OutboxEntry>) -> Vec<Ou
         if !mut_matched && out_entry.operation == "put" {
             out_entry = OutboxEntry {
                 id: out_entry.id.clone(), operation: out_entry.operation.clone(), bucket: out_entry.bucket.clone(), key: out_entry.key.clone(),
-                source_bucket: out_entry.source_bucket.clone(), source_key: out_entry.source_key.clone(), version: out_entry.version.clone(),
+                source_bucket: out_entry.source_bucket.clone(), source_key: out_entry.source_key.clone(), version: out_entry.version.clone(), previous_version: out_entry.previous_version.clone(),
                 content_type: out_entry.content_type.clone(), metadata: clone_pairs(out_entry.metadata), data: out_entry.data.clone(), if_match: out_entry.if_match.clone(), if_none_match: out_entry.if_none_match.clone(),
                 prepared: out_entry.prepared, created_at: out_entry.created_at.clone(), attempts: out_entry.attempts, next_attempt: out_entry.next_attempt.clone(),
                 terminal: out_entry.terminal, last_error: out_entry.last_error.clone(), claim_owner: out_entry.claim_owner.clone(), claim_until: out_entry.claim_until.clone(),
