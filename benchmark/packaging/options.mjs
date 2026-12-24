@@ -3,24 +3,15 @@ import { resolve } from "node:path";
 const modes = {
   "--verify": { image: "verify", full: true },
   "--site": { image: "site", full: true },
-  "--size": { image: "verify", full: true, environment: "BENCH_SIZE_AB=1" },
-  "--embedded-size": { image: "verify", full: true, environment: "BENCH_EMBEDDED_SIZE=1" },
-  "--hot-paths": { image: "verify", full: true, environment: "BENCH_HOT_PATHS=1" },
   "--controlled": { image: "controlled" },
   "--diagnosis": { image: "diagnosis" },
   "--memory-staging-red": { image: "memory-staging-red" },
   "--owned-body-red": { image: "owned-body-red" },
-  "--embedded-api-red": { image: "embedded-api-red" },
-  "--read-performance": { image: "read-performance", extra: ["scripts/wasm-isolate-host.mjs", "scripts/wasm-agent-workload.mjs"] },
   "--disk-performance": { image: "disk-performance" },
   "--resume-transfer": { image: "resume-transfer", extra: ["conformance", "examples/resumable-transfer"] },
   "--owned-body": { image: "owned-body" },
-  "--wasm-size-probe": { image: "wasm-size-probe", extra: ["wasm", "scripts/wasm-isolate-probe.mjs", "scripts/wasm-isolate-host.mjs"] },
 };
-const modifiers = {
-  "--embedded-diagnose": { requires: "--embedded-size", environment: "BENCH_EMBEDDED_DIAGNOSE=1" },
-  "--wasm-network-probe": { requires: "--wasm-size-probe", environment: "BENCH_WASM_NETWORK_PROBE=1" },
-};
+const modifiers = {};
 
 export function packagingOptions(args) {
   const flags = new Set(args.filter(arg => arg.startsWith("--")));

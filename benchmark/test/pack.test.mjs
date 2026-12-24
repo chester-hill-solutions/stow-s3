@@ -117,12 +117,12 @@ test("resume transfer packaging includes the SDK conformance fixture and consume
   await verifyReceipt(join(f.root, "context"));
 });
 
-test("full size verification uses the verification image with its size flag", async t => {
+test("full verification uses the verification image", async t => {
   const f = await fixture(t);
-  const result = f.run(["--full", "--size"]);
+  const result = f.run(["--full", "--verify"]);
   assert.equal(result.status, 0, result.stderr);
   const dockerfile = await readFile(join(f.root, "context/benchmark/Dockerfile"), "utf8");
-  assert.match(dockerfile, /BENCH_CLOUD_VERIFY=1 BENCH_SIZE_AB=1/);
+  assert.match(dockerfile, /BENCH_CLOUD_VERIFY=1/);
   await access(join(f.root, "context/packages/stow-s3/dist/index.js"));
   await verifyReceipt(join(f.root, "context"));
 });
