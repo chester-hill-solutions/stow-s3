@@ -572,10 +572,10 @@ prepared intents with startup recovery, persisted upstream provenance that
 survives cache eviction/restart, and payload rehydration from the local object
 store for Go-origin PUT entries. Portable object checkpoints, capture deadlines, checkpoint policy
 files and Go-compatible file-save barriers are also implemented. The remaining
-parity gaps are narrow: Go library-only policy sources outside the CLI/MCP
-surface and concurrent MCP call admission semantics. Run-through caches now
-reconcile their index on startup, enforce TTL/limits against persisted entries
-and hold eviction during bulk prewarm. File-save journal barriers validate full Go
+parity is narrow: the remaining app-level gap is concurrent MCP call admission
+semantics; Go embedding-only policy source callbacks stay on the Go API surface.
+Run-through caches reconcile their index on startup, enforce TTL/limits against
+persisted entries and hold eviction during bulk prewarm. File-save journal barriers validate full Go
 record seals, integrity and phase proofs, and run-through live writes prepare
 outbox intents write-ahead before the local mutation. See
 [blood/README.md](blood/README.md) for

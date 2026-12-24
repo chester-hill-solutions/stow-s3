@@ -202,234 +202,157 @@ func TestBloodOutboxProtoReadAndWrite(t *testing.T) {
 func TestBloodOutboxProtoPreparedAndFencingRoundTrip(t *testing.T) {
 	cacheDir := t.TempDir()
 	path := filepath.Join(cacheDir, "outbox.json")
-	out, err := runthrough.NewFileOutbox(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := out.Enqueue(runthrough.OutboxEntry{ID: "outbox-1", Operation: runthrough.OutboxPut, Bucket: "bucket", Key: "active", CreatedAt: time.Now().UTC()}); err != nil {
-		t.Fatal(err)
-	}
-	prepared, err := out.PrepareOwned(runthrough.OutboxEntry{ID: "outbox-2", Operation: runthrough.OutboxPut, Bucket: "bucket", Key: "prepared", PreviousVersion: "previous-1"}, "owner-1", time.Hour)
-	if err != nil || prepared.PreparedToken == 0 {
-		t.Fatalf("prepare owned=%+v err=%v", prepared, err)
-	}
-	if err := out.SaveUpstreamState("bucket", "active", runthrough.UpstreamState{ETag: "etag-active"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := out.SaveUpstreamState("bucket", "absent", runthrough.UpstreamState{Absent: true}); err != nil {
-		t.Fatal(err)
-	}
-	if err := out.Close(); err != nil {
-		t.Fatal(err)
-	}
+	prepared := bloodOutboxPreparedFixture(t, path)
 	fields, _ := startTestBlood(t, []string{"STOW_ENDPOINT=http://127.0.0.1:1", "STOW_ACCESS_KEY_ID=AK", "STOW_SECRET_ACCESS_KEY=SK"}, "serve", "--port", "0", "--data-dir", t.TempDir(), "--mode", "run-through", "--cache-dir", cacheDir, "--offline", "--admin-token", "admin-secret")
 	endpoint := fields["endpoint"]
-	resp, err := http.Get(endpoint + "/_stow/inspect")
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	var inspect struct {
-		OutboxPending  int              `json:"outbox_pending"`
-		OutboxEntries  []map[string]any `json:"outbox_entries"`
-		OutboxPrepared []map[string]any `json:"outbox_prepared"`
-	}
-	if err := json.Unmarshal(body, &inspect); err != nil {
-		t.Fatalf("inspect: %v %s", err, body)
-	}
-	if inspect.OutboxPending != 1 || len(inspect.OutboxEntries) != 1 || inspect.OutboxEntries[0]["id"] != "outbox-1" || len(inspect.OutboxPrepared) != 1 || inspect.OutboxPrepared[0]["id"] != "outbox-2" || inspect.OutboxPrepared[0]["prepared"] != true {
-		t.Fatalf("inspect=%s", body)
-	}
-	discardReq, _ := http.NewRequest(http.MethodPost, endpoint+"/_stow/outbox/discard?id=outbox-1", nil)
-	discardReq.Header.Set("X-Stow-Admin", "admin-secret")
-	discardResp, err := http.DefaultClient.Do(discardReq)
-	if err != nil || discardResp.StatusCode != 200 {
-		body, _ := io.ReadAll(discardResp.Body)
-		t.Fatalf("discard status=%v body=%q err=%v", discardResp.StatusCode, body, err)
-	}
-	_ = discardResp.Body.Close()
+	pendingCount, entries, preparedEntries := bloodInspectOutbox(t, endpoint)
+	bloodCheck(t, pendingCount == 1, "pending count=%d", pendingCount)
+	bloodCheck(t, len(entries) == 1 && entries[0]["id"] == "outbox-1", "entries=%v", entries)
+	bloodCheck(t, len(preparedEntries) == 1 && preparedEntries[0]["id"] == "outbox-2" && preparedEntries[0]["prepared"] == true, "prepared inspect=%v", preparedEntries)
+	bloodAdminPost(t, endpoint+"/_stow/outbox/discard?id=outbox-1")
 	reopened, err := runthrough.NewFileOutbox(path)
-	if err != nil {
-		t.Fatalf("Go rereads Blood-written outbox: %v", err)
-	}
-	preparedEntries, err := reopened.PreparedSnapshot()
-	if err != nil || len(preparedEntries) != 1 || preparedEntries[0].ID != "outbox-2" || preparedEntries[0].PreparedToken != prepared.PreparedToken || preparedEntries[0].PreparedOwner != "owner-1" || preparedEntries[0].PreparedUntil.IsZero() || preparedEntries[0].PreviousVersion != "previous-1" {
-		t.Fatalf("prepared after Blood write=%+v err=%v", preparedEntries, err)
-	}
-	activeState, known, err := reopened.UpstreamState("bucket", "active")
-	if err != nil || !known || activeState.ETag != "etag-active" || activeState.Absent || activeState.Unknown {
-		t.Fatalf("active provenance=%+v known=%v err=%v", activeState, known, err)
-	}
-	absentState, known, err := reopened.UpstreamState("bucket", "absent")
-	if err != nil || !known || !absentState.Absent || absentState.ETag != "" {
-		t.Fatalf("absent provenance=%+v known=%v err=%v", absentState, known, err)
-	}
-	next, err := reopened.PrepareOwned(runthrough.OutboxEntry{ID: "outbox-3", Operation: runthrough.OutboxPut, Bucket: "bucket", Key: "next"}, "owner-2", time.Hour)
-	if err != nil || next.PreparedToken <= prepared.PreparedToken {
-		t.Fatalf("fencing token not preserved: prior=%d next=%+v err=%v", prepared.PreparedToken, next, err)
-	}
+	bloodMust(t, err, "Go rereads Blood-written outbox")
+	bloodCheckOutboxRoundTrip(t, reopened, prepared)
 }
 
-func TestBloodOutboxRecoversGoOriginPreparedIntents(t *testing.T) {
+func bloodOutboxPreparedFixture(t *testing.T, path string) runthrough.OutboxEntry {
+	t.Helper()
+	out, err := runthrough.NewFileOutbox(path)
+	bloodMust(t, err, "open outbox")
+	_, err = out.Enqueue(runthrough.OutboxEntry{ID: "outbox-1", Operation: runthrough.OutboxPut, Bucket: "bucket", Key: "active", CreatedAt: time.Now().UTC()})
+	bloodMust(t, err, "enqueue active")
+	prepared, err := out.PrepareOwned(runthrough.OutboxEntry{ID: "outbox-2", Operation: runthrough.OutboxPut, Bucket: "bucket", Key: "prepared", PreviousVersion: "previous-1"}, "owner-1", time.Hour)
+	bloodMust(t, err, "prepare owned")
+	bloodCheck(t, prepared.PreparedToken != 0, "prepared token missing")
+	bloodMust(t, out.SaveUpstreamState("bucket", "active", runthrough.UpstreamState{ETag: "etag-active"}), "save active provenance")
+	bloodMust(t, out.SaveUpstreamState("bucket", "absent", runthrough.UpstreamState{Absent: true}), "save absent provenance")
+	bloodMust(t, out.Close(), "close outbox")
+	return prepared
+}
+
+func bloodCheckOutboxRoundTrip(t *testing.T, reopened *runthrough.FileOutbox, prepared runthrough.OutboxEntry) {
+	t.Helper()
+	preparedEntries, err := reopened.PreparedSnapshot()
+	bloodMust(t, err, "prepared snapshot")
+	bloodCheck(t, len(preparedEntries) == 1 && preparedEntries[0].ID == "outbox-2", "prepared after Blood write=%+v", preparedEntries)
+	bloodCheck(t, preparedEntries[0].PreparedToken == prepared.PreparedToken && preparedEntries[0].PreparedOwner == "owner-1" && preparedEntries[0].PreviousVersion == "previous-1" && !preparedEntries[0].PreparedUntil.IsZero(), "prepared fields=%+v", preparedEntries[0])
+	activeState, known, err := reopened.UpstreamState("bucket", "active")
+	bloodMust(t, err, "active provenance")
+	bloodCheck(t, known && activeState.ETag == "etag-active" && !activeState.Absent && !activeState.Unknown, "active provenance=%+v known=%v", activeState, known)
+	absentState, known, err := reopened.UpstreamState("bucket", "absent")
+	bloodMust(t, err, "absent provenance")
+	bloodCheck(t, known && absentState.Absent && absentState.ETag == "", "absent provenance=%+v known=%v", absentState, known)
+	next, err := reopened.PrepareOwned(runthrough.OutboxEntry{ID: "outbox-3", Operation: runthrough.OutboxPut, Bucket: "bucket", Key: "next"}, "owner-2", time.Hour)
+	bloodMust(t, err, "next fencing prepare")
+	bloodCheck(t, next.PreparedToken > prepared.PreparedToken, "fencing token not preserved: prior=%d next=%+v", prepared.PreparedToken, next)
+}
+
+type bloodPreparedRecoveryFixture struct {
+	dataDir   string
+	cacheDir  string
+	outPath   string
+	meta      storage.ObjectMeta
+	live      runthrough.OutboxEntry
+	liveOwner string
+}
+
+func bloodPreparedRecoverySetup(t *testing.T) bloodPreparedRecoveryFixture {
+	t.Helper()
 	ctx := context.Background()
 	dataDir := t.TempDir()
 	localStore, err := blood.NewFilesystemStore(dataDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := localStore.CreateBucket(ctx, "bucket"); err != nil {
-		t.Fatal(err)
-	}
+	bloodMust(t, err, "open local store")
+	bloodMust(t, localStore.CreateBucket(ctx, "bucket"), "create bucket")
 	meta, err := localStore.PutObject(ctx, "bucket", "changed", strings.NewReader("changed"), storage.PutOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	bloodMust(t, err, "put changed")
 	unchanged, err := localStore.PutObject(ctx, "bucket", "unchanged", strings.NewReader("unchanged"), storage.PutOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := localStore.Close(); err != nil {
-		t.Fatal(err)
-	}
+	bloodMust(t, err, "put unchanged")
+	bloodMust(t, localStore.Close(), "close local store")
 	cacheDir := t.TempDir()
 	outPath := filepath.Join(cacheDir, "outbox.json")
 	out, err := runthrough.NewFileOutbox(outPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := out.PrepareOwned(runthrough.OutboxEntry{ID: "outbox-1", Operation: runthrough.OutboxPut, Bucket: "bucket", Key: "changed", PreviousVersion: "previous-version", UpstreamAbsent: true}, "stow-999999-dead", time.Nanosecond); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := out.PrepareOwned(runthrough.OutboxEntry{ID: "outbox-2", Operation: runthrough.OutboxPut, Bucket: "bucket", Key: "missing", PreviousVersion: "previous-version", UpstreamAbsent: true}, "stow-999999-dead", time.Nanosecond); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := out.PrepareOwned(runthrough.OutboxEntry{ID: "outbox-3", Operation: runthrough.OutboxPut, Bucket: "bucket", Key: "unchanged", PreviousVersion: unchanged.VersionID, UpstreamAbsent: true}, "stow-999999-dead", time.Nanosecond); err != nil {
-		t.Fatal(err)
-	}
+	bloodMust(t, err, "open outbox")
+	_, err = out.PrepareOwned(runthrough.OutboxEntry{ID: "outbox-1", Operation: runthrough.OutboxPut, Bucket: "bucket", Key: "changed", PreviousVersion: "previous-version", UpstreamAbsent: true}, "stow-999999-dead", time.Nanosecond)
+	bloodMust(t, err, "prepare changed")
+	_, err = out.PrepareOwned(runthrough.OutboxEntry{ID: "outbox-2", Operation: runthrough.OutboxPut, Bucket: "bucket", Key: "missing", PreviousVersion: "previous-version", UpstreamAbsent: true}, "stow-999999-dead", time.Nanosecond)
+	bloodMust(t, err, "prepare missing")
+	_, err = out.PrepareOwned(runthrough.OutboxEntry{ID: "outbox-3", Operation: runthrough.OutboxPut, Bucket: "bucket", Key: "unchanged", PreviousVersion: unchanged.VersionID, UpstreamAbsent: true}, "stow-999999-dead", time.Nanosecond)
+	bloodMust(t, err, "prepare unchanged")
 	liveOwner := "stow-" + strconv.Itoa(os.Getpid()) + "-prepared"
 	live, err := out.PrepareOwned(runthrough.OutboxEntry{ID: "outbox-4", Operation: runthrough.OutboxPut, Bucket: "bucket", Key: "live-key", UpstreamAbsent: true}, liveOwner, time.Nanosecond)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := out.Close(); err != nil {
-		t.Fatal(err)
-	}
+	bloodMust(t, err, "prepare live")
+	bloodMust(t, out.Close(), "close outbox")
+	return bloodPreparedRecoveryFixture{dataDir: dataDir, cacheDir: cacheDir, outPath: outPath, meta: *meta, live: live, liveOwner: liveOwner}
+}
+
+func TestBloodOutboxRecoversGoOriginPreparedIntents(t *testing.T) {
+	fixture := bloodPreparedRecoverySetup(t)
 	fields, _ := startTestBlood(t, []string{
 		"STOW_ENDPOINT=http://127.0.0.1:1", "STOW_ACCESS_KEY_ID=AK", "STOW_SECRET_ACCESS_KEY=SK",
-	}, "serve", "--port", "0", "--data-dir", dataDir, "--cache-dir", cacheDir, "--mode", "run-through", "--offline", "--admin-token", "admin-secret")
-	resp, err := http.Get(fields["endpoint"] + "/_stow/inspect")
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	var inspect struct {
-		OutboxPending  int              `json:"outbox_pending"`
-		OutboxEntries  []map[string]any `json:"outbox_entries"`
-		OutboxPrepared []map[string]any `json:"outbox_prepared"`
-	}
-	if err := json.Unmarshal(body, &inspect); err != nil {
-		t.Fatalf("inspect: %v %s", err, body)
-	}
-	if inspect.OutboxPending != 1 || len(inspect.OutboxEntries) != 1 || inspect.OutboxEntries[0]["id"] != "outbox-1" || len(inspect.OutboxPrepared) != 1 || inspect.OutboxPrepared[0]["id"] != "outbox-4" {
-		t.Fatalf("inspect after recovery=%s", body)
-	}
-	reopened, err := runthrough.NewFileOutbox(outPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	}, "serve", "--port", "0", "--data-dir", fixture.dataDir, "--cache-dir", fixture.cacheDir, "--mode", "run-through", "--offline", "--admin-token", "admin-secret")
+	pendingCount, entries, preparedEntries := bloodInspectOutbox(t, fields["endpoint"])
+	bloodCheck(t, pendingCount == 1, "pending after recovery=%d", pendingCount)
+	bloodCheck(t, len(entries) == 1 && entries[0]["id"] == "outbox-1", "entries after recovery=%v", entries)
+	bloodCheck(t, len(preparedEntries) == 1 && preparedEntries[0]["id"] == "outbox-4", "prepared after recovery=%v", preparedEntries)
+	reopened, err := runthrough.NewFileOutbox(fixture.outPath)
+	bloodMust(t, err, "reopen outbox")
 	pending, err := reopened.PendingSnapshot()
-	if err != nil || len(pending) != 1 || pending[0].ID != "outbox-1" || pending[0].Version != meta.VersionID || pending[0].Prepared || pending[0].PreparedToken != 0 || pending[0].PreparedOwner != "" || pending[0].PreviousVersion != "previous-version" {
-		t.Fatalf("pending after recovery=%+v err=%v want version=%q", pending, err, meta.VersionID)
-	}
+	bloodMust(t, err, "pending snapshot")
+	bloodCheck(t, len(pending) == 1 && pending[0].ID == "outbox-1", "pending after recovery=%+v", pending)
+	bloodCheck(t, pending[0].Version == fixture.meta.VersionID && !pending[0].Prepared && pending[0].PreparedToken == 0 && pending[0].PreparedOwner == "" && pending[0].PreviousVersion == "previous-version", "pending fields=%+v want version=%q", pending[0], fixture.meta.VersionID)
 	prepared, err := reopened.PreparedSnapshot()
-	if err != nil || len(prepared) != 1 || prepared[0].ID != live.ID || prepared[0].PreparedOwner != liveOwner || prepared[0].PreparedToken != live.PreparedToken {
-		t.Fatalf("prepared after recovery=%+v err=%v", prepared, err)
-	}
+	bloodMust(t, err, "prepared snapshot")
+	bloodCheck(t, len(prepared) == 1 && prepared[0].ID == fixture.live.ID && prepared[0].PreparedOwner == fixture.liveOwner && prepared[0].PreparedToken == fixture.live.PreparedToken, "prepared after recovery=%+v", prepared)
+}
+
+func bloodGoLocalStoreObject(t *testing.T, dataDir string) {
+	t.Helper()
+	ctx := context.Background()
+	localStore, err := blood.NewFilesystemStore(dataDir)
+	bloodMust(t, err, "open local store")
+	bloodMust(t, localStore.CreateBucket(ctx, "bucket"), "create bucket")
+	_, err = localStore.PutObject(ctx, "bucket", "key", strings.NewReader("go-local"), storage.PutOptions{ContentType: "text/plain", Metadata: map[string]string{"origin": "go"}})
+	bloodMust(t, err, "put local")
+	bloodCheckLocalBody(t, localStore, ctx)
+	bloodMust(t, localStore.Close(), "close local store")
+	reopenedStore, err := blood.NewFilesystemStore(dataDir)
+	bloodMust(t, err, "reopen local store")
+	bloodCheckLocalBody(t, reopenedStore, ctx)
+	_ = reopenedStore.Close()
+}
+
+func bloodCheckLocalBody(t *testing.T, localStore *blood.Store, ctx context.Context) {
+	t.Helper()
+	rc, _, err := localStore.GetObject(ctx, "bucket", "key")
+	bloodMust(t, err, "local get")
+	data, _ := io.ReadAll(rc)
+	_ = rc.Close()
+	bloodCheck(t, string(data) == "go-local", "local store body=%q", data)
 }
 
 func TestBloodOutboxRehydratesGoOriginPutPayload(t *testing.T) {
 	upstreamURL, upstreamCreds := startTestUpstream(t)
 	up := s3TestClient(upstreamURL, upstreamCreds.AccessKeyID, upstreamCreds.SecretAccessKey)
 	ctx := context.Background()
-	if _, err := up.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("bucket")}); err != nil {
-		t.Fatal(err)
-	}
+	_, err := up.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("bucket")})
+	bloodMust(t, err, "upstream bucket")
 	dataDir := t.TempDir()
-	localStore, err := blood.NewFilesystemStore(dataDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := localStore.CreateBucket(ctx, "bucket"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := localStore.PutObject(ctx, "bucket", "key", strings.NewReader("go-local"), storage.PutOptions{ContentType: "text/plain", Metadata: map[string]string{"origin": "go"}}); err != nil {
-		t.Fatal(err)
-	}
-	if rc, _, err := localStore.GetObject(ctx, "bucket", "key"); err != nil {
-		t.Fatalf("local store get: %v", err)
-	} else {
-		data, _ := io.ReadAll(rc)
-		_ = rc.Close()
-		if string(data) != "go-local" {
-			t.Fatalf("local store round trip=%q", data)
-		}
-	}
-	if err := localStore.Close(); err != nil {
-		t.Fatal(err)
-	}
-	reopenedStore, err := blood.NewFilesystemStore(dataDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rc, _, err := reopenedStore.GetObject(ctx, "bucket", "key"); err != nil {
-		t.Fatalf("reopened local get: %v", err)
-	} else {
-		data, _ := io.ReadAll(rc)
-		_ = rc.Close()
-		if string(data) != "go-local" {
-			t.Fatalf("reopened local data=%q", data)
-		}
-	}
-	_ = reopenedStore.Close()
+	bloodGoLocalStoreObject(t, dataDir)
 	cacheDir := t.TempDir()
 	outPath := filepath.Join(cacheDir, "outbox.json")
 	out, err := runthrough.NewFileOutbox(outPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := out.Enqueue(runthrough.OutboxEntry{ID: "outbox-1", Operation: runthrough.OutboxPut, Bucket: "bucket", Key: "key", UpstreamAbsent: true, CreatedAt: time.Now().UTC()}); err != nil {
-		t.Fatal(err)
-	}
-	if err := out.Close(); err != nil {
-		t.Fatal(err)
-	}
+	bloodMust(t, err, "open outbox")
+	_, err = out.Enqueue(runthrough.OutboxEntry{ID: "outbox-1", Operation: runthrough.OutboxPut, Bucket: "bucket", Key: "key", UpstreamAbsent: true, CreatedAt: time.Now().UTC()})
+	bloodMust(t, err, "enqueue")
+	bloodMust(t, out.Close(), "close outbox")
 	fields, _ := startTestBlood(t, []string{
 		"STOW_ENDPOINT=" + upstreamURL, "STOW_ACCESS_KEY_ID=" + upstreamCreds.AccessKeyID, "STOW_SECRET_ACCESS_KEY=" + upstreamCreds.SecretAccessKey,
 	}, "serve", "--port", "0", "--data-dir", dataDir, "--cache-dir", cacheDir, "--mode", "run-through", "--allow-live-writes", "--admin-token", "admin-secret")
-	req, _ := http.NewRequest(http.MethodPost, fields["endpoint"]+"/_stow/outbox/retry", nil)
-	req.Header.Set("X-Stow-Admin", "admin-secret")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil || resp.StatusCode != http.StatusOK {
-		t.Fatalf("retry response=%v err=%v", resp, err)
-	}
-	_ = resp.Body.Close()
-	got, err := up.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String("bucket"), Key: aws.String("key")})
-	if err != nil {
-		t.Fatalf("upstream get: %v", err)
-	}
-	body, _ := io.ReadAll(got.Body)
-	_ = got.Body.Close()
-	if string(body) != "go-local" {
-		t.Fatalf("upstream body=%q", body)
-	}
+	bloodAdminPost(t, fields["endpoint"]+"/_stow/outbox/retry")
+	bloodCheck(t, bloodClientBody(t, ctx, up, "bucket", "key") == "go-local", "upstream rehydrated body mismatch")
 	reopened, err := runthrough.NewFileOutbox(outPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	bloodMust(t, err, "reopen outbox")
 	pending, err := reopened.PendingSnapshot()
-	if err != nil || len(pending) != 0 {
-		t.Fatalf("outbox pending after retry=%+v err=%v", pending, err)
-	}
+	bloodMust(t, err, "pending snapshot")
+	bloodCheck(t, len(pending) == 0, "outbox pending after retry=%+v", pending)
 }

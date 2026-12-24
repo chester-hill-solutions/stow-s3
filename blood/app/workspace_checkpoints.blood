@@ -1018,7 +1018,7 @@ pub fn ws_adopt_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.
         wc_make_dir(value.clone())
         value
     } else { root.clone() }
-    let record: str = ws_record_json_full(new_id.clone(), root.clone(), working_abs, bucket.clone(), registry.clone(), created.clone(), created, 0u64, 67108864u64, 10000u64, 0u64, 0u64, false)
+    let record: str = ws_record_json_full(new_id.clone(), root.clone(), working_abs, bucket.clone(), registry.clone(), created.clone(), created, 0u64, 67108864u64, 10000u64, 0u64, 0u64, false, 1279u64)
     wc_make_dir(ws_workspaces_dir(registry))
     if !ws_write(ws_record_path(registry, new_id.clone()), std.bytes.of_str(record)) {
         std.sys.Stdio.eprintln("register workspace: failed")

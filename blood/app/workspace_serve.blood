@@ -10,6 +10,11 @@ pub fn ws_serve_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Stdio, s
         .Some(v) => v,
         .None => { std.sys.Stdio.eprintln("workspace not found: ${id}"); return false },
     }
+    if ws_u64(record.clone(), "policy_version") != 1u64 {
+        std.sys.Stdio.eprintln("stow: workspace ${id} has no supported persisted access policy; reopen it explicitly with OpenWorkspace or recreate it before resuming")
+        return false
+    }
+    let authority_mask: u64 = ws_u64(record.clone(), "authority_mask")
     let max_request_bytes: i64 = ws_flag_i64(args, start, "max-request-bytes", 8388608i64)
     let max_concurrent: i64 = ws_flag_i64(args, start, "max-concurrent-requests", 16i64)
     if max_request_bytes <= 0i64 || max_concurrent <= 0i64 {
@@ -36,7 +41,7 @@ pub fn ws_serve_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Stdio, s
     let key_hex: str = random_hex_32()
     let access_key: str = "STOW${key_hex[0u64..16u64].clone()}"
     let secret_key: str = random_hex_32()
-    let base: str = ws_result_full(id.clone(), root.clone(), working.clone(), bucket.clone(), "", registry.clone(), team.clone(), max_bytes, max_objects, max_ckpt_bytes, max_ckpt_count, 0u64, 0u64, 0u64, 0u64, Vec.new<str>())
+    let base: str = ws_result_full_mask(id.clone(), root.clone(), working.clone(), bucket.clone(), "", registry.clone(), team.clone(), max_bytes, max_objects, max_ckpt_bytes, max_ckpt_count, 0u64, 0u64, 0u64, 0u64, Vec.new<str>(), authority_mask)
     let result: str = base[0u64..base.len - 1u64].clone()
     result.push(",\"max_multipart_uploads\":1,\"max_concurrent_requests\":${max_concurrent},\"max_request_bytes\":${max_request_bytes},\"endpoint\":")
     result.push(json_string("http://127.0.0.1:${port}"))
@@ -67,7 +72,7 @@ pub fn ws_serve_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Stdio, s
         tick_ms: Option<u64>.None,
         drain_ms: 5000u64,
     }
-    let outcome: Result<(), str> = provide { WorkspaceServeApp(root.clone(), bucket.clone(), serve_creds, created) } {
+    let outcome: Result<(), str> = provide { WorkspaceServeApp(root.clone(), bucket.clone(), serve_creds, created, authority_mask) } {
         try {
             http.serve_on_signals(listener, watcher, options, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
             Result<(), str>.Ok(())

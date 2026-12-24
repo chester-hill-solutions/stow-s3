@@ -78,73 +78,97 @@ func TestBloodCacheReopenServesCachedObject(t *testing.T) {
 	}
 }
 
-func TestBloodCacheReopenHonorsTTLAndLimits(t *testing.T) {
-	upstreamURL, upstreamCreds := startTestUpstream(t)
-	up := s3TestClient(upstreamURL, upstreamCreds.AccessKeyID, upstreamCreds.SecretAccessKey)
-	ctx := context.Background()
-	if _, err := up.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("bucket")}); err != nil {
-		t.Fatal(err)
-	}
-	for i := 0; i < 4; i++ {
-		key := fmt.Sprintf("key-%d", i)
-		if _, err := up.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String("bucket"), Key: aws.String(key), Body: strings.NewReader(strings.Repeat("x", 16))}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	dataDir := t.TempDir()
-	cacheDir := t.TempDir()
-	fields, first := startTestBlood(t, bloodRunThroughEnv(upstreamURL), "serve", "--port", "0", "--data-dir", dataDir, "--cache-dir", cacheDir, "--mode", "run-through", "--admin-token", "admin-secret")
-	client := s3TestClient(fields["endpoint"], fields["access_key"], fields["secret_key"])
-	if _, err := client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("bucket")}); err != nil {
-		t.Fatal(err)
-	}
-	for i := 0; i < 4; i++ {
-		key := fmt.Sprintf("key-%d", i)
-		got, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String("bucket"), Key: aws.String(key)})
-		if err != nil {
-			t.Fatalf("warm %s: %v", key, err)
-		}
-		_, _ = io.Copy(io.Discard, got.Body)
-		_ = got.Body.Close()
-	}
-	if err := first.Process.Kill(); err != nil {
-		t.Fatal(err)
-	}
-	_, _ = first.Process.Wait()
+func bloodKillProcess(t *testing.T, cmd *exec.Cmd) {
+	t.Helper()
+	bloodMust(t, cmd.Process.Kill(), "kill blood process")
+	_, _ = cmd.Process.Wait()
+}
 
-	fields2, second := startTestBlood(t, bloodRunThroughEnv(upstreamURL), "serve", "--port", "0", "--data-dir", dataDir, "--cache-dir", cacheDir, "--mode", "run-through", "--offline", "--cache-max-objects", "2", "--admin-token", "admin-secret")
-	resp, err := http.Get(fields2["endpoint"] + "/_stow/inspect")
-	if err != nil {
-		t.Fatal(err)
-	}
+func bloodInspectCachedCount(t *testing.T, endpoint string) int {
+	t.Helper()
+	resp, err := http.Get(endpoint + "/_stow/inspect")
+	bloodMust(t, err, "inspect")
 	inspected, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
 	var view struct {
 		CachedKeyCount int `json:"cached_key_count"`
 	}
-	if err := json.Unmarshal(inspected, &view); err != nil || view.CachedKeyCount != 2 {
-		t.Fatalf("limited inspect=%s err=%v want 2 keys", inspected, err)
+	bloodMust(t, json.Unmarshal(inspected, &view), "decode inspect")
+	return view.CachedKeyCount
+}
+
+func bloodClientCreateBucket(t *testing.T, ctx context.Context, client *s3.Client, bucket string) {
+	t.Helper()
+	_, err := client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String(bucket)})
+	bloodMust(t, err, "create bucket "+bucket)
+}
+
+func bloodClientPut(t *testing.T, ctx context.Context, client *s3.Client, key, body string) {
+	t.Helper()
+	_, err := client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String("bucket"), Key: aws.String(key), Body: strings.NewReader(body)})
+	bloodMust(t, err, "put "+key)
+}
+
+func bloodClientBody(t *testing.T, ctx context.Context, client *s3.Client, bucket, key string) string {
+	t.Helper()
+	got, err := client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(bucket), Key: aws.String(key)})
+	bloodMust(t, err, "get "+key)
+	data, _ := io.ReadAll(got.Body)
+	_ = got.Body.Close()
+	return string(data)
+}
+
+func bloodWarmTTLKeys(t *testing.T, ctx context.Context, client *s3.Client) {
+	t.Helper()
+	for i := 0; i < 4; i++ {
+		key := fmt.Sprintf("key-%d", i)
+		bloodClientBody(t, ctx, client, "bucket", key)
 	}
-	if err := second.Process.Kill(); err != nil {
-		t.Fatal(err)
+}
+
+func bloodInspectOutboxDrained(t *testing.T, endpoint string) {
+	t.Helper()
+	resp, err := http.Get(endpoint + "/_stow/inspect")
+	bloodMust(t, err, "inspect")
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	var inspect struct {
+		OutboxPending  int   `json:"outbox_pending"`
+		OutboxPrepared []any `json:"outbox_prepared"`
 	}
-	_, _ = second.Process.Wait()
+	bloodMust(t, json.Unmarshal(body, &inspect), "decode inspect")
+	bloodCheck(t, inspect.OutboxPending == 0, "inspect after live writes=%s", body)
+	bloodCheck(t, len(inspect.OutboxPrepared) == 0, "inspect after live writes=%s", body)
+}
+
+func TestBloodCacheReopenHonorsTTLAndLimits(t *testing.T) {
+	upstreamURL, upstreamCreds := startTestUpstream(t)
+	up := s3TestClient(upstreamURL, upstreamCreds.AccessKeyID, upstreamCreds.SecretAccessKey)
+	ctx := context.Background()
+	bloodClientCreateBucket(t, ctx, up, "bucket")
+	for i := 0; i < 4; i++ {
+		key := fmt.Sprintf("key-%d", i)
+		_, err := up.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String("bucket"), Key: aws.String(key), Body: strings.NewReader(strings.Repeat("x", 16))})
+		bloodMust(t, err, "seed "+key)
+	}
+	dataDir := t.TempDir()
+	cacheDir := t.TempDir()
+	fields, first := startTestBlood(t, bloodRunThroughEnv(upstreamURL), "serve", "--port", "0", "--data-dir", dataDir, "--cache-dir", cacheDir, "--mode", "run-through", "--admin-token", "admin-secret")
+	client := s3TestClient(fields["endpoint"], fields["access_key"], fields["secret_key"])
+	bloodClientCreateBucket(t, ctx, client, "bucket")
+	bloodWarmTTLKeys(t, ctx, client)
+	bloodKillProcess(t, first)
+
+	fields2, second := startTestBlood(t, bloodRunThroughEnv(upstreamURL), "serve", "--port", "0", "--data-dir", dataDir, "--cache-dir", cacheDir, "--mode", "run-through", "--offline", "--cache-max-objects", "2", "--admin-token", "admin-secret")
+	bloodCheck(t, bloodInspectCachedCount(t, fields2["endpoint"]) == 2, "limited reopen expected 2 cached keys")
+	bloodKillProcess(t, second)
 	time.Sleep(30 * time.Millisecond)
 
 	fields3, _ := startTestBlood(t, bloodRunThroughEnv(upstreamURL), "serve", "--port", "0", "--data-dir", dataDir, "--cache-dir", cacheDir, "--mode", "run-through", "--offline", "--cache-ttl", "10ms", "--admin-token", "admin-secret")
 	client3 := s3TestClient(fields3["endpoint"], fields3["access_key"], fields3["secret_key"])
-	if _, err := client3.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String("bucket"), Key: aws.String("key-0")}); err == nil {
-		t.Fatal("expired cached object survived reopen")
-	}
-	resp3, err := http.Get(fields3["endpoint"] + "/_stow/inspect")
-	if err != nil {
-		t.Fatal(err)
-	}
-	inspected3, _ := io.ReadAll(resp3.Body)
-	_ = resp3.Body.Close()
-	if err := json.Unmarshal(inspected3, &view); err != nil || view.CachedKeyCount != 0 {
-		t.Fatalf("expired inspect=%s err=%v want 0 keys", inspected3, err)
-	}
+	_, err := client3.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String("bucket"), Key: aws.String("key-0")})
+	bloodCheck(t, err != nil, "expired cached object survived reopen")
+	bloodCheck(t, bloodInspectCachedCount(t, fields3["endpoint"]) == 0, "expired reopen expected 0 cached keys")
 }
 
 func TestBloodCacheMirrorWriteGateHonorsUpstreamScope(t *testing.T) {
@@ -239,58 +263,19 @@ func TestBloodCacheLiveWritesReuseRecordedUpstreamProvenance(t *testing.T) {
 	upstreamURL, upstreamCreds := startTestUpstream(t)
 	up := s3TestClient(upstreamURL, upstreamCreds.AccessKeyID, upstreamCreds.SecretAccessKey)
 	ctx := context.Background()
-	if _, err := up.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("bucket")}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := up.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String("bucket"), Key: aws.String("key"), Body: strings.NewReader("upstream-v1")}); err != nil {
-		t.Fatal(err)
-	}
+	bloodClientCreateBucket(t, ctx, up, "bucket")
+	bloodClientPut(t, ctx, up, "key", "upstream-v1")
 	fields, _ := startTestBlood(t, bloodRunThroughEnv(upstreamURL), "serve", "--port", "0", "--data-dir", t.TempDir(), "--cache-dir", t.TempDir(), "--mode", "run-through", "--allow-live-writes", "--admin-token", "admin-secret")
 	client := s3TestClient(fields["endpoint"], fields["access_key"], fields["secret_key"])
-	if _, err := client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("bucket")}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String("bucket"), Key: aws.String("key"), Body: strings.NewReader("local-v1")}); err != nil {
-		t.Fatalf("first live put: %v", err)
-	}
-	if _, err := client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String("bucket"), Key: aws.String("key"), Body: strings.NewReader("local-v2")}); err != nil {
-		t.Fatalf("second live put: %v", err)
-	}
-	upstreamBody := func() string {
-		got, err := up.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String("bucket"), Key: aws.String("key")})
-		if err != nil {
-			t.Fatalf("upstream get: %v", err)
-		}
-		data, _ := io.ReadAll(got.Body)
-		_ = got.Body.Close()
-		return string(data)
-	}
-	if got := upstreamBody(); got != "local-v2" {
-		t.Fatalf("upstream after puts=%q", got)
-	}
-	if _, err := client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String("bucket"), Key: aws.String("key")}); err != nil {
-		t.Fatalf("live delete: %v", err)
-	}
-	if _, err := up.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String("bucket"), Key: aws.String("key")}); err == nil {
-		t.Fatal("upstream object survived live delete")
-	}
-	if _, err := client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String("bucket"), Key: aws.String("key"), Body: strings.NewReader("local-v3")}); err != nil {
-		t.Fatalf("put after delete: %v", err)
-	}
-	if got := upstreamBody(); got != "local-v3" {
-		t.Fatalf("upstream after recreate=%q", got)
-	}
-	resp, err := http.Get(fields["endpoint"] + "/_stow/inspect")
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, _ := io.ReadAll(resp.Body)
-	_ = resp.Body.Close()
-	var inspect struct {
-		OutboxPending  int   `json:"outbox_pending"`
-		OutboxPrepared []any `json:"outbox_prepared"`
-	}
-	if err := json.Unmarshal(body, &inspect); err != nil || inspect.OutboxPending != 0 || len(inspect.OutboxPrepared) != 0 {
-		t.Fatalf("inspect after live writes=%s err=%v", body, err)
-	}
+	bloodClientCreateBucket(t, ctx, client, "bucket")
+	bloodClientPut(t, ctx, client, "key", "local-v1")
+	bloodClientPut(t, ctx, client, "key", "local-v2")
+	bloodCheck(t, bloodClientBody(t, ctx, up, "bucket", "key") == "local-v2", "upstream after puts")
+	_, err := client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String("bucket"), Key: aws.String("key")})
+	bloodMust(t, err, "live delete")
+	_, err = up.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String("bucket"), Key: aws.String("key")})
+	bloodCheck(t, err != nil, "upstream object survived live delete")
+	bloodClientPut(t, ctx, client, "key", "local-v3")
+	bloodCheck(t, bloodClientBody(t, ctx, up, "bucket", "key") == "local-v3", "upstream after recreate")
+	bloodInspectOutboxDrained(t, fields["endpoint"])
 }

@@ -403,54 +403,36 @@ func TestBloodMCPWorkspaceFileObservationLifecycle(t *testing.T) {
 	defer fixture.process.close(t)
 	process := fixture.process
 	tooLarge := bloodMCPRawCall(t, process, "stow_workspace_file_read_for_save", map[string]any{"path": "docs/large.bin"})
-	if !tooLarge.IsError || !strings.Contains(toolResultText(tooLarge), "payload_too_large") {
-		t.Fatalf("oversized observation=%s", toolResultText(tooLarge))
-	}
+	bloodCheck(t, tooLarge.IsError, "oversized observation=%s", toolResultText(tooLarge))
+	bloodCheck(t, strings.Contains(toolResultText(tooLarge), "payload_too_large"), "oversized observation=%s", toolResultText(tooLarge))
 	absent := bloodMCPCallTool(t, process, "stow_workspace_file_read_for_save", map[string]any{"path": "docs/missing.txt"})
-	if absent["absent"] != true || absent["data_base64"] != "" || absent["text"] != "" || absent["mode"].(float64) != 0 || absent["expires_at"] == nil {
-		t.Fatalf("absent observation=%#v", absent)
-	}
+	bloodCheck(t, absent["absent"] == true, "absent observation=%#v", absent)
+	bloodCheck(t, absent["data_base64"] == "" && absent["text"] == "" && absent["mode"].(float64) == 0 && absent["expires_at"] != nil, "absent observation=%#v", absent)
 	binaryObs := bloodMCPCallTool(t, process, "stow_workspace_file_read_for_save", map[string]any{"path": "docs/binary.bin"})
-	if _, hasText := binaryObs["text"]; hasText {
-		t.Fatalf("binary observation carried text: %+v", binaryObs)
-	}
-	if binaryObs["data_base64"] != base64.StdEncoding.EncodeToString([]byte{0x00, 0x01, 0x02, 0xff}) || binaryObs["expires_at"] == nil {
-		t.Fatalf("binary observation=%+v", binaryObs)
-	}
+	_, hasText := binaryObs["text"]
+	bloodCheck(t, !hasText, "binary observation carried text: %+v", binaryObs)
+	bloodCheck(t, binaryObs["data_base64"] == base64.StdEncoding.EncodeToString([]byte{0x00, 0x01, 0x02, 0xff}), "binary observation=%+v", binaryObs)
+	bloodCheck(t, binaryObs["expires_at"] != nil, "binary observation=%+v", binaryObs)
 	observed := bloodMCPCallTool(t, process, "stow_workspace_file_read_for_save", map[string]any{"path": "docs/note.txt"})
 	token, _ := observed["observation_token"].(string)
-	if observed["text"] != "before" || token == "" || observed["expires_at"] == nil || observed["modified"] == nil {
-		t.Fatalf("observation=%+v", observed)
-	}
+	bloodCheck(t, observed["text"] == "before" && token != "" && observed["expires_at"] != nil && observed["modified"] != nil, "observation=%+v", observed)
 	save := bloodMCPCallTool(t, process, "stow_workspace_file_save", map[string]any{"path": "docs/note.txt", "text": "after", "request_key": "lifecycle-save", "observation_token": token})
-	if save["outcome"] != "committed" {
-		t.Fatalf("save=%+v", save)
-	}
+	bloodCheck(t, save["outcome"] == "committed", "save=%+v", save)
 	conflict := bloodMCPRawCall(t, process, "stow_workspace_file_save", map[string]any{"path": "docs/note.txt", "text": "stale", "request_key": "lifecycle-second", "observation_token": token})
-	if !conflict.IsError || !strings.Contains(toolResultText(conflict), "conflict") {
-		t.Fatalf("reused observation after save=%s", toolResultText(conflict))
-	}
+	bloodCheck(t, conflict.IsError && strings.Contains(toolResultText(conflict), "conflict"), "reused observation after save=%s", toolResultText(conflict))
 	fresh := bloodMCPCallTool(t, process, "stow_workspace_file_read_for_save", map[string]any{"path": "docs/note.txt"})
 	releaseToken, _ := fresh["observation_token"].(string)
 	released := bloodMCPCallTool(t, process, "stow_workspace_file_release_observation", map[string]any{"observation_token": releaseToken})
-	if released["released"] != true {
-		t.Fatalf("release=%+v", released)
-	}
+	bloodCheck(t, released["released"] == true, "release=%+v", released)
 	repeat := bloodMCPRawCall(t, process, "stow_workspace_file_release_observation", map[string]any{"observation_token": releaseToken})
-	if !repeat.IsError || !strings.Contains(toolResultText(repeat), "invalid_observation") {
-		t.Fatalf("repeat release=%s", toolResultText(repeat))
-	}
+	bloodCheck(t, repeat.IsError && strings.Contains(toolResultText(repeat), "invalid_observation"), "repeat release=%s", toolResultText(repeat))
 	expiring := bloodMCPCallTool(t, process, "stow_workspace_file_read_for_save", map[string]any{"path": "docs/note.txt"})
 	expiredToken, _ := expiring["observation_token"].(string)
 	bloodMCPExpireObservation(t, fixture.registry, expiredToken)
 	expiredSave := bloodMCPRawCall(t, process, "stow_workspace_file_save", map[string]any{"path": "docs/note.txt", "text": "expired", "request_key": "expired-save", "observation_token": expiredToken})
-	if !expiredSave.IsError || !strings.Contains(toolResultText(expiredSave), "invalid_observation") {
-		t.Fatalf("expired save=%s", toolResultText(expiredSave))
-	}
+	bloodCheck(t, expiredSave.IsError && strings.Contains(toolResultText(expiredSave), "invalid_observation"), "expired save=%s", toolResultText(expiredSave))
 	expiredRelease := bloodMCPRawCall(t, process, "stow_workspace_file_release_observation", map[string]any{"observation_token": expiredToken})
-	if !expiredRelease.IsError || !strings.Contains(toolResultText(expiredRelease), "invalid_observation") {
-		t.Fatalf("expired release=%s", toolResultText(expiredRelease))
-	}
+	bloodCheck(t, expiredRelease.IsError && strings.Contains(toolResultText(expiredRelease), "invalid_observation"), "expired release=%s", toolResultText(expiredRelease))
 }
 
 func TestBloodMCPWorkspaceFileObservationCapacity(t *testing.T) {

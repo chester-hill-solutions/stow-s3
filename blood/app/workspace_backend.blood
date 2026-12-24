@@ -160,7 +160,27 @@ priv fn ws_parse_inputs(text: str) -> Vec<(str, str)> {
     out
 }
 
-priv fn ws_record_json_full(id: str, root: str, working: str, bucket: str, registry: str, created: str, last_used: str, ttl_seconds: u64, max_bytes: u64, max_objects: u64, max_ckpt_bytes: u64, max_ckpt_count: u64, owned: bool) -> str {
+priv fn ws_authority_json(authority_mask: u64) -> str {
+    let out: str = "["
+    let first: bool = true
+    let pairs: Vec<(u64, str)> = [
+        (16u64, "bucket.create"), (32u64, "bucket.delete"), (64u64, "bucket.list"),
+        (256u64, "environment.destroy"), (512u64, "environment.promote"), (128u64, "environment.reset"),
+        (4u64, "object.delete"), (8u64, "object.list"), (1u64, "object.read"), (2u64, "object.write"),
+        (2048u64, "upstream.read"), (4096u64, "upstream.write"), (1024u64, "workspace.capture"),
+    ]
+    for pair in pairs {
+        if (authority_mask & pair.0) != 0u64 {
+            if !first { out.push(",") }
+            first = false
+            out.push(json_string(pair.1))
+        }
+    }
+    out.push("]")
+    out
+}
+
+priv fn ws_record_json_full(id: str, root: str, working: str, bucket: str, registry: str, created: str, last_used: str, ttl_seconds: u64, max_bytes: u64, max_objects: u64, max_ckpt_bytes: u64, max_ckpt_count: u64, owned: bool, authority_mask: u64) -> str {
     let out: str = "{\"id\":"
     out.push(json_string(id))
     out.push(",\"dir\":")
@@ -173,7 +193,7 @@ priv fn ws_record_json_full(id: str, root: str, working: str, bucket: str, regis
     out.push(json_string(created))
     out.push(",\"last_used\":")
     out.push(json_string(last_used))
-    out.push(",\"ttl_seconds\":${ttl_seconds},\"policy_version\":1,\"authority_mask\":1279")
+    out.push(",\"ttl_seconds\":${ttl_seconds},\"policy_version\":1,\"authority_mask\":${authority_mask}")
     out.push(",\"max_bytes\":${max_bytes},\"max_objects\":${max_objects},\"max_multipart_uploads\":1")
     out.push(",\"max_checkpoint_bytes\":${max_ckpt_bytes},\"max_checkpoints\":${max_ckpt_count},\"owned\":")
     out.push(if owned { "true" } else { "false" })
@@ -182,7 +202,7 @@ priv fn ws_record_json_full(id: str, root: str, working: str, bucket: str, regis
 }
 
 priv fn ws_record_json(id: str, root: str, working: str, bucket: str, registry: str, created: str) -> str {
-    ws_record_json_full(id, root, working, bucket, registry, created, created, 0u64, 67108864u64, 10000u64, 0u64, 0u64, true)
+    ws_record_json_full(id, root, working, bucket, registry, created, created, 0u64, 67108864u64, 10000u64, 0u64, 0u64, true, 1279u64)
 }
 
 priv fn ws_write_stow_identity(root: str, id: str, bucket: str, created: str, ttl_seconds: u64, owned: bool) -> bool needs { std.sys.Fs } {
@@ -217,7 +237,7 @@ priv fn ws_resolve_path(base: str, path: str) -> str {
     std.path.join(base, path.clone())
 }
 
-priv fn ws_result_full(id: str, root: str, working: str, bucket: str, checkpoint_id: str, registry: str, team: str, max_bytes: u64, max_objects: u64, max_ckpt_bytes: u64, max_ckpt_count: u64, max_workspaces: u64, in_use: u64, seeded_bytes: u64, seeded_objects: u64, excluded: Vec<str>) -> str {
+priv fn ws_result_full_mask(id: str, root: str, working: str, bucket: str, checkpoint_id: str, registry: str, team: str, max_bytes: u64, max_objects: u64, max_ckpt_bytes: u64, max_ckpt_count: u64, max_workspaces: u64, in_use: u64, seeded_bytes: u64, seeded_objects: u64, excluded: Vec<str>, authority_mask: u64) -> str {
     let out: str = "{\"version\":1,\"workspace_id\":"
     out.push(json_string(id))
     out.push(",\"root\":")
@@ -253,8 +273,12 @@ priv fn ws_result_full(id: str, root: str, working: str, bucket: str, checkpoint
         out.push("]")
     }
     let remaining: u64 = if max_workspaces > in_use { max_workspaces - in_use } else { 0u64 }
-    out.push(",\"capabilities\":{\"backend\":\"workspace\",\"max_bytes\":${max_bytes},\"max_objects\":${max_objects},\"persistent\":true,\"multipart\":true,\"upstream\":false,\"checkpoint_limits\":{\"max_bytes\":${max_ckpt_bytes},\"max_count\":${max_ckpt_count}},\"registry_bound\":{\"max_workspaces\":${max_workspaces},\"in_use\":${in_use},\"remaining\":${remaining}}},\"authority\":[\"bucket.create\",\"bucket.delete\",\"bucket.list\",\"environment.reset\",\"object.delete\",\"object.list\",\"object.read\",\"object.write\",\"workspace.capture\"]}")
+    out.push(",\"capabilities\":{\"backend\":\"workspace\",\"max_bytes\":${max_bytes},\"max_objects\":${max_objects},\"persistent\":true,\"multipart\":true,\"upstream\":false,\"checkpoint_limits\":{\"max_bytes\":${max_ckpt_bytes},\"max_count\":${max_ckpt_count}},\"registry_bound\":{\"max_workspaces\":${max_workspaces},\"in_use\":${in_use},\"remaining\":${remaining}}},\"authority\":${ws_authority_json(authority_mask)}}")
     out
+}
+
+priv fn ws_result_full(id: str, root: str, working: str, bucket: str, checkpoint_id: str, registry: str, team: str, max_bytes: u64, max_objects: u64, max_ckpt_bytes: u64, max_ckpt_count: u64, max_workspaces: u64, in_use: u64, seeded_bytes: u64, seeded_objects: u64, excluded: Vec<str>) -> str {
+    ws_result_full_mask(id, root, working, bucket, checkpoint_id, registry, team, max_bytes, max_objects, max_ckpt_bytes, max_ckpt_count, max_workspaces, in_use, seeded_bytes, seeded_objects, excluded, 1279u64)
 }
 
 priv fn ws_result_json(id: str, root: str, working: str, bucket: str) -> str {
@@ -352,7 +376,7 @@ pub fn ws_prepare(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sy
         std.sys.Stdio.eprintln("write workspace identity: failed")
         return false
     }
-    let record: str = ws_record_json_full(id.clone(), root.clone(), working.clone(), bucket.clone(), registry.clone(), created.clone(), created.clone(), ttl_seconds, max_bytes, max_objects, max_ckpt_bytes, max_ckpt_count, true)
+    let record: str = ws_record_json_full(id.clone(), root.clone(), working.clone(), bucket.clone(), registry.clone(), created.clone(), created.clone(), ttl_seconds, max_bytes, max_objects, max_ckpt_bytes, max_ckpt_count, true, 1279u64)
     wc_make_dir(registry.clone())
     if !ws_write(ws_record_path(registry.clone(), id.clone()), std.bytes.of_str(record)) {
         std.sys.Stdio.eprintln("register workspace: failed")
@@ -460,6 +484,11 @@ pub fn ws_resume(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys
     }
     let path: str = ws_record_path(registry.clone(), id.clone())
     let text: str = match ws_read_text(path.clone()) { .Some(v) => v, .None => { std.sys.Stdio.eprintln("workspace not found: ${id}"); return false } }
+    if ws_u64(text.clone(), "policy_version") != 1u64 {
+        std.sys.Stdio.eprintln("stow: workspace ${id} has no supported persisted access policy; reopen it explicitly with OpenWorkspace or recreate it before resuming")
+        return false
+    }
+    let authority_mask: u64 = ws_u64(text.clone(), "authority_mask")
     if checkpoint_id != "" {
         match wc_load_manifest(registry.clone(), checkpoint_id.clone()) {
             .Ok(manifest) => {
@@ -493,10 +522,10 @@ pub fn ws_resume(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys
     let max_ckpt_count: u64 = ws_u64(text, "max_checkpoints")
     let owned: bool = ws_bool_field(text, "owned")
     let now: str = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
-    let updated: str = ws_record_json_full(id.clone(), root.clone(), working.clone(), bucket.clone(), registry.clone(), created, now, ttl, max_bytes, max_objects, max_ckpt_bytes, max_ckpt_count, owned)
+    let updated: str = ws_record_json_full(id.clone(), root.clone(), working.clone(), bucket.clone(), registry.clone(), created, now, ttl, max_bytes, max_objects, max_ckpt_bytes, max_ckpt_count, owned, authority_mask)
     let _ = ws_write(path, std.bytes.of_str(updated))
     let max_workspaces: u64 = ws_u64(text, "max_workspaces")
-    let result: str = ws_result_full(id, root, working, bucket, checkpoint_id, registry, team, max_bytes, max_objects, max_ckpt_bytes, max_ckpt_count, max_workspaces, 0u64, 0u64, 0u64, Vec.new<str>())
+    let result: str = ws_result_full_mask(id, root, working, bucket, checkpoint_id, registry, team, max_bytes, max_objects, max_ckpt_bytes, max_ckpt_count, max_workspaces, 0u64, 0u64, 0u64, Vec.new<str>(), authority_mask)
     print_out("${result}\n")
     true
 }

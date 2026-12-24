@@ -186,7 +186,7 @@ priv fn ws_s3_list(root: str, bucket: str, prefix: str, delimiter: str, max_keys
     }
 }
 
-pub layer WorkspaceServeApp(root: str, bucket: str, creds: Credentials, created: str): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+pub layer WorkspaceServeApp(root: str, bucket: str, creds: Credentials, created: str, authority_mask: u64): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Get, "/*rest", 1u32)?
         b.add(http.Method.Put, "/*rest", 2u32)?
@@ -211,6 +211,24 @@ pub layer WorkspaceServeApp(root: str, bucket: str, creds: Credentials, created:
         }
         let path_text: str = std.text.from_utf8_lossy(http.Request.path(req))
         let query_text: str = std.text.from_utf8_lossy(http.Request.query(req))
+        let required_bit: u64 = if path_text == "/" {
+            if method is http.Method.Get { 64u64 } else { 0u64 }
+        } else {
+            let (auth_bucket, auth_key) = parse_object_path(path_text.clone())
+            let _ = auth_bucket
+            if auth_key == "" {
+                if method is http.Method.Get || method is http.Method.Head { 8u64 }
+                else if method is http.Method.Put { 16u64 }
+                else if method is http.Method.Delete { 32u64 }
+                else { 0u64 }
+            } else if method is http.Method.Get || method is http.Method.Head { 1u64 }
+            else if method is http.Method.Put || method is http.Method.Post { 2u64 }
+            else if method is http.Method.Delete { 4u64 }
+            else { 0u64 }
+        }
+        if required_bit != 0u64 && (authority_mask & required_bit) == 0u64 {
+            return error_response(403u16, "AccessDenied", "Access Denied", path_text.clone())
+        }
         if path_text == "/" {
             if method is http.Method.Get {
                 let buckets: Vec<(str, str)> = Vec.new<(str, str)>()

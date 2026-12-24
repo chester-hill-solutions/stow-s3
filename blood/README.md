@@ -203,10 +203,11 @@ request limits (`--max-request-bytes`, `--max-concurrent-requests`), the local
 object and workspace profiles over stdio and streamable HTTP (`--object-dir`,
 `--bucket`, `--registry-dir`, `--workspace-id`, `--workspace-files`,
 `--workspace-edit`, `--browser`, `--export-root`, `--adopt-root`), and all 17
-`workspace` verbs. The workspace registry, `.stow` identity, checkpoint manifests, tar.gz archives, handoff references/bundles and delta documents are Go-compatible in both directions, and the CLI contract in `conformance/workspace/cases.json` passes against the Blood binary. The remaining parity gaps are:
+`workspace` verbs. The workspace registry, `.stow` identity, checkpoint manifests, tar.gz archives, handoff references/bundles and delta documents are Go-compatible in both directions, and the CLI contract in `conformance/workspace/cases.json` passes against the Blood binary. The remaining parity gap is:
 
-- Workspace contract edge semantics: Go library-only policy sources and authority callbacks outside the CLI/MCP surface (direct CLI capture policy records are enforced)
 - MCP workspace detail: concurrent call admission/busy semantics across parallel transports (directory identity, scan caps, bounded snapshot loading and cache eviction are enforced)
+
+Persisted workspace authority masks and policy versions survive resume and gate workspace serving; direct CLI capture policy records are enforced. Go `WorkspaceOptions.Policy` and authority callback sources remain part of the Go embedding API surface.
 
 The Blood binary is the native application build; the Go packages remain the public embedding API surface, and Go-format interop (registry, checkpoints, archives, outbox, cache state and provenance) is Go-compatible in both directions.
 
