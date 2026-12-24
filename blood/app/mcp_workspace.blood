@@ -303,18 +303,22 @@ priv fn mcpw_handle_line(registry: str, wid: str, edit: bool, files: bool, brows
             return Option<str>.Some(mcp_simple_result(id_raw, result))
         }
         if uri.starts_with("stow://workspaces/") {
-            let content_opt: Option<str> = mcpwf_resource_read(registry, wid, uri.clone(), edit, max_file_bytes_cfg, read_roots, write_roots)
-            let content: str = match content_opt {
+            let content_opt: Option<McpCheckpointContent> = mcpwf_resource_read(registry, wid, uri.clone(), edit, max_file_bytes_cfg, read_roots, write_roots)
+            let content: McpCheckpointContent = match content_opt {
                 .Some(v) => v,
                 .None => return Option<str>.Some(mcp_json_error_response(id_raw, -32602i64, "resource not found")),
             }
-            let mime: str = if uri.contains("/files/") { "text/plain" } else { "application/json" }
             let result: str = "{\"contents\":[{\"uri\":"
             result.push(json_string(uri))
             result.push(",\"mimeType\":")
-            result.push(json_string(mime))
-            result.push(",\"text\":")
-            result.push(json_string(content))
+            result.push(json_string(content.mime_type.clone()))
+            if content.is_blob {
+                result.push(",\"blob\":")
+                result.push(json_string(content.blob_b64.clone()))
+            } else {
+                result.push(",\"text\":")
+                result.push(json_string(content.text.clone()))
+            }
             result.push("}]}")
             return Option<str>.Some(mcp_simple_result(id_raw, result))
         }

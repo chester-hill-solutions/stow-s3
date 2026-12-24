@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -50,6 +51,12 @@ func startBloodWorkspaceMCPFixture(t *testing.T, extra ...string) bloodWorkspace
 	if err := os.WriteFile(filepath.Join(input, "docs", "empty.txt"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(input, "docs", "binary.bin"), []byte{0x00, 0x01, 0x02, 0xff}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(input, "docs", "picture.png"), []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01}, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	root := filepath.Join(base, "work")
 	registry := filepath.Join(base, "registry")
 	manifest := filepath.Join(base, "task.json")
@@ -59,6 +66,8 @@ func startBloodWorkspaceMCPFixture(t *testing.T, extra ...string) bloodWorkspace
 			{"source": filepath.Join(input, "docs", "note.txt"), "destination": "docs/note.txt"},
 			{"source": filepath.Join(input, "docs", "large.bin"), "destination": "docs/large.bin"},
 			{"source": filepath.Join(input, "docs", "empty.txt"), "destination": "docs/empty.txt"},
+			{"source": filepath.Join(input, "docs", "binary.bin"), "destination": "docs/binary.bin"},
+			{"source": filepath.Join(input, "docs", "picture.png"), "destination": "docs/picture.png"},
 		},
 	}
 	encoded, _ := json.Marshal(doc)
@@ -100,7 +109,7 @@ func connectBloodWorkspaceMCP(t *testing.T, registry, wid string, extra ...strin
 func workspaceToolView(t *testing.T, result *mcp.CallToolResult) map[string]any {
 	t.Helper()
 	if result.IsError {
-		t.Fatalf("tool returned error: %+v", result.Content)
+		t.Fatalf("tool returned error: %s", toolResultText(result))
 	}
 	for _, content := range result.Content {
 		if text, ok := content.(*mcp.TextContent); ok {
@@ -320,6 +329,163 @@ func assertBloodCheckpointRefusals(t *testing.T, process *bloodMCPSession, fixtu
 		if _, err := process.session.ReadResource(process.ctx, &mcp.ReadResourceParams{URI: uri}); err == nil {
 			t.Fatalf("checkpoint resource unexpectedly read %q", uri)
 		}
+	}
+}
+
+
+func TestBloodMCPWorkspaceBinaryFileResources(t *testing.T) {
+	process, wid := startBloodWorkspaceMCP(t, "--workspace-files", "--read-root", "docs")
+	defer process.close(t)
+	cases := []struct {
+		path string
+		mime string
+		blob []byte
+		text string
+	}{
+		{path: "docs/note.txt", mime: "text/plain; charset=utf-8", text: "before"},
+		{path: "docs/binary.bin", mime: "application/octet-stream", blob: []byte{0x00, 0x01, 0x02, 0xff}},
+		{path: "docs/picture.png", mime: "image/png", blob: []byte{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01}},
+		{path: "docs/empty.txt", mime: "text/plain; charset=utf-8", blob: []byte{}},
+	}
+	for _, tc := range cases {
+		uri := "stow://workspaces/" + wid + "/files/" + base64.RawURLEncoding.EncodeToString([]byte(tc.path))
+		result, err := process.session.ReadResource(process.ctx, &mcp.ReadResourceParams{URI: uri})
+		if err != nil || len(result.Contents) != 1 {
+			t.Fatalf("read %s: %+v err=%v", tc.path, result, err)
+		}
+		content := result.Contents[0]
+		if content.MIMEType != tc.mime {
+			t.Fatalf("%s mime=%q want=%q", tc.path, content.MIMEType, tc.mime)
+		}
+		if tc.blob != nil {
+			if !bytes.Equal(content.Blob, tc.blob) || content.Text != "" {
+				t.Fatalf("%s blob=%x text=%q", tc.path, content.Blob, content.Text)
+			}
+			continue
+		}
+		if content.Text != tc.text || len(content.Blob) != 0 {
+			t.Fatalf("%s text=%q blob=%x", tc.path, content.Text, content.Blob)
+		}
+	}
+}
+
+func bloodMCPRawCall(t *testing.T, process *bloodMCPSession, name string, args map[string]any) *mcp.CallToolResult {
+	t.Helper()
+	result, err := process.session.CallTool(process.ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return result
+}
+
+func bloodMCPExpireObservation(t *testing.T, registry, token string) {
+	t.Helper()
+	path := filepath.Join(registry, "mcp-observations", token+".json")
+	encoded, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var document map[string]any
+	if err := json.Unmarshal(encoded, &document); err != nil {
+		t.Fatal(err)
+	}
+	document["expires_ns"] = float64(0)
+	updated, err := json.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, updated, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBloodMCPWorkspaceFileObservationLifecycle(t *testing.T) {
+	fixture := startBloodWorkspaceMCPFixture(t, "--workspace-files", "--workspace-edit", "--read-root", "docs", "--write-root", "docs", "--coordination", "host_quiesced")
+	defer fixture.process.close(t)
+	process := fixture.process
+	tooLarge := bloodMCPRawCall(t, process, "stow_workspace_file_read_for_save", map[string]any{"path": "docs/large.bin"})
+	if !tooLarge.IsError || !strings.Contains(toolResultText(tooLarge), "payload_too_large") {
+		t.Fatalf("oversized observation=%s", toolResultText(tooLarge))
+	}
+	absent := bloodMCPCallTool(t, process, "stow_workspace_file_read_for_save", map[string]any{"path": "docs/missing.txt"})
+	if absent["absent"] != true || absent["data_base64"] != "" || absent["text"] != "" || absent["mode"].(float64) != 0 || absent["expires_at"] == nil {
+		t.Fatalf("absent observation=%#v", absent)
+	}
+	binaryObs := bloodMCPCallTool(t, process, "stow_workspace_file_read_for_save", map[string]any{"path": "docs/binary.bin"})
+	if _, hasText := binaryObs["text"]; hasText {
+		t.Fatalf("binary observation carried text: %+v", binaryObs)
+	}
+	if binaryObs["data_base64"] != base64.StdEncoding.EncodeToString([]byte{0x00, 0x01, 0x02, 0xff}) || binaryObs["expires_at"] == nil {
+		t.Fatalf("binary observation=%+v", binaryObs)
+	}
+	observed := bloodMCPCallTool(t, process, "stow_workspace_file_read_for_save", map[string]any{"path": "docs/note.txt"})
+	token, _ := observed["observation_token"].(string)
+	if observed["text"] != "before" || token == "" || observed["expires_at"] == nil || observed["modified"] == nil {
+		t.Fatalf("observation=%+v", observed)
+	}
+	save := bloodMCPCallTool(t, process, "stow_workspace_file_save", map[string]any{"path": "docs/note.txt", "text": "after", "request_key": "lifecycle-save", "observation_token": token})
+	if save["outcome"] != "committed" {
+		t.Fatalf("save=%+v", save)
+	}
+	conflict := bloodMCPRawCall(t, process, "stow_workspace_file_save", map[string]any{"path": "docs/note.txt", "text": "stale", "request_key": "lifecycle-second", "observation_token": token})
+	if !conflict.IsError || !strings.Contains(toolResultText(conflict), "conflict") {
+		t.Fatalf("reused observation after save=%s", toolResultText(conflict))
+	}
+	fresh := bloodMCPCallTool(t, process, "stow_workspace_file_read_for_save", map[string]any{"path": "docs/note.txt"})
+	releaseToken, _ := fresh["observation_token"].(string)
+	released := bloodMCPCallTool(t, process, "stow_workspace_file_release_observation", map[string]any{"observation_token": releaseToken})
+	if released["released"] != true {
+		t.Fatalf("release=%+v", released)
+	}
+	repeat := bloodMCPRawCall(t, process, "stow_workspace_file_release_observation", map[string]any{"observation_token": releaseToken})
+	if !repeat.IsError || !strings.Contains(toolResultText(repeat), "invalid_observation") {
+		t.Fatalf("repeat release=%s", toolResultText(repeat))
+	}
+	expiring := bloodMCPCallTool(t, process, "stow_workspace_file_read_for_save", map[string]any{"path": "docs/note.txt"})
+	expiredToken, _ := expiring["observation_token"].(string)
+	bloodMCPExpireObservation(t, fixture.registry, expiredToken)
+	expiredSave := bloodMCPRawCall(t, process, "stow_workspace_file_save", map[string]any{"path": "docs/note.txt", "text": "expired", "request_key": "expired-save", "observation_token": expiredToken})
+	if !expiredSave.IsError || !strings.Contains(toolResultText(expiredSave), "invalid_observation") {
+		t.Fatalf("expired save=%s", toolResultText(expiredSave))
+	}
+	expiredRelease := bloodMCPRawCall(t, process, "stow_workspace_file_release_observation", map[string]any{"observation_token": expiredToken})
+	if !expiredRelease.IsError || !strings.Contains(toolResultText(expiredRelease), "invalid_observation") {
+		t.Fatalf("expired release=%s", toolResultText(expiredRelease))
+	}
+}
+
+func TestBloodMCPWorkspaceFileObservationCapacity(t *testing.T) {
+	fixture := startBloodWorkspaceMCPFixture(t, "--workspace-files", "--workspace-edit", "--read-root", "docs", "--write-root", "docs", "--coordination", "host_quiesced")
+	defer fixture.process.close(t)
+	process := fixture.process
+	tokens := make([]string, 0, 64)
+	for i := 0; i < 64; i++ {
+		observed := bloodMCPCallTool(t, process, "stow_workspace_file_read_for_save", map[string]any{"path": "docs/note.txt"})
+		token, _ := observed["observation_token"].(string)
+		if token == "" {
+			t.Fatalf("observation %d=%+v", i, observed)
+		}
+		tokens = append(tokens, token)
+	}
+	full := bloodMCPRawCall(t, process, "stow_workspace_file_read_for_save", map[string]any{"path": "docs/note.txt"})
+	if !full.IsError {
+		t.Fatalf("65th observation succeeded: %s", toolResultText(full))
+	}
+	released := bloodMCPCallTool(t, process, "stow_workspace_file_release_observation", map[string]any{"observation_token": tokens[0]})
+	if released["released"] != true {
+		t.Fatalf("release=%+v", released)
+	}
+	afterRelease := bloodMCPCallTool(t, process, "stow_workspace_file_read_for_save", map[string]any{"path": "docs/note.txt"})
+	if afterRelease["observation_token"] == "" {
+		t.Fatalf("read after release=%+v", afterRelease)
+	}
+	bloodMCPExpireObservation(t, fixture.registry, tokens[1])
+	afterExpiry := bloodMCPCallTool(t, process, "stow_workspace_file_read_for_save", map[string]any{"path": "docs/note.txt"})
+	if afterExpiry["observation_token"] == "" {
+		t.Fatalf("read after expiry=%+v", afterExpiry)
+	}
+	if _, err := os.Stat(filepath.Join(fixture.registry, "mcp-observations", tokens[1]+".json")); !os.IsNotExist(err) {
+		t.Fatalf("expired observation file still present: %v", err)
 	}
 }
 

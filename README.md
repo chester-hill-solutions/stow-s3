@@ -568,7 +568,7 @@ authenticated loopback S3 endpoint over the workspace directory. Live-write
 outboxes use the durable journal (framed protobuf schema 4 with Go-compatible
 legacy JSON migration), per-key ordering, retry/discard routes and lost-reply
 reconciliation. The remaining parity gaps are narrow: portable object
-checkpoints, capture deadline cancellation and policy/recovery-hold edge
+checkpoints, capture deadline cancellation and policy/authorization edge
 semantics. See [blood/README.md](blood/README.md) for
 the architecture, wire protocol and test commands.
 

@@ -44,6 +44,98 @@ pub fn mcpwf_tools_json_fragment() -> str {
     out
 }
 
+priv const MCPWF_MAX_LIVE_OBSERVATIONS: u64 = 64u64
+priv const MCPWF_OBSERVATION_TTL_NS: u64 = 300_000_000_000u64
+priv const MCPWF_OBSERVATION_TEXT_LIMIT: u64 = 65536u64
+
+priv fn mcpwf_valid_token(token: str) -> bool {
+    if token.len() != 32u64 { return false }
+    for i in 0..token.len() {
+        let c: u8 = token.byte(i)
+        let digit: bool = c >= 48u8 && c <= 57u8
+        let lower: bool = c >= 97u8 && c <= 102u8
+        if !digit && !lower { return false }
+    }
+    true
+}
+
+priv struct McpFileObservation {
+    path: str,
+    sha256: str,
+    absent: bool,
+    size: u64,
+    mode: u64,
+    modified_ns: u64,
+    generation: str,
+    expires_ns: u64,
+}
+
+priv fn mcpwf_load_file_observation(registry: str, token: str, now_ns: u64) -> Option<McpFileObservation> needs { std.sys.Fs } {
+    if !mcpwf_valid_token(token) { return Option<McpFileObservation>.None }
+    let path: str = mcpwf_obs_path(registry, token)
+    let text: str = match ws_read_text(path.clone()) { .Some(v) => v, .None => return Option<McpFileObservation>.None }
+    let cursor: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(text))
+    let obs_path: str = ws_cursor_str(cursor, "path") ?? ""
+    let expires_ns: u64 = ws_cursor_u64(cursor, "expires_ns") ?? 0u64
+    if obs_path == "" || expires_ns == 0u64 || now_ns >= expires_ns {
+        let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+        return Option<McpFileObservation>.None
+    }
+    let absent: bool = try { cursor.bool_or("absent", false)? } catch { std.json.Bad { .. } => false }
+    let sha256: str = ws_cursor_str(cursor, "sha256") ?? ""
+    let size: u64 = ws_cursor_u64(cursor, "size") ?? 0u64
+    let mode: u64 = ws_cursor_u64(cursor, "mode") ?? 0u64
+    let modified_ns: u64 = ws_cursor_u64(cursor, "modified_ns") ?? 0u64
+    let generation: str = ws_cursor_str(cursor, "generation") ?? ""
+    Option<McpFileObservation>.Some(McpFileObservation { path: obs_path, sha256, absent, size, mode, modified_ns, generation, expires_ns })
+}
+
+priv fn mcpwf_prune_file_observations(registry: str, now_ns: u64) -> u64 needs { std.sys.Fs } {
+    let dir: str = std.path.join(registry, "mcp-observations")
+    let entries: Vec<std.sys.DirEntry> = match try { Option<Vec<std.sys.DirEntry>>.Some(std.sys.Fs.list(dir.clone())?) } catch { std.sys.IoError { .. } => Option<Vec<std.sys.DirEntry>>.None } {
+        .Some(v) => v,
+        .None => return 0u64,
+    }
+    let alive: u64 = 0u64
+    for ei in 0..entries.len() {
+        let name: str = entries[ei].name.clone()
+        if !name.ends_with(".json") || name.len() <= 5u64 { continue }
+        let token: str = name[0u64..name.len() - 5u64].clone()
+        if !mcpwf_valid_token(token.clone()) { continue }
+        match mcpwf_load_file_observation(registry, token.clone(), now_ns) {
+            .Some(_) => { alive += 1u64 },
+            .None => {},
+        }
+    }
+    alive
+}
+
+priv fn mcpwf_stat_mode(st: std.sys.Stat) -> u64 {
+    let raw: u64 = st.mode.to_u64() & 511u64
+    if raw == 0u64 { 420u64 } else { raw }
+}
+
+priv fn mcpwf_file_matches(full: str, obs: McpFileObservation) -> bool needs { std.sys.Fs } {
+    let current: Option<Vec<u8>> = ws_read_bytes(full.clone())
+    if obs.absent { return current is .None }
+    match current {
+        .None => false,
+        .Some(bytes) => {
+            if bytes.len() != obs.size { return false }
+            let digest: [u8; 32] = std.crypto.sha256(bytes.view_of())
+            if std.enc.hex_str(digest) != obs.sha256 { return false }
+            match try { Option<std.sys.Stat>.Some(std.sys.Fs.stat(full)?) } catch { std.sys.IoError { .. } => Option<std.sys.Stat>.None } {
+                .Some(st) => {
+                    let current_mode: u64 = mcpwf_stat_mode(st)
+                    let current_modified: u64 = st.modified.ns.to_u64()
+                    current_mode == obs.mode && current_modified == obs.modified_ns
+                },
+                .None => false,
+            }
+        },
+    }
+}
+
 pub fn mcpwf_tool_call(registry: str, wid: str, name: str, max_file_bytes_cfg: i64, edit: bool, read_roots: Vec<str>, write_roots: Vec<str>, args: std.json.Cursor) -> Option<str> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     if !(name == "stow_workspace_file_read_for_save" || name == "stow_workspace_file_save" || name == "stow_workspace_file_resolve_save" || name == "stow_workspace_file_release_observation") {
         return Option<str>.None
@@ -52,12 +144,16 @@ pub fn mcpwf_tool_call(registry: str, wid: str, name: str, max_file_bytes_cfg: i
     let working: str = ws_field(record, "root")
     if name == "stow_workspace_file_release_observation" {
         let token: str = mcp_arg_str(args, "observation_token")
-        if token == "" { return Option<str>.Some(mcpwf_error("invalid")) }
-        let path: str = mcpwf_obs_path(registry, token)
-        let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
-        if !exists { return Option<str>.Some(mcpwf_error("invalid_observation")) }
-        let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
-        return Option<str>.Some("{\"version\":1,\"outcome\":\"released\",\"available\":true,\"absent\":false,\"released\":true}")
+        let now_ns: u64 = std.time.wall_ns().to_u64()
+        let _ = mcpwf_prune_file_observations(registry, now_ns)
+        match mcpwf_load_file_observation(registry, token.clone(), now_ns) {
+            .Some(_) => {
+                let path: str = mcpwf_obs_path(registry, token)
+                let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+                return Option<str>.Some("{\"version\":1,\"outcome\":\"released\",\"available\":true,\"absent\":false,\"released\":true}")
+            },
+            .None => return Option<str>.Some(mcpwf_error("invalid_observation")),
+        }
     }
     let rel: str = mcp_arg_str(args, "path")
     let full: str = match mcpwf_safe_path(working, rel) { .Some(v) => v, .None => return Option<str>.Some(mcpwf_error("invalid")) }
@@ -66,50 +162,92 @@ pub fn mcpwf_tool_call(registry: str, wid: str, name: str, max_file_bytes_cfg: i
             return Option<str>.Some(mcpwf_error("unavailable"))
         }
         let token: str = random_hex_32()
-        let data: Option<Vec<u8>> = ws_read_bytes(full)
-        let observed_sha: str = ""
+        let data: Option<Vec<u8>> = ws_read_bytes(full.clone())
         let observed_absent: bool = data is .None
+        let observed_sha: str = ""
+        let observed_size: u64 = 0u64
+        let encoded: str = ""
+        let text_value: str = ""
+        let has_text: bool = false
         match data {
             .Some(bytes) => {
                 let digest: [u8; 32] = std.crypto.sha256(bytes.view_of())
                 observed_sha = std.enc.hex_str(digest)
+                observed_size = bytes.len()
+                encoded = std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)
+                if bytes.len() < MCPWF_OBSERVATION_TEXT_LIMIT && std.bytes.is_valid_utf8(bytes.view_of()) {
+                    has_text = true
+                    text_value = std.text.from_utf8_lossy(bytes.view_of())
+                }
             },
-            .None => {},
+            .None => {
+                has_text = true
+                text_value = ""
+            },
         }
+        if observed_size.to_i64() > max_file_bytes_cfg {
+            return Option<str>.Some(mcpwf_error("payload_too_large"))
+        }
+        let now_ns: u64 = std.time.wall_ns().to_u64()
+        let live: u64 = mcpwf_prune_file_observations(registry, now_ns)
+        if live >= MCPWF_MAX_LIVE_OBSERVATIONS {
+            return Option<str>.Some(mcpwf_error("unavailable"))
+        }
+        let mode: u64 = 0u64
+        let modified_ns: u64 = 0u64
+        if !observed_absent {
+            match try { Option<std.sys.Stat>.Some(std.sys.Fs.stat(full.clone())?) } catch { std.sys.IoError { .. } => Option<std.sys.Stat>.None } {
+                .Some(st) => {
+                    mode = mcpwf_stat_mode(st)
+                    modified_ns = st.modified.ns.to_u64()
+                },
+                .None => {},
+            }
+        }
+        let generation: str = if observed_absent { "" } else { observed_sha[0u64..16u64].clone() }
+        let expires_ns: u64 = now_ns + MCPWF_OBSERVATION_TTL_NS
         let obs: str = "{\"path\":"
         obs.push(json_string(rel))
         obs.push(",\"sha256\":")
         obs.push(json_string(observed_sha))
         obs.push(",\"absent\":")
-        obs.push(json_string(if observed_absent { "true" } else { "false" }))
-        obs.push(",\"token\":")
+        obs.push(if observed_absent { "true" } else { "false" })
+        obs.push(",\"size\":${observed_size},\"mode\":${mode},\"modified_ns\":${modified_ns},\"generation\":")
+        obs.push(json_string(generation.clone()))
+        obs.push(",\"expires_ns\":${expires_ns},\"token\":")
         obs.push(json_string(token))
         obs.push("}")
-        let _ = ws_write(mcpwf_obs_path(registry, token), std.bytes.of_str(obs))
+        if !ws_write(mcpwf_obs_path(registry, token), std.bytes.of_str(obs)) {
+            return Option<str>.Some(mcpwf_error("unavailable"))
+        }
         let out: str = "{\"version\":1,\"outcome\":\"observed\",\"available\":true,\"path\":"
         out.push(json_string(rel))
-        match data {
-            .None => {
-                out.push(",\"absent\":true,\"sha256\":\"\",\"mode\":0,\"observation_token\":")
-                out.push(json_string(token))
-                out.push("}")
-            },
-            .Some(bytes) => {
-                let digest: [u8; 32] = std.crypto.sha256(bytes.view_of())
-                out.push(",\"absent\":false,\"data_base64\":")
-                out.push(json_string(std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)))
-                out.push(",\"text\":")
-                out.push(json_string(std.text.from_utf8_lossy(bytes.view_of())))
-                let sha_hex: str = std.enc.hex_str(digest)
-                out.push(",\"sha256\":")
-                out.push(json_string(sha_hex.clone()))
-                out.push(",\"generation\":")
-                out.push(json_string(sha_hex[0u64..16u64].clone()))
-                out.push(",\"mode\":420,\"observation_token\":")
-                out.push(json_string(token))
-                out.push("}")
-            },
+        out.push(",\"absent\":")
+        out.push(if observed_absent { "true" } else { "false" })
+        out.push(",\"data_base64\":")
+        out.push(json_string(encoded))
+        if has_text {
+            out.push(",\"text\":")
+            out.push(json_string(text_value))
         }
+        if observed_sha != "" {
+            out.push(",\"sha256\":")
+            out.push(json_string(observed_sha))
+        }
+        out.push(",\"mode\":${mode}")
+        if !observed_absent {
+            out.push(",\"modified\":")
+            out.push(json_string(std.time.format_rfc3339(std.time.Timestamp { ns: modified_ns.to_i64() })))
+        }
+        if generation != "" {
+            out.push(",\"generation\":")
+            out.push(json_string(generation))
+        }
+        out.push(",\"observation_token\":")
+        out.push(json_string(token))
+        out.push(",\"expires_at\":")
+        out.push(json_string(std.time.format_rfc3339(std.time.Timestamp { ns: expires_ns.to_i64() })))
+        out.push("}")
         return Option<str>.Some(out)
     }
     let key: str = mcp_arg_str(args, "request_key")
@@ -153,28 +291,13 @@ pub fn mcpwf_tool_call(registry: str, wid: str, name: str, max_file_bytes_cfg: i
         return Option<str>.Some(mcpwf_error("payload_too_large"))
     }
     if !replace {
-        let obs_path: str = mcpwf_obs_path(registry, token)
-        let obs_text: Option<str> = ws_read_text(obs_path)
-        let obs: str = match obs_text { .Some(v) => v, .None => return Option<str>.Some(mcpwf_error("invalid_observation")) }
-        if ws_field(obs, "path") != rel { return Option<str>.Some(mcpwf_error("invalid_observation")) }
-        let obs_bytes: Vec<u8> = std.bytes.of_str(obs)
-        let obs_cursor: std.json.Cursor = std.json.Cursor.new(obs_bytes)
-        let obs_absent: bool = try { obs_cursor.bool_or("absent", false)? } catch { std.json.Bad { .. } => false }
-        let obs_sha: str = ws_cursor_str(obs_cursor, "sha256") ?? ""
-        let current: Option<Vec<u8>> = ws_read_bytes(full.clone())
-        let unchanged: bool = if obs_absent {
-            current is .None
-        } else {
-            match current {
-                .Some(bytes) => {
-                    let digest: [u8; 32] = std.crypto.sha256(bytes.view_of())
-                    std.enc.hex_str(digest) == obs_sha
-                },
-                .None => false,
-            }
+        let now_ns: u64 = std.time.wall_ns().to_u64()
+        let obs: McpFileObservation = match mcpwf_load_file_observation(registry, token.clone(), now_ns) {
+            .Some(v) => v,
+            .None => return Option<str>.Some(mcpwf_error("invalid_observation")),
         }
-        if !unchanged { return Option<str>.Some(mcpwf_error("conflict")) }
-        let _ = try { std.sys.Fs.remove(obs_path)?; true } catch { std.sys.IoError { .. } => false }
+        if obs.path != rel { return Option<str>.Some(mcpwf_error("invalid_observation")) }
+        if !mcpwf_file_matches(full.clone(), obs) { return Option<str>.Some(mcpwf_error("conflict")) }
     }
     if !ws_write(full, data.clone()) { return Option<str>.Some(mcpwf_error("unavailable")) }
     let digest: [u8; 32] = std.crypto.sha256(data.view_of())
@@ -582,11 +705,11 @@ priv fn mcpwf_touch_snapshot(registry: str, id: str, path: str, snap: McpWorkspa
     mcpwf_write_snapshot(registry, id, path, snap, now_ns)
 }
 
-pub fn mcpwf_resource_read(registry: str, wid: str, uri: str, edit: bool, max_file_bytes_cfg: i64, read_roots_raw: Vec<str>, write_roots_raw: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+pub fn mcpwf_resource_read(registry: str, wid: str, uri: str, edit: bool, max_file_bytes_cfg: i64, read_roots_raw: Vec<str>, write_roots_raw: Vec<str>) -> Option<McpCheckpointContent> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let prefix: str = "stow://workspaces/${wid}"
-    if !uri.starts_with(prefix) { return Option<str>.None }
-    if uri.len() > 2048u64 || uri.contains("?") || uri.contains("#") || uri.contains("\\") { return Option<str>.None }
-    let record: str = match ws_read_text(ws_record_path(registry, wid)) { .Some(v) => v, .None => return Option<str>.None }
+    if !uri.starts_with(prefix) { return Option<McpCheckpointContent>.None }
+    if uri.len() > 2048u64 || uri.contains("?") || uri.contains("#") || uri.contains("\\") { return Option<McpCheckpointContent>.None }
+    let record: str = match ws_read_text(ws_record_path(registry, wid)) { .Some(v) => v, .None => return Option<McpCheckpointContent>.None }
     let working: str = ws_field(record, "root")
     let read_roots: Vec<str> = mcpwf_canonical_roots(read_roots_raw)
     let write_roots: Vec<str> = mcpwf_canonical_roots(write_roots_raw)
@@ -622,39 +745,42 @@ pub fn mcpwf_resource_read(registry: str, wid: str, uri: str, edit: bool, max_fi
             out.push(",\"coordination\":\"host_quiesced\"")
         }
         out.push("}")
-        return Option<str>.Some(out)
+        return Option<McpCheckpointContent>.Some(mcpwcp_text_content("application/json", out))
     }
     let pages_prefix: str = "/tree-pages/v1/"
     if rest.starts_with(pages_prefix) {
         let tail: str = rest[pages_prefix.len..rest.len()].clone()
         let parts: Vec<str> = tail.split("/")
-        if parts.len() != 1u64 && parts.len() != 2u64 { return Option<str>.None }
-        let rel: str = match mcpwf_decode_b64_path(parts[0].clone()) { .Some(v) => v, .None => return Option<str>.None }
-        if rel != "." && !wca_valid_path(rel.clone()) { return Option<str>.None }
-        if mcpwcp_excluded(rel.clone()) { return Option<str>.None }
-        if !mcpwf_entry_in_scope(rel.clone(), read_roots) { return Option<str>.None }
+        if parts.len() != 1u64 && parts.len() != 2u64 { return Option<McpCheckpointContent>.None }
+        let rel: str = match mcpwf_decode_b64_path(parts[0].clone()) { .Some(v) => v, .None => return Option<McpCheckpointContent>.None }
+        if rel != "." && !wca_valid_path(rel.clone()) { return Option<McpCheckpointContent>.None }
+        if mcpwcp_excluded(rel.clone()) { return Option<McpCheckpointContent>.None }
+        if !mcpwf_entry_in_scope(rel.clone(), read_roots) { return Option<McpCheckpointContent>.None }
         if parts.len() == 2u64 {
             let decoded: (str, u64) = match mcpwf_decode_page_cursor(wid, rel.clone(), parts[1].clone(), uri.clone()) {
                 .Some(v) => v,
-                .None => return Option<str>.None,
+                .None => return Option<McpCheckpointContent>.None,
             }
             let obs_id: str = decoded.0
             let offset: u64 = decoded.1
             let snapshot: McpWorkspaceSnapshot = match mcpwf_load_snapshot(registry, obs_id.clone(), rel.clone()) {
                 .Some(v) => v,
-                .None => return Option<str>.None,
+                .None => return Option<McpCheckpointContent>.None,
             }
-            if offset >= snapshot.entries.len() { return Option<str>.None }
+            if offset >= snapshot.entries.len() { return Option<McpCheckpointContent>.None }
             let _ = mcpwf_touch_snapshot(registry, obs_id.clone(), rel.clone(), snapshot)
-            return mcpwf_page_content(wid, rel, snapshot, obs_id, offset)
+            return match mcpwf_page_content(wid, rel, snapshot, obs_id, offset) {
+                .Some(page) => Option<McpCheckpointContent>.Some(mcpwcp_text_content("application/json", page)),
+                .None => Option<McpCheckpointContent>.None,
+            }
         }
         let entries: Vec<(str, str, str, u64)> = match mcpwf_entries_for_dir(working, rel.clone(), read_roots) {
             .Some(v) => v,
-            .None => return Option<str>.None,
+            .None => return Option<McpCheckpointContent>.None,
         }
-        if entries.len() > 10000u64 { return Option<str>.None }
+        if entries.len() > 10000u64 { return Option<McpCheckpointContent>.None }
         let metadata_bytes: u64 = mcpwf_metadata_charge(entries.clone())
-        if metadata_bytes > 4194304u64 { return Option<str>.None }
+        if metadata_bytes > 4194304u64 { return Option<McpCheckpointContent>.None }
         let now_ns: u64 = std.time.wall_ns().to_u64()
         let expires_ns: u64 = now_ns + 300000000000u64
         let observed_at: str = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
@@ -667,22 +793,25 @@ pub fn mcpwf_resource_read(registry: str, wid: str, uri: str, edit: bool, max_fi
         mcpwf_prune_observations(registry, now_ns)
         let obs_id: str = mcpwf_observation_id()
         if !mcpwf_write_snapshot(registry, obs_id.clone(), rel.clone(), snapshot, now_ns) {
-            return Option<str>.None
+            return Option<McpCheckpointContent>.None
         }
-        return mcpwf_page_content(wid, rel, snapshot, obs_id, 0u64)
+        return match mcpwf_page_content(wid, rel, snapshot, obs_id, 0u64) {
+            .Some(page) => Option<McpCheckpointContent>.Some(mcpwcp_text_content("application/json", page)),
+            .None => Option<McpCheckpointContent>.None,
+        }
     }
     let tree_prefix: str = "/tree/"
     if rest.starts_with(tree_prefix) {
         let segment: str = rest[tree_prefix.len..rest.len()].clone()
-        let rel: str = match mcpwf_decode_b64_path(segment) { .Some(v) => v, .None => return Option<str>.None }
-        if rel != "." && !wca_valid_path(rel.clone()) { return Option<str>.None }
-        if mcpwcp_excluded(rel.clone()) { return Option<str>.None }
-        if !mcpwf_entry_in_scope(rel.clone(), read_roots) { return Option<str>.None }
+        let rel: str = match mcpwf_decode_b64_path(segment) { .Some(v) => v, .None => return Option<McpCheckpointContent>.None }
+        if rel != "." && !wca_valid_path(rel.clone()) { return Option<McpCheckpointContent>.None }
+        if mcpwcp_excluded(rel.clone()) { return Option<McpCheckpointContent>.None }
+        if !mcpwf_entry_in_scope(rel.clone(), read_roots) { return Option<McpCheckpointContent>.None }
         let entries: Vec<(str, str, str, u64)> = match mcpwf_entries_for_dir(working, rel.clone(), read_roots) {
             .Some(v) => v,
-            .None => return Option<str>.None,
+            .None => return Option<McpCheckpointContent>.None,
         }
-        if entries.len() > 100u64 { return Option<str>.None }
+        if entries.len() > 100u64 { return Option<McpCheckpointContent>.None }
         let out: str = "{\"version\":1,\"workspace_id\":"
         out.push(json_string(wid))
         out.push(",\"path\":")
@@ -707,18 +836,26 @@ pub fn mcpwf_resource_read(registry: str, wid: str, uri: str, edit: bool, max_fi
             out.push("}")
         }
         out.push("],\"complete\":true}")
-        return Option<str>.Some(out)
+        return Option<McpCheckpointContent>.Some(mcpwcp_text_content("application/json", out))
     }
     let file_prefix: str = "/files/"
     if rest.starts_with(file_prefix) {
         let segment: str = rest[file_prefix.len..rest.len()].clone()
-        let rel: str = match mcpwf_decode_b64_path(segment) { .Some(v) => v, .None => return Option<str>.None }
-        if !wca_valid_path(rel.clone()) || wca_sensitive(rel.clone()) || mcpwcp_excluded(rel.clone()) { return Option<str>.None }
-        if !mcpwf_in_roots(rel.clone(), read_roots) { return Option<str>.None }
-        let full: str = match mcpwf_safe_path(working, rel) { .Some(v) => v, .None => return Option<str>.None }
-        let bytes: Vec<u8> = match ws_read_bytes(full) { .Some(v) => v, .None => return Option<str>.None }
-        if bytes.len().to_i64() > max_file_bytes_cfg { return Option<str>.None }
-        return Option<str>.Some(std.text.from_utf8_lossy(bytes.view_of()))
+        let rel: str = match mcpwf_decode_b64_path(segment) { .Some(v) => v, .None => return Option<McpCheckpointContent>.None }
+        if !wca_valid_path(rel.clone()) || wca_sensitive(rel.clone()) || mcpwcp_excluded(rel.clone()) { return Option<McpCheckpointContent>.None }
+        if !mcpwf_in_roots(rel.clone(), read_roots) { return Option<McpCheckpointContent>.None }
+        let full: str = match mcpwf_safe_path(working, rel) { .Some(v) => v, .None => return Option<McpCheckpointContent>.None }
+        let bytes: Vec<u8> = match ws_read_bytes(full) { .Some(v) => v, .None => return Option<McpCheckpointContent>.None }
+        if bytes.len().to_i64() > max_file_bytes_cfg { return Option<McpCheckpointContent>.None }
+        let mime_type: str = detect_content_type(bytes.view_of())
+        if bytes.len() == 0u64 {
+            return Option<McpCheckpointContent>.Some(McpCheckpointContent { mime_type, text: "", is_blob: true, blob_b64: "" })
+        }
+        if mcpwcp_text_mime(mime_type.clone()) && std.bytes.is_valid_utf8(bytes.view_of()) {
+            return Option<McpCheckpointContent>.Some(mcpwcp_text_content(mime_type, std.text.from_utf8_lossy(bytes.view_of())))
+        }
+        let encoded: str = std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)
+        return Option<McpCheckpointContent>.Some(McpCheckpointContent { mime_type, text: "", is_blob: true, blob_b64: encoded })
     }
-    Option<str>.None
+    Option<McpCheckpointContent>.None
 }
