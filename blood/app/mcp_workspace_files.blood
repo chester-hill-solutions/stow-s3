@@ -384,6 +384,8 @@ priv struct McpWorkspaceSnapshot {
     observed_at: str,
     expires_ns: u64,
     metadata_bytes: u64,
+    dir_dev: u64,
+    dir_inode: u64,
     entries: Vec<(str, str, str, u64)>,
 }
 
@@ -415,6 +417,7 @@ priv fn mcpwf_entries_for_dir(root: str, dir: str, roots: Vec<str>) -> Option<Ve
         .Some(v) => v,
         .None => return Option<Vec<(str, str, str, u64)>>.None,
     }
+    if entries.len() > 10000u64 { return Option<Vec<(str, str, str, u64)>>.None }
     for ei in 0..entries.len() {
         let name: str = entries[ei].name.clone()
         if dir == "." && std.text.lower(name.clone()) == ".stow" { continue }
@@ -456,7 +459,7 @@ priv fn mcpwf_write_snapshot(registry: str, id: str, path: str, snap: McpWorkspa
     out.push(json_string(path))
     out.push(",\"observed_at\":")
     out.push(json_string(snap.observed_at.clone()))
-    out.push(",\"expires_ns\":${snap.expires_ns},\"last_used_ns\":${last_used_ns},\"metadata_bytes\":${snap.metadata_bytes},\"entries\":[")
+    out.push(",\"expires_ns\":${snap.expires_ns},\"last_used_ns\":${last_used_ns},\"metadata_bytes\":${snap.metadata_bytes},\"dir_dev\":${snap.dir_dev},\"dir_inode\":${snap.dir_inode},\"entries\":[")
     for i in 0..snap.entries.len() {
         if i > 0u64 { out.push(",") }
         let name: str = snap.entries[i].0.clone()
@@ -499,8 +502,14 @@ priv fn mcpwf_load_snapshot(registry: str, id: str, path: str) -> Option<McpWork
     let observed_at: str = ws_cursor_str(cursor, "observed_at") ?? ""
     let expires_ns: u64 = ws_cursor_u64(cursor, "expires_ns") ?? 0u64
     let metadata_bytes: u64 = ws_cursor_u64(cursor, "metadata_bytes") ?? 0u64
+    let dir_dev: u64 = ws_cursor_u64(cursor, "dir_dev") ?? 0u64
+    let dir_inode: u64 = ws_cursor_u64(cursor, "dir_inode") ?? 0u64
     let now_ns: u64 = std.time.wall_ns().to_u64()
-    if doc_id != id || doc_path != path || now_ns >= expires_ns {
+    if doc_id != id || doc_path != path || dir_dev == 0u64 || dir_inode == 0u64 {
+        return Option<McpWorkspaceSnapshot>.None
+    }
+    if now_ns >= expires_ns {
+        let _ = try { std.sys.Fs.remove(mcpwf_snapshot_path(registry, id.clone()))?; true } catch { std.sys.IoError { .. } => false }
         return Option<McpWorkspaceSnapshot>.None
     }
     let out: Vec<(str, str, str, u64)> = Vec.new<(str, str, str, u64)>()
@@ -525,10 +534,13 @@ priv fn mcpwf_load_snapshot(registry: str, id: str, path: str) -> Option<McpWork
         .None => return Option<McpWorkspaceSnapshot>.None,
     }
     let charge: u64 = if metadata_bytes == 0u64 { mcpwf_metadata_charge(out.clone()) } else { metadata_bytes }
+    if out.len() > 10000u64 || charge > 4194304u64 { return Option<McpWorkspaceSnapshot>.None }
     Option<McpWorkspaceSnapshot>.Some(McpWorkspaceSnapshot {
         observed_at,
         expires_ns,
         metadata_bytes: charge,
+        dir_dev,
+        dir_inode,
         entries: out,
     })
 }
@@ -772,6 +784,11 @@ pub fn mcpwf_resource_read(registry: str, wid: str, uri: str, edit: bool, max_fi
                 .Some(v) => v,
                 .None => return Option<McpCheckpointContent>.None,
             }
+            let page_dir: str = if rel == "." { working.clone() } else { std.path.join(working.clone(), rel.clone()) }
+            match try { Option<std.sys.Stat>.Some(std.sys.Fs.stat(page_dir)?) } catch { std.sys.IoError { .. } => Option<std.sys.Stat>.None } {
+                .Some(st) => if !(st.kind is std.sys.FileKind.Dir) || st.dev != snapshot.dir_dev || st.inode != snapshot.dir_inode { return Option<McpCheckpointContent>.None },
+                .None => return Option<McpCheckpointContent>.None,
+            }
             if offset >= snapshot.entries.len() { return Option<McpCheckpointContent>.None }
             let _ = mcpwf_touch_snapshot(registry, obs_id.clone(), rel.clone(), snapshot)
             return match mcpwf_page_content(wid, rel, snapshot, obs_id, offset) {
@@ -779,9 +796,22 @@ pub fn mcpwf_resource_read(registry: str, wid: str, uri: str, edit: bool, max_fi
                 .None => Option<McpCheckpointContent>.None,
             }
         }
+        let page_dir: str = if rel == "." { working.clone() } else { std.path.join(working.clone(), rel.clone()) }
+        let before: std.sys.Stat = match try { Option<std.sys.Stat>.Some(std.sys.Fs.stat(page_dir.clone())?) } catch { std.sys.IoError { .. } => Option<std.sys.Stat>.None } {
+            .Some(v) => v,
+            .None => return Option<McpCheckpointContent>.None,
+        }
+        if !(before.kind is std.sys.FileKind.Dir) { return Option<McpCheckpointContent>.None }
         let entries: Vec<(str, str, str, u64)> = match mcpwf_entries_for_dir(working, rel.clone(), read_roots) {
             .Some(v) => v,
             .None => return Option<McpCheckpointContent>.None,
+        }
+        let after: std.sys.Stat = match try { Option<std.sys.Stat>.Some(std.sys.Fs.stat(page_dir)?) } catch { std.sys.IoError { .. } => Option<std.sys.Stat>.None } {
+            .Some(v) => v,
+            .None => return Option<McpCheckpointContent>.None,
+        }
+        if after.dev != before.dev || after.inode != before.inode || after.len != before.len || after.modified.ns != before.modified.ns {
+            return Option<McpCheckpointContent>.None
         }
         if entries.len() > 10000u64 { return Option<McpCheckpointContent>.None }
         let metadata_bytes: u64 = mcpwf_metadata_charge(entries.clone())
@@ -793,6 +823,8 @@ pub fn mcpwf_resource_read(registry: str, wid: str, uri: str, edit: bool, max_fi
             observed_at,
             expires_ns,
             metadata_bytes,
+            dir_dev: before.dev,
+            dir_inode: before.inode,
             entries,
         }
         mcpwf_prune_observations(registry, now_ns)

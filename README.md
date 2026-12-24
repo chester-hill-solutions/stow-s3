@@ -571,8 +571,9 @@ per-key ordering, retry/discard routes, lost-reply reconciliation, write-ahead
 prepared intents with startup recovery and payload rehydration from the local
 object store for Go-origin PUT entries. Portable object checkpoints, capture deadlines, checkpoint policy
 files and Go-compatible file-save barriers are also implemented. The remaining
-parity gaps are narrow: remaining policy/authorization surfaces and MCP
-observation concurrency semantics. File-save journal barriers validate full Go
+parity gaps are narrow: Go library-only policy sources outside the CLI/MCP
+surface and concurrent MCP call admission semantics. Directory observations now
+check parent identity, enforce scan caps and load bounded snapshots. File-save journal barriers validate full Go
 record seals, integrity and phase proofs, and run-through live writes prepare
 outbox intents write-ahead before the local mutation. See
 [blood/README.md](blood/README.md) for

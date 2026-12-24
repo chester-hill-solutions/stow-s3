@@ -205,6 +205,58 @@ func TestBloodMCPWorkspaceObservationCacheEvictsOldest(t *testing.T) {
 	}
 }
 
+func TestBloodMCPWorkspaceObservationRefusesReplacedDirectory(t *testing.T) {
+	files := map[string]string{}
+	for i := 0; i < 101; i++ {
+		files[filepath.ToSlash(filepath.Join("big", fmt.Sprintf("file-%03d.txt", i)))] = "value"
+	}
+	registry, wid := prepareBloodWorkspaceFiles(t, files)
+	process := connectBloodWorkspaceMCP(t, registry, wid, "--workspace-files", "--resources-only")
+	defer process.close(t)
+	bigURI := "stow://workspaces/" + wid + "/tree-pages/v1/" + base64.RawURLEncoding.EncodeToString([]byte("big"))
+	var first struct {
+		Page struct {
+			NextURI string `json:"next_uri"`
+		} `json:"page"`
+	}
+	if err := json.Unmarshal([]byte(bloodResourceText(t, process.session, bigURI)), &first); err != nil {
+		t.Fatal(err)
+	}
+	if first.Page.NextURI == "" {
+		t.Fatal("missing continuation")
+	}
+	bigDir := filepath.Join(filepath.Dir(registry), "work", "big")
+	if err := os.Rename(bigDir, bigDir+"-old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(bigDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := process.session.ReadResource(process.ctx, &mcp.ReadResourceParams{URI: first.Page.NextURI}); err == nil {
+		t.Fatal("cursor after parent replacement succeeded")
+	}
+}
+
+func TestBloodMCPWorkspaceObservationScanCapIncludesHiddenEntries(t *testing.T) {
+	registry, wid := prepareBloodWorkspaceFiles(t, map[string]string{"note.txt": "ok"})
+	process := connectBloodWorkspaceMCP(t, registry, wid, "--workspace-files", "--resources-only")
+	defer process.close(t)
+	hidden := filepath.Join(filepath.Dir(registry), "work", "hidden")
+	if err := os.Mkdir(hidden, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 10001; i++ {
+		name := fmt.Sprintf(".env.%05d", i)
+		if err := os.WriteFile(filepath.Join(hidden, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	uri := "stow://workspaces/" + wid + "/tree-pages/v1/" + base64.RawURLEncoding.EncodeToString([]byte("hidden"))
+	if _, err := process.session.ReadResource(process.ctx, &mcp.ReadResourceParams{URI: uri}); err == nil {
+		t.Fatal("hidden scan beyond 10000 entries succeeded")
+	}
+}
+
 func TestBloodMCPWorkspaceObservationExpires(t *testing.T) {
 	files := map[string]string{}
 	for i := 0; i < 101; i++ {
