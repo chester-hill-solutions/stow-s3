@@ -1,0 +1,950 @@
+namespace stow_wasm;
+
+priv const CHUNK_LIMIT: u64 = 262144u64
+priv const MAX_OBSERVATIONS: u64 = 256u64
+priv const OBS_TTL_NS: i64 = 900_000_000_000i64
+priv const MAX_STREAMS: u64 = 16u64
+priv const DEFAULT_MAX_BYTES: i64 = 67_108_864i64
+priv const DEFAULT_MAX_OBJECTS: i64 = 10_000i64
+priv const DEFAULT_MAX_MULTIPART: i64 = 1024i64
+
+pub struct WasmObservation {
+    token: str,
+    bucket: str,
+    key: str,
+    absent: bool,
+    fingerprint: str,
+    expires_ns: i64,
+}
+
+pub struct WasmReadSession {
+    token: str,
+    host_token: str,
+    data: Vec<u8>,
+    offset: u64,
+    size: u64,
+    host: bool,
+}
+
+pub struct WasmWriteSession {
+    token: str,
+    host_token: str,
+    data: Vec<u8>,
+    accepted: u64,
+    size: u64,
+    host: bool,
+    bucket: str,
+    key: str,
+    old_size: i64,
+    existed: bool,
+    reserved_bytes: i64,
+    reserved_objects: i64,
+    content_type: str,
+    metadata: Vec<stow_blood.MetaPair>,
+    if_match: str,
+    if_none_match: str,
+}
+
+pub struct WasmRuntime {
+    backend: str,
+    host_id: u64,
+    store: stow_blood.Store,
+    max_bytes: i64,
+    max_objects: i64,
+    max_multipart: i64,
+    usage_bytes: i64,
+    usage_objects: i64,
+    reserved_bytes: i64,
+    reserved_objects: i64,
+    closed: bool,
+    observations: Vec<WasmObservation>,
+    reads: Vec<WasmReadSession>,
+    writes: Vec<WasmWriteSession>,
+}
+
+pub struct WasmRequest {
+    op: str,
+    bucket: str,
+    key: str,
+    data_b64: str,
+    content_type: str,
+    metadata: Vec<stow_blood.MetaPair>,
+    if_match: str,
+    if_none_match: str,
+    list_prefix: str,
+    list_delimiter: str,
+    list_cursor: str,
+    list_limit: i64,
+    range_offset: i64,
+    range_length: i64,
+    token: str,
+    observation_token: str,
+    request_key: str,
+    replace: bool,
+    length: i64,
+    has_size: bool,
+    size: i64,
+    source_bucket: str,
+    source_key: str,
+    destination_bucket: str,
+    destination_key: str,
+    backend: str,
+    max_bytes: i64,
+    max_objects: i64,
+    max_multipart: i64,
+}
+
+pub struct ReqParse {
+    ok: bool,
+    code: str,
+    message: str,
+    req: WasmRequest,
+}
+
+pub struct OpResult {
+    ok: bool,
+    code: str,
+    message: str,
+    result: str,
+    has_result: bool,
+    data: Vec<u8>,
+    has_data: bool,
+}
+
+pub fn json_bool(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+pub fn json_str(v: str) -> str {
+    stow_blood.go_json_quote(v)
+}
+
+pub fn empty_vec_u8() -> Vec<u8> {
+    Vec.new<u8>()
+}
+
+pub fn op_ok_void() -> OpResult {
+    OpResult { ok: true, code: "", message: "", result: "", has_result: false, data: Vec.new<u8>(), has_data: false }
+}
+
+pub fn op_ok_result(move result: str) -> OpResult {
+    OpResult { ok: true, code: "", message: "", result, has_result: true, data: Vec.new<u8>(), has_data: false }
+}
+
+pub fn op_ok_data(move result: str, move data: Vec<u8>, has_data: bool) -> OpResult {
+    OpResult { ok: true, code: "", message: "", result, has_result: true, data, has_data }
+}
+
+pub fn op_err(move code: str, move message: str) -> OpResult {
+    OpResult { ok: false, code, message, result: "", has_result: false, data: Vec.new<u8>(), has_data: false }
+}
+
+priv fn req_default() -> WasmRequest {
+    WasmRequest {
+        op: "", bucket: "", key: "", data_b64: "", content_type: "", metadata: Vec.new<stow_blood.MetaPair>(),
+        if_match: "", if_none_match: "", list_prefix: "", list_delimiter: "", list_cursor: "",
+        list_limit: 0i64, range_offset: 0i64, range_length: 0i64, token: "", observation_token: "",
+        request_key: "", replace: false, length: 0i64, has_size: false, size: 0i64,
+        source_bucket: "", source_key: "", destination_bucket: "", destination_key: "",
+        backend: "", max_bytes: 0i64, max_objects: 0i64, max_multipart: 0i64,
+    }
+}
+
+priv fn cur_str(cur: std.json.Cursor, key: str, fallback: str) -> str {
+    try { cur.str_or(key, fallback)? } catch { std.json.Bad { .. } => fallback.clone() }
+}
+
+priv fn cur_i64(cur: std.json.Cursor, key: str, fallback: i64) -> i64 {
+    try { cur.i64_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn cur_bool(cur: std.json.Cursor, key: str, fallback: bool) -> bool {
+    try { cur.bool_or(key, fallback)? } catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn parse_metadata_map(map_cur: std.json.Cursor) -> Vec<stow_blood.MetaPair> {
+    let out: Vec<stow_blood.MetaPair> = Vec.new<stow_blood.MetaPair>()
+    let walk: std.json.Cursor = map_cur
+    let running: bool = true
+    while running {
+        let next: Option<std.json.Field> = try { walk.next_field()? } catch { std.json.Bad { .. } => Option<std.json.Field>.None }
+        match next {
+            .None => running = false,
+            .Some(field) => {
+                let key: str = std.text.from_utf8_lossy(field.key_raw)
+                let value_opt: Option<str> = try { Option<str>.Some(field.value.as_str()?) } catch { std.json.Bad { .. } => Option<str>.None }
+                match value_opt {
+                    .Some(value) => out.push(stow_blood.MetaPair { key, value }),
+                    .None => {},
+                }
+            },
+        }
+    }
+    out
+}
+
+priv fn parse_metadata_field(cur: std.json.Cursor) -> Vec<stow_blood.MetaPair> {
+    let field: Option<std.json.Cursor> = try { cur.opt_field("metadata")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+    match field {
+        .Some(map_cur) => parse_metadata_map(map_cur),
+        .None => Vec.new<stow_blood.MetaPair>(),
+    }
+}
+
+priv fn parse_request(meta: [u8], mode: u32) -> ReqParse {
+    let mut_req: WasmRequest = req_default()
+    let cur: std.json.Cursor = std.json.Cursor.new(meta)
+    let expected_version: u64 = if mode == 0u32 { 1u64 } else { 2u64 }
+    let version: u64 = try { cur.u64_or("version", 0u64)? } catch { std.json.Bad { .. } => return ReqParse { ok: false, code: "invalid_request", message: "invalid JSON request", req: mut_req } }
+    if version != expected_version {
+        return ReqParse { ok: false, code: "unsupported_protocol", message: "unsupported protocol version ${version}", req: mut_req }
+    }
+    let op: str = try { cur.str_or("op", "")? } catch { std.json.Bad { .. } => return ReqParse { ok: false, code: "invalid_request", message: "invalid JSON request", req: mut_req } }
+    mut_req.op = op
+    mut_req.bucket = cur_str(cur, "bucket", "")
+    mut_req.key = cur_str(cur, "key", "")
+    mut_req.data_b64 = cur_str(cur, "data", "")
+    if mode != 0u32 && mut_req.data_b64 != "" {
+        return ReqParse { ok: false, code: "invalid_request", message: "binary metadata must not contain encoded object data", req: mut_req }
+    }
+    mut_req.content_type = cur_str(cur, "contentType", "")
+    mut_req.metadata = parse_metadata_field(cur)
+    mut_req.if_match = cur_str(cur, "ifMatch", "")
+    mut_req.if_none_match = cur_str(cur, "ifNoneMatch", "")
+    let list_field: Option<std.json.Cursor> = try { cur.opt_field("list")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+    match list_field {
+        .Some(list_cur) => {
+            mut_req.list_prefix = cur_str(list_cur, "prefix", "")
+            mut_req.list_delimiter = cur_str(list_cur, "delimiter", "")
+            mut_req.list_cursor = cur_str(list_cur, "cursor", "")
+            mut_req.list_limit = cur_i64(list_cur, "limit", 0i64)
+        },
+        .None => {},
+    }
+    let range_field: Option<std.json.Cursor> = try { cur.opt_field("range")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+    match range_field {
+        .Some(range_cur) => {
+            mut_req.range_offset = cur_i64(range_cur, "offset", 0i64)
+            mut_req.range_length = cur_i64(range_cur, "length", 0i64)
+        },
+        .None => {},
+    }
+    mut_req.token = cur_str(cur, "token", "")
+    mut_req.observation_token = cur_str(cur, "observationToken", "")
+    mut_req.request_key = cur_str(cur, "requestKey", "")
+    mut_req.replace = cur_bool(cur, "replace", false)
+    mut_req.length = cur_i64(cur, "length", 0i64)
+    let size_field: Option<std.json.Cursor> = try { cur.opt_field("size")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+    match size_field {
+        .Some(size_cur) => {
+            mut_req.has_size = true
+            mut_req.size = try { size_cur.as_i64()? } catch { std.json.Bad { .. } => 0i64 }
+        },
+        .None => {},
+    }
+    mut_req.source_bucket = cur_str(cur, "sourceBucket", "")
+    mut_req.source_key = cur_str(cur, "sourceKey", "")
+    mut_req.destination_bucket = cur_str(cur, "destinationBucket", "")
+    mut_req.destination_key = cur_str(cur, "destinationKey", "")
+    let options_field: Option<std.json.Cursor> = try { cur.opt_field("options")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+    match options_field {
+        .Some(opt_cur) => {
+            mut_req.backend = cur_str(opt_cur, "backend", "")
+            mut_req.max_bytes = cur_i64(opt_cur, "maxBytes", 0i64)
+            mut_req.max_objects = cur_i64(opt_cur, "maxObjects", 0i64)
+            mut_req.max_multipart = cur_i64(opt_cur, "maxMultipartUploads", 0i64)
+        },
+        .None => {},
+    }
+    ReqParse { ok: true, code: "", message: "", req: mut_req }
+}
+
+pub fn metadata_json(pairs: Vec<stow_blood.MetaPair>) -> str {
+    if pairs.len() == 0u64 { return "" }
+    let sorted: Vec<stow_blood.MetaPair> = stow_blood.clone_pairs(pairs)
+    sorted.sort_by(|a: stow_blood.MetaPair, b: stow_blood.MetaPair| -> std.Ordering { a.key.cmp(b.key) })
+    let out: str = "{"
+    for i in 0..sorted.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(json_str(sorted[i].key.clone()))
+        out.push(":")
+        out.push(json_str(sorted[i].value.clone()))
+    }
+    out.push("}")
+    out
+}
+
+pub fn object_result_json(meta: stow_blood.ObjectMeta, data: Vec<u8>, has_data: bool, include_data_b64: bool) -> str {
+    let out: str = "{\"bucket\":"
+    out.push(json_str(meta.bucket.clone()))
+    out.push(",\"key\":")
+    out.push(json_str(meta.key.clone()))
+    if include_data_b64 && has_data && data.len() > 0u64 {
+        out.push(",\"data\":")
+        out.push(json_str(std.enc.base64_str(data.view_of(), std.enc.Base64.Standard)))
+    }
+    out.push(",\"size\":${meta.size},\"etag\":")
+    out.push(json_str(meta.etag.clone()))
+    if meta.content_type != "" {
+        out.push(",\"contentType\":")
+        out.push(json_str(meta.content_type.clone()))
+    }
+    if meta.metadata.len() > 0u64 {
+        out.push(",\"metadata\":")
+        out.push(metadata_json(stow_blood.clone_pairs(meta.metadata)))
+    }
+    if meta.last_modified != "" {
+        out.push(",\"lastModified\":")
+        out.push(json_str(meta.last_modified.clone()))
+    }
+    out.push("}")
+    out
+}
+
+pub fn absent_object_result_json(bucket: str, key: str) -> str {
+    let out: str = "{\"bucket\":"
+    out.push(json_str(bucket))
+    out.push(",\"key\":")
+    out.push(json_str(key))
+    out.push(",\"size\":0,\"etag\":\"\",\"lastModified\":\"0001-01-01T00:00:00.000Z\"}")
+    out
+}
+
+pub fn map_store_error(e: stow_blood.StoreError) -> OpResult {
+    let code: str = e.code.clone()
+    let mapped: str = match code {
+        "BucketNotFound" => "bucket_not_found",
+        "BucketExists" => "bucket_exists",
+        "BucketNotEmpty" => "bucket_not_empty",
+        "ObjectNotFound" => "object_not_found",
+        "InvalidBucketName" => "invalid_bucket",
+        "InvalidKey" => "invalid_key",
+        "PreconditionFailed" => "precondition_failed",
+        "SaveConflict" => "save_conflict",
+        "SaveRequestConflict" => "save_request_conflict",
+        "SaveRequestNotCommitted" => "save_request_not_committed",
+        "SaveRequestNotFound" => "save_request_not_found",
+        "InvalidSaveRequest" => "invalid_save_request",
+        "SaveRequestUnknown" => "save_request_unknown",
+        "InvalidBackend" => "unsupported_backend",
+        _ => "runtime_error",
+    }
+    op_err(mapped, e.message.clone())
+}
+
+pub fn parse_data_bytes(req: WasmRequest, mode: u32, data: [u8]) -> Result<Vec<u8>, str> {
+    if mode != 0u32 {
+        let out: Vec<u8> = Vec.new<u8>()
+        for i in 0..data.len() { out.push(data[i]) }
+        return Result<Vec<u8>, str>.Ok(out)
+    }
+    if req.data_b64 == "" {
+        return Result<Vec<u8>, str>.Ok(Vec.new<u8>())
+    }
+    try { Result<Vec<u8>, str>.Ok(std.enc.base64_decode_vec(std.bytes.of_str(req.data_b64), std.enc.Base64.Standard)?) }
+    catch { std.Malformed { .. } => Result<Vec<u8>, str>.Err("decode object data: invalid base64") }
+}
+
+pub fn now_rfc3339_go() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+}
+
+pub fn now_ns() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns()
+}
+
+pub fn random_token() -> str needs { std.sys.Random } {
+    stow_blood.random_hex_32()
+}
+
+pub fn capabilities_json(rt: WasmRuntime) -> str {
+    let persistent: bool = rt.backend == "host"
+    let multipart: bool = rt.backend != "host"
+    let out: str = "{\"backend\":"
+    out.push(json_str(rt.backend.clone()))
+    out.push(",\"maxBytes\":${rt.max_bytes},\"maxObjects\":${rt.max_objects},\"persistent\":")
+    out.push(json_bool(persistent))
+    out.push(",\"multipart\":")
+    out.push(json_bool(multipart))
+    out.push(",\"upstream\":false,\"conditionalWrites\":true,\"guardedSaves\":")
+    out.push(json_bool(rt.backend != "host"))
+    out.push(",\"durableSaveRequests\":false,\"recoveryHolds\":false}")
+    out
+}
+
+pub fn runtime_open_memory(req: WasmRequest) -> Result<WasmRuntime, OpResult> needs { std.sys.Random } {
+    if req.backend != "" && req.backend != "memory" {
+        return Result<WasmRuntime, OpResult>.Err(op_err("unsupported_backend", "stow: unsupported runtime backend"))
+    }
+    if req.max_bytes < 0i64 || req.max_objects < 0i64 || req.max_multipart < 0i64 {
+        return Result<WasmRuntime, OpResult>.Err(op_err("runtime_error", "runtime quotas must not be negative"))
+    }
+    let max_bytes: i64 = if req.max_bytes == 0i64 { DEFAULT_MAX_BYTES } else { req.max_bytes }
+    let max_objects: i64 = if req.max_objects == 0i64 { DEFAULT_MAX_OBJECTS } else { req.max_objects }
+    let max_multipart: i64 = if req.max_multipart == 0i64 { DEFAULT_MAX_MULTIPART } else { req.max_multipart }
+    let store: stow_blood.Store = stow_blood.Store.open_memory()
+    Result<WasmRuntime, OpResult>.Ok(WasmRuntime {
+        backend: "memory", host_id: 0u64, store,
+        max_bytes, max_objects, max_multipart,
+        usage_bytes: 0i64, usage_objects: 0i64, reserved_bytes: 0i64, reserved_objects: 0i64, closed: false,
+        observations: Vec.new<WasmObservation>(), reads: Vec.new<WasmReadSession>(), writes: Vec.new<WasmWriteSession>(),
+    })
+}
+
+priv fn find_object_size(rt: WasmRuntime, bucket: str, key: str) -> Result<(i64, bool), OpResult> {
+    match rt.store.head_object(bucket, key) {
+        .Ok(meta) => Result<(i64, bool), OpResult>.Ok((meta.size.to_i64(), true)),
+        .Err(e) => {
+            if e.code == "ObjectNotFound" {
+                Result<(i64, bool), OpResult>.Ok((0i64, false))
+            } else {
+                Result<(i64, bool), OpResult>.Err(map_store_error(e))
+            }
+        },
+    }
+}
+
+priv fn quota_check(rt: WasmRuntime, exists: bool, old_size: i64, new_size: i64) -> bool {
+    if !exists && rt.usage_objects + rt.reserved_objects + 1i64 > rt.max_objects {
+        return false
+    }
+    rt.usage_bytes + rt.reserved_bytes - old_size + new_size <= rt.max_bytes
+}
+
+priv fn apply_usage_put(mut rt: WasmRuntime, exists: bool, old_size: i64, new_size: i64) {
+    if exists {
+        rt.usage_bytes -= old_size
+    } else {
+        rt.usage_objects += 1i64
+    }
+    rt.usage_bytes += new_size
+}
+
+priv fn apply_usage_delete(mut rt: WasmRuntime, exists: bool, old_size: i64) {
+    if exists {
+        rt.usage_bytes -= old_size
+        rt.usage_objects -= 1i64
+    }
+}
+
+priv fn find_observation(rt: WasmRuntime, token: str) -> Option<u64> {
+    for i in 0..rt.observations.len() {
+        if rt.observations[i].token == token { return Option<u64>.Some(i) }
+    }
+    Option<u64>.None
+}
+
+priv fn prune_observations(mut rt: WasmRuntime, now: i64) {
+    let kept: Vec<WasmObservation> = Vec.new<WasmObservation>()
+    for i in 0..rt.observations.len() {
+        let obs: WasmObservation = rt.observations[i].clone()
+        if now < obs.expires_ns {
+            kept.push(WasmObservation { token: obs.token, bucket: obs.bucket, key: obs.key, absent: obs.absent, fingerprint: obs.fingerprint, expires_ns: obs.expires_ns })
+        }
+    }
+    rt.observations = kept
+}
+
+priv fn remove_observation(mut rt: WasmRuntime, token: str) {
+    let kept: Vec<WasmObservation> = Vec.new<WasmObservation>()
+    for i in 0..rt.observations.len() {
+        if rt.observations[i].token != token {
+            let obs: WasmObservation = rt.observations[i].clone()
+            kept.push(obs)
+        }
+    }
+    rt.observations = kept
+}
+
+priv fn add_observation(mut rt: WasmRuntime, move obs: WasmObservation, now: i64) {
+    prune_observations(mut rt, now)
+    while rt.observations.len() >= MAX_OBSERVATIONS && rt.observations.len() > 0u64 {
+        let kept: Vec<WasmObservation> = Vec.new<WasmObservation>()
+        for i in 1..rt.observations.len() {
+            let item: WasmObservation = rt.observations[i].clone()
+            kept.push(item)
+        }
+        rt.observations = kept
+    }
+    rt.observations.push(move obs)
+}
+
+priv fn read_session_index(rt: WasmRuntime, token: str) -> Option<u64> {
+    for i in 0..rt.reads.len() {
+        if rt.reads[i].token == token { return Option<u64>.Some(i) }
+    }
+    Option<u64>.None
+}
+
+priv fn write_session_index(rt: WasmRuntime, token: str) -> Option<u64> {
+    for i in 0..rt.writes.len() {
+        if rt.writes[i].token == token { return Option<u64>.Some(i) }
+    }
+    Option<u64>.None
+}
+
+priv fn remove_read_session(mut rt: WasmRuntime, token: str) {
+    let kept: Vec<WasmReadSession> = Vec.new<WasmReadSession>()
+    for i in 0..rt.reads.len() {
+        if rt.reads[i].token != token { let item: WasmReadSession = rt.reads[i].clone(); kept.push(move item) }
+    }
+    rt.reads = kept
+}
+
+priv fn remove_write_session(mut rt: WasmRuntime, token: str) -> Option<WasmWriteSession> {
+    let kept: Vec<WasmWriteSession> = Vec.new<WasmWriteSession>()
+    let found: Option<WasmWriteSession> = Option<WasmWriteSession>.None
+    for i in 0..rt.writes.len() {
+        if rt.writes[i].token == token {
+            let item: WasmWriteSession = rt.writes[i].clone()
+            found = Option<WasmWriteSession>.Some(move item)
+        } else {
+            let item: WasmWriteSession = rt.writes[i].clone()
+            kept.push(move item)
+        }
+    }
+    rt.writes = kept
+    found
+}
+
+priv fn stream_count(rt: WasmRuntime) -> u64 {
+    rt.reads.len() + rt.writes.len()
+}
+
+priv fn list_options(req: WasmRequest) -> Result<stow_blood.ListOptions, OpResult> {
+    if req.list_limit < 0i64 {
+        return Result<stow_blood.ListOptions, OpResult>.Err(op_err("invalid_list_limit", "stow: list limit must not be negative"))
+    }
+    let max_keys: u64 = if req.list_limit == 0i64 { 1000u64 } else { req.list_limit.to_u64() }
+    Result<stow_blood.ListOptions, OpResult>.Ok(stow_blood.ListOptions {
+        prefix: req.list_prefix.clone(), delimiter: req.list_delimiter.clone(), continuation_token: req.list_cursor.clone(),
+        max_keys, start_after: "",
+    })
+}
+
+pub fn dispatch_memory(mut rt: WasmRuntime, req: WasmRequest, mode: u32, data: [u8]) -> OpResult needs { std.sys.Clock, std.sys.Fs, std.sys.Random, WasmHost } {
+    if rt.backend == "host" { return host_dispatch(mut rt, req, mode, data) }
+    if req.op == "capabilities" {
+        return op_ok_result(capabilities_json(rt))
+    }
+    if req.op == "usage" {
+        return op_ok_result("{\"bytes\":${rt.usage_bytes},\"objects\":${rt.usage_objects}}")
+    }
+    if req.op == "createBucket" {
+        match rt.store.create_bucket(req.bucket) {
+            .Ok(_) => return op_ok_void(),
+            .Err(e) => return map_store_error(e),
+        }
+    }
+    if req.op == "deleteBucket" {
+        match rt.store.delete_bucket(req.bucket) {
+            .Ok(_) => return op_ok_void(),
+            .Err(e) => return map_store_error(e),
+        }
+    }
+    if req.op == "listBuckets" {
+        let buckets: Vec<(str, str)> = rt.store.list_buckets()
+        let out: str = "{\"buckets\":["
+        for i in 0..buckets.len() {
+            if i > 0u64 { out.push(",") }
+            out.push("{\"name\":")
+            out.push(json_str(buckets[i].0.clone()))
+            out.push(",\"creationDate\":")
+            out.push(json_str(buckets[i].1.clone()))
+            out.push("}")
+        }
+        out.push("]}")
+        return op_ok_result(out)
+    }
+    if req.op == "putObject" {
+        let bytes: Vec<u8> = match parse_data_bytes(req.clone(), mode, data) {
+            .Ok(v) => v,
+            .Err(message) => return op_err("runtime_error", message),
+        }
+        let size: i64 = bytes.len().to_i64()
+        let old: (i64, bool) = match find_object_size(rt, req.bucket, req.key) {
+            .Ok(v) => v,
+            .Err(e) => return e,
+        }
+        if !quota_check(rt, old.1, old.0, size) {
+            return op_err("quota_exceeded", "stow: runtime quota exceeded")
+        }
+        let opts: stow_blood.PutOptions = stow_blood.PutOptions.default()
+        opts.content_type = req.content_type.clone()
+        opts.metadata = stow_blood.clone_pairs(req.metadata)
+        opts.if_match = req.if_match.clone()
+        opts.if_none_match = req.if_none_match.clone()
+        match rt.store.put_object(req.bucket, req.key, bytes.clone(), opts) {
+            .Ok(meta) => {
+                apply_usage_put(mut rt, old.1, old.0, size)
+                let result_data: Vec<u8> = Vec.new<u8>()
+                return op_ok_result(object_result_json(meta, result_data, false, mode == 0u32))
+            },
+            .Err(e) => return map_store_error(e),
+        }
+    }
+    if req.op == "getObject" {
+        match rt.store.get_object(req.bucket, req.key) {
+            .Ok(entry) => {
+                let result: str = object_result_json(entry.meta, entry.data.clone(), true, mode == 0u32)
+                if mode != 0u32 {
+                    return op_ok_data(result, entry.data, true)
+                }
+                return op_ok_result(result)
+            },
+            .Err(e) => return map_store_error(e),
+        }
+    }
+    if req.op == "headObject" {
+        match rt.store.head_object(req.bucket, req.key) {
+            .Ok(meta) => return op_ok_result(object_result_json(meta, Vec.new<u8>(), false, mode == 0u32)),
+            .Err(e) => return map_store_error(e),
+        }
+    }
+    if req.op == "deleteObject" {
+        let old: (i64, bool) = match find_object_size(rt, req.bucket, req.key) {
+            .Ok(v) => v,
+            .Err(e) => return e,
+        }
+        match rt.store.delete_object(req.bucket, req.key) {
+            .Ok(_) => {
+                apply_usage_delete(mut rt, old.1, old.0)
+                return op_ok_void()
+            },
+            .Err(e) => return map_store_error(e),
+        }
+    }
+    if req.op == "listObjects" {
+        let opts: stow_blood.ListOptions = match list_options(req.clone()) {
+            .Ok(v) => v,
+            .Err(e) => return e,
+        }
+        match rt.store.list_objects(req.bucket, opts) {
+            .Ok(result) => {
+                let out: str = "{\"objects\":["
+                for i in 0..result.objects.len() {
+                    if i > 0u64 { out.push(",") }
+                    out.push(object_result_json(result.objects[i], Vec.new<u8>(), false, mode == 0u32))
+                }
+                out.push("],\"truncated\":")
+                out.push(json_bool(result.is_truncated))
+                if result.next_continuation_token != "" {
+                    out.push(",\"nextCursor\":")
+                    out.push(json_str(result.next_continuation_token))
+                }
+                if result.common_prefixes.len() > 0u64 {
+                    out.push(",\"commonPrefixes\":[")
+                    for i in 0..result.common_prefixes.len() {
+                        if i > 0u64 { out.push(",") }
+                        out.push(json_str(result.common_prefixes[i]))
+                    }
+                    out.push("]")
+                }
+                out.push("}")
+                return op_ok_result(out)
+            },
+            .Err(e) => return map_store_error(e),
+        }
+    }
+    if req.op == "copyObject" {
+        let src_bucket: str = if req.source_bucket != "" { req.source_bucket.clone() } else { req.bucket.clone() }
+        let src_key: str = if req.source_key != "" { req.source_key.clone() } else { req.key.clone() }
+        let src: (i64, bool) = match find_object_size(rt, src_bucket, src_key) {
+            .Ok(v) => v,
+            .Err(e) => return e,
+        }
+        if !src.1 {
+            return op_err("object_not_found", "object not found")
+        }
+        let dst: (i64, bool) = match find_object_size(rt, req.destination_bucket, req.destination_key) {
+            .Ok(v) => v,
+            .Err(e) => return e,
+        }
+        if !quota_check(rt, dst.1, dst.0, src.0) {
+            return op_err("quota_exceeded", "stow: runtime quota exceeded")
+        }
+        let copy_req: stow_blood.CopyRequest = stow_blood.CopyRequest {
+            source_bucket: src_bucket, source_key: src_key,
+            dest_bucket: req.destination_bucket.clone(), dest_key: req.destination_key.clone(),
+            options: stow_blood.CopyOptions.default(), replace_metadata: false,
+            content_type: "", metadata: Vec.new<stow_blood.MetaPair>(),
+        }
+        match rt.store.copy_object(copy_req) {
+            .Ok(meta) => {
+                apply_usage_put(mut rt, dst.1, dst.0, src.0)
+                return op_ok_result(object_result_json(meta, Vec.new<u8>(), false, mode == 0u32))
+            },
+            .Err(e) => return map_store_error(e),
+        }
+    }
+    if req.op == "reset" {
+        rt.store = stow_blood.Store.open_memory()
+        rt.usage_bytes = 0i64
+        rt.usage_objects = 0i64
+        rt.reserved_bytes = 0i64
+        rt.reserved_objects = 0i64
+        return op_ok_void()
+    }
+    if req.op == "readForSave" {
+        match rt.store.get_object(req.bucket, req.key) {
+            .Ok(entry) => {
+                let fingerprint: str = stow_blood.object_fingerprint(entry.meta, entry.data.view_of())
+                let now: i64 = now_ns()
+                prune_observations(mut rt, now)
+                let token: str = random_token()
+                add_observation(mut rt, move WasmObservation {
+                    token: token.clone(), bucket: req.bucket.clone(), key: req.key.clone(),
+                    absent: false, fingerprint, expires_ns: now + OBS_TTL_NS,
+                }, now)
+                let obj_json: str = object_result_json(entry.meta, entry.data.clone(), true, mode == 0u32)
+                let out: str = "{\"object\":${obj_json},\"absent\":false,\"observationToken\":"
+                out.push(json_str(token))
+                out.push("}")
+                if mode != 0u32 {
+                    return op_ok_data(out, entry.data, true)
+                }
+                return op_ok_result(out)
+            },
+            .Err(e) => {
+                if e.code == "ObjectNotFound" {
+                    let now: i64 = now_ns()
+                    prune_observations(mut rt, now)
+                    let token: str = random_token()
+                    add_observation(mut rt, move WasmObservation {
+                        token: token.clone(), bucket: req.bucket.clone(), key: req.key.clone(),
+                        absent: true, fingerprint: "", expires_ns: now + OBS_TTL_NS,
+                    }, now)
+                    let out: str = "{\"object\":${absent_object_result_json(req.bucket.clone(), req.key.clone())},\"absent\":true,\"observationToken\":"
+                    out.push(json_str(token))
+                    out.push("}")
+                    return op_ok_result(out)
+                }
+                return map_store_error(e)
+            },
+        }
+    }
+    if req.op == "saveObject" {
+        if req.request_key != "" {
+            return op_err("save_requests_unsupported", "stow: durable save requests unsupported")
+        }
+        let guard_present: bool = !req.replace
+        let guard_absent: bool = false
+        let fingerprint: str = ""
+        if !req.replace {
+            if req.observation_token == "" {
+                return op_err("invalid_save_condition", "stow: invalid guarded save condition")
+            }
+            let idx_opt: Option<u64> = find_observation(rt, req.observation_token)
+            let idx: u64 = match idx_opt { .Some(v) => v, .None => return op_err("invalid_observation", "observation token is not retained") }
+            let obs: WasmObservation = rt.observations[idx]
+            if now_ns() >= obs.expires_ns {
+                remove_observation(mut rt, req.observation_token)
+                return op_err("observation_expired", "observation token expired")
+            }
+            if obs.bucket != req.bucket || obs.key != req.key {
+                return op_err("invalid_save_condition", "stow: invalid guarded save condition")
+            }
+            guard_absent = obs.absent
+            fingerprint = obs.fingerprint.clone()
+        }
+        let bytes: Vec<u8> = match parse_data_bytes(req.clone(), mode, data) {
+            .Ok(v) => v,
+            .Err(message) => return op_err("runtime_error", message),
+        }
+        let size: i64 = bytes.len().to_i64()
+        let old: (i64, bool) = match find_object_size(rt, req.bucket, req.key) {
+            .Ok(v) => v,
+            .Err(e) => return e,
+        }
+        if !quota_check(rt, old.1, old.0, size) {
+            return op_err("quota_exceeded", "stow: runtime quota exceeded")
+        }
+        let opts: stow_blood.PutOptions = stow_blood.PutOptions.default()
+        opts.content_type = req.content_type.clone()
+        opts.metadata = stow_blood.clone_pairs(req.metadata)
+        opts.guard_present = guard_present
+        opts.guard_absent = guard_absent
+        opts.guard_fingerprint = fingerprint
+        match rt.store.put_object(req.bucket, req.key, bytes.clone(), opts) {
+            .Ok(meta) => {
+                apply_usage_put(mut rt, old.1, old.0, size)
+                let obj_json: str = object_result_json(meta, Vec.new<u8>(), false, mode == 0u32)
+                let out: str = "{\"object\":${obj_json},\"outcome\":\"committed\",\"replayed\":false}"
+                return op_ok_result(out)
+            },
+            .Err(e) => return map_store_error(e),
+        }
+    }
+    if req.op == "resolveSave" {
+        return op_err("save_requests_unsupported", "stow: durable save requests unsupported")
+    }
+    if req.op == "releaseObservation" {
+        remove_observation(mut rt, req.observation_token)
+        return op_ok_void()
+    }
+    if req.op == "getObjectRange" {
+        if req.range_length > CHUNK_LIMIT.to_i64() {
+            return op_err("runtime_error", "binary object range exceeds 262144 bytes")
+        }
+        if req.range_offset < 0i64 || req.range_length < 0i64 {
+            return op_err("runtime_error", "object range exceeds object size")
+        }
+        match rt.store.get_object(req.bucket, req.key) {
+            .Ok(entry) => {
+                let size: i64 = entry.data.len().to_i64()
+                if req.range_offset > size || req.range_length > size - req.range_offset {
+                    return op_err("runtime_error", "object range exceeds object size")
+                }
+                let start: u64 = req.range_offset.to_u64()
+                let len: u64 = req.range_length.to_u64()
+                let out_data: Vec<u8> = Vec.new<u8>()
+                for i in start..start + len { out_data.push(entry.data[i]) }
+                let result: str = object_result_json(entry.meta, out_data.clone(), true, mode == 0u32)
+                if mode != 0u32 {
+                    return op_ok_data(result, out_data, true)
+                }
+                return op_ok_result(result)
+            },
+            .Err(e) => return map_store_error(e),
+        }
+    }
+    if req.op == "openObjectRead" {
+        if mode != 2u32 {
+            return op_err("runtime_error", "object streams require asynchronous dispatch")
+        }
+        if stream_count(rt) >= MAX_STREAMS {
+            return op_err("quota_exceeded", "stow: runtime quota exceeded")
+        }
+        match rt.store.get_object(req.bucket, req.key) {
+            .Ok(entry) => {
+                let token: str = random_token()
+                let size: u64 = entry.data.len()
+                let out: str = "{\"token\":"
+                out.push(json_str(token.clone()))
+                out.push(",\"object\":")
+                out.push(object_result_json(entry.meta, Vec.new<u8>(), false, false))
+                out.push("}")
+                rt.reads.push(WasmReadSession { token, host_token: "", data: entry.data, offset: 0u64, size, host: false })
+                return op_ok_result(out)
+            },
+            .Err(e) => return map_store_error(e),
+        }
+    }
+    if req.op == "close" {
+        for i in 0..rt.writes.len() {
+            let session: WasmWriteSession = rt.writes[i].clone()
+            rt.reserved_bytes -= session.reserved_bytes
+            rt.reserved_objects -= session.reserved_objects
+        }
+        rt.reads = Vec.new<WasmReadSession>()
+        rt.writes = Vec.new<WasmWriteSession>()
+        rt.closed = true
+        return op_ok_void()
+    }
+    if req.op == "openObjectWrite" {
+        if mode != 2u32 || !req.has_size || req.size < 0i64 {
+            return op_err("runtime_error", "stream writes require asynchronous dispatch and a non-negative declared size")
+        }
+        if stream_count(rt) >= MAX_STREAMS {
+            return op_err("quota_exceeded", "stow: runtime quota exceeded")
+        }
+        let old: (i64, bool) = match find_object_size(rt, req.bucket, req.key) {
+            .Ok(v) => v,
+            .Err(e) => return e,
+        }
+        if !quota_check(rt, old.1, old.0, req.size) {
+            return op_err("quota_exceeded", "stow: runtime quota exceeded")
+        }
+        let res_bytes: i64 = if req.size > old.0 { req.size - old.0 } else { 0i64 }
+        let res_objects: i64 = if !old.1 { 1i64 } else { 0i64 }
+        rt.reserved_bytes += res_bytes
+        rt.reserved_objects += res_objects
+        let token: str = random_token()
+        let session: WasmWriteSession = WasmWriteSession {
+            token: token.clone(), host_token: "", data: Vec.new<u8>(), accepted: 0u64, size: req.size.to_u64(), host: false,
+            bucket: req.bucket.clone(), key: req.key.clone(), old_size: old.0, existed: old.1,
+            reserved_bytes: res_bytes, reserved_objects: res_objects,
+            content_type: req.content_type.clone(), metadata: stow_blood.clone_pairs(req.metadata.clone()),
+            if_match: req.if_match.clone(), if_none_match: req.if_none_match.clone(),
+        }
+        rt.writes.push(move session)
+        let out: str = "{\"token\":"
+        out.push(json_str(token))
+        out.push("}")
+        return op_ok_result(out)
+    }
+    if req.op == "writeObjectChunk" {
+        let idx_opt: Option<u64> = write_session_index(rt, req.token)
+        let idx: u64 = match idx_opt { .Some(v) => v, .None => return op_err("runtime_error", "object write is not open") }
+        let len: u64 = data.len()
+        if len > CHUNK_LIMIT || len > rt.writes[idx].size - rt.writes[idx].accepted {
+            return op_err("runtime_error", "stream chunk exceeds bound or declared size")
+        }
+        for i in 0..data.len() { rt.writes[idx].data.push(data[i]) }
+        rt.writes[idx].accepted += len
+        return op_ok_void()
+    }
+    if req.op == "commitObjectWrite" {
+        let removed: Option<WasmWriteSession> = remove_write_session(mut rt, req.token)
+        let session: WasmWriteSession = match removed {
+            .Some(v) => v,
+            .None => return op_err("runtime_error", "object write is not open"),
+        }
+        rt.reserved_bytes -= session.reserved_bytes
+        rt.reserved_objects -= session.reserved_objects
+        if session.accepted != session.size {
+            return op_err("runtime_error", "stream is shorter than declared size")
+        }
+        let size: i64 = session.size.to_i64()
+        if !quota_check(rt, session.existed, session.old_size, size) {
+            return op_err("quota_exceeded", "stow: runtime quota exceeded")
+        }
+        let opts: stow_blood.PutOptions = stow_blood.PutOptions.default()
+        opts.content_type = session.content_type.clone()
+        opts.metadata = stow_blood.clone_pairs(session.metadata.clone())
+        opts.if_match = session.if_match.clone()
+        opts.if_none_match = session.if_none_match.clone()
+        match rt.store.put_object(session.bucket.clone(), session.key.clone(), session.data.clone(), opts) {
+            .Ok(meta) => {
+                apply_usage_put(mut rt, session.existed, session.old_size, size)
+                return op_ok_result(object_result_json(meta, Vec.new<u8>(), false, mode == 0u32))
+            },
+            .Err(e) => return map_store_error(e),
+        }
+    }
+    if req.op == "abortObjectWrite" {
+        let removed: Option<WasmWriteSession> = remove_write_session(mut rt, req.token)
+        match removed {
+            .Some(session) => {
+                rt.reserved_bytes -= session.reserved_bytes
+                rt.reserved_objects -= session.reserved_objects
+            },
+            .None => {},
+        }
+        return op_ok_void()
+    }
+    if req.op == "readObjectChunk" {
+        if mode == 0u32 || req.length < 1i64 || req.length > CHUNK_LIMIT.to_i64() {
+            return op_err("runtime_error", "invalid stream chunk length")
+        }
+        let idx_opt: Option<u64> = read_session_index(rt, req.token)
+        let idx: u64 = match idx_opt { .Some(v) => v, .None => return op_err("runtime_error", "object stream is not open") }
+        let size: u64 = rt.reads[idx].size
+        let offset: u64 = rt.reads[idx].offset
+        if offset >= size {
+            return op_ok_data("{\"eof\":true}", Vec.new<u8>(), true)
+        }
+        let want: u64 = req.length.to_u64()
+        let remaining: u64 = size - offset
+        let take: u64 = if want > remaining { remaining } else { want }
+        let out_data: Vec<u8> = Vec.new<u8>()
+        for i in 0..take { out_data.push(rt.reads[idx].data[offset + i]) }
+        rt.reads[idx].offset += take
+        return op_ok_data("{\"eof\":false}", out_data, true)
+    }
+    if req.op == "closeObjectRead" {
+        remove_read_session(mut rt, req.token)
+        return op_ok_void()
+    }
+    op_err("runtime_error", "unknown operation \"${req.op}\"")
+}

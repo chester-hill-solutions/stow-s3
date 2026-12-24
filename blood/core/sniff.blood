@@ -1,0 +1,163 @@
+/// Go-compatible HTTP content-type sniffing (net/http.DetectContentType).
+namespace stow_blood;
+
+priv fn sniff_is_ws(b: u8) -> bool {
+    b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8 || b == 32u8
+}
+
+priv fn sniff_exact(data: [u8], sig: [u8]) -> bool {
+    if data.len() < sig.len() { return false }
+    for i in 0..sig.len() {
+        if data[i] != sig[i] { return false }
+    }
+    true
+}
+
+priv fn sniff_masked(data: [u8], mask: [u8], pat: [u8]) -> bool {
+    if data.len() < pat.len() { return false }
+    for i in 0..pat.len() {
+        if (data[i] & mask[i]) != pat[i] { return false }
+    }
+    true
+}
+
+priv fn sniff_html_sig(data: [u8], first_non_ws: u64, sig: [u8]) -> bool {
+    if data.len() < first_non_ws + sig.len() + 1u64 { return false }
+    for i in 0..sig.len() {
+        let pattern: u8 = sig[i]
+        let db: u8 = data[first_non_ws + i]
+        if pattern >= 65u8 && pattern <= 90u8 {
+            db = db & 0xdfu8
+        }
+        if pattern != db { return false }
+    }
+    let next: u8 = data[first_non_ws + sig.len()]
+    next == 32u8 || next == 62u8
+}
+
+priv fn sniff_xml(data: [u8], first_non_ws: u64) -> bool {
+    if data.len() < first_non_ws + 5u64 { return false }
+    let p: [u8; 5] = [60u8, 63u8, 120u8, 109u8, 108u8]
+    for i in 0..5u64 {
+        if data[first_non_ws + i] != p[i] { return false }
+    }
+    true
+}
+
+priv fn sniff_mp4(data: [u8]) -> bool {
+    if data.len() < 12u64 { return false }
+    let box_size: u64 = (data[0].to_u64() << 24u64) | (data[1].to_u64() << 16u64) | (data[2].to_u64() << 8u64) | data[3].to_u64()
+    if data.len() < box_size || box_size % 4u64 != 0u64 { return false }
+    if !(data[4] == 102u8 && data[5] == 116u8 && data[6] == 121u8 && data[7] == 112u8) { return false }
+    let st: u64 = 8u64
+    loop {
+        if st + 4u64 > box_size { break }
+        if st != 12u64 {
+            if data[st] == 109u8 && data[st + 1u64] == 112u8 && data[st + 2u64] == 52u8 { return true }
+        }
+        st += 4u64
+    }
+    false
+}
+
+priv fn sniff_text(data: [u8], first_non_ws: u64) -> bool {
+    for i in first_non_ws..data.len() {
+        let b: u8 = data[i]
+        if b <= 8u8 || b == 11u8 || (b >= 14u8 && b <= 26u8) || (b >= 28u8 && b <= 31u8) {
+            return false
+        }
+    }
+    true
+}
+
+/// Detect the MIME type of bytes the way Go's net/http.DetectContentType does.
+pub fn detect_content_type(raw: [u8]) -> str {
+    let limit: u64 = if raw.len() > 512u64 { 512u64 } else { raw.len() }
+    let data: [u8] = raw[0..limit]
+    let first_non_ws: u64 = 0u64
+    while first_non_ws < data.len() && sniff_is_ws(data[first_non_ws]) {
+        first_non_ws += 1u64
+    }
+    // Signatures are checked inline in the WHATWG order used by Go.
+    if sniff_html_sig(data, first_non_ws, [60u8, 33u8, 68u8, 79u8, 67u8, 84u8, 89u8, 80u8, 69u8, 32u8, 72u8, 84u8, 77u8, 76u8]) { return "text/html; charset=utf-8" }
+    if sniff_html_sig(data, first_non_ws, [60u8, 72u8, 84u8, 77u8, 76u8]) { return "text/html; charset=utf-8" }
+    if sniff_html_sig(data, first_non_ws, [60u8, 72u8, 69u8, 65u8, 68u8]) { return "text/html; charset=utf-8" }
+    if sniff_html_sig(data, first_non_ws, [60u8, 83u8, 67u8, 82u8, 73u8, 80u8, 84u8]) { return "text/html; charset=utf-8" }
+    if sniff_html_sig(data, first_non_ws, [60u8, 73u8, 70u8, 82u8, 65u8, 77u8, 69u8]) { return "text/html; charset=utf-8" }
+    if sniff_html_sig(data, first_non_ws, [60u8, 72u8, 49u8]) { return "text/html; charset=utf-8" }
+    if sniff_html_sig(data, first_non_ws, [60u8, 68u8, 73u8, 86u8]) { return "text/html; charset=utf-8" }
+    if sniff_html_sig(data, first_non_ws, [60u8, 70u8, 79u8, 78u8, 84u8]) { return "text/html; charset=utf-8" }
+    if sniff_html_sig(data, first_non_ws, [60u8, 84u8, 65u8, 66u8, 76u8, 69u8]) { return "text/html; charset=utf-8" }
+    if sniff_html_sig(data, first_non_ws, [60u8, 65u8]) { return "text/html; charset=utf-8" }
+    if sniff_html_sig(data, first_non_ws, [60u8, 83u8, 84u8, 89u8, 76u8, 69u8]) { return "text/html; charset=utf-8" }
+    if sniff_html_sig(data, first_non_ws, [60u8, 84u8, 73u8, 84u8, 76u8, 69u8]) { return "text/html; charset=utf-8" }
+    if sniff_html_sig(data, first_non_ws, [60u8, 66u8]) { return "text/html; charset=utf-8" }
+    if sniff_html_sig(data, first_non_ws, [60u8, 66u8, 79u8, 68u8, 89u8]) { return "text/html; charset=utf-8" }
+    if sniff_html_sig(data, first_non_ws, [60u8, 66u8, 82u8]) { return "text/html; charset=utf-8" }
+    if sniff_html_sig(data, first_non_ws, [60u8, 80u8]) { return "text/html; charset=utf-8" }
+    if sniff_html_sig(data, first_non_ws, [60u8, 33u8, 45u8, 45u8]) { return "text/html; charset=utf-8" }
+    if sniff_xml(data, first_non_ws) { return "text/xml; charset=utf-8" }
+    if sniff_exact(data, [37u8, 80u8, 68u8, 70u8, 45u8]) { return "application/pdf" }
+    if sniff_exact(data, [37u8, 33u8, 80u8, 83u8, 45u8, 65u8, 100u8, 111u8, 98u8, 101u8, 45u8]) { return "application/postscript" }
+    if data.len() >= 4u64 && data[0] == 0xfeu8 && data[1] == 0xffu8 { return "text/plain; charset=utf-16be" }
+    if data.len() >= 4u64 && data[0] == 0xffu8 && data[1] == 0xfeu8 { return "text/plain; charset=utf-16le" }
+    if data.len() >= 4u64 && data[0] == 0xefu8 && data[1] == 0xbbu8 && data[2] == 0xbfu8 { return "text/plain; charset=utf-8" }
+    if sniff_exact(data, [0u8, 0u8, 1u8, 0u8]) { return "image/x-icon" }
+    if sniff_exact(data, [0u8, 0u8, 2u8, 0u8]) { return "image/x-icon" }
+    if sniff_exact(data, [66u8, 77u8]) { return "image/bmp" }
+    if sniff_exact(data, [71u8, 73u8, 70u8, 56u8, 55u8, 97u8]) { return "image/gif" }
+    if sniff_exact(data, [71u8, 73u8, 70u8, 56u8, 57u8, 97u8]) { return "image/gif" }
+    if sniff_masked(data, [0xffu8, 0xffu8, 0xffu8, 0xffu8, 0u8, 0u8, 0u8, 0u8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8], [82u8, 73u8, 70u8, 70u8, 0u8, 0u8, 0u8, 0u8, 87u8, 69u8, 66u8, 80u8, 86u8, 80u8]) { return "image/webp" }
+    if sniff_exact(data, [0x89u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]) { return "image/png" }
+    if sniff_exact(data, [0xffu8, 0xd8u8, 0xffu8]) { return "image/jpeg" }
+    if sniff_masked(data, [0xffu8, 0xffu8, 0xffu8, 0xffu8, 0u8, 0u8, 0u8, 0u8, 0xffu8, 0xffu8, 0xffu8, 0xffu8], [70u8, 79u8, 82u8, 77u8, 0u8, 0u8, 0u8, 0u8, 65u8, 73u8, 70u8, 70u8]) { return "audio/aiff" }
+    if data.len() >= 3u64 && data[0] == 73u8 && data[1] == 68u8 && data[2] == 51u8 { return "audio/mpeg" }
+    if data.len() >= 5u64 && data[0] == 79u8 && data[1] == 103u8 && data[2] == 103u8 && data[3] == 83u8 && data[4] == 0u8 { return "application/ogg" }
+    if data.len() >= 8u64 && data[0] == 77u8 && data[1] == 84u8 && data[2] == 104u8 && data[3] == 100u8 && data[4] == 0u8 && data[5] == 0u8 && data[6] == 0u8 && data[7] == 6u8 { return "audio/midi" }
+    if sniff_masked(data, [0xffu8, 0xffu8, 0xffu8, 0xffu8, 0u8, 0u8, 0u8, 0u8, 0xffu8, 0xffu8, 0xffu8, 0xffu8], [82u8, 73u8, 70u8, 70u8, 0u8, 0u8, 0u8, 0u8, 65u8, 86u8, 73u8, 32u8]) { return "video/avi" }
+    if sniff_masked(data, [0xffu8, 0xffu8, 0xffu8, 0xffu8, 0u8, 0u8, 0u8, 0u8, 0xffu8, 0xffu8, 0xffu8, 0xffu8], [82u8, 73u8, 70u8, 70u8, 0u8, 0u8, 0u8, 0u8, 87u8, 65u8, 86u8, 69u8]) { return "audio/wave" }
+    if sniff_mp4(data) { return "video/mp4" }
+    if sniff_exact(data, [26u8, 69u8, 223u8, 163u8]) { return "video/webm" }
+    if sniff_eot_font(data) { return "application/vnd.ms-fontobject" }
+    if sniff_exact(data, [0u8, 1u8, 0u8, 0u8]) { return "font/ttf" }
+    if sniff_exact(data, [79u8, 84u8, 84u8, 79u8]) { return "font/otf" }
+    if sniff_exact(data, [116u8, 116u8, 99u8, 102u8]) { return "font/collection" }
+    if sniff_exact(data, [119u8, 79u8, 70u8, 70u8]) { return "font/woff" }
+    if sniff_exact(data, [119u8, 79u8, 70u8, 50u8]) { return "font/woff2" }
+    if sniff_exact(data, [31u8, 139u8, 8u8]) { return "application/x-gzip" }
+    if sniff_exact(data, [80u8, 75u8, 3u8, 4u8]) { return "application/zip" }
+    if sniff_exact(data, [82u8, 97u8, 114u8, 33u8, 26u8, 7u8, 0u8]) { return "application/x-rar-compressed" }
+    if sniff_exact(data, [82u8, 97u8, 114u8, 33u8, 26u8, 7u8, 1u8, 0u8]) { return "application/x-rar-compressed" }
+    if sniff_exact(data, [0u8, 97u8, 115u8, 109u8]) { return "application/wasm" }
+    if sniff_text(data, first_non_ws) { return "text/plain; charset=utf-8" }
+    "application/octet-stream"
+}
+
+
+priv fn sniff_eot_font(data: [u8]) -> bool {
+    data.len() >= 36u64 && data[34] == 76u8 && data[35] == 80u8
+}
+
+test "content type sniffing matches Go" {
+    assert detect_content_type(std.bytes.of_str("hello")) == "text/plain; charset=utf-8"
+    assert detect_content_type(std.bytes.of_str("")) == "text/plain; charset=utf-8"
+    assert detect_content_type(std.bytes.of_str("<!DOCTYPE HTML><html>")) == "text/html; charset=utf-8"
+    assert detect_content_type(std.bytes.of_str("  <?xml version='1.0'?>")) == "text/xml; charset=utf-8"
+    assert detect_content_type(std.bytes.of_str("%PDF-1.7")) == "application/pdf"
+    let png: Vec<u8> = Vec.new<u8>()
+    png.push(0x89u8)
+    png.push(80u8)
+    png.push(78u8)
+    png.push(71u8)
+    png.push(13u8)
+    png.push(10u8)
+    png.push(26u8)
+    png.push(10u8)
+    assert detect_content_type(png.view_of()) == "image/png"
+    let binary: Vec<u8> = Vec.new<u8>()
+    binary.push(0u8)
+    binary.push(1u8)
+    binary.push(2u8)
+    binary.push(255u8)
+    assert detect_content_type(binary.view_of()) == "application/octet-stream"
+}

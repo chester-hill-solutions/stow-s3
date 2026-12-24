@@ -3,7 +3,7 @@
 The v2 bridge sends JSON metadata and optional `Uint8Array` bytes separately.
 Its response is `{ metadata: string, data?: Uint8Array }`.
 The metadata envelope keeps v1 operation results and structured errors, without object payloads.
-Go uses `CopyBytesToGo` and `CopyBytesToJS`. This avoids base64 encoding but still copies bytes across WASM memory.
+The Blood WASM bridge copies slices across the WASM boundary. This avoids base64 encoding but still copies bytes across WASM memory.
 The v1 JSON/base64 bridge remains available.
 
 `EmbeddedStow` automatically chooses binary calls when the host provides
@@ -32,10 +32,10 @@ try {
 ```
 
 The default worker hosts a memory runtime. `loadBrowserWasmBridge()` instead
-loads Go in the current realm, allowing a custom worker module to instantiate
+loads Blood WASM in the current realm, allowing a custom worker module to instantiate
 its own storage adapter. `loadBrowserWasmHost({ workerUrl })` connects to such a
 module. `serveEmbeddedWorker(endpoint, ready)` accepts a Promise for an async
-binary host and admits bounded concurrent operations after initialization. The Go runtime
+binary host and admits bounded concurrent operations after initialization. The Blood runtime
 and the persistence adapter govern their ordering. Storage functions
 must run in that worker; functions cannot be passed through `postMessage`.
 
@@ -62,7 +62,7 @@ reader close, or runtime close. Closing the host rejects pending calls; the
 browser host also terminates its worker. Closing an individual runtime first
 permits ordinary cleanup.
 
-The persistent worker opens IndexedDB, the content store, its bounded cache and the Go runtime:
+The persistent worker opens IndexedDB, the content store, its bounded cache and the Blood runtime:
 
 ```ts
 const host = loadBrowserPersistentWasmHost();
@@ -97,11 +97,11 @@ remains the fallback. A commit whose reply is lost can still have published.
 A streamed read pins the selected immutable content. Later replacements do not
 change its bytes, and garbage collection retains its content until close. The
 consumer must close an opened stream it never iterates. Iteration closes on
-completion, error, or early exit. Each Go read rechecks authorization.
+completion, error, or early exit. Each stream read rechecks authorization.
 
 The persistent worker supports storage maintenance when `capabilities().hostMaintenance === true`.
 Memory and custom hosts return `unsupported_backend` unless they implement that capability.
-These namespace administration operations are separate from Go object authorization.
+These namespace administration operations are separate from Blood object authorization.
 
 ```ts
 const recovery = await runtime.inspectRecovery();
@@ -128,3 +128,5 @@ most 256 KiB per call. It returns the object's metadata with the requested bytes
 The Node host exposes `callBinaryAsync` and `openHost`. Host-backed handles must
 use asynchronous dispatch because persistence may await JavaScript promises;
 synchronous dispatch rejects those handles rather than blocking the event loop.
+Asynchronous host calls use WebAssembly JSPI, available in Node 24+ and current
+browsers; memory runtimes still dispatch synchronously without it.

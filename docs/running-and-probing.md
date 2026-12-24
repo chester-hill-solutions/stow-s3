@@ -2,7 +2,7 @@
 
 Use this guide to start a server, read its endpoint and credentials, and check readiness.
 <!-- repo-only:start -->
-Tests in `internal/s3api/probe_contract_test.go` and `cmd/stow-s3/probe_contract_test.go` verify the protocol behavior.
+Tests in `internal/s3api/probe_contract_test.go` and `conformance/bloodapp` verify the protocol behavior.
 <!-- repo-only:end -->
 
 ## Start a server

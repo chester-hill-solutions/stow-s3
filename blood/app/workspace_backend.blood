@@ -1,0 +1,622 @@
+/// Minimal Blood workspace registry/backend: prepare, list, resume, destroy.
+namespace stow_blood;
+
+priv fn ws_join(a: str, b: str) -> str { std.path.join(a, b) }
+
+priv fn ws_parent(path: str) -> str {
+    let slash: Option<u64> = try { Option<u64>.Some(path.rfind("/")?) } catch { std.NotFound { .. } => Option<u64>.None }
+    match slash { .Some(v) => path[0u64..v].clone(), .None => "" }
+}
+
+priv fn ws_ensure_parent(path: str) needs { std.sys.Fs } {
+    let parent: str = ws_parent(path)
+    if parent != "" { let _ = try { std.sys.Fs.make_dir_all(parent)?; true } catch { std.sys.IoError { .. } => false } }
+}
+
+priv fn ws_write(path: str, data: [u8]) -> bool needs { std.sys.Fs } {
+    ws_ensure_parent(path)
+    try { std.sys.Fs.write_atomic(path, data)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn ws_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { Option<str>.Some(std.sys.Fs.read_text(path)?) }
+    catch { std.sys.IoError { .. } => Option<str>.None, std.Malformed { .. } => Option<str>.None }
+}
+
+priv fn ws_read_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try { Option<Vec<u8>>.Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => Option<Vec<u8>>.None }
+}
+
+priv fn ws_raw_field(text: str, name: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
+    let parsed: Option<str> = try { Option<str>.Some(cursor.str_or(name, "")?) }
+        catch { std.json.Bad { .. } => Option<str>.None }
+    match parsed { .Some(value) => value, .None => "" }
+}
+
+priv fn ws_field(text: str, name: str) -> str {
+    let value: str = ws_raw_field(text, name)
+    if value != "" { return value }
+    if name == "root" { return ws_raw_field(text, "dir") }
+    if name == "workspace_id" { return ws_raw_field(text, "id") }
+    value
+}
+
+priv fn ws_cursor_str(c: std.json.Cursor, key: str) -> Option<str> {
+    try { Option<str>.Some(c.str_or(key, "")?) } catch { std.json.Bad { .. } => Option<str>.None }
+}
+
+priv fn ws_cursor_u64(c: std.json.Cursor, key: str) -> Option<u64> {
+    try { Option<u64>.Some(c.u64_or(key, 0u64)?) } catch { std.json.Bad { .. } => Option<u64>.None }
+}
+
+priv fn ws_bool_field(text: str, name: str) -> bool {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
+    try { cursor.bool_or(name, false)? } catch { std.json.Bad { .. } => false }
+}
+
+priv fn ws_u64(text: str, name: str) -> u64 {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
+    try { cursor.u64_or(name, 0u64)? } catch { std.json.Bad { .. } => 0u64 }
+}
+
+priv fn ws_flag(args: Vec<str>, start: u64, name: str) -> str {
+    let i: u64 = start
+    while i < args.len() {
+        if args[i] == "--${name}" && i + 1u64 < args.len() { return args[i + 1u64].clone() }
+        let prefix: str = "--${name}="
+        if args[i].starts_with(prefix) { return args[i][prefix.len..args[i].len].clone() }
+        i += 1u64
+    }
+    ""
+}
+
+priv fn ws_flag_i64(args: Vec<str>, start: u64, name: str, fallback: i64) -> i64 {
+    let raw: str = ws_flag(args, start, name)
+    if raw == "" { return fallback }
+    try { std.num.parse_i64(raw)? } catch { std.Malformed { .. } => fallback, std.Overflow { .. } => fallback }
+}
+
+priv fn ws_flag_bool(args: Vec<str>, start: u64, name: str) -> bool {
+    let i: u64 = start
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--${name}" { return true }
+        let prefix: str = "--${name}="
+        if arg.starts_with(prefix) {
+            let value: str = std.text.lower(arg[prefix.len..arg.len()])
+            return value == "true" || value == "1" || value == "yes" || value == "t"
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn ws_default_registry() -> str needs { std.sys.Env } {
+    match std.os.target() {
+        .MacOs => {
+            match std.sys.Env.var("HOME") {
+                .Some(home) => return "${std.text.trim(home)}/Library/Application Support/stow-s3/workspaces",
+                .None => {},
+            }
+        },
+        .Windows => {
+            match std.sys.Env.var("AppData") {
+                .Some(appdata) => return "${std.text.trim(appdata)}/stow-s3/workspaces",
+                .None => {},
+            }
+        },
+        .Linux => {
+            match std.sys.Env.var("XDG_CONFIG_HOME") {
+                .Some(config) => if std.text.trim(config) != "" { return "${std.text.trim(config)}/stow-s3/workspaces" },
+                .None => {},
+            }
+            match std.sys.Env.var("HOME") {
+                .Some(home) => return "${std.text.trim(home)}/.config/stow-s3/workspaces",
+                .None => {},
+            }
+        },
+        .Wasm => {},
+    }
+    ".stow-workspaces"
+}
+
+priv fn ws_registry_dir(dir: str, team: str) -> str needs { std.sys.Env } {
+    let base: str = if dir != "" { dir.clone() } else { ws_default_registry() }
+    if team != "" { "${base}/teams/${team}" } else { base }
+}
+
+priv fn ws_workspaces_dir(registry: str) -> str { registry.clone() }
+
+priv fn ws_record_path(registry: str, id: str) -> str { ws_join(ws_workspaces_dir(registry), "${id}.json") }
+
+priv fn ws_parse_inputs(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new<(str, str)>()
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
+    let field: Option<std.json.Cursor> = try { cursor.opt_field("inputs")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+    match field {
+        .None => return out,
+        .Some(start_cursor) => {
+            let arr: std.json.Cursor = start_cursor
+            loop {
+                let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+                match next {
+                    .None => break,
+                    .Some(item) => {
+                        let source_opt: Option<str> = try { Option<str>.Some(item.str_or("source", "")?) } catch { std.json.Bad { .. } => Option<str>.None }
+                        let destination_opt: Option<str> = try { Option<str>.Some(item.str_or("destination", "")?) } catch { std.json.Bad { .. } => Option<str>.None }
+                        let source: str = match source_opt { .Some(v) => v, .None => "" }
+                        let destination: str = match destination_opt { .Some(v) => v, .None => "" }
+                        if source != "" && destination != "" { out.push((source, destination)) }
+                    },
+                }
+            }
+        },
+    }
+    out
+}
+
+priv fn ws_authority_json(authority_mask: u64) -> str {
+    let out: str = "["
+    let first: bool = true
+    let pairs: Vec<(u64, str)> = [
+        (16u64, "bucket.create"), (32u64, "bucket.delete"), (64u64, "bucket.list"),
+        (256u64, "environment.destroy"), (512u64, "environment.promote"), (128u64, "environment.reset"),
+        (4u64, "object.delete"), (8u64, "object.list"), (1u64, "object.read"), (2u64, "object.write"),
+        (2048u64, "upstream.read"), (4096u64, "upstream.write"), (1024u64, "workspace.capture"),
+    ]
+    for pair in pairs {
+        if (authority_mask & pair.0) != 0u64 {
+            if !first { out.push(",") }
+            first = false
+            out.push(json_string(pair.1))
+        }
+    }
+    out.push("]")
+    out
+}
+
+priv fn ws_record_json_full(id: str, root: str, working: str, bucket: str, registry: str, created: str, last_used: str, ttl_seconds: u64, max_bytes: u64, max_objects: u64, max_ckpt_bytes: u64, max_ckpt_count: u64, owned: bool, authority_mask: u64) -> str {
+    let out: str = "{\"id\":"
+    out.push(json_string(id))
+    out.push(",\"dir\":")
+    out.push(json_string(root))
+    out.push(",\"working_directory\":")
+    out.push(json_string(working))
+    out.push(",\"bucket\":")
+    out.push(json_string(bucket))
+    out.push(",\"created\":")
+    out.push(json_string(created))
+    out.push(",\"last_used\":")
+    out.push(json_string(last_used))
+    out.push(",\"ttl_seconds\":${ttl_seconds},\"policy_version\":1,\"authority_mask\":${authority_mask}")
+    out.push(",\"max_bytes\":${max_bytes},\"max_objects\":${max_objects},\"max_multipart_uploads\":1")
+    out.push(",\"max_checkpoint_bytes\":${max_ckpt_bytes},\"max_checkpoints\":${max_ckpt_count},\"owned\":")
+    out.push(if owned { "true" } else { "false" })
+    out.push("}")
+    out
+}
+
+priv fn ws_record_json(id: str, root: str, working: str, bucket: str, registry: str, created: str) -> str {
+    ws_record_json_full(id, root, working, bucket, registry, created, created, 0u64, 67108864u64, 10000u64, 0u64, 0u64, true, 1279u64)
+}
+
+priv fn ws_write_stow_identity(root: str, id: str, bucket: str, created: str, ttl_seconds: u64, owned: bool) -> bool needs { std.sys.Fs } {
+    let meta: str = std.path.join(root, ".stow")
+    wc_make_dir(std.path.join(meta, "keys"))
+    let manifest: str = "{\"version\":3,\"workspace_id\":"
+    manifest.push(json_string(id))
+    manifest.push(",\"bucket\":")
+    manifest.push(json_string(bucket))
+    manifest.push(",\"created\":")
+    manifest.push(json_string(created))
+    manifest.push(",\"last_used\":")
+    manifest.push(json_string(created))
+    manifest.push(",\"ttl_seconds\":${ttl_seconds},\"owned\":")
+    manifest.push(if owned { "true" } else { "false" })
+    manifest.push("}")
+    let index: str = "{\"version\":3,\"buckets\":{}}"
+    let ok1: bool = ws_write(std.path.join(meta, "manifest.json"), std.bytes.of_str(manifest))
+    let ok2: bool = ws_write(std.path.join(meta, "index.json"), std.bytes.of_str(index))
+    ok1 && ok2
+}
+
+priv fn ws_epoch_ns(text: str) -> i64 {
+    let ts: std.time.Timestamp = try { std.time.parse_rfc3339(text)? }
+        catch { std.Malformed { .. } => std.time.Timestamp { ns: 0i64 } }
+    ts.ns
+}
+
+priv fn ws_resolve_path(base: str, path: str) -> str {
+    if path.starts_with("/") { return path.clone() }
+    if base == "" || base == "." { return path.clone() }
+    std.path.join(base, path.clone())
+}
+
+priv fn ws_result_full_mask(id: str, root: str, working: str, bucket: str, checkpoint_id: str, registry: str, team: str, max_bytes: u64, max_objects: u64, max_ckpt_bytes: u64, max_ckpt_count: u64, max_workspaces: u64, in_use: u64, seeded_bytes: u64, seeded_objects: u64, excluded: Vec<str>, authority_mask: u64) -> str {
+    let out: str = "{\"version\":1,\"workspace_id\":"
+    out.push(json_string(id))
+    out.push(",\"root\":")
+    out.push(json_string(root))
+    out.push(",\"working_directory\":")
+    out.push(json_string(working))
+    out.push(",\"bucket\":")
+    out.push(json_string(bucket))
+    if checkpoint_id != "" {
+        out.push(",\"checkpoint_id\":")
+        out.push(json_string(checkpoint_id))
+    }
+    if registry != "" {
+        out.push(",\"registry_dir\":")
+        out.push(json_string(registry))
+    }
+    if team != "" {
+        out.push(",\"team\":")
+        out.push(json_string(team))
+    }
+    if seeded_bytes > 0u64 {
+        out.push(",\"seeded_bytes\":${seeded_bytes}")
+    }
+    if seeded_objects > 0u64 {
+        out.push(",\"seeded_objects\":${seeded_objects}")
+    }
+    if excluded.len() > 0u64 {
+        out.push(",\"excluded_sensitive_paths\":[")
+        for i in 0..excluded.len() {
+            if i > 0u64 { out.push(",") }
+            out.push(json_string(excluded[i]))
+        }
+        out.push("]")
+    }
+    let remaining: u64 = if max_workspaces > in_use { max_workspaces - in_use } else { 0u64 }
+    out.push(",\"capabilities\":{\"backend\":\"workspace\",\"max_bytes\":${max_bytes},\"max_objects\":${max_objects},\"persistent\":true,\"multipart\":true,\"upstream\":false,\"checkpoint_limits\":{\"max_bytes\":${max_ckpt_bytes},\"max_count\":${max_ckpt_count}},\"registry_bound\":{\"max_workspaces\":${max_workspaces},\"in_use\":${in_use},\"remaining\":${remaining}}},\"authority\":${ws_authority_json(authority_mask)}}")
+    out
+}
+
+priv fn ws_result_full(id: str, root: str, working: str, bucket: str, checkpoint_id: str, registry: str, team: str, max_bytes: u64, max_objects: u64, max_ckpt_bytes: u64, max_ckpt_count: u64, max_workspaces: u64, in_use: u64, seeded_bytes: u64, seeded_objects: u64, excluded: Vec<str>) -> str {
+    ws_result_full_mask(id, root, working, bucket, checkpoint_id, registry, team, max_bytes, max_objects, max_ckpt_bytes, max_ckpt_count, max_workspaces, in_use, seeded_bytes, seeded_objects, excluded, 1279u64)
+}
+
+priv fn ws_result_json(id: str, root: str, working: str, bucket: str) -> str {
+    ws_result_full(id, root, working, bucket, "", "", "", 67108864u64, 10000u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, Vec.new<str>())
+}
+
+priv fn ws_result_extra(id: str, root: str, working: str, bucket: str, checkpoint_id: str, registry: str, team: str) -> str {
+    ws_result_full(id, root, working, bucket, checkpoint_id, registry, team, 67108864u64, 10000u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, Vec.new<str>())
+}
+
+pub fn ws_prepare(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
+    let manifest_path: str = ws_flag(args, start, "manifest")
+    if manifest_path == "" { std.sys.Stdio.eprintln("workspace prepare requires --manifest"); return false }
+    let text: str = match ws_read_text(manifest_path.clone()) { .Some(v) => v, .None => { std.sys.Stdio.eprintln("read task manifest: failed"); return false } }
+    if ws_u64(text, "version") != 1u64 { std.sys.Stdio.eprintln("unsupported task manifest version"); return false }
+    let base: str = ws_parent(manifest_path)
+    let root_raw: str = ws_field(text, "root")
+    let root: str = ws_resolve_path(base.clone(), root_raw.clone())
+    if root_raw == "" { std.sys.Stdio.eprintln("task manifest root must name a new dedicated directory"); return false }
+    let root_exists: bool = try { std.sys.Fs.exists(root.clone())? } catch { std.sys.IoError { .. } => false }
+    if root_exists { std.sys.Stdio.eprintln("stow: prepare destination already exists: ${root}"); return false }
+    let parent: str = ws_parent(root)
+    if parent != "" {
+        let parent_ok: bool = try { let st: std.sys.Stat = std.sys.Fs.stat(parent.clone())?; st.kind is std.sys.FileKind.Dir }
+            catch { std.sys.IoError { .. } => false }
+        if !parent_ok { std.sys.Stdio.eprintln("stow: prepare destination parent must be an existing directory"); return false }
+    }
+    let working_rel: str = ws_field(text, "working_directory")
+    if working_rel.starts_with("/") || working_rel.contains("..") {
+        std.sys.Stdio.eprintln("workspace: invalid working directory")
+        return false
+    }
+    let working: str = if working_rel != "" && working_rel != "." { ws_join(root.clone(), working_rel.clone()) } else { root.clone() }
+    let bucket_raw: str = ws_field(text, "bucket")
+    let hexid: str = random_hex_32()
+    let suffix: str = hexid[0u64..16u64].clone()
+    let bucket: str = if bucket_raw != "" { bucket_raw.clone() } else { "stow-workspace-${suffix}" }
+    let raw_registry: str = ws_resolve_path(base.clone(), ws_field(text, "registry_dir"))
+    let team: str = ws_field(text, "team")
+    let registry: str = ws_registry_dir(raw_registry.clone(), team.clone())
+    let max_workspaces: u64 = ws_u64(text, "max_workspaces")
+    let registry_dir_existed: bool = try { std.sys.Fs.exists(registry.clone())? } catch { std.sys.IoError { .. } => false }
+    let in_use: u64 = if registry_dir_existed {
+        let count: u64 = 0u64
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(registry.clone())? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+        for entry in entries {
+            let name: str = entry.name.clone()
+            if !name.starts_with(".") && name.ends_with(".json") { count += 1u64 }
+        }
+        count
+    } else { 0u64 }
+    if max_workspaces > 0u64 && in_use >= max_workspaces {
+        std.sys.Stdio.eprintln("stow: workspace registry bound reached (${max_workspaces}); destroy a workspace before preparing another")
+        return false
+    }
+    let ttl_seconds: u64 = ws_u64(text, "ttl_seconds")
+    let max_bytes_raw: u64 = ws_u64(text, "max_bytes")
+    let max_objects_raw: u64 = ws_u64(text, "max_objects")
+    let max_ckpt_bytes: u64 = ws_u64(text, "max_checkpoint_bytes")
+    let max_ckpt_count: u64 = ws_u64(text, "max_checkpoints")
+    let max_bytes: u64 = if max_bytes_raw == 0u64 { 67108864u64 } else { max_bytes_raw }
+    let max_objects: u64 = if max_objects_raw == 0u64 { 10000u64 } else { max_objects_raw }
+    wc_make_dir(working.clone())
+    let include_sensitive: bool = ws_bool_field(text, "include_sensitive_inputs")
+    let excluded: Vec<str> = Vec.new<str>()
+    let seeded_bytes: u64 = 0u64
+    let seeded_objects: u64 = 0u64
+    for pair in ws_parse_inputs(text) {
+        let destination: str = pair.1
+        if destination.starts_with("/") || destination.contains("..") {
+            std.sys.Stdio.eprintln("workspace: invalid input destination")
+            return false
+        }
+        if !include_sensitive && wca_sensitive(destination) {
+            excluded.push(destination.clone())
+            continue
+        }
+        let source: str = ws_resolve_path(base, pair.0)
+        match ws_read_bytes(source) {
+            .Some(data) => {
+                let full: str = ws_join(root, destination)
+                if !ws_write(full, data.clone()) {
+                    std.sys.Stdio.eprintln("seed input: failed to write destination")
+                    return false
+                }
+                seeded_bytes += data.len()
+                seeded_objects += 1u64
+            },
+            .None => { std.sys.Stdio.eprintln("seed input: failed to read source"); return false },
+        }
+    }
+    let id: str = "ws_${random_hex_32()}"
+    let created: str = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+    if !ws_write_stow_identity(root.clone(), id.clone(), bucket.clone(), created.clone(), ttl_seconds, true) {
+        std.sys.Stdio.eprintln("write workspace identity: failed")
+        return false
+    }
+    let record: str = ws_record_json_full(id.clone(), root.clone(), working.clone(), bucket.clone(), registry.clone(), created.clone(), created.clone(), ttl_seconds, max_bytes, max_objects, max_ckpt_bytes, max_ckpt_count, true, 1279u64)
+    wc_make_dir(registry.clone())
+    if !ws_write(ws_record_path(registry.clone(), id.clone()), std.bytes.of_str(record)) {
+        std.sys.Stdio.eprintln("register workspace: failed")
+        return false
+    }
+    let no_checkpoint: str = ""
+    let used_after: u64 = in_use + 1u64
+    let result: str = ws_result_full(id, root, working, bucket, no_checkpoint, registry, team, max_bytes, max_objects, max_ckpt_bytes, max_ckpt_count, max_workspaces, used_after, seeded_bytes, seeded_objects, excluded)
+    print_out("${result}\n")
+    true
+}
+
+pub fn ws_list(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let team: str = ws_flag(args, start, "team")
+    let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), team.clone())
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(registry.clone())? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+    let now_ns: i64 = std.time.wall_ns()
+    let rows: Vec<(i64, str)> = Vec.new<(i64, str)>()
+    for entry in entries {
+        let name: str = entry.name.clone()
+        if name.starts_with(".") || !name.ends_with(".json") { continue }
+        let path: str = ws_join(registry, name)
+        match ws_read_text(path) {
+            .Some(record) => {
+                let id: str = ws_field(record, "id")
+                if id == "" { continue }
+                let dir: str = ws_field(record, "dir")
+                let bucket: str = ws_field(record, "bucket")
+                let created: str = ws_field(record, "created")
+                let last_used: str = if ws_field(record, "last_used") != "" { ws_field(record, "last_used") } else { created.clone() }
+                let ttl: u64 = ws_u64(record, "ttl_seconds")
+                let owned: bool = ws_bool_field(record, "owned")
+                let created_ns: i64 = ws_epoch_ns(created.clone())
+                let used_ns: i64 = ws_epoch_ns(last_used.clone())
+                let age: i64 = if now_ns > created_ns { (now_ns - created_ns) / 1_000_000_000i64 } else { 0i64 }
+                let idle: i64 = if now_ns > used_ns { (now_ns - used_ns) / 1_000_000_000i64 } else { 0i64 }
+                let has_ttl: bool = ttl > 0u64
+                let expires: i64 = if has_ttl { ttl.to_i64() - idle } else { 0i64 }
+                let readable: bool = try { let st: std.sys.Stat = std.sys.Fs.stat(dir.clone())?; st.kind is std.sys.FileKind.Dir }
+                    catch { std.sys.IoError { .. } => false }
+                let item: str = "{\"id\":"
+                item.push(json_string(id))
+                item.push(",\"dir\":")
+                item.push(json_string(dir))
+                item.push(",\"bucket\":")
+                item.push(json_string(bucket))
+                item.push(",\"created\":")
+                item.push(json_string(created))
+                item.push(",\"last_used\":")
+                item.push(json_string(last_used))
+                item.push(",\"age_seconds\":${age},\"idle_seconds\":${idle},\"ttl_seconds\":${ttl},\"expires_in_seconds\":${expires},\"has_ttl\":")
+                item.push(if has_ttl { "true" } else { "false" })
+                item.push(",\"owned\":")
+                item.push(if owned { "true" } else { "false" })
+                item.push(",\"readable\":")
+                item.push(if readable { "true" } else { "false" })
+                item.push("}")
+                rows.push((idle, item))
+            },
+            .None => {},
+        }
+    }
+    rows.sort_by(|a: (i64, str), b: (i64, str)| -> std.Ordering { b.0.cmp(a.0) })
+    let final_out: str = "{\"version\":1,\"registry_dir\":"
+    final_out.push(json_string(registry.clone()))
+    if team != "" {
+        final_out.push(",\"team\":")
+        final_out.push(json_string(team.clone()))
+    }
+    final_out.push(",\"count\":${rows.len()},\"results\":[")
+    for i in 0..rows.len() {
+        if i > 0u64 { final_out.push(",") }
+        final_out.push(rows[i].1.clone())
+    }
+    final_out.push("]}")
+    print_out("${final_out}\n")
+    true
+}
+
+pub fn ws_resume(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let id_flag: str = ws_flag(args, start, "id")
+    let handoff_path: str = ws_flag(args, start, "handoff")
+    let registry_flag: str = ws_flag(args, start, "registry-dir")
+    let team_flag: str = ws_flag(args, start, "team")
+    let id: str = id_flag.clone()
+    let registry: str = ""
+    let team: str = team_flag.clone()
+    let checkpoint_id: str = ""
+    if handoff_path != "" {
+        if id_flag != "" || registry_flag != "" || team_flag != "" {
+            std.sys.Stdio.eprintln("workspace resume accepts --handoff or --id/--registry-dir/--team, not both")
+            return false
+        }
+        let doc: str = match ws_read_text(handoff_path.clone()) { .Some(v) => v, .None => { std.sys.Stdio.eprintln("read handoff: failed"); return false } }
+        let doc_id: str = ws_field(doc, "workspace_id")
+        if doc_id == "" { std.sys.Stdio.eprintln("invalid handoff reference: no workspace id"); return false }
+        let doc_registry: str = ws_field(doc, "registry_dir")
+        id = doc_id.clone()
+        registry = doc_registry.clone()
+        checkpoint_id = ws_field(doc, "checkpoint_id")
+        team = ""
+    } else {
+        if id == "" { std.sys.Stdio.eprintln("workspace resume requires --id or --handoff"); return false }
+        registry = ws_registry_dir(registry_flag, team.clone())
+    }
+    let path: str = ws_record_path(registry.clone(), id.clone())
+    let text: str = match ws_read_text(path.clone()) { .Some(v) => v, .None => { std.sys.Stdio.eprintln("workspace not found: ${id}"); return false } }
+    if ws_u64(text.clone(), "policy_version") != 1u64 {
+        std.sys.Stdio.eprintln("stow: workspace ${id} has no supported persisted access policy; reopen it explicitly with OpenWorkspace or recreate it before resuming")
+        return false
+    }
+    let authority_mask: u64 = ws_u64(text.clone(), "authority_mask")
+    if checkpoint_id != "" {
+        match wc_load_manifest(registry.clone(), checkpoint_id.clone()) {
+            .Ok(manifest) => {
+                if manifest.workspace_id != id {
+                    std.sys.Stdio.eprintln("handoff checkpoint belongs to a different workspace")
+                    return false
+                }
+            },
+            .Err(e) => { std.sys.Stdio.eprintln("${e}"); return false },
+        }
+    }
+    let root: str = ws_field(text, "root")
+    let root_present: bool = try { let st: std.sys.Stat = std.sys.Fs.stat(root.clone())?; st.kind is std.sys.FileKind.Dir }
+        catch { std.sys.IoError { .. } => false }
+    if root_present {
+        let session_lock: i32 = ws_lock_session(root.clone())
+        if session_lock < 0i32 {
+            std.sys.Stdio.eprintln("workspace is in use by a live session: ${root}")
+            return false
+        }
+        unlock_dir(session_lock)
+    }
+    let working: str = ws_field(text, "working_directory")
+    if working == "" { working = root.clone() }
+    let bucket: str = ws_field(text, "bucket")
+    let created: str = ws_field(text, "created")
+    let ttl: u64 = ws_u64(text, "ttl_seconds")
+    let max_bytes: u64 = ws_u64(text, "max_bytes")
+    let max_objects: u64 = ws_u64(text, "max_objects")
+    let max_ckpt_bytes: u64 = ws_u64(text, "max_checkpoint_bytes")
+    let max_ckpt_count: u64 = ws_u64(text, "max_checkpoints")
+    let owned: bool = ws_bool_field(text, "owned")
+    let now: str = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+    let updated: str = ws_record_json_full(id.clone(), root.clone(), working.clone(), bucket.clone(), registry.clone(), created, now, ttl, max_bytes, max_objects, max_ckpt_bytes, max_ckpt_count, owned, authority_mask)
+    let _ = ws_write(path, std.bytes.of_str(updated))
+    let max_workspaces: u64 = ws_u64(text, "max_workspaces")
+    let result: str = ws_result_full_mask(id, root, working, bucket, checkpoint_id, registry, team, max_bytes, max_objects, max_ckpt_bytes, max_ckpt_count, max_workspaces, 0u64, 0u64, 0u64, Vec.new<str>(), authority_mask)
+    print_out("${result}\n")
+    true
+}
+
+pub fn ws_remove_registered_workspace(registry: str, id: str, root: str, remove_directory: bool) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let registry_lock: i32 = ws_lock_registry_mutation(registry.clone())
+    if registry_lock < 0i32 {
+        return Result<(), str>.Err("workspace: workspace registry is busy")
+    }
+    let capture_lock: i32 = ws_lock_capture(registry.clone(), id.clone())
+    if capture_lock < 0i32 {
+        unlock_dir(registry_lock)
+        return Result<(), str>.Err("workspace: another capture of this workspace is in progress: ${id}")
+    }
+    let attachment_lock: i32 = ws_lock_reader_removal(registry.clone(), id.clone())
+    if attachment_lock < 0i32 {
+        unlock_dir(capture_lock)
+        unlock_dir(registry_lock)
+        return Result<(), str>.Err("workspace is in use by a live session: read attachment: ${id}")
+    }
+    defer unlock_dir(registry_lock)
+    defer unlock_dir(capture_lock)
+    defer unlock_dir(attachment_lock)
+    match ws_recovery_hold_message(registry.clone(), id.clone(), "") {
+        .Some(message) => return Result<(), str>.Err(message),
+        .None => {},
+    }
+    let barrier_bucket: str = match ws_read_text(ws_record_path(registry.clone(), id.clone())) {
+        .Some(text) => ws_field(text, "bucket"),
+        .None => "",
+    }
+    match ws_file_save_barrier_message(root.clone(), id.clone(), barrier_bucket) {
+        .Some(_) => return Result<(), str>.Err("workspace: unknown save request"),
+        .None => {},
+    }
+    let root_present: bool = root != "" && (try { let st: std.sys.Stat = std.sys.Fs.stat(root.clone())?; st.kind is std.sys.FileKind.Dir }
+        catch { std.sys.IoError { .. } => false })
+    if remove_directory && root_present {
+        let session_lock: i32 = ws_lock_session(root.clone())
+        if session_lock < 0i32 {
+            return Result<(), str>.Err("workspace is in use by a live session: ${root}")
+        }
+        defer unlock_dir(session_lock)
+    }
+    let checkpoints_dir: str = ws_join(registry.clone(), "checkpoints")
+    let cp_entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(checkpoints_dir.clone())? }
+        catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
+    for entry in cp_entries {
+        let name: str = entry.name.clone()
+        if name.starts_with(".") { continue }
+        let cp_dir: str = ws_join(checkpoints_dir, name)
+        match ws_read_text(ws_join(cp_dir, "manifest.json")) {
+            .Some(mtext) => {
+                if ws_field(mtext, "workspace_id") == id {
+                    let cp_lock: i32 = ws_lock_checkpoint_removal(registry, name)
+                    if cp_lock < 0i32 {
+                        return Result<(), str>.Err("workspace: checkpoint is in use: ${name}")
+                    }
+                    let _ = try { std.os.remove_all(cp_dir)?; true } catch { std.os.Errno { .. } => false }
+                    unlock_dir(cp_lock)
+                }
+            },
+            .None => {},
+        }
+    }
+    let _ = try { std.sys.Fs.remove(ws_record_path(registry.clone(), id.clone()))?; true } catch { std.sys.IoError { .. } => false }
+    if remove_directory && root != "" {
+        let _ = try { std.os.remove_all(root.clone())?; true } catch { std.os.Errno { .. } => false }
+    }
+    Result<(), str>.Ok(())
+}
+
+pub fn ws_destroy(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let id: str = ws_flag(args, start, "id")
+    if id == "" { std.sys.Stdio.eprintln("workspace destroy requires --id"); return false }
+    let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), ws_flag(args, start, "team"))
+    let path: str = ws_record_path(registry.clone(), id.clone())
+    let text: str = match ws_read_text(path.clone()) { .Some(v) => v, .None => { std.sys.Stdio.eprintln("workspace not found: ${id}"); return false } }
+    let owned: bool = ws_bool_field(text, "owned")
+    let root: str = ws_field(text, "root")
+    if !owned {
+        std.sys.Stdio.eprintln("workspace store: not destructible: ${root} already existed, so stow adopted it")
+        return false
+    }
+    match ws_remove_registered_workspace(registry, id.clone(), root, true) {
+        .Err(message) => { std.sys.Stdio.eprintln(message); return false },
+        .Ok(_) => {},
+    }
+    let destroyed: str = "{\"version\":1,\"workspace_id\":"
+    destroyed.push(json_string(id))
+    destroyed.push(",\"destroyed\":true}\n")
+    print_out(destroyed)
+    true
+}

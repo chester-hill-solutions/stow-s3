@@ -1,4 +1,5 @@
 import { BrowserFileHistory, IndexedDbPersistenceAdapter, openBrowserEmbeddedStow, FileHistoryError } from "/runtime/browser.js";
+import { loadBrowserWasmBridge } from "/runtime/browser-wasm-host.js";
 import { editorRemote } from "/remote.mjs";
 
 let abortNextTransaction = false;
@@ -15,10 +16,8 @@ IDBDatabase.prototype.transaction = function (...args) {
   return transaction;
 };
 
-const go = new globalThis.Go();
-const { instance } = await WebAssembly.instantiateStreaming(fetch("/runtime/stow-runtime.wasm"), go.importObject);
-go.run(instance);
 const params = new URL(location.href).searchParams;
+let wasmBridge;
 
 const directRemote = {
   async getObject(_bucket, key) {
@@ -64,7 +63,8 @@ window.qa = {
         return result;
       },
     };
-    store = await openBrowserEmbeddedStow({ call: (request) => globalThis.stow.call(request) }, {
+    wasmBridge ??= await loadBrowserWasmBridge();
+    store = await openBrowserEmbeddedStow(wasmBridge, {
       namespace: params.get("namespace") ?? "browser-contract", persistence: new IndexedDbPersistenceAdapter({ databaseName: "stow-browser-contract-tests" }),
       maxBytes: Number(params.get("maxBytes") ?? 1_000_000), maxObjects: 500,
     });

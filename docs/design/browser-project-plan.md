@@ -19,7 +19,7 @@ A reported local save has committed its revision and references. Failed publicat
 
 ## Qualification workload
 
-The qualification uses a 1 GiB asset set, a small editable document and 100 retained edits. It records payload reads at open, staged bytes per edit, physical storage, peak library cache, sampled JavaScript heap and main-thread long tasks. This workload exercises the JavaScript project facade without instantiating WASM; separate isolate and real-worker tests cover the Go runtime, and these observations do not establish a combined application memory bound. Remote tests count writes and verify chunk reuse and reply reconciliation. Real IndexedDB tests exercise worker termination, quota failure, competing tabs, commit abort, lost replies and retained attempt pruning.
+The qualification uses a 1 GiB asset set, a small editable document and 100 retained edits. It records payload reads at open, staged bytes per edit, physical storage, peak library cache, sampled JavaScript heap and main-thread long tasks. This workload exercises the JavaScript project facade without instantiating WASM; separate isolate and real-worker tests cover the Blood runtime, and these observations do not establish a combined application memory bound. Remote tests count writes and verify chunk reuse and reply reconciliation. Real IndexedDB tests exercise worker termination, quota failure, competing tabs, commit abort, lost replies and retained attempt pruning.
 
 ## Representation
 
@@ -27,7 +27,7 @@ The host supplies immutable chunk persistence and transactional head/revision re
 
 ## Verified implementation
 
-Binary v2, asynchronous host-backed Go objects and 256 KiB public streams preserve legacy entry points. Browser project saves share immutable chunks, atomically publish related files/history and support fixed-length range replacement. Remote publication persists attempts, reuses only verified content and permits local edits during upload. Legacy migration copies retained history idempotently and retains uncertain source operations. Real Chromium tests cover transactions, quotas, corruption, namespace ownership, reload, handle pins, staging, sync and database schema upgrade.
+Binary v2, asynchronous host-backed Blood objects and 256 KiB public streams preserve legacy entry points. Browser project saves share immutable chunks, atomically publish related files/history and support fixed-length range replacement. Remote publication persists attempts, reuses only verified content and permits local edits during upload. Legacy migration copies retained history idempotently and retains uncertain source operations. Real Chromium tests cover transactions, quotas, corruption, namespace ownership, reload, handle pins, staging, sync and database schema upgrade.
 
 The incompressible 1 GiB/100-edit qualification also runs bounded mark/sweep collection: reachability marks live in IndexedDB, only one revision descriptor is fetched at a time, payloads are unread, and abort/quota faults rollback the entire collection. See the recorded [receipt](../benchmarks/browser-project-2026-10-12.json).
 

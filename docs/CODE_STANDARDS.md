@@ -67,8 +67,7 @@ CI uses full history (`fetch-depth: 0`) to compare against the parent or merge b
 A shallow checkout fails the history check.
 
 Coverage floors use the strictest platform measurement.
-`internal/parentwatch` covers 22 statements on macOS and 10 on Linux, which changes aggregate coverage.
-Check Linux CI results before updating the baseline; local measurements alone can set an invalid floor.
+Platform-specific tests can change aggregate coverage; check Linux CI results before updating the baseline, because local measurements alone can set an invalid floor.
 Coverage improvements require an explicit baseline update. Regressions fail.
 
 `tools/quality` scans Go code and prints measurements.

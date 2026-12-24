@@ -95,7 +95,7 @@ A real `resume_workspace` call against the successfully prepared CLI workspace r
 
 **M4 — TypeScript handoff-to-file reports failure after successfully writing the handoff.**
 
-[workspace.ts](../../../packages/stow-s3/src/workspace.ts), line 40, always parses stdout. `handoffWorkspace` forwards its supported `output` option, while [workspace.go](../../../cmd/stow-s3/workspace.go), line 302, writes that JSON to the file instead. The real TypeScript call created the requested file and threw `SyntaxError: Unexpected end of JSON input`. Align the CLI result contract and wrapper behavior. The Python runner also always expects stdout JSON and will encounter this second issue after H5 is fixed.
+[workspace.ts](../../../packages/stow-s3/src/workspace.ts), line 40, always parses stdout. `handoffWorkspace` forwards its supported `output` option, while workspace.go (`cmd/stow-s3/workspace.go`), line 302, writes that JSON to the file instead. The real TypeScript call created the requested file and threw `SyntaxError: Unexpected end of JSON input`. Align the CLI result contract and wrapper behavior. The Python runner also always expects stdout JSON and will encounter this second issue after H5 is fixed.
 
 ## Codebase and architecture
 

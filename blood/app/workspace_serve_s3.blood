@@ -1,0 +1,308 @@
+/// Minimal workspace-backed S3 surface for `workspace serve`.
+namespace stow_blood;
+
+priv struct WsServeMeta {
+    key: str,
+    content_type: str,
+    metadata: Vec<MetaPair>,
+}
+
+priv fn ws_s3_valid_rel(key: str) -> bool {
+    if key == "" || key.starts_with("/") || key.contains("\\") { return false }
+    let parts: Vec<str> = key.split("/")
+    for i in 0..parts.len() {
+        let part: str = parts[i]
+        if part == "" || part == "." || part == ".." { return false }
+        if i == 0u64 && std.text.lower(part) == ".stow" { return false }
+    }
+    true
+}
+
+priv fn ws_s3_meta_path(root: str) -> str { std.path.join(std.path.join(root, ".stow"), "serve-meta.json") }
+
+priv fn ws_s3_parse_meta(text: str) -> Vec<WsServeMeta> {
+    let out: Vec<WsServeMeta> = Vec.new<WsServeMeta>()
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let root: std.json.Cursor = std.json.Cursor.new(bytes)
+    let kind: Option<std.json.Kind> = try { Option<std.json.Kind>.Some(root.kind()?) } catch { std.json.Bad { .. } => Option<std.json.Kind>.None }
+    match kind {
+        .Some(std.json.Kind.Array) => {
+            let arr: std.json.Cursor = root
+            loop {
+                let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+                match next {
+                    .None => break,
+                    .Some(item) => {
+                        let k: str = rt_cstr_or(item, "key", "")
+                        if k == "" { continue }
+                        let ct: str = rt_cstr_or(item, "content_type", "application/octet-stream")
+                        let meta: Vec<MetaPair> = rt_parse_metadata(item)
+                        out.push(WsServeMeta { key: k, content_type: ct, metadata: meta })
+                    },
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn ws_s3_meta_json(entries: Vec<WsServeMeta>) -> str {
+    let out: str = "["
+    for i in 0..entries.len() {
+        if i > 0u64 { out.push(",") }
+        out.push("{\"key\":")
+        out.push(json_string(entries[i].key))
+        out.push(",\"content_type\":")
+        out.push(json_string(entries[i].content_type))
+        out.push(",\"metadata\":")
+        out.push(rt_meta_json(entries[i].metadata))
+        out.push("}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn ws_s3_load_meta(root: str) -> Vec<WsServeMeta> needs { std.sys.Fs } {
+    match ws_read_text(ws_s3_meta_path(root)) {
+        .Some(text) => ws_s3_parse_meta(text),
+        .None => Vec.new<WsServeMeta>(),
+    }
+}
+
+priv fn ws_s3_save_meta(root: str, entries: Vec<WsServeMeta>) needs { std.sys.Fs } {
+    wc_make_dir(std.path.join(root, ".stow"))
+    let _ = ws_write(ws_s3_meta_path(root), std.bytes.of_str(ws_s3_meta_json(entries)))
+}
+
+priv fn ws_s3_upsert_meta(root: str, key: str, content_type: str, metadata: Vec<MetaPair>) needs { std.sys.Fs } {
+    let current: Vec<WsServeMeta> = ws_s3_load_meta(root)
+    let updated: Vec<WsServeMeta> = Vec.new<WsServeMeta>()
+    let found: bool = false
+    for e in current {
+        if e.key == key {
+            updated.push(WsServeMeta { key: key.clone(), content_type: content_type.clone(), metadata: clone_pairs(metadata) })
+            found = true
+        } else {
+            updated.push(WsServeMeta { key: e.key.clone(), content_type: e.content_type.clone(), metadata: clone_pairs(e.metadata) })
+        }
+    }
+    if !found { updated.push(WsServeMeta { key: key.clone(), content_type: content_type.clone(), metadata: clone_pairs(metadata) }) }
+    ws_s3_save_meta(root, updated)
+}
+
+priv fn ws_s3_remove_meta(root: str, key: str) needs { std.sys.Fs } {
+    let current: Vec<WsServeMeta> = ws_s3_load_meta(root)
+    let updated: Vec<WsServeMeta> = Vec.new<WsServeMeta>()
+    for e in current {
+        if e.key != key { updated.push(WsServeMeta { key: e.key.clone(), content_type: e.content_type.clone(), metadata: clone_pairs(e.metadata) }) }
+    }
+    ws_s3_save_meta(root, updated)
+}
+
+priv fn ws_s3_find_meta(entries: Vec<WsServeMeta>, key: str) -> Option<WsServeMeta> {
+    for e in entries {
+        if e.key == key { return Option<WsServeMeta>.Some(WsServeMeta { key: e.key.clone(), content_type: e.content_type.clone(), metadata: clone_pairs(e.metadata) }) }
+    }
+    Option<WsServeMeta>.None
+}
+
+priv fn ws_s3_meta_for(root: str, bucket: str, key: str, data: Vec<u8>, modified_ns: i64) -> ObjectMeta needs { std.sys.Fs } {
+    let metas: Vec<WsServeMeta> = ws_s3_load_meta(root)
+    let found: Option<WsServeMeta> = ws_s3_find_meta(metas, key)
+    let ct: str = match found { .Some(m) => m.content_type.clone(), .None => "application/octet-stream" }
+    let metadata: Vec<MetaPair> = match found { .Some(m) => clone_pairs(m.metadata), .None => Vec.new<MetaPair>() }
+    ObjectMeta {
+        bucket: bucket.clone(), key: key.clone(), version_id: "", size: data.len().to_i64().to_u64(),
+        etag: etag_for(data.view_of()), content_type: ct,
+        last_modified: std.time.format_rfc3339(std.time.Timestamp { ns: modified_ns }),
+        metadata, checksum_algorithm: "", checksum_value: "",
+    }
+}
+
+priv fn ws_s3_walk(root: str, rel: str, bucket: str, mut out: Vec<ObjectMeta>) needs { std.sys.Fs } {
+    let dir: str = if rel == "" { root.clone() } else { std.path.join(root, rel) }
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        let name: str = entry.name.clone()
+        if name == "." || name == ".." { continue }
+        if rel == "" && std.text.lower(name) == ".stow" { continue }
+        let child: str = if rel == "" { name.clone() } else { "${rel}/${name}" }
+        let full: str = std.path.join(root, child.clone())
+        if entry.kind is std.sys.FileKind.Dir {
+            ws_s3_walk(root, child, bucket, mut out)
+        } else if entry.kind is std.sys.FileKind.File {
+            match ws_read_bytes(full.clone()) {
+                .Some(data) => {
+                    let st: std.sys.Stat = try { std.sys.Fs.stat(full)? } catch { std.sys.IoError { .. } => std.sys.Stat { kind: std.sys.FileKind.File, len: data.len(), modified: std.time.Timestamp { ns: 0 }, inode: 0, inode_hi: 0, mode: 420, dev: 0, changed: std.time.Timestamp { ns: 0 } } }
+                    out.push(ws_s3_meta_for(root, bucket, child, data, st.modified.ns))
+                },
+                .None => {},
+            }
+        }
+    }
+}
+
+priv fn ws_s3_list(root: str, bucket: str, prefix: str, delimiter: str, max_keys: u64, start_after: str) -> ListResult needs { std.sys.Fs } {
+    let all: Vec<ObjectMeta> = Vec.new<ObjectMeta>()
+    ws_s3_walk(root, "", bucket, mut all)
+    all.sort_by(|a: ObjectMeta, b: ObjectMeta| -> std.Ordering { a.key.cmp(b.key) })
+    let objects: Vec<ObjectMeta> = Vec.new<ObjectMeta>()
+    let prefixes: Vec<str> = Vec.new<str>()
+    let count: u64 = 0u64
+    let truncated: bool = false
+    let last_key: str = ""
+    for m in all {
+        let key: str = m.key.clone()
+        if prefix != "" && !key.starts_with(prefix) { continue }
+        if start_after != "" && key <= start_after { continue }
+        if delimiter != "" {
+            let rest: str = key[prefix.len..key.len()]
+            let pos: Option<u64> = try { Option<u64>.Some(rest.find(delimiter)?) } catch { std.NotFound { .. } => Option<u64>.None }
+            match pos {
+                .Some(p) => {
+                    let cp_value: str = "${prefix}${rest[0u64..p + delimiter.len]}"
+                    let exists: bool = false
+                    for existing in prefixes { if existing == cp_value { exists = true; break } }
+                    if !exists {
+                        if count >= max_keys { truncated = true; break }
+                        prefixes.push("${prefix}${rest[0u64..p + delimiter.len]}")
+                        count += 1u64
+                        last_key = cp_value
+                    }
+                    continue
+                },
+                .None => {},
+            }
+        }
+        if count >= max_keys { truncated = true; break }
+        last_key = key.clone()
+        objects.push(clone_meta(m))
+        count += 1u64
+    }
+    ListResult {
+        objects, common_prefixes: prefixes, is_truncated: truncated, continuation_token: "",
+        next_continuation_token: if truncated { last_key } else { "" }, key_count: count,
+    }
+}
+
+pub layer WorkspaceServeApp(root: str, bucket: str, creds: Credentials, created: str, authority_mask: u64): http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/*rest", 1u32)?
+        b.add(http.Method.Put, "/*rest", 2u32)?
+        b.add(http.Method.Post, "/*rest", 3u32)?
+        b.add(http.Method.Head, "/*rest", 4u32)?
+        b.add(http.Method.Delete, "/*rest", 5u32)?
+        b.add(http.Method.Options, "/*rest", 6u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let method: http.Method = req.head.method
+        if method is http.Method.Options {
+            return http.Response.empty(200u16)
+        }
+        let body: Vec<u8> = http.Request.body_bytes(req).to_vec()
+        match verify_request(req, body.view_of(), creds) {
+            .Some(e) => {
+                let status: u16 = if e.code == "NotImplemented" { 501u16 } else { 403u16 }
+                return error_response(status, e.code.clone(), e.message.clone(), "")
+            },
+            .None => {},
+        }
+        let path_text: str = std.text.from_utf8_lossy(http.Request.path(req))
+        let query_text: str = std.text.from_utf8_lossy(http.Request.query(req))
+        let required_bit: u64 = if path_text == "/" {
+            if method is http.Method.Get { 64u64 } else { 0u64 }
+        } else {
+            let (auth_bucket, auth_key) = parse_object_path(path_text.clone())
+            let _ = auth_bucket
+            if auth_key == "" {
+                if method is http.Method.Get || method is http.Method.Head { 8u64 }
+                else if method is http.Method.Put { 16u64 }
+                else if method is http.Method.Delete { 32u64 }
+                else { 0u64 }
+            } else if method is http.Method.Get || method is http.Method.Head { 1u64 }
+            else if method is http.Method.Put || method is http.Method.Post { 2u64 }
+            else if method is http.Method.Delete { 4u64 }
+            else { 0u64 }
+        }
+        if required_bit != 0u64 && (authority_mask & required_bit) == 0u64 {
+            return error_response(403u16, "AccessDenied", "Access Denied", path_text.clone())
+        }
+        if path_text == "/" {
+            if method is http.Method.Get {
+                let buckets: Vec<(str, str)> = Vec.new<(str, str)>()
+                buckets.push((bucket.clone(), created.clone()))
+                return http.Response.text(200u16, list_buckets_xml(buckets)).with_content_type("application/xml")
+            }
+            return error_response(405u16, "MethodNotAllowed", "The specified method is not allowed against this resource", "/")
+        }
+        let (path_bucket, key) = parse_object_path(path_text.clone())
+        if path_bucket != bucket {
+            return error_response(404u16, "NoSuchBucket", "The specified bucket does not exist", "/${path_bucket}")
+        }
+        if key == "" {
+            if method is http.Method.Get || method is http.Method.Head {
+                let prefix: str = query_str(query_text.clone(), "prefix")
+                let delimiter: str = query_str(query_text.clone(), "delimiter")
+                let v2: bool = query_str(query_text.clone(), "list-type") == "2"
+                let raw_max: u64 = query_u64(query_text.clone(), "max-keys", 1000u64)
+                let max_keys: u64 = if raw_max == 0u64 || raw_max > 1000u64 { 1000u64 } else { raw_max }
+                let start_after: str = query_str(query_text.clone(), "start-after")
+                let token: str = query_str(query_text.clone(), "continuation-token")
+                let marker: str = if v2 { token.clone() } else { query_str(query_text.clone(), "marker") }
+                let cursor_after: str = if v2 && token != "" { token } else if start_after != "" { start_after } else { marker }
+                let result: ListResult = ws_s3_list(root.clone(), bucket.clone(), prefix.clone(), delimiter.clone(), max_keys, cursor_after)
+                let xml: str = list_objects_xml(bucket.clone(), result, prefix, delimiter, max_keys, v2, marker, query_str(query_text.clone(), "encoding-type") == "url")
+                if method is http.Method.Head { return http.Response.empty(200u16) }
+                return http.Response.text(200u16, xml).with_content_type("application/xml")
+            }
+            if method is http.Method.Put { return http.Response.empty(200u16) }
+            if method is http.Method.Delete { return http.Response.empty(204u16) }
+            return error_response(501u16, "NotImplemented", "The requested operation is not implemented", "/${bucket}")
+        }
+        if !ws_s3_valid_rel(key.clone()) {
+            return error_response(400u16, "InvalidArgument", "Invalid key", "/${bucket}/${key}")
+        }
+        let full: str = std.path.join(root.clone(), key.clone())
+        if method is http.Method.Put {
+            if !ws_write(full, body.clone()) {
+                return error_response(500u16, "InternalError", "We encountered an internal error", "/${bucket}/${key}")
+            }
+            let ct: str = header(req, "Content-Type")
+            let ct_value: str = if ct == "" { "application/octet-stream" } else { ct.clone() }
+            let metadata: Vec<MetaPair> = extract_metadata(req)
+            ws_s3_upsert_meta(root.clone(), key.clone(), ct_value, metadata)
+            let resp: http.Response = http.Response.empty(200u16)
+            return resp.with_header("ETag", etag_for(body.view_of()))
+        }
+        if method is http.Method.Delete {
+            let _ = try { std.sys.Fs.remove(full)?; true } catch { std.sys.IoError { .. } => false }
+            ws_s3_remove_meta(root.clone(), key.clone())
+            return http.Response.empty(204u16)
+        }
+        if method is http.Method.Get || method is http.Method.Head {
+            match ws_read_bytes(full.clone()) {
+                .None => return error_response(404u16, "NoSuchKey", "The specified key does not exist", "/${bucket}/${key}"),
+                .Some(data) => {
+                    let st: std.sys.Stat = try { std.sys.Fs.stat(full)? } catch { std.sys.IoError { .. } => std.sys.Stat { kind: std.sys.FileKind.File, len: data.len(), modified: std.time.Timestamp { ns: std.time.wall_ns() }, inode: 0, inode_hi: 0, mode: 420, dev: 0, changed: std.time.Timestamp { ns: 0 } } }
+                    let meta: ObjectMeta = ws_s3_meta_for(root.clone(), bucket.clone(), key.clone(), data.clone(), st.modified.ns)
+                    let range_header: str = header(req, "Range")
+                    if range_header != "" && method is http.Method.Get {
+                        match parse_range(range_header, meta.size) {
+                            .Some(bounds) => {
+                                let (start, end) = bounds
+                                let sliced: Vec<u8> = data[start..end].to_vec()
+                                let resp: http.Response = meta_headers(206u16, move sliced, clone_meta(meta), false, false)
+                                return resp.with_header("Content-Range", "bytes ${start}-${end - 1u64}/${meta.size}")
+                            },
+                            .None => return error_response(416u16, "InvalidRange", "The requested range is not satisfiable", "/${bucket}/${key}"),
+                        }
+                    }
+                    return meta_headers(200u16, move data, meta, method is http.Method.Head, true)
+                },
+            }
+        }
+        error_response(501u16, "NotImplemented", "The requested operation is not implemented", "/${bucket}/${key}")
+    }
+}

@@ -6,8 +6,7 @@ The IaC partial manages two private services and two 5,120 MB volumes.
 The default image remains `Dockerfile`; specialized image recipes live in
 `docker/`. Source filtering and image-mode validation live in `packaging/`.
 Choose one image mode per packaging command. Verification modes require
-`--full`; diagnosis modifiers require their matching parent mode. Invalid
-combinations are rejected before an output directory is created.
+`--full`. Invalid combinations are rejected before an output directory is created.
 
 Both minimal and full packages exclude `.env` variants, private credential
 folders, dependency caches and old benchmark output directories. Do not add
@@ -27,6 +26,7 @@ They have no public domains.
 - Embedded: Stow memory/filesystem, Afero memory/filesystem, SQLite memory/filesystem, owned Go byte buffers,
   temporary files, and files published with rename and file/directory sync.
 - S3: Stow memory/filesystem, S3Proxy memory/filesystem, MinIO and RustFS single-directory storage.
+  The benchmark image builds the Stow server from `blood/` with the pinned Blood 0.0.19 compiler.
 
 These compare local storage workflows. They do not establish parity in distributed
 durability or object-management features.
@@ -256,35 +256,3 @@ sanitized context to the Railway benchmark runner. This image derives the chart
 dataset from the completed comparison, checks the site and documentation links,
 and exercises all chart controls in Chromium on Railway. It does not publish
 the website.
-
-## Paired write-preparation comparison
-
-Package the controlled image with `node benchmark/pack.mjs benchmark/context --controlled`.
-Deploy that same context to both services and verify their submitted deployment IDs.
-The image contains two Stow server binaries and two native benchmark binaries.
-Other comparison profiles require the regular image.
-
-The preceding implementation is reconstructed using
-[the recorded patch](variants/before-write-preparation.patch) and [file hashes](variants/write-preparation.json).
-The build rejects source drift before applying the patch in its separate temporary tree.
-Both variants pass race tests and native workload smoke checks.
-The preceding variant excludes the new empty-reader and checksum-retry regressions;
-the build separately confirms its expected checksum-retry failures.
-This baseline retains the usage/recovery consolidation and earlier streaming changes.
-It cannot attribute the historical streaming-build HTTP PUT regression.
-
-After authenticated S3 smoke checks, start the runner with `profile: "controlled"`.
-The [controlled profile](profiles/controlled.json) measures six paired rounds of
-memory/filesystem PUT, GET and quarantine with 1 MiB files and four clients.
-Matching backends run adjacent windows; variant order reverses on alternate rounds.
-Native comparisons also alternate order.
-Managed saves use 64 keyed replacements per sample, keeping retained receipts bounded.
-Their final payload is verified after timing.
-
-Analyze completed results on Railway with
-`node benchmark/analyze-controlled.mjs /results/<run-id>`.
-The analyzer verifies both binary identities, configured resource limits, pairing,
-successful samples, payload verification, disk headroom and CPU observations.
-It records conditional Student-t intervals for mean log throughput ratios.
-These intervals describe the six rounds on one worker; sustained capacity remains unqualified.
-The SDK and private website dataset remain unchanged by this comparison.

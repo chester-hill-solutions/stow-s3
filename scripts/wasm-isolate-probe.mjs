@@ -15,209 +15,105 @@
 //     kilobytes;
 //   - growth per object, so a memory budget can be stated rather than guessed.
 
-import vm from "node:vm";
-import { readFile } from "node:fs/promises";
-import { fileURLToPath } from "node:url";
-import { dirname, join } from "node:path";
+import { bootIsolate, b64, unb64 } from "./wasm-isolate-host.mjs";
 
-const here = dirname(fileURLToPath(import.meta.url));
-const dist = join(here, "..", "packages", "stow-s3", "dist");
-
-const PROTOCOL_VERSION = 1;
-
-/** Every import the binary declares, so the host surface is measured not guessed. */
-function importSurface(bytes) {
-  let pos = 8;
-  const uleb = (d, i) => {
-    let r = 0;
-    let s = 0;
-    for (;;) {
-      const b = d[i++];
-      r |= (b & 0x7f) << s;
-      if (!(b & 0x80)) return [r, i];
-      s += 7;
-    }
-  };
-  while (pos < bytes.length) {
-    const id = bytes[pos++];
-    const [size, next] = uleb(bytes, pos);
-    const end = next + size;
-    if (id === 2) {
-      let [count, p] = uleb(bytes, next);
-      const out = {};
-      for (let i = 0; i < count; i++) {
-        let l;
-        [l, p] = uleb(bytes, p);
-        const mod = bytes.subarray(p, p + l).toString();
-        p += l;
-        [l, p] = uleb(bytes, p);
-        const name = bytes.subarray(p, p + l).toString();
-        p += l;
-        const kind = bytes[p++];
-        if (kind === 0) [, p] = uleb(bytes, p);
-        else if (kind === 1) { p++; const [f, q] = uleb(bytes, p); p = q; [, p] = uleb(bytes, p); if (f & 1) [, p] = uleb(bytes, p); }
-        else if (kind === 2) { const [f, q] = uleb(bytes, p); p = q; [, p] = uleb(bytes, p); if (f & 1) [, p] = uleb(bytes, p); }
-        else if (kind === 3) p += 2;
-        (out[mod] ??= []).push(name);
-      }
-      return out;
-    }
-    pos = end;
-  }
-  return {};
-}
-
-// Deliberately Web-standard only. If this list is missing something stow needs,
-// the boot fails and the failure names it.
-const sandbox = {
-  crypto: globalThis.crypto,
-  performance: globalThis.performance,
-  Date,
-  TextEncoder,
-  TextDecoder,
-  setTimeout,
-  clearTimeout,
-  queueMicrotask,
-  console: { log() {}, error() {}, warn() {} },
-  WebAssembly,
-  // Absent on purpose, as an isolate has none of them: require, process,
-  // Buffer, module, __dirname, global, setImmediate, fs, net.
+const iso = await bootIsolate();
+const results = {
+  booted: iso.published,
+  bootMs: +iso.bootMs.toFixed(1),
+  afterBootMiB: +(iso.memoryBytes() / 1048576).toFixed(2),
+  operations: {},
 };
-sandbox.globalThis = sandbox;
-sandbox.self = sandbox;
 
-const context = vm.createContext(sandbox);
-vm.runInContext(await readFile(join(dist, "wasm_exec.js"), "utf8"), context, {
-  filename: "wasm_exec.js",
-});
+const opened = iso.call({ op: "open", options: { backend: "memory" } });
+results.operations.open = opened.ok ? "ok" : opened.error;
+if (opened.ok) {
+  const handle = opened.result.handle;
+  results.capabilities = opened.result.capabilities;
 
-const wasmBytes = await readFile(join(dist, "stow-runtime.wasm"));
-const surface = importSurface(wasmBytes);
+  const created = iso.call({ op: "createBucket", handle, bucket: "edge" });
+  results.operations.createBucket = created.ok ? "ok" : created.error;
 
-const go = new context.Go();
-const { instance } = await WebAssembly.instantiate(wasmBytes, go.importObject);
-
-// main() parks on a channel until exit() is called, so go.run() is started and
-// deliberately not awaited: it settles only after the workload is done.
-const runSettled = go.run(instance).then((code) => ({ settled: true, code }));
-runSettled.catch(() => ({ settled: true, code: null }));
-
-const t0 = performance.now();
-let published = false;
-for (let i = 0; i < 2000; i++) {
-  if (typeof sandbox.stow === "object" && sandbox.stow !== null) {
-    published = true;
-    break;
+  // Small objects, to separate per-object overhead from payload. Each result
+  // is checked: an unchecked loop reports the attempt count, which is not the
+  // same as the success count. Measured before the large object so the two
+  // costs are not conflated — base64 through a JSON bridge is the expensive
+  // part, and a device budget needs them apart.
+  const small = "hello";
+  let smallOk = 0;
+  let firstSmallError = null;
+  for (let i = 0; i < 200; i++) {
+    const r = iso.call({ op: "putObject", handle, bucket: "edge", key: `small/${i}.txt`, data: b64(small) });
+    if (r.ok) smallOk++;
+    else if (!firstSmallError) firstSmallError = r.error;
   }
-  await new Promise((r) => setTimeout(r, 5));
-}
-const bootMs = performance.now() - t0;
+  results.operations.smallPuts = `${smallOk}/200 succeeded`;
+  if (firstSmallError) results.operations.firstSmallError = firstSmallError;
 
-const memBytes = () => instance.exports.mem.buffer.byteLength;
-const afterBootMiB = +(memBytes() / 1048576).toFixed(2);
+  const afterSmallMiB = iso.memoryBytes() / 1048576;
+  results.after200SmallMiB = +afterSmallMiB.toFixed(2);
+  results.miBPer200SmallObjects = +(afterSmallMiB - results.afterBootMiB).toFixed(3);
+  results.peakOverheadPerSmallObjectBytes = Math.round(
+    ((afterSmallMiB - results.afterBootMiB) * 1048576) / 200,
+  );
 
-const call = (payload) => JSON.parse(sandbox.stow.call(JSON.stringify({ version: PROTOCOL_VERSION, ...payload })));
+  // 1 MiB of real payload. The gap between what was stored and memory
+  // moved is the transport's cost, and it is the number that decides whether
+  // this bridge is usable on a device at all.
+  const payload = "x".repeat(1024 * 1024);
+  const beforeLargeMiB = iso.memoryBytes() / 1048576;
+  const put = iso.call({ op: "putObject", handle, bucket: "edge", key: "big.bin", data: b64(payload), contentType: "application/octet-stream" });
+  results.operations.putObject = put.ok ? "ok" : put.error;
 
-// The bridge carries object bytes as base64, not as a raw string. An earlier
-// version of this probe sent raw bytes, and the round-trip assertion passed
-// because the same wrong encoding went in and came out — the stored object was
-// three quarters of the size that was sent and nothing noticed. Encoded
-// properly, and every operation's result is inspected rather than assumed.
-const b64 = (text) => Buffer.from(text, "utf8").toString("base64");
-const unb64 = (text) => Buffer.from(text, "base64").toString("utf8");
+  const afterLargeMiB = iso.memoryBytes() / 1048576;
+  results.afterLargeObjectMiB = +afterLargeMiB.toFixed(2);
+  results.miBPer1MiBObject = +(afterLargeMiB - beforeLargeMiB).toFixed(2);
 
-const results = { booted: published, bootMs: +bootMs.toFixed(1), afterBootMiB, operations: {} };
+  const got = iso.call({ op: "getObject", handle, bucket: "edge", key: "big.bin" });
+  results.operations.getObject = got.ok ? "ok" : got.error;
+  results.operations.roundTripMatches = got.ok ? unb64(got.result.data).toString("utf8") === payload : false;
+  results.afterReadMiB = +(iso.memoryBytes() / 1048576).toFixed(2);
 
-if (published) {
-  // Everything the TypeScript client calls through, so a rename shows up here
-  // rather than at a consumer.
-  results.stowKeys = Object.keys(sandbox.stow).sort();
-
-  const opened = call({ op: "open", options: { backend: "memory" } });
-  results.operations.open = opened.ok ? "ok" : opened.error;
-  if (opened.ok) {
-    const handle = opened.result.handle;
-    results.capabilities = opened.result.capabilities;
-
-    const created = call({ op: "createBucket", handle, bucket: "edge" });
-    results.operations.createBucket = created.ok ? "ok" : created.error;
-
-    // Small objects, to separate per-object overhead from payload. Each result
-    // is checked: an unchecked loop reports the attempt count, which is not the
-    // same as the success count. Measured before the large object so the two
-    // costs are not conflated — base64 through a JSON bridge is the expensive
-    // part, and a device budget needs them apart.
-    const small = "hello";
-    let smallOk = 0;
-    let firstSmallError = null;
-    for (let i = 0; i < 200; i++) {
-      const r = call({ op: "putObject", handle, bucket: "edge", key: `small/${i}.txt`, data: b64(small) });
-      if (r.ok) smallOk++;
-      else if (!firstSmallError) firstSmallError = r.error;
-    }
-    results.operations.smallPuts = `${smallOk}/200 succeeded`;
-    if (firstSmallError) results.operations.firstSmallError = firstSmallError;
-
-    const afterSmallMiB = memBytes() / 1048576;
-    results.after200SmallMiB = +afterSmallMiB.toFixed(2);
-    results.miBPer200SmallObjects = +(afterSmallMiB - afterBootMiB).toFixed(3);
-    results.peakOverheadPerSmallObjectBytes = Math.round(
-      ((afterSmallMiB - afterBootMiB) * 1048576) / 200,
-    );
-
-    // 1 MiB of real payload. The gap between what was stored and what memory
-    // moved is the transport's cost, and it is the number that decides whether
-    // this bridge is usable on a device at all.
-    const payload = "x".repeat(1024 * 1024);
-    const beforeLargeMiB = memBytes() / 1048576;
-    const put = call({ op: "putObject", handle, bucket: "edge", key: "big.bin", data: b64(payload), contentType: "application/octet-stream" });
-    results.operations.putObject = put.ok ? "ok" : put.error;
-
-    const afterLargeMiB = memBytes() / 1048576;
-    results.afterLargeObjectMiB = +afterLargeMiB.toFixed(2);
-    results.miBPer1MiBObject = +(afterLargeMiB - beforeLargeMiB).toFixed(2);
-
-    const got = call({ op: "getObject", handle, bucket: "edge", key: "big.bin" });
-    results.operations.getObject = got.ok ? "ok" : got.error;
-    results.operations.roundTripMatches = got.ok ? unb64(got.result.data) === payload : false;
-    results.afterReadMiB = +(memBytes() / 1048576).toFixed(2);
-
-    const usage = call({ op: "usage", handle });
-    results.usage = usage.ok ? usage.result : usage.error;
-  }
-  sandbox.stow.exit();
+  const usage = iso.call({ op: "usage", handle });
+  results.usage = usage.ok ? usage.result : usage.error;
 }
 
-// A timer armed inside the Go runtime can fire after exit and throw from
-// wasm_exec's own callback, which no promise handler can catch. Reported as a
-// flag rather than allowed to decide the exit code.
+results.stowKeys = iso.stowKeys();
+iso.exit();
+await iso.close();
+
 let teardownThrew = false;
 process.on("uncaughtException", () => {
   teardownThrew = true;
 });
 process.on("unhandledRejection", () => {});
 
-const settled = await Promise.race([runSettled, new Promise((r) => setTimeout(() => r({ settled: false }), 5000))]);
+const timeout = new Promise((resolve) => {
+  const timer = setTimeout(() => resolve({ settled: false }), 5000);
+  timer.unref?.();
+});
+const settled = await Promise.race([iso.settled(), timeout]);
 
 console.log(
   JSON.stringify(
     {
       ...results,
       hostSurface: Object.fromEntries(
-        Object.entries(surface).map(([m, fns]) => [m, fns.length]),
+        Object.entries(iso.surface).map(([m, fns]) => [m, fns.length]),
       ),
-      hostFunctionCount: Object.values(surface).reduce((n, f) => n + f.length, 0),
-      wasmMiB: +(wasmBytes.length / 1048576).toFixed(2),
-      nodeApisVisible: ["require", "process", "Buffer", "module", "setImmediate"].filter((k) => k in sandbox),
-      goRunSettled: settled,
+      hostFunctionCount: Object.values(iso.surface).reduce((n, f) => n + f.length, 0),
+      wasmMiB: +(iso.wasmBytes.length / 1048576).toFixed(2),
+      nodeApisVisible: ["require", "process", "Buffer", "module", "setImmediate"].filter((k) => k in iso.sandbox),
+      bridgeSettled: settled,
+      teardownThrew,
     },
     null,
     2,
   ),
 );
 
-if (!published) {
-  console.error("FAIL: the runtime never published globalThis.stow");
+if (!iso.published) {
+  console.error("FAIL: the runtime never initialized in the isolate-like realm");
   process.exit(1);
 }
 if (results.operations.roundTripMatches !== true) {

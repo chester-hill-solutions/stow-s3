@@ -68,7 +68,7 @@ It reads, hashes and stages only overlapping chunks.
 The application implements insertions and format-specific edits.
 Use an atomic multi-file commit for related layers, tiles or assets.
 
-## Shared Go runtime in a persistent worker
+## Shared Blood runtime in a persistent worker
 
 ```ts
 import { AsyncEmbeddedStow } from "@chester-hill-solutions/stow-s3/worker";
@@ -98,7 +98,7 @@ try {
 ```
 
 This profile reports `backend: "host"`.
-The Go runtime checks lifecycle, logical quotas, authorization and write conditions.
+The Blood runtime checks lifecycle, logical quotas, authorization and write conditions.
 Opening loads object metadata, without copying all payloads into a second memory store.
 Reads pin immutable content until the reader finishes.
 Writes reserve quota, stage outside the runtime mutex, and recheck admission before atomic publication.
@@ -122,7 +122,7 @@ Undo/redo selects retained revisions. Saving after undo removes the redo branch.
 `maxVersions` limits retained revision count.
 Namespace quotas include unique content, revision descriptors and head/pin records.
 Browser database overhead and disk quotas are separate limits.
-Cache limits exclude caller buffers, full-file results, Go runtime memory and metadata records.
+Cache limits exclude caller buffers, full-file results, Blood runtime memory and metadata records.
 Immutable records are limited to 1 MiB, including references.
 
 `collect()` removes content without references from heads, retained revisions, active reads, stages or durable protections.
@@ -189,7 +189,7 @@ Reading the legacy stages temporarily incurs that profile's full-replay memory c
 - Reopening took about 6.8 ms on the measured host; timings are environment observations, not API promises.
 - The supported main-thread long-task observer recorded zero long tasks during the storage workload. This excludes an application's rendering work.
 
-The persistent Chromium profile stored approximately 1.01 GiB in IndexedDB. An ephemeral Chromium context hit the browser's own quota with this incompressible dataset. The benchmark exercises the JavaScript project facade without instantiating WASM. Its Chrome heap sample is coarse JavaScript-only evidence and excludes native allocations; it is not a total-memory measurement. Separate real-worker tests verify the persistent Go runtime and bounded streams.
+The persistent Chromium profile stored approximately 1.01 GiB in IndexedDB. An ephemeral Chromium context hit the browser's own quota with this incompressible dataset. The benchmark exercises the JavaScript project facade without instantiating WASM. Its Chrome heap sample is coarse JavaScript-only evidence and excludes native allocations; it is not a total-memory measurement. Separate real-worker tests verify the persistent Blood runtime and bounded streams.
 
 Run the normal browser suite with `npm run test:browser`. Run the opt-in large workload with `STOW_LARGE_PROJECT=1 npm run test:browser` (temporary persistent Chromium profile). The large workload is intentionally excluded from ordinary CI timing gates. See [the execution record](../design/browser-project-plan.md) and [worker details](browser-worker-runtime.md).
 <!-- repo-only:end -->

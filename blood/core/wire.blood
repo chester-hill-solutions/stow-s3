@@ -1,0 +1,625 @@
+/// JSON wire protocol between the Go adapter and the Blood store.
+namespace stow_blood;
+
+priv fn jstr(s: str) -> str {
+    std.json.encode(s)
+}
+
+priv fn fstr(c: std.json.Cursor, key: str) -> str fails { StoreError } {
+    try { c.str_or(key, "")? } catch { std.json.Bad { .. } => fail StoreError { code: "BadRequest", message: "malformed request" } }
+}
+
+priv fn fu64(c: std.json.Cursor, key: str) -> u64 fails { StoreError } {
+    try { c.u64_or(key, 0u64)? } catch { std.json.Bad { .. } => fail StoreError { code: "BadRequest", message: "malformed request" } }
+}
+
+priv fn fbool(c: std.json.Cursor, key: str) -> bool fails { StoreError } {
+    try { c.bool_or(key, false)? } catch { std.json.Bad { .. } => fail StoreError { code: "BadRequest", message: "malformed request" } }
+}
+
+priv fn json_pairs(pairs: Vec<MetaPair>) -> str {
+    let out: str = "["
+    for i in 0..pairs.len() {
+        if i > 0u64 { out.push(",") }
+        out.push("[")
+        out.push(jstr(pairs[i].key))
+        out.push(",")
+        out.push(jstr(pairs[i].value))
+        out.push("]")
+    }
+    out.push("]")
+    out
+}
+
+pub fn json_meta(m: ObjectMeta) -> str {
+    let out: str = "{"
+    out.push("\"bucket\":")
+    out.push(jstr(m.bucket))
+    out.push(",\"key\":")
+    out.push(jstr(m.key))
+    out.push(",\"version_id\":")
+    out.push(jstr(m.version_id))
+    out.push(",\"size\":")
+    out.push("${m.size}")
+    out.push(",\"etag\":")
+    out.push(jstr(m.etag))
+    out.push(",\"content_type\":")
+    out.push(jstr(m.content_type))
+    out.push(",\"last_modified\":")
+    out.push(jstr(m.last_modified))
+    out.push(",\"metadata\":")
+    out.push(json_pairs(m.metadata))
+    out.push(",\"checksum_algorithm\":")
+    out.push(jstr(m.checksum_algorithm))
+    out.push(",\"checksum_value\":")
+    out.push(jstr(m.checksum_value))
+    out.push("}")
+    out
+}
+
+pub fn json_part(p: PartEntry) -> str {
+    let out: str = "{"
+    out.push("\"part_number\":")
+    out.push("${p.part_number}")
+    out.push(",\"etag\":")
+    out.push(jstr(p.etag))
+    out.push(",\"size\":")
+    out.push("${p.size}")
+    out.push(",\"last_modified\":")
+    out.push(jstr(p.last_modified))
+    out.push("}")
+    out
+}
+
+pub fn json_upload(u: UploadEntry) -> str {
+    let out: str = "{"
+    out.push("\"upload_id\":")
+    out.push(jstr(u.upload_id))
+    out.push(",\"bucket\":")
+    out.push(jstr(u.bucket))
+    out.push(",\"key\":")
+    out.push(jstr(u.key))
+    out.push(",\"initiated\":")
+    out.push(jstr(u.initiated))
+    out.push(",\"content_type\":")
+    out.push(jstr(u.content_type))
+    out.push(",\"metadata\":")
+    out.push(json_pairs(u.metadata))
+    out.push(",\"checksum_algorithm\":")
+    out.push(jstr(u.checksum_algorithm))
+    out.push(",\"checksum_value\":")
+    out.push(jstr(u.checksum_value))
+    out.push("}")
+    out
+}
+
+priv fn json_str_array(items: Vec<str>) -> str {
+    let out: str = "["
+    for i in 0..items.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(jstr(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+pub fn json_list(r: ListResult) -> str {
+    let out: str = "{"
+    out.push("\"objects\":[")
+    for i in 0..r.objects.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(json_meta(r.objects[i]))
+    }
+    out.push("],\"common_prefixes\":")
+    out.push(json_str_array(r.common_prefixes))
+    out.push(",\"is_truncated\":")
+    out.push(if r.is_truncated { "true" } else { "false" })
+    out.push(",\"continuation_token\":")
+    out.push(jstr(r.continuation_token))
+    out.push(",\"next_continuation_token\":")
+    out.push(jstr(r.next_continuation_token))
+    out.push(",\"key_count\":")
+    out.push("${r.key_count}")
+    out.push("}")
+    out
+}
+
+pub fn json_parts_page(r: ListPartsResult) -> str {
+    let out: str = "{"
+    out.push("\"parts\":[")
+    for i in 0..r.parts.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(json_part(r.parts[i]))
+    }
+    out.push("],\"part_number_marker\":")
+    out.push("${r.part_number_marker}")
+    out.push(",\"next_part_number_marker\":")
+    out.push("${r.next_part_number_marker}")
+    out.push(",\"max_parts\":")
+    out.push("${r.max_parts}")
+    out.push(",\"is_truncated\":")
+    out.push(if r.is_truncated { "true" } else { "false" })
+    out.push("}")
+    out
+}
+
+pub fn json_uploads(r: ListUploadsResult) -> str {
+    let out: str = "{"
+    out.push("\"uploads\":[")
+    for i in 0..r.uploads.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(json_upload(r.uploads[i]))
+    }
+    out.push("],\"prefix\":")
+    out.push(jstr(r.prefix))
+    out.push(",\"delimiter\":")
+    out.push(jstr(r.delimiter))
+    out.push(",\"key_marker\":")
+    out.push(jstr(r.key_marker))
+    out.push(",\"upload_id_marker\":")
+    out.push(jstr(r.upload_id_marker))
+    out.push(",\"next_key_marker\":")
+    out.push(jstr(r.next_key_marker))
+    out.push(",\"next_upload_id_marker\":")
+    out.push(jstr(r.next_upload_id_marker))
+    out.push(",\"max_uploads\":")
+    out.push("${r.max_uploads}")
+    out.push(",\"is_truncated\":")
+    out.push(if r.is_truncated { "true" } else { "false" })
+    out.push("}")
+    out
+}
+
+priv fn parse_pairs(c: std.json.Cursor, key: str) -> Vec<MetaPair> fails { StoreError } {
+    let out: Vec<MetaPair> = Vec.new<MetaPair>()
+    let field: Option<std.json.Cursor> = try { c.opt_field(key)? } catch { std.json.Bad { .. } => fail StoreError { code: "BadRequest", message: "malformed request" } }
+    let arr: std.json.Cursor = match field {
+        .Some(found) => found,
+        .None => return out,
+    }
+    loop {
+        let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { std.json.Bad { .. } => fail StoreError { code: "BadRequest", message: "malformed request" } }
+        match next {
+            .Some(ec) => {
+                let k: str = try { ec.index(0u64)?.as_str()? } catch { std.json.Bad { .. } => fail StoreError { code: "BadRequest", message: "malformed request" } }
+                let v: str = try { ec.index(1u64)?.as_str()? } catch { std.json.Bad { .. } => fail StoreError { code: "BadRequest", message: "malformed request" } }
+                out.push(MetaPair { key: k.clone(), value: v.clone() })
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn parse_parts(c: std.json.Cursor, key: str) -> Vec<PartRef> fails { StoreError } {
+    let out: Vec<PartRef> = Vec.new<PartRef>()
+    let field: Option<std.json.Cursor> = try { c.opt_field(key)? } catch { std.json.Bad { .. } => fail StoreError { code: "BadRequest", message: "malformed request" } }
+    let arr: std.json.Cursor = match field {
+        .Some(found) => found,
+        .None => return out,
+    }
+    loop {
+        let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { std.json.Bad { .. } => fail StoreError { code: "BadRequest", message: "malformed request" } }
+        match next {
+            .Some(ec) => {
+                out.push(PartRef {
+                    part_number: fu64(ec, "part_number")?,
+                    etag: fstr(ec, "etag")?,
+                })
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+/// Decodes a base64-encoded object key and validates it exactly as the store
+/// contract does (non-empty, <= 1024 bytes, valid UTF-8, no NUL).
+priv fn key_from_b64(text: str) -> str fails { StoreError } {
+    let bytes: Vec<u8> = try { std.enc.base64_decode_vec(text, std.enc.Base64.Standard)? }
+    catch { std.Malformed { .. } => fail StoreError { code: "InvalidKey", message: "invalid object key" } }
+    if bytes.len() == 0u64 || bytes.len() > 1024u64 {
+        fail StoreError { code: "InvalidKey", message: "invalid object key" }
+    }
+    if !std.bytes.is_valid_utf8(bytes) {
+        fail StoreError { code: "InvalidKey", message: "invalid object key" }
+    }
+    for i in 0..bytes.len() {
+        if bytes[i] == 0u8 {
+            fail StoreError { code: "InvalidKey", message: "invalid object key" }
+        }
+    }
+    try { std.text.from_utf8_slice(bytes)? }
+    catch { std.Malformed { .. } => fail StoreError { code: "InvalidKey", message: "invalid object key" } }
+}
+
+/// Reads `<field>_b64` (raw key bytes, base64) when present, otherwise the
+/// plain `<field>` string.
+priv fn key_text(c: std.json.Cursor, field: str) -> str fails { StoreError } {
+    let encoded: Option<str> = try { c.opt_str("${field}_b64")? }
+    catch { std.json.Bad { .. } => fail StoreError { code: "BadRequest", message: "malformed request" } }
+    match encoded {
+        .Some(text) => key_from_b64(text)?,
+        .None => fstr(c, field)?,
+    }
+}
+
+pub struct KeyListParse {
+    keys: Vec<str>,
+    error: Option<StoreError>,
+}
+
+priv fn parse_key_list(c: std.json.Cursor) -> KeyListParse fails { StoreError } {
+    let out: Vec<str> = Vec.new<str>()
+    let b64_field: Option<std.json.Cursor> = try { c.opt_field("keys_b64")? }
+    catch { std.json.Bad { .. } => fail StoreError { code: "BadRequest", message: "malformed request" } }
+    match b64_field {
+        .Some(found) => {
+            let arr: std.json.Cursor = found
+            loop {
+                let next: Option<std.json.Cursor> = try { arr.next_elem()? }
+                catch { std.json.Bad { .. } => fail StoreError { code: "BadRequest", message: "malformed request" } }
+                match next {
+                    .Some(ec) => {
+                        let text: str = try { ec.as_str()? }
+                        catch { std.json.Bad { .. } => fail StoreError { code: "BadRequest", message: "malformed request" } }
+                        let decoded: str = try { key_from_b64(text)? }
+                        catch { StoreError { code, message } => return KeyListParse { keys: out, error: Option<StoreError>.Some(StoreError { code: code.clone(), message: message.clone() }) } }
+                        out.push(decoded)
+                    },
+                    .None => break,
+                }
+            }
+            return KeyListParse { keys: out, error: Option<StoreError>.None }
+        },
+        .None => {},
+    }
+    let field: Option<std.json.Cursor> = try { c.opt_field("keys")? } catch { std.json.Bad { .. } => fail StoreError { code: "BadRequest", message: "malformed request" } }
+    let arr: std.json.Cursor = match field {
+        .Some(found) => found,
+        .None => return KeyListParse { keys: out, error: Option<StoreError>.None },
+    }
+    loop {
+        let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { std.json.Bad { .. } => fail StoreError { code: "BadRequest", message: "malformed request" } }
+        match next {
+            .Some(ec) => {
+                let text: str = try { ec.as_str()? } catch { std.json.Bad { .. } => fail StoreError { code: "BadRequest", message: "malformed request" } }
+                out.push(text.clone())
+            },
+            .None => break,
+        }
+    }
+    KeyListParse { keys: out, error: Option<StoreError>.None }
+}
+priv fn decode_body(text: str) -> Result<Vec<u8>, StoreError> {
+    let bytes: Vec<u8> = try { std.enc.base64_decode_vec(text, std.enc.Base64.Standard)? }
+    catch { std.Malformed { .. } => return Result<Vec<u8>, StoreError>.Err(StoreError { code: "MalformedBody", message: "body is not valid base64" }) }
+    Result<Vec<u8>, StoreError>.Ok(bytes)
+}
+
+priv fn parse_put_options(c: std.json.Cursor) -> PutOptions fails { StoreError } {
+    PutOptions {
+        content_type: fstr(c, "content_type")?,
+        metadata: parse_pairs(c, "metadata")?,
+        checksum_algorithm: fstr(c, "checksum_algorithm")?,
+        checksum_value: fstr(c, "checksum_value")?,
+        compute_checksum: fbool(c, "compute_checksum")?,
+        if_match: fstr(c, "if_match")?,
+        if_none_match: fstr(c, "if_none_match")?,
+        guard_present: fbool(c, "guard_present")?,
+        guard_absent: fbool(c, "guard_absent")?,
+        guard_fingerprint: fstr(c, "guard_fingerprint")?,
+        request_key: fstr(c, "request_key")?,
+    }
+}
+
+priv fn json_receipt(r: SaveReceiptResult) -> str {
+    let out: str = "{\"found\":"
+    out.push(if r.found { "true" } else { "false" })
+    out.push(",\"outcome\":")
+    out.push(jstr(r.outcome))
+    out.push(",\"replayed\":")
+    out.push(if r.replayed { "true" } else { "false" })
+    out.push(",\"meta\":")
+    if r.has_meta {
+        out.push(json_meta(r.meta))
+    } else {
+        out.push("null")
+    }
+    out.push(",\"error\":")
+    out.push(jstr(r.error_code))
+    out.push("}")
+    out
+}
+
+priv fn delete_error_envelope(e: StoreError, deleted: Vec<str>) -> str {
+    let out: str = "{\"ok\":false,\"error\":"
+    out.push(jstr(e.code))
+    out.push(",\"message\":")
+    out.push(jstr(e.message))
+    out.push(",\"deleted\":")
+    out.push(json_str_array(deleted))
+    out.push("}")
+    out
+}
+
+pub fn error_envelope(e: StoreError) -> str {
+    let out: str = "{\"ok\":false,\"error\":"
+    out.push(jstr(e.code))
+    out.push(",\"message\":")
+    out.push(jstr(e.message))
+    out.push("}")
+    out
+}
+
+pub fn ok_envelope(data: str) -> str {
+    let out: str = "{\"ok\":true,\"data\":"
+    out.push(data)
+    out.push("}")
+    out
+}
+
+/// Raw-object response for the C ABI fast path: one JSON envelope line
+/// (metadata and body length) followed by the object's bytes, with no base64
+/// or JSON string copy.
+priv fn raw_object_wire(entry: ObjectEntry) -> Vec<u8> {
+    let header: str = "{\"ok\":true,\"data\":{\"meta\":"
+    header.push(json_meta(entry.meta))
+    header.push(",\"body_len\":${entry.data.len()}}}")
+    let out: Vec<u8> = Vec.new<u8>()
+    out.push_bytes(std.bytes.of_str(header))
+    out.push_byte(10u8)
+    out.push_bytes(entry.data)
+    out
+}
+
+pub fn get_object_wire(s: StoreState, req: [u8]) -> Vec<u8> needs { std.sys.Fs } {
+    try {
+        let c: std.json.Cursor = std.json.Cursor.new(req)
+        let bucket: str = fstr(c, "bucket")?
+        let key: str = key_text(c, "key")?
+        let entry: ObjectEntry = get_object(s, bucket, key)?
+        raw_object_wire(entry)
+    } catch {
+        StoreError { code, message } => std.bytes.of_str(error_envelope(StoreError { code: code.clone(), message: message.clone() })),
+    }
+}
+
+pub fn get_object_range_wire(s: StoreState, req: [u8]) -> Vec<u8> needs { std.sys.Fs } {
+    try {
+        let c: std.json.Cursor = std.json.Cursor.new(req)
+        let bucket: str = fstr(c, "bucket")?
+        let key: str = key_text(c, "key")?
+        let offset: u64 = fu64(c, "offset")?
+        let length: u64 = fu64(c, "length")?
+        let entry: ObjectEntry = get_object_range(s, bucket, key, offset, length)?
+        raw_object_wire(entry)
+    } catch {
+        StoreError { code, message } => std.bytes.of_str(error_envelope(StoreError { code: code.clone(), message: message.clone() })),
+    }
+}
+
+pub fn dispatch(mut s: StoreState, req: [u8]) -> str needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    dispatch_body(mut s, req, b"")
+}
+
+pub fn dispatch_body(mut s: StoreState, req: [u8], raw_body: [u8]) -> str needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    try { dispatch_inner(mut s, req, raw_body)? }
+    catch {
+        StoreError { code, message } => error_envelope(StoreError { code: code.clone(), message: message.clone() }),
+    }
+}
+
+priv fn read_request_body(c: std.json.Cursor, raw_body: [u8]) -> Vec<u8> fails { StoreError } {
+    if fbool(c, "body_raw")? {
+        let out: Vec<u8> = Vec.new<u8>()
+        out.push_bytes(raw_body)
+        return out
+    }
+    decode_body(fstr(c, "body")?)?
+}
+
+priv fn dispatch_inner(mut s: StoreState, req: [u8], raw_body: [u8]) -> str needs { std.sys.Clock, std.sys.Random, std.sys.Fs } fails { StoreError } {
+    let c: std.json.Cursor = std.json.Cursor.new(req)
+    let op: str = fstr(c, "op")?
+    if op == "create_bucket" {
+        create_bucket(mut s, fstr(c, "bucket")?)?
+        persist_state(mut s)?
+        return ok_envelope("{}")
+    }
+    if op == "delete_bucket" {
+        delete_bucket(mut s, fstr(c, "bucket")?)?
+        persist_state(mut s)?
+        return ok_envelope("{}")
+    }
+    if op == "head_bucket" {
+        let name: str = fstr(c, "bucket")?
+        let created: str = head_bucket(s, name)?
+        return ok_envelope("{\"name\":${jstr(name)},\"created\":${jstr(created)}}")
+    }
+    if op == "list_buckets" {
+        let buckets: Vec<(str, str)> = list_buckets(s)
+        let out: str = "{\"buckets\":["
+        for i in 0..buckets.len() {
+            if i > 0u64 { out.push(",") }
+            out.push("{\"name\":")
+            out.push(jstr(buckets[i].0))
+            out.push(",\"created\":")
+            out.push(jstr(buckets[i].1))
+            out.push("}")
+        }
+        out.push("]}")
+        return ok_envelope(out)
+    }
+    if op == "put_precheck" {
+        precheck_put(s, fstr(c, "bucket")?, key_text(c, "key")?)?
+        return ok_envelope("{}")
+    }
+    if op == "put_object" {
+        let data: Vec<u8> = read_request_body(c, raw_body)?
+        let opts: PutOptions = parse_put_options(c)?
+        let meta: ObjectMeta = put_object_owned(mut s, fstr(c, "bucket")?, key_text(c, "key")?, move data, opts)?
+        persist_state(mut s)?
+        return ok_envelope(json_meta(meta))
+    }
+    if op == "get_object" {
+        let entry: ObjectEntry = get_object(s, fstr(c, "bucket")?, key_text(c, "key")?)?
+        let out: str = "{\"meta\":"
+        out.push(json_meta(entry.meta))
+        out.push(",\"body\":")
+        out.push(jstr(std.enc.base64_str(entry.data, std.enc.Base64.Standard)))
+        out.push("}")
+        return ok_envelope(out)
+    }
+    if op == "head_object" {
+        let meta: ObjectMeta = head_object(s, fstr(c, "bucket")?, key_text(c, "key")?)?
+        return ok_envelope(json_meta(meta))
+    }
+    if op == "delete_object" {
+        delete_object(mut s, fstr(c, "bucket")?, key_text(c, "key")?)?
+        persist_state(mut s)?
+        return ok_envelope("{}")
+    }
+    if op == "delete_objects" {
+        let parsed: KeyListParse = parse_key_list(c)?
+        let result: DeleteManyResult = delete_objects(mut s, fstr(c, "bucket")?, parsed.keys)
+        persist_state(mut s)?
+        match result.error {
+            .Some(e) => return delete_error_envelope(e, result.deleted),
+            .None => {
+                match parsed.error {
+                    .Some(pe) => return delete_error_envelope(pe, result.deleted),
+                    .None => return ok_envelope("{\"deleted\":${json_str_array(result.deleted)}}"),
+                }
+            },
+        }
+    }
+    if op == "replay_save_request" {
+        let data: Vec<u8> = read_request_body(c, raw_body)?
+        let opts: PutOptions = parse_put_options(c)?
+        let result: SaveReceiptResult = replay_save_request(s, fstr(c, "bucket")?, key_text(c, "key")?, data, opts)?
+        return ok_envelope(json_receipt(result))
+    }
+    if op == "resolve_save_request" {
+        let result: SaveReceiptResult = resolve_save_request(s, fstr(c, "bucket")?, key_text(c, "key")?, fstr(c, "request_key")?)?
+        return ok_envelope(json_receipt(result))
+    }
+    if op == "copy_object" {
+        let opts: CopyOptions = CopyOptions {
+            source_if_match: fstr(c, "source_if_match")?,
+            source_if_none_match: fstr(c, "source_if_none_match")?,
+            source_if_modified_since: fstr(c, "source_if_modified_since")?,
+            source_if_unmodified_since: fstr(c, "source_if_unmodified_since")?,
+        }
+        let request: CopyRequest = CopyRequest {
+            source_bucket: fstr(c, "source_bucket")?,
+            source_key: key_text(c, "source_key")?,
+            dest_bucket: fstr(c, "dest_bucket")?,
+            dest_key: key_text(c, "dest_key")?,
+            options: opts,
+            replace_metadata: fbool(c, "replace_metadata")?,
+            content_type: fstr(c, "content_type")?,
+            metadata: parse_pairs(c, "metadata")?,
+        }
+        let meta: ObjectMeta = copy_object(mut s, request)?
+        persist_state(mut s)?
+        return ok_envelope(json_meta(meta))
+    }
+    if op == "list_objects_v2" {
+        let opts: ListOptions = ListOptions {
+            prefix: fstr(c, "prefix")?,
+            delimiter: fstr(c, "delimiter")?,
+            continuation_token: fstr(c, "continuation_token")?,
+            max_keys: fu64(c, "max_keys")?,
+            start_after: fstr(c, "start_after")?,
+        }
+        let result: ListResult = list_objects(s, fstr(c, "bucket")?, opts)?
+        return ok_envelope(json_list(result))
+    }
+    if op == "create_multipart" {
+        let upload: UploadEntry = create_multipart(
+            mut s,
+            fstr(c, "bucket")?,
+            key_text(c, "key")?,
+            fstr(c, "content_type")?,
+            parse_pairs(c, "metadata")?,
+            fstr(c, "checksum_algorithm")?,
+            fstr(c, "checksum_value")?,
+        )?
+        persist_state(mut s)?
+        return ok_envelope(json_upload(upload))
+    }
+    if op == "get_multipart" {
+        let upload: UploadEntry = get_multipart(s, fstr(c, "upload_id")?)?
+        return ok_envelope(json_upload(upload))
+    }
+    if op == "upload_part" {
+        let data: Vec<u8> = read_request_body(c, raw_body)?
+        let part: PartEntry = upload_part(mut s, fstr(c, "upload_id")?, fu64(c, "part_number")?, move data)?
+        persist_state(mut s)?
+        return ok_envelope(json_part(part))
+    }
+    if op == "complete_multipart" {
+        let parts: Vec<PartRef> = parse_parts(c, "parts")?
+        let meta: ObjectMeta = complete_multipart(
+            mut s,
+            fstr(c, "upload_id")?,
+            parts,
+            fstr(c, "claim_algorithm")?,
+            fstr(c, "claim_value")?,
+            fstr(c, "claim_type")?,
+        )?
+        persist_state(mut s)?
+        return ok_envelope(json_meta(meta))
+    }
+    if op == "abort_multipart" {
+        abort_multipart(mut s, fstr(c, "upload_id")?)?
+        persist_state(mut s)?
+        return ok_envelope("{}")
+    }
+    if op == "list_parts" {
+        let parts: Vec<PartEntry> = list_parts(s, fstr(c, "upload_id")?)?
+        let out: str = "{\"parts\":["
+        for i in 0..parts.len() {
+            if i > 0u64 { out.push(",") }
+            out.push(json_part(parts[i]))
+        }
+        out.push("]}")
+        return ok_envelope(out)
+    }
+    if op == "list_parts_page" {
+        let page: ListPartsResult = list_parts_page(
+            s,
+            fstr(c, "upload_id")?,
+            fu64(c, "part_number_marker")?,
+            fu64(c, "max_parts")?,
+        )?
+        return ok_envelope(json_parts_page(page))
+    }
+    if op == "validate_multipart" {
+        validate_multipart_upload(s, fstr(c, "upload_id")?, fstr(c, "bucket")?, key_text(c, "key")?)?
+        return ok_envelope("{}")
+    }
+    if op == "list_multipart_uploads" {
+        let opts: ListUploadsOptions = ListUploadsOptions {
+            prefix: fstr(c, "prefix")?,
+            delimiter: fstr(c, "delimiter")?,
+            key_marker: fstr(c, "key_marker")?,
+            upload_id_marker: fstr(c, "upload_id_marker")?,
+            max_uploads: fu64(c, "max_uploads")?,
+        }
+        let result: ListUploadsResult = list_multipart_uploads(s, fstr(c, "bucket")?, opts)?
+        return ok_envelope(json_uploads(result))
+    }
+    if op == "scan_object_usage" {
+        let usage: Usage = scan_object_usage(s, fstr(c, "bucket")?)?
+        return ok_envelope("{\"bytes\":${usage.bytes},\"objects\":${usage.objects}}")
+    }
+    if op == "usage_revision" {
+        return ok_envelope("{\"revision\":${s.revision}}")
+    }
+    if op == "close" {
+        return ok_envelope("{}")
+    }
+    error_envelope(StoreError { code: "UnknownOperation", message: "unknown operation" })
+}

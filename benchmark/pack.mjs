@@ -20,7 +20,7 @@ if (full) {
     await writeFile(target, data);
   }
 } else {
-  for (const entry of ["go.mod", "go.sum", "cmd", "internal", "pkg",
+  for (const entry of ["go.mod", "go.sum", "blood", "internal", "pkg",
     "packages/stow-s3/package.json", "packages/stow-s3/package-lock.json",
     "packages/stow-s3/dist", "packages/stow-s3/scripts/performance"]) await copySource(entry);
 }

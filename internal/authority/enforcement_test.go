@@ -169,7 +169,7 @@ func enforcedOperations(t *testing.T) map[authority.Operation]bool {
 	t.Helper()
 	byName := operationByConstName(t)
 	found := map[authority.Operation]bool{}
-	for _, root := range []string{"cmd", "internal", "pkg"} {
+	for _, root := range []string{"internal", "pkg"} {
 		err := filepath.WalkDir(filepath.Join("..", "..", root), func(path string, entry os.DirEntry, err error) error {
 			if err != nil {
 				return err

@@ -1,0 +1,170 @@
+/// MCP workspace handoff export/adopt tools using portable tar.gz bundles.
+namespace stow_blood;
+
+priv fn mcpwh_direct_child(root: str, name: str) -> Option<str> {
+    if root == "" || name == "" || name == "." || name == ".." || name.starts_with(".") || name.contains("/") || name.contains("\\") || name.contains(":") {
+        return Option<str>.None
+    }
+    Option<str>.Some(std.path.join(root, name))
+}
+
+pub fn mcpwh_tools_fragment(export_root: str, adopt_root: str) -> str {
+    let out: str = ""
+    if export_root != "" {
+        out.push("{\"name\":\"stow_handoff_export\",\"title\":\"Export a handoff bundle\",\"description\":\"Export a checkpoint into a named, verified bundle under the configured transfer directory. Use it to move work to another machine or archive it; it does not delete the source checkpoint. Returns the bundle path and archive digest, which is what the receiver checks. No automatic retries.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"workspace_id\":{\"type\":\"string\"},\"checkpoint_id\":{\"type\":\"string\"},\"bundle\":{\"type\":\"string\"}},\"required\":[\"workspace_id\",\"checkpoint_id\",\"bundle\"],\"additionalProperties\":false},\"outputSchema\":{\"type\":\"object\",\"properties\":{\"version\":{\"type\":\"integer\"},\"outcome\":{\"type\":\"string\"},\"workspace\":{\"type\":[\"null\",\"object\"],\"properties\":{\"workspace_id\":{\"type\":\"string\"},\"directory\":{\"type\":\"string\"},\"bucket\":{\"type\":\"string\"},\"max_checkpoint_bytes\":{\"type\":\"integer\"},\"max_checkpoints\":{\"type\":\"integer\"},\"max_file_bytes\":{\"type\":\"integer\"}},\"required\":[\"workspace_id\",\"directory\",\"bucket\",\"max_checkpoint_bytes\",\"max_checkpoints\",\"max_file_bytes\"],\"additionalProperties\":false},\"capture\":{\"type\":[\"null\",\"object\"],\"properties\":{\"checkpoint\":{\"type\":\"object\",\"properties\":{\"version\":{\"type\":\"integer\"},\"objects\":{\"type\":\"integer\"},\"id\":{\"type\":\"string\"},\"workspace_id\":{\"type\":\"string\"},\"parent_id\":{\"type\":\"string\"},\"created\":{\"type\":\"string\"},\"files\":{\"type\":\"integer\"},\"bytes\":{\"type\":\"integer\"},\"excluded\":{\"type\":[\"null\",\"array\"],\"items\":{\"type\":\"string\"}}},\"required\":[\"id\",\"workspace_id\",\"parent_id\",\"created\",\"files\",\"bytes\",\"excluded\"],\"additionalProperties\":false},\"replayed\":{\"type\":\"boolean\"},\"outcome\":{\"type\":\"string\"}},\"required\":[\"checkpoint\",\"replayed\",\"outcome\"],\"additionalProperties\":false},\"checkpoint_id\":{\"type\":\"string\"},\"entries\":{\"type\":[\"null\",\"array\"],\"items\":{\"type\":\"object\",\"properties\":{\"object\":{\"type\":[\"null\",\"object\"],\"properties\":{\"bucket\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"payload\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"sha256\":{\"type\":\"string\"},\"content_type\":{\"type\":\"string\"},\"metadata\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"checksum_algorithm\":{\"type\":\"string\"},\"checksum_value\":{\"type\":\"string\"},\"checksum_type\":{\"type\":\"string\"}},\"required\":[\"bucket\",\"key\",\"payload\",\"size\",\"sha256\",\"content_type\"],\"additionalProperties\":false},\"bucket\":{\"type\":\"string\"},\"object_change\":{\"type\":[\"null\",\"object\"],\"properties\":{\"bucket\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"from\":{\"type\":[\"null\",\"object\"],\"properties\":{\"bucket\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"payload\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"sha256\":{\"type\":\"string\"},\"content_type\":{\"type\":\"string\"},\"metadata\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"checksum_algorithm\":{\"type\":\"string\"},\"checksum_value\":{\"type\":\"string\"},\"checksum_type\":{\"type\":\"string\"}},\"required\":[\"bucket\",\"key\",\"payload\",\"size\",\"sha256\",\"content_type\"],\"additionalProperties\":false},\"to\":{\"type\":[\"null\",\"object\"],\"properties\":{\"bucket\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"payload\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"sha256\":{\"type\":\"string\"},\"content_type\":{\"type\":\"string\"},\"metadata\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"checksum_algorithm\":{\"type\":\"string\"},\"checksum_value\":{\"type\":\"string\"},\"checksum_type\":{\"type\":\"string\"}},\"required\":[\"bucket\",\"key\",\"payload\",\"size\",\"sha256\",\"content_type\"],\"additionalProperties\":false}},\"required\":[\"bucket\",\"key\",\"kind\"],\"additionalProperties\":false},\"bucket_change\":{\"type\":[\"null\",\"object\"],\"properties\":{\"bucket\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"}},\"required\":[\"bucket\",\"kind\"],\"additionalProperties\":false},\"kind\":{\"type\":\"string\"},\"file\":{\"type\":[\"null\",\"object\"],\"properties\":{\"path\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"mode\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295},\"sha256\":{\"type\":\"string\"}},\"required\":[\"path\",\"size\",\"mode\",\"sha256\"],\"additionalProperties\":false},\"change\":{\"type\":[\"null\",\"object\"],\"properties\":{\"path\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"from\":{\"type\":[\"null\",\"object\"],\"properties\":{\"path\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"mode\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295},\"sha256\":{\"type\":\"string\"}},\"required\":[\"path\",\"size\",\"mode\",\"sha256\"],\"additionalProperties\":false},\"to\":{\"type\":[\"null\",\"object\"],\"properties\":{\"path\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"mode\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295},\"sha256\":{\"type\":\"string\"}},\"required\":[\"path\",\"size\",\"mode\",\"sha256\"],\"additionalProperties\":false}},\"required\":[\"path\",\"kind\"],\"additionalProperties\":false},\"excluded\":{\"type\":\"string\"}},\"required\":[\"kind\"],\"additionalProperties\":false}},\"next_cursor\":{\"type\":\"string\"},\"handoff\":{\"type\":[\"null\",\"object\"],\"properties\":{\"version\":{\"type\":\"integer\"},\"workspace_id\":{\"type\":\"string\"},\"checkpoint_id\":{\"type\":\"string\"},\"registry_dir\":{\"type\":\"string\"},\"team\":{\"type\":\"string\"},\"archive\":{\"type\":[\"null\",\"object\"],\"properties\":{\"path\":{\"type\":\"string\"},\"sha256\":{\"type\":\"string\"},\"bytes\":{\"type\":\"integer\"},\"files\":{\"type\":\"integer\"}},\"required\":[\"path\",\"sha256\",\"bytes\",\"files\"],\"additionalProperties\":false}},\"required\":[\"version\",\"workspace_id\"],\"additionalProperties\":false},\"bundle\":{\"type\":\"string\"},\"origin_checkpoint_id\":{\"type\":\"string\"},\"error\":{\"type\":[\"null\",\"object\"],\"properties\":{\"code\":{\"type\":\"string\"},\"phase\":{\"type\":\"string\"},\"attempts\":{\"type\":\"integer\"},\"retryable\":{\"type\":\"boolean\"},\"message\":{\"type\":\"string\"}},\"required\":[\"code\",\"phase\",\"attempts\",\"retryable\",\"message\"],\"additionalProperties\":false}},\"required\":[\"version\",\"outcome\"],\"additionalProperties\":false}}")
+        if adopt_root != "" { out.push(",") }
+    }
+    if export_root != "" && adopt_root != "" {
+        out.push("{\"name\":\"stow_handoff_adopt\",\"title\":\"Adopt a handoff bundle\",\"description\":\"Adopt a named transfer bundle into a new directory under the configured destination root. Use it on the receiving machine after export; it never runs commands and never overwrites an existing root. Returns the new workspace identity and the adopted checkpoint. The receiver grants storage access.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"bundle\":{\"type\":\"string\"},\"destination\":{\"type\":\"string\"},\"expect_sha256\":{\"type\":\"string\"}},\"required\":[\"bundle\",\"destination\"],\"additionalProperties\":false},\"outputSchema\":{\"type\":\"object\",\"properties\":{\"version\":{\"type\":\"integer\"},\"outcome\":{\"type\":\"string\"},\"workspace\":{\"type\":[\"null\",\"object\"],\"properties\":{\"workspace_id\":{\"type\":\"string\"},\"directory\":{\"type\":\"string\"},\"bucket\":{\"type\":\"string\"},\"max_checkpoint_bytes\":{\"type\":\"integer\"},\"max_checkpoints\":{\"type\":\"integer\"},\"max_file_bytes\":{\"type\":\"integer\"}},\"required\":[\"workspace_id\",\"directory\",\"bucket\",\"max_checkpoint_bytes\",\"max_checkpoints\",\"max_file_bytes\"],\"additionalProperties\":false},\"capture\":{\"type\":[\"null\",\"object\"],\"properties\":{\"checkpoint\":{\"type\":\"object\",\"properties\":{\"version\":{\"type\":\"integer\"},\"objects\":{\"type\":\"integer\"},\"id\":{\"type\":\"string\"},\"workspace_id\":{\"type\":\"string\"},\"parent_id\":{\"type\":\"string\"},\"created\":{\"type\":\"string\"},\"files\":{\"type\":\"integer\"},\"bytes\":{\"type\":\"integer\"},\"excluded\":{\"type\":[\"null\",\"array\"],\"items\":{\"type\":\"string\"}}},\"required\":[\"id\",\"workspace_id\",\"parent_id\",\"created\",\"files\",\"bytes\",\"excluded\"],\"additionalProperties\":false},\"replayed\":{\"type\":\"boolean\"},\"outcome\":{\"type\":\"string\"}},\"required\":[\"checkpoint\",\"replayed\",\"outcome\"],\"additionalProperties\":false},\"checkpoint_id\":{\"type\":\"string\"},\"entries\":{\"type\":[\"null\",\"array\"],\"items\":{\"type\":\"object\",\"properties\":{\"object\":{\"type\":[\"null\",\"object\"],\"properties\":{\"bucket\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"payload\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"sha256\":{\"type\":\"string\"},\"content_type\":{\"type\":\"string\"},\"metadata\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"checksum_algorithm\":{\"type\":\"string\"},\"checksum_value\":{\"type\":\"string\"},\"checksum_type\":{\"type\":\"string\"}},\"required\":[\"bucket\",\"key\",\"payload\",\"size\",\"sha256\",\"content_type\"],\"additionalProperties\":false},\"bucket\":{\"type\":\"string\"},\"object_change\":{\"type\":[\"null\",\"object\"],\"properties\":{\"bucket\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"from\":{\"type\":[\"null\",\"object\"],\"properties\":{\"bucket\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"payload\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"sha256\":{\"type\":\"string\"},\"content_type\":{\"type\":\"string\"},\"metadata\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"checksum_algorithm\":{\"type\":\"string\"},\"checksum_value\":{\"type\":\"string\"},\"checksum_type\":{\"type\":\"string\"}},\"required\":[\"bucket\",\"key\",\"payload\",\"size\",\"sha256\",\"content_type\"],\"additionalProperties\":false},\"to\":{\"type\":[\"null\",\"object\"],\"properties\":{\"bucket\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"payload\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"sha256\":{\"type\":\"string\"},\"content_type\":{\"type\":\"string\"},\"metadata\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"checksum_algorithm\":{\"type\":\"string\"},\"checksum_value\":{\"type\":\"string\"},\"checksum_type\":{\"type\":\"string\"}},\"required\":[\"bucket\",\"key\",\"payload\",\"size\",\"sha256\",\"content_type\"],\"additionalProperties\":false}},\"required\":[\"bucket\",\"key\",\"kind\"],\"additionalProperties\":false},\"bucket_change\":{\"type\":[\"null\",\"object\"],\"properties\":{\"bucket\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"}},\"required\":[\"bucket\",\"kind\"],\"additionalProperties\":false},\"kind\":{\"type\":\"string\"},\"file\":{\"type\":[\"null\",\"object\"],\"properties\":{\"path\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"mode\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295},\"sha256\":{\"type\":\"string\"}},\"required\":[\"path\",\"size\",\"mode\",\"sha256\"],\"additionalProperties\":false},\"change\":{\"type\":[\"null\",\"object\"],\"properties\":{\"path\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"from\":{\"type\":[\"null\",\"object\"],\"properties\":{\"path\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"mode\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295},\"sha256\":{\"type\":\"string\"}},\"required\":[\"path\",\"size\",\"mode\",\"sha256\"],\"additionalProperties\":false},\"to\":{\"type\":[\"null\",\"object\"],\"properties\":{\"path\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"mode\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295},\"sha256\":{\"type\":\"string\"}},\"required\":[\"path\",\"size\",\"mode\",\"sha256\"],\"additionalProperties\":false}},\"required\":[\"path\",\"kind\"],\"additionalProperties\":false},\"excluded\":{\"type\":\"string\"}},\"required\":[\"kind\"],\"additionalProperties\":false}},\"next_cursor\":{\"type\":\"string\"},\"handoff\":{\"type\":[\"null\",\"object\"],\"properties\":{\"version\":{\"type\":\"integer\"},\"workspace_id\":{\"type\":\"string\"},\"checkpoint_id\":{\"type\":\"string\"},\"registry_dir\":{\"type\":\"string\"},\"team\":{\"type\":\"string\"},\"archive\":{\"type\":[\"null\",\"object\"],\"properties\":{\"path\":{\"type\":\"string\"},\"sha256\":{\"type\":\"string\"},\"bytes\":{\"type\":\"integer\"},\"files\":{\"type\":\"integer\"}},\"required\":[\"path\",\"sha256\",\"bytes\",\"files\"],\"additionalProperties\":false}},\"required\":[\"version\",\"workspace_id\"],\"additionalProperties\":false},\"bundle\":{\"type\":\"string\"},\"origin_checkpoint_id\":{\"type\":\"string\"},\"error\":{\"type\":[\"null\",\"object\"],\"properties\":{\"code\":{\"type\":\"string\"},\"phase\":{\"type\":\"string\"},\"attempts\":{\"type\":\"integer\"},\"retryable\":{\"type\":\"boolean\"},\"message\":{\"type\":\"string\"}},\"required\":[\"code\",\"phase\",\"attempts\",\"retryable\",\"message\"],\"additionalProperties\":false}},\"required\":[\"version\",\"outcome\"],\"additionalProperties\":false}}")
+    }
+    out
+}
+
+priv fn mcpwh_error(code: str) -> str {
+    let out: str = "{\"version\":1,\"outcome\":\"failed\",\"error\":{\"code\":"
+    out.push(json_string(code))
+    out.push(",\"phase\":\"validation\",\"attempts\":0,\"retryable\":false,\"message\":")
+    out.push(json_string("handoff request ${code}"))
+    out.push("}}")
+    out
+}
+
+pub fn mcpwh_tool_call(registry: str, wid: str, export_root: str, adopt_root: str, name: str, args: std.json.Cursor) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if name == "stow_handoff_export" {
+        if export_root == "" { return Option<str>.Some(mcpwh_error("invalid_request")) }
+        let requested: str = mcp_arg_str(args, "workspace_id")
+        if requested != "" && requested != wid { return Option<str>.Some(mcpwh_error("invalid_request")) }
+        let cp_id: str = mcp_arg_str(args, "checkpoint_id")
+        let bundle: str = mcp_arg_str(args, "bundle")
+        let target: str = match mcpwh_direct_child(export_root, bundle.clone()) { .Some(v) => v, .None => return Option<str>.Some(mcpwh_error("invalid_request")) }
+        match ws_read_text(ws_record_path(registry, wid)) { .Some(_) => {}, .None => return Option<str>.Some(mcpwh_error("not_found")) }
+        let manifest: WcManifest = match wc_load_manifest(registry, cp_id) {
+            .Ok(v) => v,
+            .Err(_) => return Option<str>.Some(mcpwh_error("not_found")),
+        }
+        if manifest.workspace_id != wid { return Option<str>.Some(mcpwh_error("invalid_request")) }
+        let exists: bool = try { std.sys.Fs.exists(target.clone())? } catch { std.sys.IoError { .. } => false }
+        if exists { return Option<str>.Some(mcpwh_error("already_exists")) }
+        wc_make_dir(target.clone())
+        let archive_path: str = std.path.join(target.clone(), "checkpoint.tar.gz")
+        match wca_export_archive(registry, cp_id, archive_path.clone(), 0i64, 0i64, false) {
+            .Err(_) => return Option<str>.Some(mcpwh_error("unavailable")),
+            .Ok(_) => {},
+        }
+        let raw: Option<Vec<u8>> = ws_read_bytes(archive_path)
+        let data: Vec<u8> = match raw { .Some(v) => v, .None => return Option<str>.Some(mcpwh_error("unavailable")) }
+        let sha: str = wca_sha256(data.view_of())
+        let doc: str = "{\"version\":2,\"workspace_id\":"
+        doc.push(json_string(wid))
+        doc.push(",\"checkpoint_id\":")
+        doc.push(json_string(cp_id))
+        doc.push(",\"archive\":{\"path\":\"checkpoint.tar.gz\",\"sha256\":")
+        doc.push(json_string(sha))
+        doc.push(",\"bytes\":${data.len()},\"files\":${manifest.files.len() + manifest.payloads.len()}}}")
+        let mut_doc: str = doc.clone()
+        mut_doc.push("\n")
+        if !ws_write(std.path.join(target, "handoff.json"), std.bytes.of_str(mut_doc)) {
+            return Option<str>.Some(mcpwh_error("unavailable"))
+        }
+        let out: str = "{\"version\":1,\"outcome\":\"committed\",\"handoff\":"
+        out.push(doc)
+        out.push(",\"bundle\":")
+        out.push(json_string(bundle))
+        out.push("}")
+        return Option<str>.Some(out)
+    }
+    if name == "stow_handoff_adopt" {
+        if export_root == "" || adopt_root == "" { return Option<str>.Some(mcpwh_error("invalid_request")) }
+        let bundle: str = mcp_arg_str(args, "bundle")
+        let destination: str = mcp_arg_str(args, "destination")
+        let source: str = match mcpwh_direct_child(export_root, bundle) { .Some(v) => v, .None => return Option<str>.Some(mcpwh_error("invalid_request")) }
+        let root: str = match mcpwh_direct_child(adopt_root, destination) { .Some(v) => v, .None => return Option<str>.Some(mcpwh_error("invalid_request")) }
+        let exists: bool = try { std.sys.Fs.exists(root.clone())? } catch { std.sys.IoError { .. } => false }
+        if exists { return Option<str>.Some(mcpwh_error("already_exists")) }
+        let doc: str = match ws_read_text(std.path.join(source.clone(), "handoff.json")) {
+            .Some(v) => v,
+            .None => return Option<str>.Some(mcpwh_error("not_found")),
+        }
+        let doc_bytes: Vec<u8> = std.bytes.of_str(doc)
+        let cursor: std.json.Cursor = std.json.Cursor.new(doc_bytes)
+        let version: u64 = ws_cursor_u64(cursor, "version") ?? 0u64
+        let doc_workspace_id: str = ws_cursor_str(cursor, "workspace_id") ?? ""
+        let origin_cp: str = ws_cursor_str(cursor, "checkpoint_id") ?? ""
+        let doc_team: str = ws_cursor_str(cursor, "team") ?? ""
+        if version != 2u64 || doc_workspace_id == "" { return Option<str>.Some(mcpwh_error("invalid_request")) }
+        if doc_team != "" { return Option<str>.Some(mcpwh_error("invalid_request")) }
+        let archive_field: Option<std.json.Cursor> = try { cursor.opt_field("archive")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+        let archive_cursor: std.json.Cursor = match archive_field {
+            .Some(v) => v,
+            .None => return Option<str>.Some(mcpwh_error("invalid_request")),
+        }
+        let archive_rel: str = ws_cursor_str(archive_cursor, "path") ?? ""
+        let archive_sha: str = ws_cursor_str(archive_cursor, "sha256") ?? ""
+        let archive_bytes_expected: u64 = ws_cursor_u64(archive_cursor, "bytes") ?? 0u64
+        if archive_rel != "checkpoint.tar.gz" || archive_sha == "" {
+            return Option<str>.Some(mcpwh_error("invalid_request"))
+        }
+        let archive_path: str = std.path.join(source, archive_rel)
+        let raw: Option<Vec<u8>> = ws_read_bytes(archive_path.clone())
+        let data: Vec<u8> = match raw { .Some(v) => v, .None => return Option<str>.Some(mcpwh_error("not_found")) }
+        let digest: str = wca_sha256(data.view_of())
+        if digest != archive_sha { return Option<str>.Some(mcpwh_error("checksum_mismatch")) }
+        if archive_bytes_expected > 0u64 && data.len() != archive_bytes_expected {
+            return Option<str>.Some(mcpwh_error("checksum_mismatch"))
+        }
+        let expect: str = mcp_arg_str(args, "expect_sha256")
+        if expect != "" && digest != expect { return Option<str>.Some(mcpwh_error("checksum_mismatch")) }
+        let manifest: WcManifest = match wca_import_archive(registry, archive_path, 0i64, 0i64, false) {
+            .Ok(v) => v,
+            .Err(_) => return Option<str>.Some(mcpwh_error("invalid_request")),
+        }
+        if manifest.workspace_id != doc_workspace_id || (origin_cp != "" && manifest.id != origin_cp) {
+            return Option<str>.Some(mcpwh_error("invalid_request"))
+        }
+        if manifest.version == 2u64 {
+            match wp_verify_objects(registry.clone(), manifest.clone()) {
+                .Some(_) => return Option<str>.Some(mcpwh_error("invalid_request")),
+                .None => {},
+            }
+        }
+        match wc_restore_manifest_files(registry, manifest.clone(), root.clone()) {
+            .Some(_) => return Option<str>.Some(mcpwh_error("unavailable")),
+            .None => {},
+        }
+        let new_id: str = "ws_${random_hex_32()}"
+        let hexid: str = random_hex_32()
+        let suffix: str = hexid[0u64..16u64].clone()
+        let bucket: str = if manifest.version == 2u64 { manifest.primary_bucket.clone() } else { "stow-workspace-${suffix}" }
+        let created: str = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+        if !ws_write_stow_identity(root.clone(), new_id.clone(), bucket.clone(), created.clone(), 0u64, false) {
+            return Option<str>.Some(mcpwh_error("unavailable"))
+        }
+        if manifest.version == 2u64 {
+            match wp_restore_objects(registry.clone(), manifest.clone(), root.clone()) {
+                .Some(_) => return Option<str>.Some(mcpwh_error("unavailable")),
+                .None => {},
+            }
+        }
+        let working_abs: str = if manifest.version == 2u64 && manifest.working_directory != "" && manifest.working_directory != "." {
+            let value: str = std.path.join(root.clone(), manifest.working_directory.clone())
+            wc_make_dir(value.clone())
+            value
+        } else { root.clone() }
+        let record: str = ws_record_json_full(new_id.clone(), root.clone(), working_abs, bucket.clone(), registry.clone(), created.clone(), created, 0u64, 67108864u64, 10000u64, 0u64, 0u64, false, 1279u64)
+        wc_make_dir(ws_workspaces_dir(registry))
+        if !ws_write(ws_record_path(registry, new_id.clone()), std.bytes.of_str(record)) {
+            return Option<str>.Some(mcpwh_error("unavailable"))
+        }
+        let out: str = "{\"version\":1,\"outcome\":\"committed\",\"workspace\":{\"workspace_id\":"
+        out.push(json_string(new_id))
+        out.push(",\"directory\":")
+        out.push(json_string(root))
+        out.push(",\"bucket\":")
+        out.push(json_string(bucket))
+        out.push(",\"max_checkpoint_bytes\":0,\"max_checkpoints\":0,\"max_file_bytes\":65536},\"origin_checkpoint_id\":")
+        out.push(json_string(manifest.id))
+        out.push("}")
+        return Option<str>.Some(out)
+    }
+    Option<str>.None
+}

@@ -1,4 +1,5 @@
 import { BrowserFileHistory, IndexedDbPersistenceAdapter, openBrowserEmbeddedStow } from "/runtime/browser.js";
+import { loadBrowserWasmBridge } from "/runtime/browser-wasm-host.js";
 import { editorRemote } from "./remote.mjs";
 
 const element = (id) => document.getElementById(id);
@@ -105,10 +106,7 @@ element("other-edit").addEventListener("click", () => action(async () => {
 }));
 
 try {
-  const go = new Go();
-  const { instance } = await WebAssembly.instantiateStreaming(fetch("/runtime/stow-runtime.wasm"), go.importObject);
-  go.run(instance);
-  const host = { call: (request) => globalThis.stow.call(request) };
+  const host = await loadBrowserWasmBridge();
   const store = await openBrowserEmbeddedStow(host, {
     namespace: "browser-editor", persistence: new IndexedDbPersistenceAdapter({ databaseName: "stow-browser-editor" }),
     maxBytes: 8 * 1024 * 1024, maxObjects: 200,

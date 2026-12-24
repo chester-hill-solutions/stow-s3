@@ -1,0 +1,199 @@
+namespace stow_blood;
+
+priv fn put_default() -> PutOptions {
+    PutOptions {
+        content_type: "text/plain",
+        metadata: Vec.new<MetaPair>(),
+        checksum_algorithm: "",
+        checksum_value: "",
+        compute_checksum: false,
+        if_match: "",
+        if_none_match: "",
+        guard_present: false,
+        guard_absent: false,
+        guard_fingerprint: "",
+        request_key: "",
+    }
+}
+
+priv fn test_request(method: u32, bucket: str, key: str) -> S3Request {
+    S3Request {
+        method,
+        path: "/${bucket.clone()}/${key.clone()}",
+        query: "",
+        bucket: bucket.clone(),
+        key: key.clone(),
+        content_type: "",
+        copy_source: "",
+        if_match: "",
+        if_none_match: "",
+        copy_if_match: "",
+        copy_if_none_match: "",
+        copy_if_modified_since: "",
+        copy_if_unmodified_since: "",
+        checksum_algorithm: "",
+        checksum_value: "",
+        range_header: "",
+        metadata: Vec.new<MetaPair>(),
+        metadata_directive: "",
+        content_md5: "",
+        body: Vec.new<u8>(),
+    }
+}
+
+priv fn response_text(resp: http.Response) -> str {
+    match resp.body {
+        .Text(text) => text.clone(),
+        .Bytes(bytes) => std.text.from_utf8_lossy(bytes),
+        .Empty => "",
+    }
+}
+
+test "s3 helpers" {
+    assert xml_escape("a<b>&\"'") == "a&lt;b&gt;&amp;&quot;&apos;"
+    let (bucket, key) = parse_object_path("/my-bucket/dir/a%20b.txt")
+    assert bucket == "my-bucket"
+    assert key == "dir/a b.txt"
+    assert query_get("list-type=2&prefix=a%2Fb&x=1+2", "prefix") == Option<str>.Some("a/b")
+    assert query_get("list-type=2&prefix=a%2Fb&x=1+2", "x") == Option<str>.Some("1 2")
+    assert query_get("uploads", "uploads") == Option<str>.Some("")
+    assert parse_range("bytes=2-5", 10u64) == Option<(u64, u64)>.Some((2u64, 6u64))
+    assert parse_range("bytes=-3", 10u64) == Option<(u64, u64)>.Some((7u64, 10u64))
+    assert parse_range("bytes=9-", 10u64) == Option<(u64, u64)>.Some((9u64, 10u64))
+    assert parse_range("bytes=20-", 10u64) is .None
+    assert http_date("1970-01-01T00:00:00Z") == "Thu, 01 Jan 1970 00:00:00 GMT"
+}
+
+test "s3 app handles the object lifecycle" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let s: StoreState = new_state("memory", "")
+        let create: S3Request = test_request(METHOD_PUT, "app-bucket", "")
+        assert handle_s3(mut s, create).status == 200u16
+
+        let put: S3Request = test_request(METHOD_PUT, "app-bucket", "hello.txt")
+        put.body.push_bytes(std.bytes.of_str("hello"))
+        put.content_type = "text/plain"
+        assert handle_s3(mut s, put).status == 200u16
+
+        let get: S3Request = test_request(METHOD_GET, "app-bucket", "hello.txt")
+        let got: http.Response = handle_s3(mut s, get)
+        assert got.status == 200u16
+        assert response_text(got) == "hello"
+
+        let head: S3Request = test_request(METHOD_HEAD, "app-bucket", "hello.txt")
+        let headed: http.Response = handle_s3(mut s, head)
+        assert headed.status == 200u16
+        assert http.Body.len(headed.body) == 5u64
+
+        let list: S3Request = test_request(METHOD_GET, "app-bucket", "")
+        list.query = "list-type=2"
+        let listed: http.Response = handle_s3(mut s, list)
+        assert listed.status == 200u16
+        assert response_text(listed).contains("<Key>hello.txt</Key>")
+
+        let del: S3Request = test_request(METHOD_DELETE, "app-bucket", "hello.txt")
+        assert handle_s3(mut s, del).status == 204u16
+
+        let missing: S3Request = test_request(METHOD_GET, "app-bucket", "hello.txt")
+        assert handle_s3(mut s, missing).status == 404u16
+    }
+}
+test "cors origin policy and preflight" {
+    assert origin_allowed(Vec.new<str>(), "http://localhost:5173")
+    assert origin_allowed(Vec.new<str>(), "https://127.0.0.1:8080")
+    assert origin_allowed(Vec.new<str>(), "http://[::1]:3000")
+    assert !origin_allowed(Vec.new<str>(), "https://evil.example")
+    assert !origin_allowed(Vec.new<str>(), "")
+    let allowed: Vec<str> = ["https://app.example"]
+    assert origin_allowed(allowed, "https://app.example")
+    assert !origin_allowed(allowed, "http://localhost:3000")
+    let wildcard: Vec<str> = ["*"]
+    assert origin_allowed(wildcard, "https://any.example")
+    let config: StowAppConfig = StowAppConfig.default()
+    let ok: http.Response = preflight_response(config, "http://localhost:3000")
+    assert ok.status == 200u16
+    assert ok.headers.contains("Access-Control-Allow-Origin: http://localhost:3000")
+    assert ok.headers.contains("Access-Control-Max-Age: 3000")
+    let denied: http.Response = preflight_response(config, "https://evil.example")
+    assert denied.status == 403u16
+    assert !denied.headers.contains("Access-Control-Allow-Origin")
+}
+
+test "admin routes report local state" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let s: StoreState = new_state("memory", "")
+        assert create_bucket(mut s, "admin-bucket").is_ok()
+        assert put_object(mut s, "admin-bucket", "key", std.bytes.of_str("body"), put_default()).is_ok()
+        let config: StowAppConfig = StowAppConfig.default()
+        let health: http.Response = handle_stow_admin(config, s, CacheSnapshot.empty(), METHOD_GET, "/_stow/health", "")
+        assert health.status == 200u16
+        assert response_text(health) == "{\"status\":\"ok\"}"
+        let status: http.Response = handle_stow_admin(config, s, CacheSnapshot.empty(), METHOD_GET, "/_stow/status", "")
+        assert status.status == 200u16
+        let status_body: str = response_text(status)
+        assert status_body.contains("\"bucket_count\":1")
+        assert status_body.contains("\"object_count\":1")
+        assert status_body.contains("\"mode\":\"local\"")
+        assert status_body.contains("\"cache_policy\":\"none\"")
+        let inspect: http.Response = handle_stow_admin(config, s, CacheSnapshot.empty(), METHOD_GET, "/_stow/inspect", "bucket=admin-bucket")
+        assert inspect.status == 200u16
+        let inspect_body: str = response_text(inspect)
+        assert inspect_body.contains("\"name\":\"admin-bucket\"")
+        assert inspect_body.contains("\"object_count\":1")
+        let bad_limit: http.Response = handle_stow_admin(config, s, CacheSnapshot.empty(), METHOD_GET, "/_stow/inspect", "limit=-1")
+        assert bad_limit.status == 400u16
+        let metrics: http.Response = handle_stow_admin(config, s, CacheSnapshot.empty(), METHOD_GET, "/_stow/metrics", "")
+        assert metrics.status == 200u16
+        assert response_text(metrics).contains("stow_multipart_uploads 0")
+        let retry: http.Response = handle_stow_admin(config, s, CacheSnapshot.empty(), METHOD_POST, "/_stow/outbox/retry", "")
+        assert retry.status == 501u16
+        let missing: http.Response = handle_stow_admin(config, s, CacheSnapshot.empty(), METHOD_POST, "/_stow/outbox/discard", "")
+        assert missing.status == 400u16
+        let unknown: http.Response = handle_stow_admin(config, s, CacheSnapshot.empty(), METHOD_GET, "/_stow/nope", "")
+        assert unknown.status == 404u16
+    }
+}
+
+test "quota limits refuse writes" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let s: StoreState = new_state("memory", "")
+        assert create_bucket(mut s, "quota-bucket").is_ok()
+        assert put_object(mut s, "quota-bucket", "existing", std.bytes.of_str("12345"), put_default()).is_ok()
+        let config: StowAppConfig = StowAppConfig.default()
+        config.max_bytes = 30u64
+        config.max_objects = 1u64
+        assert quota_violation(config, s, "quota-bucket", "new", 1u64) is .Some(_)
+        config.max_objects = 2u64
+        assert quota_violation(config, s, "quota-bucket", "new", 2u64) is .None
+        assert quota_violation(config, s, "quota-bucket", "existing", 6u64) is .None
+        config.max_bytes = 5u64
+        assert quota_violation(config, s, "quota-bucket", "existing", 6u64) is .Some(_)
+        assert quota_violation(config, s, "missing-bucket", "new", 1u64) is .None
+    }
+}
+
+test "admin cache snapshot reporting" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let s: StoreState = new_state("memory", "")
+        assert create_bucket(mut s, "cache-bucket").is_ok()
+        let config: StowAppConfig = StowAppConfig.default()
+        let entries: Vec<CacheSnapshotEntry> = Vec.new<CacheSnapshotEntry>()
+        entries.push(CacheSnapshotEntry { bucket: "cache-bucket", key: "dir/key", size: 12u64, accessed_ns: 1_700_000_000_000_000_000i64, expires_ns: 0i64, readable: true })
+        let snapshot: CacheSnapshot = CacheSnapshot { hits: 3u64, misses: 2u64, evictions: 1u64, entries, outbox_pending: 0u64, outbox_terminal: 0u64, outbox_prepared: 0u64, outbox_attempts: 0u64, outbox_last_error: "", outbox_entries: Vec.new<OutboxEntry>() }
+        let inspect: http.Response = handle_stow_admin(config, s, snapshot, METHOD_GET, "/_stow/inspect", "bucket=cache-bucket&prefix=dir")
+        assert inspect.status == 200u16
+        let body: str = response_text(inspect)
+        assert body.contains("\"cache_hits\":3")
+        assert body.contains("\"cache_misses\":2")
+        assert body.contains("\"cache_evictions\":1")
+        assert body.contains("\"key\":\"dir/key\"")
+        assert body.contains("\"cached_key_count\":1")
+        let limited: http.Response = handle_stow_admin(config, s, snapshot, METHOD_GET, "/_stow/inspect", "limit=0")
+        assert !response_text(limited).contains("\"key\":\"dir/key\"")
+        let metrics: http.Response = handle_stow_admin(config, s, snapshot, METHOD_GET, "/_stow/metrics", "")
+        let m: str = response_text(metrics)
+        assert m.contains("stow_cache_hits_total 3")
+        assert m.contains("stow_cache_misses_total 2")
+        assert m.contains("stow_cache_evictions_total 1")
+    }
+}

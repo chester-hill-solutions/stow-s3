@@ -398,7 +398,7 @@ For Python or local TypeScript development, use a source checkout:
 ```bash
 git clone https://github.com/chester-hill-solutions/stow-s3
 cd stow-s3
-make build                        # bin/stow-s3 for your platform
+make build                        # bin/stow-s3 (Blood-native server)
 export STOW_BIN="$PWD/bin/stow-s3"
 
 # TypeScript development
@@ -544,6 +544,43 @@ For a temporary in-memory server:
 ```bash
 ./bin/stow-s3 serve --port 0 --backend memory
 ```
+
+The native server is the Blood application under [blood/](blood/): `make build`
+builds it from Blood only and writes `bin/stow-s3` (also kept as
+`bin/stow-blood`). It is an S3-compatible HTTP server written in Blood on
+Blood's `pkg/http` and the Blood object store, and all three local backend names
+(`filesystem`, `memory` and `blood`) are served by Blood. The `blood/` workspace
+splits storage (`stow_core`), the HTTP app (`stow_app`), the C ABI library
+(`stow_cabi`) and a TLS-less entry (`stow_plain`); `make blood-app-plain` builds
+`bin/stow-blood-plain` without the TLS stack. The Blood app supports `serve` and
+`doctor`, `--port`, `--data-dir`, `--backend`, `--memory`, `--access-key`,
+`--secret-key`, `--region`, `--ready-fd`, `--tls-cert`, `--tls-key`,
+`--admin-token`, `--cors-origin`, `prewarm`, `--mode run-through` read-through
+caching and offline reads, CORS preflight, `--read-only`, quotas and
+request limits (`--max-bytes`, `--max-objects`, `--max-request-bytes`,
+`--max-concurrent-requests`), the local `/_stow/*` admin routes (`health`,
+`status`, `inspect`, `metrics`), the full `workspace` verb set (matching the Go
+workspace CLI contract), and `mcp` object/workspace profiles over stdio and
+streamable HTTP with resources, guarded edits, browser UI and handoff bundles.
+Workspace registries, checkpoints, tar.gz archives, handoff references and delta
+documents are Go-compatible in both directions, and `workspace serve` exposes an
+authenticated loopback S3 endpoint over the workspace directory. Live-write
+outboxes use the durable journal (framed protobuf schema 4 with Go-compatible
+legacy JSON migration, fencing/prepared fields and retry backoff scheduling),
+per-key ordering, retry/discard routes, lost-reply reconciliation, write-ahead
+prepared intents with startup recovery, persisted upstream provenance that
+survives cache eviction/restart, and payload rehydration from the local object
+store for Go-origin PUT entries. Portable object checkpoints, capture deadlines, checkpoint policy
+files and Go-compatible file-save barriers are also implemented. MCP object and
+workspace profiles enforce concurrent call admission and busy responses across
+parallel HTTP transport calls. Go embedding-only policy source callbacks stay on
+the Go API surface.
+Run-through caches reconcile their index on startup, enforce TTL/limits against
+persisted entries and hold eviction during bulk prewarm. File-save journal barriers validate full Go
+record seals, integrity and phase proofs, and run-through live writes prepare
+outbox intents write-ahead before the local mutation. See
+[blood/README.md](blood/README.md) for
+the architecture, wire protocol and test commands.
 
 ## Quick start: TypeScript
 
@@ -805,8 +842,9 @@ make test-all
 make standards
 ```
 
-`make test-all` covers the Go server, the shared conformance suite across every
-backend, the TypeScript client, the Python client, and the WebAssembly bridge.
+`make test-all` covers the Go API surface, the shared conformance suite against the
+Blood backends and standalone application, the TypeScript client, the Python client,
+and the WebAssembly bridge.
 `make standards` checks formatting, race safety, documentation and quality
 ratchets. New debt and stale debt baselines both fail; the coverage gate separately
 reports improvements above its floor.
@@ -823,9 +861,10 @@ To update the toolchain, change both version files, rebuild, and commit the outp
 
 | Folder | Contents |
 | --- | --- |
-| [cmd/](cmd) | Native server and WebAssembly entry points |
-| [pkg/stow/](pkg/stow) | Public Go API |
-| [internal/](internal) | Storage backends, protocol handling and runtime internals |
+| [blood/](blood/README.md) | Blood server, CLI, workspace, MCP and WASM implementations |
+| [blood/wasm/](blood/wasm) | Blood WASM runtime for Node and browser hosts |
+| [pkg/stow/](pkg/stow) | Public Go API surface |
+| [internal/](internal) | Go API internals (embedded runtime, S3 facade, storage and workspace) |
 | [packages/](packages) | TypeScript, Python and native platform packages |
 | [conformance/](conformance) | Shared compatibility and workspace cases |
 | [examples/](examples) and [extensions/](extensions) | Runnable integrations and the optional MCP browser |

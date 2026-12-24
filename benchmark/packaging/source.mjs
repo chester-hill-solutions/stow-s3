@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { dirname, join, relative, resolve, sep } from "node:path";
 
-const privateParts = /(?:^|\/)(?:\.env(?:\.[^/]*)?|\.aws|\.codex|\.git|\.cache|\.cloudflare|\.wrangler|node_modules|\.DS_Store)(?:\/|$)/;
+const privateParts = /(?:^|\/)(?:\.env(?:\.[^/]*)?|\.aws|\.codex|\.git|\.cache|\.cloudflare|\.wrangler|\.stow|\.blood|node_modules|\.DS_Store|target)(?:\/|$)/;
 const benchmarkOutputs = /^benchmark\/(?:context|verify-context|results|plans|source\.json)(?:\/|$)/;
 
 export function sourceCopier(out) {

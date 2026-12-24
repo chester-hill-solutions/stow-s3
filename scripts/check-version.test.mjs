@@ -17,6 +17,7 @@ import {
 
 const all = (version) => ({
   goVersion: version,
+  bloodVersion: version,
   packageVersion: version,
   pythonProjectVersion: version,
   pythonInitVersion: version,
@@ -68,6 +69,7 @@ test("a PyPI skew is reported", () => {
 test("every disagreement is reported, not just the first", () => {
   const problems = versionProblems({
     goVersion: "0.2.0",
+    bloodVersion: "0.2.0",
     packageVersion: "0.1.0",
     pythonProjectVersion: "0.1.0",
     pythonInitVersion: "0.0.9",
@@ -92,16 +94,16 @@ test("nothing found anywhere is still a failure", () => {
 // protocol bump. Both rules below are pure for the same reason as versionProblems:
 // the failure worth testing is a discovery pattern that stops matching.
 
-const agreeing = { goProtocol: "1", typescriptProtocol: "1", pythonProtocol: "1" };
+const agreeing = { bloodProtocol: "1", typescriptProtocol: "1", pythonProtocol: "1" };
 
 test("three agreeing readiness protocol versions pass", () => {
   assert.deepEqual(readinessProtocolProblems(agreeing), []);
 });
 
 test("an unreadable readiness version is a failure, not agreement", () => {
-  const problems = readinessProtocolProblems({ ...agreeing, goProtocol: undefined });
+  const problems = readinessProtocolProblems({ ...agreeing, bloodProtocol: undefined });
   assert.equal(problems.length, 1);
-  assert.match(problems[0], /ready\.go no longer declares ProtocolVersion/);
+  assert.match(problems[0], /main\.blood no longer declares readiness protocolVersion/);
 });
 
 test("an unreadable client readiness version is a failure", () => {
@@ -118,7 +120,7 @@ test("an unreadable client readiness version is a failure", () => {
 test("a readiness version skew names all three", () => {
   const problems = readinessProtocolProblems({ ...agreeing, typescriptProtocol: "2" });
   assert.equal(problems.length, 1);
-  assert.match(problems[0], /Go 1, TypeScript 2, Python 1/);
+  assert.match(problems[0], /Blood 1, TypeScript 2, Python 1/);
 });
 
 test("capabilityFieldNames reads a declaration block", () => {
@@ -222,13 +224,13 @@ test("capability extraction rejects unterminated and empty declarations", () => 
   assert.equal(capabilityProblems({ sets: [{ language: "Go", names: [] }] }).length, 1);
 });
 
-test("the real readiness extractor includes Go fields with JSON tag options", () => {
+test("the real readiness extractor includes Blood capability fields", () => {
   const sets = readinessCapabilitySets({
-    goReady: 'type Capabilities struct {\n A bool `json:"a,omitempty"`\n}\n',
-    tsReady: 'export interface StowReadyCapabilities {\n  a: boolean;\n}\n',
-    pyReady: 'class StowCapabilities:\n    a: bool\n\n@dataclass\nclass Other:\n',
+    bloodReady: 'let ready_json: str = "{\"capabilities\":{\"a\":true,\"b\":${x}}}\n"',
+    tsReady: 'export interface StowReadyCapabilities {\n  a: boolean;\n  b: boolean;\n}\n',
+    pyReady: 'class StowCapabilities:\n    a: bool\n    b: bool\n\n@dataclass\nclass Other:\n',
   });
-  assert.deepEqual(sets[0].names, ["a"]);
+  assert.deepEqual(sets[0].names, ["a", "b"]);
   assert.deepEqual(capabilityProblems({ sets }), []);
 });
 

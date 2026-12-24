@@ -201,14 +201,12 @@ async function reconstructBinary(client, firstURI, size) {
   return { data: Buffer.concat(chunks), sha256 };
 }
 
-async function stowBinary(temporary) {
+async function stowBinary(_temporary) {
   const configured = process.env.STOW_BIN;
   if (configured) return resolve(repositoryRoot, configured);
   const existing = join(repositoryRoot, "bin", "stow-s3");
   try { await access(existing); return existing; } catch { /* Build only if the checkout has no binary. */ }
-  const output = join(temporary, "stow-s3");
-  await exec("go", ["build", "-o", output, "./cmd/stow-s3"], { cwd: repositoryRoot, maxBuffer: 8 << 20 });
-  return output;
+  throw new Error("build bin/stow-s3 with `make build` or set STOW_BIN");
 }
 
 async function readText(client, uri) {

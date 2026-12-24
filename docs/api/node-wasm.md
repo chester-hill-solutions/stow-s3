@@ -1,27 +1,28 @@
 # Node WASM host API
 
-Load the packaged Go WASM runtime in Node. Import from `@chester-hill-solutions/stow-s3/node-wasm`.
+Load the packaged Blood WASM runtime in Node. Import from `@chester-hill-solutions/stow-s3/node-wasm`.
 
 ## Defaults and limits
 
 | Setting | Value |
 | --- | --- |
-| Assets | Packaged stow.wasm and wasm_exec.js |
+| Assets | Packaged stow-runtime.wasm |
 | loadNodeWasmHost | Asynchronous initialization |
 | call / callBinary | Synchronous object dispatch |
-| callBinaryAsync / openHost | Asynchronous host-backed dispatch |
+| callBinaryAsync / openHost | Asynchronous host-backed dispatch; JSPI required |
+| WebAssembly JSPI | Required for host-backed async dispatch; Node 24+ or a JSPI-capable browser |
 
 ## Behavior
 
 - Pass the returned host to EmbeddedStow.open or an asynchronous host-backed runtime.
 - Close runtime handles before awaiting host.close.
-- Host-backed stores must use asynchronous dispatch because adapter operations can await promises.
+- Host-backed stores must use asynchronous dispatch because adapter operations can await promises; memory runtimes also work without JSPI.
 
 ## Errors
 
-- Loading fails if the runtime assets cannot be read or WASM initialization fails.
+- Loading fails if the runtime asset cannot be read or WASM initialization fails.
 - Dispatch can return structured embedded errors.
-- Synchronous dispatch rejects host-backed handles.
+- Synchronous dispatch rejects host-backed handles, and openHost reports runtime_error when JSPI is unavailable.
 
 ## Example
 
@@ -41,7 +42,7 @@ try {
 
 ## loadNodeWasmHost
 
-
+Loads the packaged Blood WASM runtime for Node.
 
 ```ts
 loadNodeWasmHost(): Promise<NodeWasmHost>

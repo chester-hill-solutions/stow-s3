@@ -266,9 +266,21 @@ export function coverageProblems(
   // interleave differently, so failing on an improvement would make the gate flap
   // on scheduling rather than on coverage. Record a real improvement deliberately
   // with --baseline, which is where the judgement belongs.
+  // Removing production code legitimately reduces both the total and the covered
+  // statement count. Allow the stored floor to fall only when statements were
+  // actually removed from the measured tree and the covered percentage did not
+  // fall; deleting tests leaves the statement total unchanged and still fails.
+  const removedStatements =
+    previous && typeof previous.totalStatements === "number" && typeof baseline.totalStatements === "number"
+      ? previous.totalStatements - baseline.totalStatements
+      : 0;
+  const codeRemoval =
+    removedStatements > floorTolerance &&
+    round(previous.percentage - measured.percentage) <= maxPercentageDrop;
   if (
     previous &&
-    baseline.coveredStatements < previous.coveredStatements - floorTolerance
+    baseline.coveredStatements < previous.coveredStatements - floorTolerance &&
+    !codeRemoval
   ) {
     problems.push(
       `the stored baseline was lowered: ${baseline.coveredStatements} < ${previous.coveredStatements}`,

@@ -2,7 +2,6 @@ import { createServer } from "node:http";
 import { statfs } from "node:fs/promises";
 import { launchTarget } from "./implementations.mjs";
 import { authorized, jsonBody, respond } from "./http.mjs";
-import { collectServerProfiles } from "./diagnosis-profiles.mjs";
 import { processResources, systemMetadata, cgroupResources } from "./resources.mjs";
 
 const token = process.env.BENCH_CONTROL_TOKEN;
@@ -15,10 +14,6 @@ const server = createServer(async (request, response) => {
   try {
     if (request.url === "/health") return respond(response, 200, { ready: true });
     if (!authorized(request, token)) return respond(response, 401, { error: "unauthorized" });
-    if (request.method === "POST" && request.url === "/profiles") {
-      if (!active?.profiling || busy) return respond(response, 409, { error: "no profiling target" });
-      return respond(response, 200, await collectServerProfiles(active.directory));
-    }
     if (request.method === "GET" && request.url === "/metadata") return respond(response, 200, await systemMetadata());
     if (request.method === "GET" && request.url === "/sample") {
       if (!active || busy) return respond(response, 409, { error: "no active target" });

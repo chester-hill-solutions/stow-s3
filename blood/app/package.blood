@@ -1,0 +1,24 @@
+/// Stow's Blood-native S3 HTTP application built on `stow_core` and `pkg/http`.
+Package {
+    name: "stow_app"
+    entry: "stow_blood.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "stow_core", caps: [.Clock, .Fs, .Random] }
+        Dep {
+            name: "http"
+            source: .Blood
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+        Dep {
+            name: "tls"
+            source: .Blood
+            caps: [.Fs]
+        }
+        Dep {
+            name: "tar"
+            source: .Blood
+        }
+    ]
+}

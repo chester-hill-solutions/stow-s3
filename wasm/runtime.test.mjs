@@ -1,29 +1,19 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import { after, test } from "node:test";
-import vm from "node:vm";
-
-const goroot = execFileSync("go", ["env", "GOROOT"], { encoding: "utf8" }).trim();
-vm.runInThisContext(await readFile(join(goroot, "lib/wasm/wasm_exec.js"), "utf8"));
 
 const { EmbeddedStow, EmbeddedStowError } = await import(
   new URL("../packages/stow-s3/dist/embedded.js", import.meta.url)
 );
+const { instantiateBloodWasm } = await import(
+  new URL("../packages/stow-s3/dist/wasm-runtime.js", import.meta.url)
+);
 
-const go = new Go();
 const wasmBytes = await readFile(new URL("../bin/stow-runtime.wasm", import.meta.url));
-const { instance } = await WebAssembly.instantiate(wasmBytes, go.importObject);
-const runPromise = go.run(instance);
-for (let attempt = 0; attempt < 100 && !globalThis.stow; attempt += 1) {
-  await delay(1);
-}
-assert.ok(globalThis.stow, "WASM runtime did not initialize");
+const bridge = await instantiateBloodWasm(wasmBytes);
+const host = { call: (request) => bridge.call(request) };
 
 test("EmbeddedStow drives the real memory runtime", async () => {
-  const host = { call: (request) => globalThis.stow.call(request) };
   let embedded;
   try {
     embedded = EmbeddedStow.open(host, { maxBytes: 10, maxObjects: 2 });
@@ -94,7 +84,6 @@ const refusedWith = (code) => (error) => error?.code === code;
 // Guarded saves over the real runtime: observe, publish against the observation,
 // refuse a stale one without touching the bytes, and replace only on request.
 test("guarded saves observe, publish, refuse a stale observation, and replace", async () => {
-  const host = { call: (request) => globalThis.stow.call(request) };
   const text = new TextEncoder();
   let embedded;
   try {
@@ -161,7 +150,6 @@ test("guarded saves observe, publish, refuse a stale observation, and replace", 
 // A delimiter lists one level: the keys that share it become rows, and a page can
 // end on a group, which the cursor then names.
 test("a delimiter groups keys into directory rows", async () => {
-  const host = { call: (request) => globalThis.stow.call(request) };
   const text = new TextEncoder();
   let embedded;
   try {
@@ -201,9 +189,8 @@ test("a delimiter groups keys into directory rows", async () => {
   }
 });
 
-// One shutdown for the whole file: the runtime is a single Go program, so a test
+// One shutdown for the whole file: the bridge owns the WASM instance, so a test
 // that ended it would leave the next one with nothing to talk to.
 after(async () => {
-  globalThis.stow.exit();
-  await runPromise;
+  await bridge.close();
 });

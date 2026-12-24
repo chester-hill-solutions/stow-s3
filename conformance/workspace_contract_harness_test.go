@@ -192,6 +192,9 @@ var (
 // running one.
 func contractBinary(t *testing.T) string {
 	t.Helper()
+	if binary := os.Getenv("STOW_CONTRACT_BINARY"); binary != "" {
+		return binary
+	}
 	contractBinaryOnce.Do(func() {
 		dir, err := os.MkdirTemp("", "stow-workspace-contract-*")
 		if err != nil {

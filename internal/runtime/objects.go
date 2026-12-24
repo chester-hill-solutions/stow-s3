@@ -37,6 +37,32 @@ func (i *Instance) GetObject(ctx context.Context, bucket, key string) (Object, e
 
 func readOpenedObject(reader io.ReadCloser, object *Object) error {
 	defer reader.Close()
+	if owned, ok := reader.(interface {
+		TryTakeBytes() ([]byte, bool, error)
+	}); ok {
+		data, taken, err := owned.TryTakeBytes()
+		if err != nil {
+			return err
+		}
+		if taken {
+			if int64(len(data)) < object.Size {
+				return io.ErrUnexpectedEOF
+			}
+			object.Data = data
+			return nil
+		}
+	}
+	if owned, ok := reader.(interface{ TakeBytes() ([]byte, error) }); ok {
+		data, err := owned.TakeBytes()
+		if err != nil {
+			return err
+		}
+		if int64(len(data)) < object.Size {
+			return io.ErrUnexpectedEOF
+		}
+		object.Data = data
+		return nil
+	}
 	size := object.Size
 	if size < 0 {
 		size = 0

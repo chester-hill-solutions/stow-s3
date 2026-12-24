@@ -36,8 +36,12 @@ func Open(options Options) (*Instance, error) {
 	if err != nil {
 		return nil, err
 	}
-	instance := newInstance(normalized, storage.NewMemoryStore(), func() (storage.Store, error) {
-		return storage.NewMemoryStore(), nil
+	first, err := newDefaultMemoryStore()
+	if err != nil {
+		return nil, err
+	}
+	instance := newInstance(normalized, first, func() (storage.Store, error) {
+		return newDefaultMemoryStore()
 	}, false)
 	// Initialized for the same reason OpenWithStore initializes, and the asymmetry was a
 	// landmine rather than a live defect: normalizeOptions above rejects every backend but

@@ -1,0 +1,605 @@
+/// Immutable MCP checkpoint resources backed by a saved checkpoint manifest.
+namespace stow_blood;
+
+pub struct McpCheckpointConfig {
+    active: bool,
+    checkpoint_id: str,
+    manifest_sha256: str,
+    read_roots: Vec<str>,
+    expires_ns: i64,
+    expires_at: str,
+}
+
+pub struct McpCheckpointContent {
+    mime_type: str,
+    text: str,
+    is_blob: bool,
+    blob_b64: str,
+}
+
+pub fn mcpwcp_inactive() -> McpCheckpointConfig {
+    McpCheckpointConfig { active: false, checkpoint_id: "", manifest_sha256: "", read_roots: Vec.new<str>(), expires_ns: 0i64, expires_at: "" }
+}
+
+priv fn mcpwcp_utf8_valid(data: [u8]) -> bool {
+    let text: str = std.text.from_utf8_lossy(data)
+    let encoded: Vec<u8> = std.bytes.of_str(text)
+    if encoded.len() != data.len() { return false }
+    for i in 0..data.len() {
+        if encoded[i] != data[i] { return false }
+    }
+    true
+}
+
+priv fn mcpwcp_b64_path(path: str) -> str {
+    std.enc.base64_str(std.bytes.of_str(path), std.enc.Base64.UrlNoPad)
+}
+
+priv fn mcpwcp_decode_segment(segment: str) -> Option<str> {
+    if segment == "" || segment.len() > 1366u64 || segment.contains("=") || segment.contains("?") || segment.contains("#") || segment.contains("\\") {
+        return Option<str>.None
+    }
+    let decoded: Vec<u8> = try { std.enc.base64_decode_vec(std.bytes.of_str(segment), std.enc.Base64.UrlNoPad)? }
+        catch { std.Malformed { .. } => return Option<str>.None }
+    if decoded.len() == 0u64 || decoded.len() > 1024u64 || !mcpwcp_utf8_valid(decoded.view_of()) {
+        return Option<str>.None
+    }
+    let text: str = std.text.from_utf8_lossy(decoded.view_of())
+    if mcpwcp_b64_path(text.clone()) != segment { return Option<str>.None }
+    Option<str>.Some(text)
+}
+
+priv fn mcpwcp_valid_path(path: str, allow_root: bool) -> bool {
+    if path == "." { return allow_root }
+    if path == "" || path.len() > 1024u64 || path.starts_with("/") { return false }
+    for i in 0..path.len() {
+        let c: u8 = path.byte(i)
+        if c < 32u8 || c == 92u8 { return false }
+    }
+    wca_valid_path(path)
+}
+
+pub fn mcpwcp_excluded(path: str) -> bool {
+    let lower: str = std.text.lower(path)
+    let segments: Vec<str> = lower.split("/")
+    for segment in segments {
+        if segment == ".stow" || segment == ".git" || segment == ".ssh" || segment == ".aws" { return true }
+    }
+    wca_sensitive(path)
+}
+
+priv fn mcpwcp_within(root: str, candidate: str) -> bool {
+    if root == "." { return true }
+    candidate == root || candidate.starts_with("${root}/")
+}
+
+priv fn mcpwcp_file_allowed(path: str, roots: Vec<str>) -> bool {
+    for root in roots {
+        if mcpwcp_within(root, path) { return true }
+    }
+    false
+}
+
+priv fn mcpwcp_entry_allowed(path: str, roots: Vec<str>) -> bool {
+    for root in roots {
+        if mcpwcp_within(root, path) || mcpwcp_within(path, root) { return true }
+    }
+    false
+}
+
+priv fn mcpwcp_parse_decimal(value: str) -> Option<u64> {
+    if value == "" || (value.len() > 1u64 && value.byte(0) == 48u8) { return Option<u64>.None }
+    let parsed: Option<u64> = try { Option<u64>.Some(std.num.parse_u64(value)?) }
+        catch { std.Malformed { .. } => Option<u64>.None, std.Overflow { .. } => Option<u64>.None }
+    match parsed {
+        .Some(v) => if v <= 9223372036854775807u64 { Option<u64>.Some(v) } else { Option<u64>.None },
+        .None => Option<u64>.None,
+    }
+}
+
+priv fn mcpwcp_first_slash(text: str) -> Option<u64> {
+    for i in 0..text.len() {
+        if text.byte(i) == 47u8 { return Option<u64>.Some(i) }
+    }
+    Option<u64>.None
+}
+
+priv fn mcpwcp_mime(name: str) -> str {
+    let lower: str = std.text.lower(name)
+    if lower.ends_with(".txt") { return "text/plain; charset=utf-8" }
+    if lower.ends_with(".md") { return "text/markdown; charset=utf-8" }
+    if lower.ends_with(".json") { return "application/json" }
+    if lower.ends_with(".html") || lower.ends_with(".htm") { return "text/html; charset=utf-8" }
+    if lower.ends_with(".css") { return "text/css; charset=utf-8" }
+    if lower.ends_with(".js") { return "text/javascript; charset=utf-8" }
+    if lower.ends_with(".xml") { return "text/xml; charset=utf-8" }
+    if lower.ends_with(".csv") { return "text/csv; charset=utf-8" }
+    if lower.ends_with(".yaml") || lower.ends_with(".yml") { return "text/yaml; charset=utf-8" }
+    "application/octet-stream"
+}
+
+priv fn mcpwcp_text_mime(mime_type: str) -> bool {
+    mime_type.starts_with("text/") || mime_type == "application/json" || mime_type.ends_with("+json") || mime_type.ends_with("+xml")
+}
+
+priv fn mcpwcp_roots_json(roots: Vec<str>) -> str {
+    let out: str = "["
+    for i in 0..roots.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(json_string(roots[i]))
+    }
+    out.push("]")
+    out
+}
+
+priv fn mcpwcp_tree_uri(wid: str, cp_id: str, name: str, offset: Option<u64>) -> str {
+    let out: str = "stow://workspaces/${wid}/checkpoints/${cp_id}/tree/v1/${mcpwcp_b64_path(name)}"
+    match offset {
+        .Some(value) => out.push("/${value}"),
+        .None => {},
+    }
+    out
+}
+
+priv fn mcpwcp_file_uri(wid: str, cp_id: str, name: str) -> str {
+    "stow://workspaces/${wid}/checkpoints/${cp_id}/files/${mcpwcp_b64_path(name)}"
+}
+
+priv fn mcpwcp_range_uri(wid: str, cp_id: str, name: str, offset: u64, length: u64) -> str {
+    "stow://workspaces/${wid}/checkpoints/${cp_id}/ranges/v1/${mcpwcp_b64_path(name)}/${offset}/${length}"
+}
+
+priv fn mcpwcp_text_content(mime_type: str, text: str) -> McpCheckpointContent {
+    McpCheckpointContent { mime_type: mime_type.clone(), text: text.clone(), is_blob: false, blob_b64: "" }
+}
+
+pub fn mcpwcp_prepare(registry: str, wid: str, checkpoint_id: str, configured_roots: Vec<str>) -> Result<McpCheckpointConfig, str> needs { std.sys.Fs, std.sys.Clock } {
+    if !wca_valid_id(checkpoint_id) {
+        return Result<McpCheckpointConfig, str>.Err("checkpoint resources unavailable")
+    }
+    let raw: Vec<u8> = match ws_read_bytes(wc_cp_manifest(registry, checkpoint_id.clone())) {
+        .Some(v) => v,
+        .None => return Result<McpCheckpointConfig, str>.Err("checkpoint resources unavailable"),
+    }
+    if raw.len() > 4194304u64 || !mcpwcp_utf8_valid(raw.view_of()) {
+        return Result<McpCheckpointConfig, str>.Err("checkpoint resources unavailable")
+    }
+    let manifest: WcManifest = match wca_parse_manifest(std.text.from_utf8_lossy(raw.view_of())) {
+        .Ok(v) => v,
+        .Err(_) => return Result<McpCheckpointConfig, str>.Err("checkpoint resources unavailable"),
+    }
+    if manifest.id != checkpoint_id || manifest.workspace_id != wid {
+        return Result<McpCheckpointConfig, str>.Err("checkpoint resources unavailable")
+    }
+    if manifest.files.len() > 10000u64 {
+        return Result<McpCheckpointConfig, str>.Err("checkpoint resources unavailable")
+    }
+    let files: Vec<WcFile> = manifest.files.clone()
+    let dirs: Vec<str> = Vec.new<str>()
+    dirs.push(".")
+    let seen: Vec<str> = Vec.new<str>()
+    for fi in 0..files.len() {
+        let fpath: str = files[fi].path.clone()
+        if mcpwcp_excluded(fpath.clone()) { continue }
+        if !mcpwcp_valid_path(fpath.clone(), false) {
+            return Result<McpCheckpointConfig, str>.Err("checkpoint resources unavailable")
+        }
+        for i in 0..seen.len() {
+            if seen[i] == fpath { return Result<McpCheckpointConfig, str>.Err("checkpoint resources unavailable") }
+            if fpath.starts_with("${seen[i]}/") { return Result<McpCheckpointConfig, str>.Err("checkpoint resources unavailable") }
+        }
+        for i in 0..dirs.len() {
+            if dirs[i] == fpath { return Result<McpCheckpointConfig, str>.Err("checkpoint resources unavailable") }
+        }
+        seen.push(fpath.clone())
+        let parts: Vec<str> = fpath.split("/")
+        let prefix: str = ""
+        for pi in 0..parts.len() - 1u64 {
+            if prefix == "" {
+                prefix = parts[pi].clone()
+            } else {
+                prefix = "${prefix}/${parts[pi]}"
+            }
+            let found: bool = false
+            for di in 0..dirs.len() {
+                if dirs[di] == prefix { found = true }
+            }
+            if !found { dirs.push(prefix.clone()) }
+        }
+    }
+    let roots: Vec<str> = Vec.new<str>()
+    if configured_roots.len() == 0u64 {
+        roots.push(".")
+    } else {
+        for ri in 0..configured_roots.len() {
+            let root: str = configured_roots[ri].clone()
+            if !mcpwcp_valid_path(root.clone(), true) || mcpwcp_excluded(root.clone()) {
+                return Result<McpCheckpointConfig, str>.Err("checkpoint resources unavailable")
+            }
+            let exists: bool = false
+            for di in 0..dirs.len() {
+                if dirs[di] == root { exists = true }
+            }
+            if !exists {
+                return Result<McpCheckpointConfig, str>.Err("checkpoint resources unavailable")
+            }
+            let duplicate: bool = false
+            for i in 0..roots.len() {
+                if roots[i] == root { duplicate = true }
+            }
+            if !duplicate {
+                if roots.len() >= 16u64 {
+                    return Result<McpCheckpointConfig, str>.Err("checkpoint resources unavailable")
+                }
+                roots.push(root)
+            }
+        }
+    }
+    roots.sort()
+    let digest: [u8; 32] = std.crypto.sha256(raw.view_of())
+    let digest_hex: str = std.enc.hex_str(digest)
+    let expires_ns: i64 = std.time.wall_ns() + 300000000000i64
+    let expires_at: str = std.time.format_rfc3339(std.time.Timestamp { ns: expires_ns })
+    Result<McpCheckpointConfig, str>.Ok(McpCheckpointConfig {
+        active: true,
+        checkpoint_id: checkpoint_id.clone(),
+        manifest_sha256: digest_hex,
+        read_roots: roots,
+        expires_ns,
+        expires_at,
+    })
+}
+
+priv fn mcpwcp_load(registry: str, wid: str, checkpoint_id: str, expected_sha: str, expires_ns: i64) -> Option<(str, Vec<WcFile>)> needs { std.sys.Fs, std.sys.Clock } {
+    if std.time.wall_ns() >= expires_ns { return Option<(str, Vec<WcFile>)>.None }
+    let raw: Vec<u8> = match ws_read_bytes(wc_cp_manifest(registry, checkpoint_id.clone())) {
+        .Some(v) => v,
+        .None => return Option<(str, Vec<WcFile>)>.None,
+    }
+    if raw.len() > 4194304u64 || !mcpwcp_utf8_valid(raw.view_of()) {
+        return Option<(str, Vec<WcFile>)>.None
+    }
+    let digest: [u8; 32] = std.crypto.sha256(raw.view_of())
+    if std.enc.hex_str(digest) != expected_sha {
+        return Option<(str, Vec<WcFile>)>.None
+    }
+    let manifest: WcManifest = match wca_parse_manifest(std.text.from_utf8_lossy(raw.view_of())) {
+        .Ok(v) => v,
+        .Err(_) => return Option<(str, Vec<WcFile>)>.None,
+    }
+    if manifest.id != checkpoint_id || manifest.workspace_id != wid || manifest.files.len() > 10000u64 {
+        return Option<(str, Vec<WcFile>)>.None
+    }
+    Option<(str, Vec<WcFile>)>.Some((manifest.created.clone(), manifest.files.clone()))
+}
+
+priv fn mcpwcp_dir_exists(dirs: Vec<str>, name: str) -> bool {
+    for i in 0..dirs.len() {
+        if dirs[i] == name { return true }
+    }
+    false
+}
+
+priv fn mcpwcp_collect_dirs(files: Vec<WcFile>) -> Vec<str> {
+    let dirs: Vec<str> = Vec.new<str>()
+    dirs.push(".")
+    for fi in 0..files.len() {
+        let fpath: str = files[fi].path.clone()
+        if mcpwcp_excluded(fpath.clone()) { continue }
+        let parts: Vec<str> = fpath.split("/")
+        let prefix: str = ""
+        for pi in 0..parts.len() - 1u64 {
+            if prefix == "" {
+                prefix = parts[pi].clone()
+            } else {
+                prefix = "${prefix}/${parts[pi]}"
+            }
+            if !mcpwcp_dir_exists(dirs.clone(), prefix.clone()) { dirs.push(prefix.clone()) }
+        }
+    }
+    dirs
+}
+
+priv fn mcpwcp_directory_entries(files: Vec<WcFile>, dir: str, roots: Vec<str>) -> Vec<(str, str, str, u64)> {
+    let out: Vec<(str, str, str, u64)> = Vec.new<(str, str, str, u64)>()
+    for fi in 0..files.len() {
+        let path: str = files[fi].path.clone()
+        if mcpwcp_excluded(path.clone()) || path == dir { continue }
+        let name: str = ""
+        let child: str = ""
+        let kind: str = "file"
+        let size: u64 = files[fi].size
+        if dir == "." {
+            match mcpwcp_first_slash(path.clone()) {
+                .Some(slash) => {
+                    name = path[0u64..slash].clone()
+                    child = name.clone()
+                    kind = "directory"
+                    size = 0u64
+                },
+                .None => {
+                    name = path.clone()
+                    child = path.clone()
+                    kind = "file"
+                },
+            }
+        } else {
+            let prefix: str = "${dir}/"
+            if !path.starts_with(prefix) { continue }
+            let rest: str = path[prefix.len()..path.len()].clone()
+            match mcpwcp_first_slash(rest.clone()) {
+                .Some(slash) => {
+                    name = rest[0u64..slash].clone()
+                    kind = "directory"
+                    size = 0u64
+                    child = "${dir}/${name}"
+                },
+                .None => {
+                    name = rest.clone()
+                    kind = "file"
+                    child = "${dir}/${name}"
+                },
+            }
+        }
+        if !mcpwcp_entry_allowed(child, roots) { continue }
+        let exists: bool = false
+        for oi in 0..out.len() {
+            if out[oi].1 == child { exists = true }
+        }
+        if !exists {
+            out.push((name, child, kind, size))
+        }
+    }
+    out.sort_by(|a: (str, str, str, u64), b: (str, str, str, u64)| -> std.Ordering { a.0.cmp(b.0) })
+    out
+}
+
+priv fn mcpwcp_find_file(files: Vec<WcFile>, path: str) -> Option<u64> {
+    for fi in 0..files.len() {
+        if files[fi].path == path { return Option<u64>.Some(fi) }
+    }
+    Option<u64>.None
+}
+
+priv fn mcpwcp_overview_json(registry: str, wid: str, cfg: McpCheckpointConfig, created: str) -> Option<McpCheckpointContent> {
+    let root_uri: str = mcpwcp_tree_uri(wid.clone(), cfg.checkpoint_id.clone(), ".", Option<u64>.None)
+    let out: str = "{\"version\":1,\"workspace_id\":"
+    out.push(json_string(wid))
+    out.push(",\"checkpoint_id\":")
+    out.push(json_string(cfg.checkpoint_id))
+    out.push(",\"view\":\"checkpoint files\",\"manifest_sha256\":")
+    out.push(json_string(cfg.manifest_sha256))
+    out.push(",\"created_at\":")
+    out.push(json_string(created))
+    out.push(",\"expires_at\":")
+    out.push(json_string(cfg.expires_at))
+    out.push(",\"root_uri\":")
+    out.push(json_string(root_uri))
+    out.push(",\"read_roots\":")
+    out.push(mcpwcp_roots_json(cfg.read_roots))
+    out.push(",\"filtered_view\":\"manifest files within read roots after mandatory exclusions\",\"max_entries\":100,\"max_file_bytes\":65536,\"max_range_bytes\":65536,\"max_verify_file_bytes\":67108864,\"max_manifest_files\":10000,\"max_metadata_bytes\":4194304}")
+    Option<McpCheckpointContent>.Some(mcpwcp_text_content("application/json", out))
+}
+
+priv fn mcpwcp_tree_content(wid: str, cfg: McpCheckpointConfig, created: str, files: Vec<WcFile>, dir: str, offset: u64) -> Option<McpCheckpointContent> {
+    if !mcpwcp_valid_path(dir.clone(), true) || mcpwcp_excluded(dir.clone()) {
+        return Option<McpCheckpointContent>.None
+    }
+    if !mcpwcp_entry_allowed(dir.clone(), cfg.read_roots.clone()) {
+        return Option<McpCheckpointContent>.None
+    }
+    let dirs: Vec<str> = mcpwcp_collect_dirs(files.clone())
+    if !mcpwcp_dir_exists(dirs, dir.clone()) {
+        return Option<McpCheckpointContent>.None
+    }
+    let all: Vec<(str, str, str, u64)> = mcpwcp_directory_entries(files, dir.clone(), cfg.read_roots.clone())
+    let total: u64 = all.len()
+    if offset > total {
+        return Option<McpCheckpointContent>.None
+    }
+    let limit: u64 = 100u64
+    let end: u64 = if offset + limit > total { total } else { offset + limit }
+    let out: str = "{\"version\":1,\"workspace_id\":"
+    out.push(json_string(wid.clone()))
+    out.push(",\"checkpoint_id\":")
+    out.push(json_string(cfg.checkpoint_id.clone()))
+    out.push(",\"view\":\"checkpoint files\",\"manifest_sha256\":")
+    out.push(json_string(cfg.manifest_sha256))
+    out.push(",\"created_at\":")
+    out.push(json_string(created))
+    out.push(",\"expires_at\":")
+    out.push(json_string(cfg.expires_at))
+    out.push(",\"path\":")
+    out.push(json_string(dir.clone()))
+    out.push(",\"entries\":[")
+    for i in offset..end {
+        if i > offset { out.push(",") }
+        let name: str = all[i].0.clone()
+        let path: str = all[i].1.clone()
+        let kind: str = all[i].2.clone()
+        let size: u64 = all[i].3
+        let entry_uri: str = if kind == "directory" {
+            mcpwcp_tree_uri(wid, cfg.checkpoint_id, path, Option<u64>.None)
+        } else {
+            mcpwcp_file_uri(wid, cfg.checkpoint_id, path)
+        }
+        out.push("{\"name\":")
+        out.push(json_string(name))
+        out.push(",\"path\":")
+        out.push(json_string(path.clone()))
+        out.push(",\"kind\":")
+        out.push(json_string(kind.clone()))
+        out.push(",\"size\":${size},\"uri\":")
+        out.push(json_string(entry_uri))
+        if kind == "file" {
+            out.push(",\"range_uri\":")
+            out.push(json_string(mcpwcp_range_uri(wid, cfg.checkpoint_id, path, 0u64, 65536u64)))
+        }
+        out.push("}")
+    }
+    out.push("],\"page\":{\"offset\":${offset},\"count\":${end - offset}")
+    if end < total {
+        out.push(",\"next_uri\":")
+        out.push(json_string(mcpwcp_tree_uri(wid.clone(), cfg.checkpoint_id.clone(), dir, Option<u64>.Some(end))))
+    }
+    out.push("}}")
+    Option<McpCheckpointContent>.Some(mcpwcp_text_content("application/json", out))
+}
+
+priv fn mcpwcp_read_payload(registry: str, checkpoint_id: str, file: WcFile) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let data: Vec<u8> = match ws_read_bytes(std.path.join(wc_cp_files_dir(registry, checkpoint_id), file.path.clone())) {
+        .Some(v) => v,
+        .None => return Option<Vec<u8>>.None,
+    }
+    if data.len() != file.size { return Option<Vec<u8>>.None }
+    if wca_sha256(data.view_of()) != file.sha256 { return Option<Vec<u8>>.None }
+    Option<Vec<u8>>.Some(data)
+}
+
+priv fn mcpwcp_file_content(registry: str, wid: str, cfg: McpCheckpointConfig, files: Vec<WcFile>, name: str) -> Option<McpCheckpointContent> needs { std.sys.Fs } {
+    if !mcpwcp_valid_path(name.clone(), false) || mcpwcp_excluded(name.clone()) {
+        return Option<McpCheckpointContent>.None
+    }
+    if !mcpwcp_file_allowed(name.clone(), cfg.read_roots.clone()) {
+        return Option<McpCheckpointContent>.None
+    }
+    let fi: u64 = match mcpwcp_find_file(files.clone(), name.clone()) {
+        .Some(v) => v,
+        .None => return Option<McpCheckpointContent>.None,
+    }
+    let file: WcFile = files[fi].clone()
+    if file.size > 65536u64 {
+        return Option<McpCheckpointContent>.None
+    }
+    let data: Vec<u8> = match mcpwcp_read_payload(registry, cfg.checkpoint_id.clone(), file.clone()) {
+        .Some(v) => v,
+        .None => return Option<McpCheckpointContent>.None,
+    }
+    if data.len() == 0u64 {
+        return Option<McpCheckpointContent>.Some(McpCheckpointContent { mime_type: mcpwcp_mime(name), text: "", is_blob: true, blob_b64: "" })
+    }
+    let mime_type: str = mcpwcp_mime(name)
+    if mcpwcp_text_mime(mime_type.clone()) && mcpwcp_utf8_valid(data.view_of()) {
+        return Option<McpCheckpointContent>.Some(mcpwcp_text_content(mime_type, std.text.from_utf8_lossy(data.view_of())))
+    }
+    let encoded: str = std.enc.base64_str(data.view_of(), std.enc.Base64.Standard)
+    Option<McpCheckpointContent>.Some(McpCheckpointContent { mime_type, text: "", is_blob: true, blob_b64: encoded })
+}
+
+priv fn mcpwcp_range_content(registry: str, wid: str, cfg: McpCheckpointConfig, created: str, files: Vec<WcFile>, name: str, offset: u64, length: u64) -> Option<McpCheckpointContent> needs { std.sys.Fs } {
+    if !mcpwcp_valid_path(name.clone(), false) || mcpwcp_excluded(name.clone()) {
+        return Option<McpCheckpointContent>.None
+    }
+    if !mcpwcp_file_allowed(name.clone(), cfg.read_roots.clone()) {
+        return Option<McpCheckpointContent>.None
+    }
+    if length < 1u64 || length > 65536u64 {
+        return Option<McpCheckpointContent>.None
+    }
+    let fi: u64 = match mcpwcp_find_file(files.clone(), name.clone()) {
+        .Some(v) => v,
+        .None => return Option<McpCheckpointContent>.None,
+    }
+    let file: WcFile = files[fi].clone()
+    if file.size > 67108864u64 || offset > file.size {
+        return Option<McpCheckpointContent>.None
+    }
+    let data: Vec<u8> = match mcpwcp_read_payload(registry, cfg.checkpoint_id.clone(), file.clone()) {
+        .Some(v) => v,
+        .None => return Option<McpCheckpointContent>.None,
+    }
+    let available: u64 = file.size - offset
+    let count: u64 = if length > available { available } else { length }
+    let slice: Vec<u8> = data[offset..offset + count].to_vec()
+    let next: str = if offset + count < file.size {
+        mcpwcp_range_uri(wid.clone(), cfg.checkpoint_id.clone(), name.clone(), offset + count, length)
+    } else { "" }
+    let out: str = "{\"version\":1,\"workspace_id\":"
+    out.push(json_string(wid))
+    out.push(",\"checkpoint_id\":")
+    out.push(json_string(cfg.checkpoint_id))
+    out.push(",\"view\":\"checkpoint files\",\"manifest_sha256\":")
+    out.push(json_string(cfg.manifest_sha256))
+    out.push(",\"created_at\":")
+    out.push(json_string(created))
+    out.push(",\"expires_at\":")
+    out.push(json_string(cfg.expires_at))
+    out.push(",\"path\":")
+    out.push(json_string(name.clone()))
+    out.push(",\"size\":${file.size},\"sha256\":")
+    out.push(json_string(file.sha256))
+    out.push(",\"offset\":${offset},\"length\":${slice.len()}")
+    let mime_type: str = mcpwcp_mime(name.clone())
+    if mcpwcp_text_mime(mime_type) && mcpwcp_utf8_valid(slice.view_of()) {
+        out.push(",\"text\":")
+        out.push(json_string(std.text.from_utf8_lossy(slice.view_of())))
+    } else {
+        out.push(",\"blob_base64\":")
+        out.push(json_string(std.enc.base64_str(slice.view_of(), std.enc.Base64.Standard)))
+    }
+    if next != "" {
+        out.push(",\"next_uri\":")
+        out.push(json_string(next))
+    }
+    out.push("}")
+    Option<McpCheckpointContent>.Some(mcpwcp_text_content("application/json", out))
+}
+
+pub fn mcpwcp_resource_read(registry: str, wid: str, cfg: McpCheckpointConfig, uri: str) -> Option<McpCheckpointContent> needs { std.sys.Fs, std.sys.Clock } {
+    if !cfg.active { return Option<McpCheckpointContent>.None }
+    if uri.len() > 2048u64 || uri.contains("?") || uri.contains("#") || uri.contains("\\") { return Option<McpCheckpointContent>.None }
+    let prefix: str = "stow://workspaces/${wid}/checkpoints/${cfg.checkpoint_id}/"
+    if !uri.starts_with(prefix) { return Option<McpCheckpointContent>.None }
+    let loaded: (str, Vec<WcFile>) = match mcpwcp_load(registry, wid.clone(), cfg.checkpoint_id.clone(), cfg.manifest_sha256.clone(), cfg.expires_ns) {
+        .Some(v) => v,
+        .None => return Option<McpCheckpointContent>.None,
+    }
+    let created: str = loaded.0.clone()
+    let files: Vec<WcFile> = loaded.1.clone()
+    let route: str = uri[prefix.len()..uri.len()].clone()
+    if route == "v1" {
+        return mcpwcp_overview_json(registry, wid, cfg, created)
+    }
+    let parts: Vec<str> = route.split("/")
+    if parts.len() == 0u64 { return Option<McpCheckpointContent>.None }
+    if parts[0] == "tree" {
+        if (parts.len() != 3u64 && parts.len() != 4u64) || parts[1] != "v1" { return Option<McpCheckpointContent>.None }
+        let name: str = match mcpwcp_decode_segment(parts[2].clone()) {
+            .Some(v) => v,
+            .None => return Option<McpCheckpointContent>.None,
+        }
+        let offset: u64 = 0u64
+        if parts.len() == 4u64 {
+            offset = match mcpwcp_parse_decimal(parts[3].clone()) {
+                .Some(v) => v,
+                .None => return Option<McpCheckpointContent>.None,
+            }
+        }
+        return mcpwcp_tree_content(wid, cfg, created, files, name, offset)
+    }
+    if parts[0] == "files" {
+        if parts.len() != 2u64 { return Option<McpCheckpointContent>.None }
+        let name: str = match mcpwcp_decode_segment(parts[1].clone()) {
+            .Some(v) => v,
+            .None => return Option<McpCheckpointContent>.None,
+        }
+        return mcpwcp_file_content(registry, wid, cfg, files, name)
+    }
+    if parts[0] == "ranges" {
+        if parts.len() != 5u64 || parts[1] != "v1" { return Option<McpCheckpointContent>.None }
+        let name: str = match mcpwcp_decode_segment(parts[2].clone()) {
+            .Some(v) => v,
+            .None => return Option<McpCheckpointContent>.None,
+        }
+        let offset: u64 = match mcpwcp_parse_decimal(parts[3].clone()) {
+            .Some(v) => v,
+            .None => return Option<McpCheckpointContent>.None,
+        }
+        let length: u64 = match mcpwcp_parse_decimal(parts[4].clone()) {
+            .Some(v) => v,
+            .None => return Option<McpCheckpointContent>.None,
+        }
+        return mcpwcp_range_content(registry, wid, cfg, created, files, name, offset, length)
+    }
+    Option<McpCheckpointContent>.None
+}

@@ -35,7 +35,7 @@
 
 import { readFileSync, existsSync, mkdtempSync, rmSync } from "node:fs";
 import { spawnSync, execFileSync } from "node:child_process";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { resolve, join } from "node:path";
 
 const root = resolve(import.meta.dirname, "..");
@@ -131,7 +131,7 @@ export function commandSurface(binary) {
   for (const command of commands) probes.push([command, "-h"]);
   for (const verb of verbs) probes.push(["workspace", verb, "-h"]);
   for (const args of probes) {
-    for (const match of run(binary, args).matchAll(/^\s{2}-([a-z][a-z0-9-]*)/gm)) flags.add(match[1]);
+    for (const match of run(binary, args).matchAll(/(?:^|[\s\[\(|,])--?([a-z][a-z0-9-]*)/gm)) flags.add(match[1]);
   }
   // Help is handled by the flag package rather than registered, and both
   // spellings work.
@@ -166,7 +166,11 @@ export function commandSurface(binary) {
 export function buildBinary() {
   const dir = mkdtempSync(join(tmpdir(), "stow-docgate-"));
   const out = join(dir, BINARY);
-  execFileSync("go", ["build", "-o", out, "./cmd/stow-s3"], { cwd: root, stdio: ["ignore", "pipe", "pipe"] });
+  const blood = process.env.BLOOD ?? join(homedir(), ".blood", "bin", "blood");
+  execFileSync(blood, ["build", "stow_blood.main", "--dev", "-o", out], {
+    cwd: join(root, "blood"),
+    stdio: ["ignore", "pipe", "pipe"],
+  });
   return { path: out, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 

@@ -1,0 +1,115 @@
+/// C ABI exported to the Go adapter (`internal/storage/blood`).
+namespace stow_blood;
+
+@export("stow_blood_abi_version")
+pub fn stow_blood_abi_version() -> u32 {
+    1u32
+}
+
+/// Opens a store. `kind` is "memory" or "filesystem"; `dir` is the data
+/// directory for the filesystem backend. Returns an opaque handle, or 0.
+@export("stow_blood_open")
+pub fn stow_blood_open(kind: [u8], dir: [u8]) -> u64 {
+    let kind_text: str = try { std.text.from_utf8_slice(kind)? } catch { std.Malformed { .. } => return 0u64 }
+    let dir_text: str = try { std.text.from_utf8_slice(dir)? } catch { std.Malformed { .. } => return 0u64 }
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let state: Result<StoreState, StoreError> = load_state(kind_text, dir_text)
+        let ready: StoreState = match state {
+            .Ok(loaded) => loaded,
+            .Err(_) => return 0u64,
+        }
+        if kind_text == "filesystem" {
+            let lock: i32 = lock_dir(dir_text)
+            if lock < 0i32 {
+                return 0u64
+            }
+            ready.lock_fd = lock
+        }
+        match std.hot.try_box_new_shared<StoreState>(ready) {
+            .Ok(handle) => handle,
+            .Err(_) => 0u64,
+        }
+    }
+}
+
+priv fn write_payload(payload: Option<Vec<u8>>, mut out: [u8]) -> i64 {
+    let bytes: Vec<u8> = match payload {
+        .Some(value) => value,
+        .None => return -2i64,
+    }
+    if bytes.len() > out.len() {
+        return bytes.len().to_i64()
+    }
+    for i in 0..bytes.len() {
+        out[i] = bytes[i]
+    }
+    bytes.len().to_i64()
+}
+
+/// Dispatches one JSON request against a store handle.
+///
+/// Writes the JSON response into `out` and returns its length when it fits.
+/// When `out` is too small, returns the required capacity without writing. A
+/// negative result means the handle was not usable.
+@export("stow_blood_call")
+pub fn stow_blood_call(handle: u64, req: [u8], mut out: [u8]) -> i64 {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let payload: Option<Vec<u8>> = std.hot.try_with_box_mut<StoreState, Vec<u8>>(handle, |mut state| {
+            let response: str = dispatch(mut state, req)
+            std.bytes.of_str(response)
+        })
+        write_payload(payload, mut out)
+    }
+}
+
+/// Like `stow_blood_call`, with the request body passed as raw bytes beside the
+/// JSON control document (when `body_raw` is true).
+@export("stow_blood_call_body")
+pub fn stow_blood_call_body(handle: u64, req: [u8], body: [u8], mut out: [u8]) -> i64 {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let payload: Option<Vec<u8>> = std.hot.try_with_box_mut<StoreState, Vec<u8>>(handle, |mut state| {
+            let response: str = dispatch_body(mut state, req, body)
+            std.bytes.of_str(response)
+        })
+        write_payload(payload, mut out)
+    }
+}
+
+/// Returns a get_object response as one JSON envelope line followed by the raw
+/// object bytes, so the host does not decode base64 or duplicate the body.
+@export("stow_blood_get_object")
+pub fn stow_blood_get_object(handle: u64, req: [u8], mut out: [u8]) -> i64 {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let payload: Option<Vec<u8>> = std.hot.try_with_box_mut<StoreState, Vec<u8>>(handle, |mut state| {
+            get_object_wire(state, req)
+        })
+        write_payload(payload, mut out)
+    }
+}
+
+@export("stow_blood_get_object_range")
+pub fn stow_blood_get_object_range(handle: u64, req: [u8], mut out: [u8]) -> i64 {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let payload: Option<Vec<u8>> = std.hot.try_with_box_mut<StoreState, Vec<u8>>(handle, |mut state| {
+            get_object_range_wire(state, req)
+        })
+        write_payload(payload, mut out)
+    }
+}
+
+@export("stow_blood_close")
+pub fn stow_blood_close(handle: u64) -> i32 {
+    let _ = provide { std.sys.SystemFs } {
+        std.hot.try_with_box_mut<StoreState, ()>(handle, |mut state| {
+            if state.lock_fd >= 0i32 {
+                let raw: i32 = state.lock_fd
+                state.lock_fd = -1i32
+                unlock_dir(raw)
+            }
+        })
+    }
+    if std.hot.try_box_drop<StoreState>(handle) {
+        return 0i32
+    }
+    -1i32
+}

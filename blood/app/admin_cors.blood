@@ -1,0 +1,417 @@
+/// CORS and `/_stow/*` admin routes for the Blood S3 application.
+namespace stow_blood;
+
+pub const STOW_VERSION: str = "0.4.4"
+
+pub struct StowAppConfig {
+    pub cors_origins: Vec<str>,
+    pub admin_token: str,
+    pub trust_loopback_admin: bool,
+    pub listen: str,
+    pub mode: str,
+    pub signing_region: str,
+    pub cache_policy: str,
+    pub write_policy: str,
+    pub upstream_host: str,
+    pub version: str,
+    pub started_ns: i64,
+    pub read_only: bool,
+    pub max_bytes: u64,
+    pub max_objects: u64,
+    pub max_request_bytes: u64,
+    pub max_concurrent_requests: u64,
+    pub base_host: str,
+}
+
+pub fn StowAppConfig.default() -> StowAppConfig {
+    StowAppConfig {
+        cors_origins: Vec.new<str>(),
+        admin_token: "",
+        trust_loopback_admin: true,
+        listen: "127.0.0.1:9000",
+        mode: "local",
+        signing_region: "us-east-1",
+        cache_policy: "none",
+        write_policy: "local-only",
+        upstream_host: "",
+        version: STOW_VERSION,
+        started_ns: 0i64,
+        read_only: false,
+        max_bytes: 0u64,
+        max_objects: 0u64,
+        max_request_bytes: 8388608u64,
+        max_concurrent_requests: 16u64,
+        base_host: "",
+    }
+}
+
+pub fn is_admin_path(path: str) -> bool {
+    path.starts_with("/_stow/")
+}
+
+priv fn is_destructive_admin_path(path: str) -> bool {
+    path == "/_stow/outbox/retry" || path == "/_stow/outbox/discard"
+}
+
+pub fn admin_token_matches(config: StowAppConfig, req: http.Request) -> bool {
+    let expected: str = std.text.trim(config.admin_token)
+    if expected == "" {
+        return false
+    }
+    let presented: str = std.text.trim(header(req, "X-Stow-Admin"))
+    if presented == "" {
+        return false
+    }
+    std.crypto.ct_eq(std.bytes.of_str(presented), std.bytes.of_str(expected))
+}
+
+pub fn admin_has_forwarding_header(req: http.Request) -> bool {
+    if header(req, "Forwarded") != "" { return true }
+    if header(req, "X-Forwarded-For") != "" { return true }
+    if header(req, "X-Real-Ip") != "" { return true }
+    if header(req, "X-Forwarded-Host") != "" { return true }
+    false
+}
+
+/// Decides whether an admin request may proceed. Destructive routes always need
+/// the admin token; read-only routes also trust a loopback-bound server without
+/// forwarding headers, matching the Go server's loopback default.
+pub fn admin_authorized(config: StowAppConfig, req: http.Request, path: str) -> bool {
+    if admin_token_matches(config, req) {
+        return true
+    }
+    if is_destructive_admin_path(path) {
+        return false
+    }
+    config.trust_loopback_admin && !admin_has_forwarding_header(req)
+}
+
+pub fn origin_allowed(configured: Vec<str>, origin: str) -> bool {
+    if origin == "" {
+        return false
+    }
+    if configured.len() == 0u64 {
+        return is_loopback_origin(origin)
+    }
+    for allowed_raw in configured {
+        let allowed: str = std.text.trim(allowed_raw)
+        if allowed == "*" {
+            return true
+        }
+        if allowed.eq_ignore_ascii_case(origin) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_loopback_origin(origin: str) -> bool {
+    let after: str = ""
+    if origin.starts_with("http://") {
+        after = origin[7u64..origin.len()].clone()
+    } else if origin.starts_with("https://") {
+        after = origin[8u64..origin.len()].clone()
+    } else {
+        return false
+    }
+    let end: u64 = after.len()
+    let slash: u64 = try { after.find("/")? } catch { std.NotFound {} => end }
+    if slash < end { end = slash }
+    let q: u64 = try { after.find("?")? } catch { std.NotFound {} => end }
+    if q < end { end = q }
+    let hash: u64 = try { after.find("#")? } catch { std.NotFound {} => end }
+    if hash < end { end = hash }
+    let authority: str = after[0u64..end]
+    let host: str = ""
+    if authority.starts_with("[") {
+        let close: u64 = try { authority.find("]")? } catch { std.NotFound {} => return false }
+        host = authority[1u64..close].clone()
+    } else {
+        let colon: u64 = try { authority.find(":")? } catch { std.NotFound {} => authority.len() }
+        host = authority[0u64..colon].clone()
+    }
+    let lowered: str = std.text.ascii_lower_str(host)
+    lowered == "localhost" || lowered == "127.0.0.1" || lowered == "::1" || lowered.ends_with(".localhost")
+}
+
+pub fn with_cors(move response: http.Response, config: StowAppConfig, origin: str) -> http.Response {
+    let r: http.Response = response.with_header("Vary", "Origin")
+    if !origin_allowed(config.cors_origins, origin) {
+        return r
+    }
+    let with_origin: http.Response = r.with_header("Access-Control-Allow-Origin", origin)
+    with_origin.with_header("Access-Control-Expose-Headers", "ETag, x-amz-meta-*")
+}
+
+pub fn preflight_response(config: StowAppConfig, origin: str) -> http.Response {
+    if !origin_allowed(config.cors_origins, origin) {
+        return http.Response.empty(403u16).with_header("Vary", "Origin")
+    }
+    let r: http.Response = http.Response.empty(200u16)
+        .with_header("Vary", "Origin")
+        .with_header("Access-Control-Allow-Origin", origin)
+    let r2: http.Response = r
+        .with_header("Access-Control-Allow-Methods", "GET, PUT, POST, DELETE, HEAD")
+        .with_header("Access-Control-Allow-Headers", "*")
+    r2.with_header("Access-Control-Max-Age", "3000")
+}
+
+priv fn json_string(text: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(34u8)
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        if c == 34u8 {
+            out.push_str("\\\"")
+        } else if c == 92u8 {
+            out.push_str("\\\\")
+        } else if c == 10u8 {
+            out.push_str("\\n")
+        } else if c == 13u8 {
+            out.push_str("\\r")
+        } else if c == 9u8 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte(34u8)
+    std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn json_response(status: u16, move body: str) -> http.Response {
+    http.Response.text(status, move body).with_content_type("application/json")
+}
+
+priv fn text_error(status: u16, move body: str) -> http.Response {
+    http.Response.text(status, move body).with_content_type("text/plain; charset=utf-8")
+}
+
+priv fn not_found_plain() -> http.Response {
+    text_error(404u16, "404 page not found\n")
+}
+
+pub fn handle_stow_admin(config: StowAppConfig, s: StoreState, snapshot: CacheSnapshot, method: u32, path: str, query: str) -> http.Response needs { std.sys.Clock } {
+    if path == "/_stow/health" {
+        if method != METHOD_GET { return not_found_plain() }
+        return json_response(200u16, "{\"status\":\"ok\"}")
+    }
+    if path == "/_stow/status" {
+        if method != METHOD_GET { return not_found_plain() }
+        return admin_status(config, s)
+    }
+    if path == "/_stow/inspect" {
+        if method != METHOD_GET { return not_found_plain() }
+        return admin_inspect(s, query, snapshot)
+    }
+    if path == "/_stow/metrics" {
+        if method != METHOD_GET { return not_found_plain() }
+        return admin_metrics(s, snapshot)
+    }
+    if path == "/_stow/outbox/retry" {
+        if method != METHOD_POST { return not_found_plain() }
+        return text_error(501u16, "outbox administration is unavailable\n")
+    }
+    if path == "/_stow/outbox/discard" {
+        if method != METHOD_POST { return not_found_plain() }
+        let id: str = query_str(query, "id")
+        if std.text.trim(id) == "" {
+            return text_error(400u16, "id is required\n")
+        }
+        return text_error(501u16, "outbox administration is unavailable\n")
+    }
+    json_response(404u16, "{\"error\":\"not found\"}\n")
+}
+
+priv fn admin_status(config: StowAppConfig, s: StoreState) -> http.Response needs { std.sys.Clock } {
+    let object_count: u64 = 0u64
+    for bi in 0..s.buckets.len() {
+        object_count += s.buckets[bi].objects.len()
+    }
+    let mode: str = if config.mode == "" { "local" } else { config.mode.clone() }
+    let listen: str = if config.listen == "" { "127.0.0.1" } else { config.listen.clone() }
+    let cache_policy: str = if config.cache_policy == "" { "none" } else { config.cache_policy.clone() }
+    let write_policy: str = if config.write_policy == "" { "local-only" } else { config.write_policy.clone() }
+    let version: str = if config.version == "" { STOW_VERSION } else { config.version.clone() }
+    let uptime: i64 = 0i64
+    if config.started_ns > 0i64 {
+        let now: i64 = std.time.wall_ns()
+        if now > config.started_ns {
+            uptime = (now - config.started_ns) / 1_000_000_000i64
+        }
+    }
+    let out: str = "{\"mode\":"
+    out.push(json_string(mode))
+    out.push(",\"listen\":")
+    out.push(json_string(listen))
+    out.push(",\"region\":")
+    out.push(json_string(config.signing_region))
+    out.push(",\"bucket_count\":${s.buckets.len()}")
+    out.push(",\"object_count\":${object_count}")
+    out.push(",\"cache_policy\":")
+    out.push(json_string(cache_policy))
+    out.push(",\"write_policy\":")
+    out.push(json_string(write_policy))
+    out.push(",\"uptime_sec\":${uptime}")
+    out.push(",\"version\":")
+    out.push(json_string(version))
+    if config.upstream_host != "" {
+        out.push(",\"upstream\":")
+        out.push(json_string(config.upstream_host))
+    }
+    out.push("}")
+    json_response(200u16, out)
+}
+
+priv fn admin_inspect(s: StoreState, query: str, snapshot: CacheSnapshot) -> http.Response {
+    let limit_value: u64 = 500u64
+    if query_get(query, "limit") is .Some(raw) {
+        if raw != "" {
+            let parsed: i64 = try { std.num.parse_i64(raw)? }
+            catch { std.Malformed { .. } => -1i64, std.Overflow { .. } => -1i64 }
+            if parsed < 0i64 {
+                return text_error(400u16, "limit must be a non-negative integer\n")
+            }
+            if parsed > 10000i64 {
+                limit_value = 10000u64
+            } else {
+                limit_value = parsed.to_u64()
+            }
+        }
+    }
+    let filter: str = ""
+    if query_get(query, "bucket") is .Some(bucket_name) {
+        filter = bucket_name.clone()
+    }
+    let prefix: str = ""
+    if query_get(query, "prefix") is .Some(prefix_value) {
+        prefix = prefix_value.clone()
+    }
+    let buckets: Vec<(str, str)> = list_buckets(s)
+    let out: str = "{\"buckets\":["
+    let first: bool = true
+    let multipart_uploads: u64 = 0u64
+    for b in buckets {
+        if filter != "" && b.0 != filter {
+            continue
+        }
+        let bi: u64 = match find_bucket(s, b.0) {
+            .Some(index) => index,
+            .None => continue,
+        }
+        let object_count: u64 = s.buckets[bi].objects.len()
+        multipart_uploads += s.buckets[bi].uploads.len()
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push("{\"name\":")
+        out.push(json_string(b.0))
+        out.push(",\"object_count\":${object_count},\"creation_date\":")
+        out.push(json_string(b.1))
+        out.push("}")
+    }
+    out.push("],\"multipart_uploads\":${multipart_uploads},\"cache_hits\":${snapshot.hits},\"cache_misses\":${snapshot.misses},\"cache_evictions\":${snapshot.evictions},\"cached_keys\":[")
+    let first_key: bool = true
+    let emitted: u64 = 0u64
+    for entry in snapshot.entries {
+        if filter != "" && entry.bucket != filter {
+            continue
+        }
+        if prefix != "" && !entry.key.starts_with(prefix) {
+            continue
+        }
+        if emitted >= limit_value {
+            continue
+        }
+        if !first_key {
+            out.push(",")
+        }
+        first_key = false
+        emitted += 1u64
+        out.push("{\"bucket\":")
+        out.push(json_string(entry.bucket))
+        out.push(",\"key\":")
+        out.push(json_string(entry.key))
+        out.push(",\"size\":${entry.size},\"accessed\":")
+        out.push(json_string(rfc3339_from_ns(entry.accessed_ns)))
+        out.push(",\"expires_at\":")
+        out.push(json_string(if entry.expires_ns > 0i64 { rfc3339_from_ns(entry.expires_ns) } else { "0001-01-01T00:00:00Z" }))
+        out.push(",\"has_expiry\":${json_bool(entry.expires_ns > 0i64)},\"readable\":${json_bool(entry.readable)}}")
+    }
+    let pending_json: str = ""
+    let prepared_json: str = ""
+    for e in snapshot.outbox_entries {
+        let item: str = "{\"id\":"
+        item.push(json_string(e.id))
+        item.push(",\"operation\":")
+        item.push(json_string(e.operation))
+        item.push(",\"bucket\":")
+        item.push(json_string(e.bucket))
+        item.push(",\"key\":")
+        item.push(json_string(e.key))
+        item.push(",\"source_bucket\":")
+        item.push(json_string(e.source_bucket))
+        item.push(",\"source_key\":")
+        item.push(json_string(e.source_key))
+        item.push(",\"version\":")
+        item.push(json_string(e.version))
+        item.push(",\"attempts\":${e.attempts},\"terminal\":${json_bool(e.terminal)},\"prepared\":${json_bool(e.prepared)},\"last_error\":")
+        item.push(json_string(outbox_error_class(e.last_error)))
+        item.push(",\"next_attempt\":")
+        item.push(json_string(e.next_attempt))
+        item.push(",\"claim_owner\":")
+        item.push(json_string(e.claim_owner))
+        item.push(",\"claim_until\":")
+        item.push(json_string(e.claim_until))
+        item.push("}")
+        if e.prepared {
+            if prepared_json != "" { prepared_json.push(",") }
+            prepared_json.push(item)
+        } else {
+            if pending_json != "" { pending_json.push(",") }
+            pending_json.push(item)
+        }
+    }
+    out.push("],\"cached_key_count\":${snapshot.entries.len()},\"outbox_pending\":${snapshot.outbox_pending},\"outbox_terminal\":${snapshot.outbox_terminal},\"outbox_entries\":[")
+    out.push(pending_json)
+    out.push("],\"outbox_prepared\":[")
+    out.push(prepared_json)
+    out.push("],\"last_upstream_error\":")
+    out.push(json_string(snapshot.outbox_last_error))
+    out.push(",\"outbox_retry_attempts\":${snapshot.outbox_attempts}}")
+    json_response(200u16, out)
+}
+
+priv fn outbox_error_class(message: str) -> str {
+    if message == "" { return "" }
+    let lower: str = std.text.lower(message)
+    if lower.contains("not found") { return "not_found" }
+    if lower.contains("timeout") || lower.contains("deadline") { return "timeout" }
+    if lower.contains("accessdenied") || lower.contains("signature") || lower.contains("credential") { return "authorization" }
+    if lower.contains("quota") || lower.contains("throttl") { return "capacity" }
+    "upstream_error"
+}
+
+priv fn rfc3339_from_ns(ns: i64) -> str {
+    if ns <= 0i64 {
+        return "1970-01-01T00:00:00Z"
+    }
+    std.time.format_rfc3339(std.time.Timestamp { ns })
+}
+
+priv fn admin_metrics(s: StoreState, snapshot: CacheSnapshot) -> http.Response {
+    let multipart_uploads: u64 = 0u64
+    for bi in 0..s.buckets.len() {
+        multipart_uploads += s.buckets[bi].uploads.len()
+    }
+    let out: str = "# HELP stow_cache_hits_total Cache hits observed by the runtime.\n# TYPE stow_cache_hits_total counter\nstow_cache_hits_total ${snapshot.hits}\n"
+    out.push("# HELP stow_cache_misses_total Cache misses observed by the runtime.\n# TYPE stow_cache_misses_total counter\nstow_cache_misses_total ${snapshot.misses}\n")
+    out.push("# HELP stow_cache_evictions_total Cache entries evicted by policy.\n# TYPE stow_cache_evictions_total counter\nstow_cache_evictions_total ${snapshot.evictions}\n")
+    out.push("# HELP stow_multipart_uploads Active multipart uploads.\n# TYPE stow_multipart_uploads gauge\nstow_multipart_uploads ${multipart_uploads}\n")
+    out.push("# HELP stow_outbox_pending_entries Pending outbox entries.\n# TYPE stow_outbox_pending_entries gauge\nstow_outbox_pending_entries ${snapshot.outbox_pending}\n")
+    out.push("# HELP stow_outbox_terminal_entries Terminal outbox entries.\n# TYPE stow_outbox_terminal_entries gauge\nstow_outbox_terminal_entries ${snapshot.outbox_terminal}\n")
+    out.push("# HELP stow_outbox_prepared_entries Prepared outbox entries awaiting reconciliation.\n# TYPE stow_outbox_prepared_entries gauge\nstow_outbox_prepared_entries ${snapshot.outbox_prepared}\n")
+    out.push("# HELP stow_outbox_retry_attempts_total Total upstream propagation attempts.\n# TYPE stow_outbox_retry_attempts_total counter\nstow_outbox_retry_attempts_total ${snapshot.outbox_attempts}\n")
+    http.Response.text(200u16, out).with_content_type("text/plain; version=0.0.4; charset=utf-8")
+}

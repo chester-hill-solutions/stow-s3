@@ -1,5 +1,6 @@
 """Extract input and output schemas from the native MCP server."""
 import json
+import os
 import selectors
 import subprocess
 import tempfile
@@ -44,10 +45,13 @@ def catalog(binary, args):
         process.stderr.close()
 
 
+repo = Path(__file__).resolve().parent.parent
+blood = os.environ.get("BLOOD", str(Path.home() / ".blood" / "bin" / "blood"))
+
 with tempfile.TemporaryDirectory(prefix="stow-api-docs-") as directory:
     root = Path(directory)
     binary = root / "stow-s3"
-    subprocess.run(["go", "build", "-o", str(binary), "./cmd/stow-s3"], check=True, capture_output=True)
+    subprocess.run([blood, "build", "stow_blood.main", "--dev", "-o", str(binary)], cwd=repo / "blood", check=True, capture_output=True)
     objects = catalog(binary, ["--object-dir", str(root / "objects"), "--bucket", "docs", "--create-bucket", "--browser"])
     (root / "seed.txt").write_text("API fixture\n")
     manifest = root / "task.json"

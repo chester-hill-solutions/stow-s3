@@ -6,9 +6,10 @@ import { loadNodeWasmHost } from "../dist/node-wasm-host.js";
 import { ContentObjectHost } from "../src/content-object-host.js";
 import { ContentStore } from "../src/content-store.js";
 import { MemoryContentAdapter } from "./content-fixtures.js";
+import { jspiSkip } from "./wasm-host-fixture.js";
 
 for (const backend of ["memory", "host"] as const) {
-  test(`real async ${backend} delimiter pages preserve prefix rows and UTF-8 cursors`, async () => {
+  test(`real async ${backend} delimiter pages preserve prefix rows and UTF-8 cursors`, { skip: backend === "host" ? jspiSkip : false }, async () => {
     const wasm = await loadNodeWasmHost();
     const bridge = { callBinary: (request: string, data?: Uint8Array) => wasm.callBinaryAsync(request, data) };
     let runtime: AsyncEmbeddedStow | undefined;

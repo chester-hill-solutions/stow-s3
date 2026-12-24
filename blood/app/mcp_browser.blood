@@ -1,0 +1,40 @@
+/// Embedded browser UI asset shared by the object and workspace MCP profiles.
+namespace stow_blood;
+
+pub fn mcp_browser_html() -> Option<str> {
+    let compressed: Vec<u8> = try { std.enc.base64_decode_vec(std.bytes.of_str(BROWSER_HTML_GZ_B64), std.enc.Base64.Standard)? }
+        catch { std.Malformed { .. } => return Option<str>.None }
+    if compressed.len() > 524288u64 { return Option<str>.None }
+    let html: Vec<u8> = try { std.compress.gzip.decompress(compressed.view_of(), 2097152u64)? }
+        catch { std.compress.gzip.Error.BadMagic | std.compress.gzip.Error.Corrupt | std.compress.gzip.Error.Truncated | std.compress.gzip.Error.ChecksumMismatch | std.compress.gzip.Error.OutputTooLarge => return Option<str>.None }
+    if html.len() > 2097152u64 { return Option<str>.None }
+    Option<str>.Some(std.text.from_utf8_lossy(html.view_of()))
+}
+
+pub fn mcp_workspace_browser_html(overview_uri: str) -> Option<str> {
+    let html: str = match mcp_browser_html() {
+        .Some(value) => value,
+        .None => return Option<str>.None,
+    }
+    let marker: str = "</head>"
+    let at: u64 = try { html.find(marker)? }
+        catch { std.NotFound { .. } => return Option<str>.None }
+    let bootstrap: str = "{\"mode\":\"workspace\",\"overview_uri\":"
+    bootstrap.push(json_string(overview_uri))
+    bootstrap.push("}")
+    let script: str = "<script type=\"application/json\" id=\"stow-bootstrap\">${bootstrap}</script>"
+    let out: str = html[0u64..at].clone()
+    out.push(script)
+    out.push(html[at..html.len()].clone())
+    if out.len > 2097152u64 { return Option<str>.None }
+    Option<str>.Some(out)
+}
+
+pub fn mcp_browser_ui_result_json(uri: str, html: str) -> str {
+    let out: str = "{\"contents\":[{\"uri\":"
+    out.push(json_string(uri))
+    out.push(",\"mimeType\":\"text/html;profile=mcp-app\",\"text\":")
+    out.push(json_string(html))
+    out.push(",\"_meta\":{\"ui\":{\"csp\":{\"connectDomains\":[],\"resourceDomains\":[]}}}}]}")
+    out
+}

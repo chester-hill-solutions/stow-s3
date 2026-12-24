@@ -1,0 +1,109 @@
+namespace stow_blood;
+
+priv fn site_test_seed() -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all("/site/assets")?;
+        std.sys.Fs.make_dir_all("/site/docs/guide")?;
+        std.sys.Fs.make_dir_all("/site/docs/plain")?;
+        std.sys.Fs.write("/site/index.html", std.bytes.of_str("<h1>home</h1>"))?;
+        std.sys.Fs.write("/site/agent.md", std.bytes.of_str("# agent\n"))?;
+        std.sys.Fs.write("/site/assets/app.js", std.bytes.of_str("console.log(1);"))?;
+        std.sys.Fs.write("/site/assets/logo.svg", std.bytes.of_str("<svg/>"))?;
+        std.sys.Fs.write("/site/docs/guide/index.html", std.bytes.of_str("<h1>guide</h1>"))?;
+        std.sys.Fs.write("/site/docs/plain/index.md", std.bytes.of_str("# plain\n"))?;
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn site_test_text(resp: http.Response) -> str {
+    match resp.body {
+        .Text(text) => text.clone(),
+        .Bytes(bytes) => std.text.from_utf8_lossy(bytes),
+        .Empty => "",
+    }
+}
+
+test "site content negotiation prefers markdown only when Accept ranks it first" {
+    assert !site_prefers_markdown("")
+    assert !site_prefers_markdown("*/*")
+    assert !site_prefers_markdown("text/html")
+    assert site_prefers_markdown("text/markdown")
+    assert !site_prefers_markdown("text/html, text/markdown;q=0.5")
+    assert site_prefers_markdown("text/markdown;q=0.9, text/html;q=0.5")
+    assert !site_prefers_markdown("text/markdown;q=0.8, text/html;q=0.8")
+    assert site_prefers_markdown("text/markdown;q=0.8, text/markdown;q=0.9, text/html;q=0.85")
+    assert site_prefers_markdown("text/html;q=0, text/markdown;q=0.1")
+    assert !site_prefers_markdown("text/markdown;q=bad, text/html;q=0")
+    assert site_content_type("index.HTML") == "text/html; charset=utf-8"
+    assert site_content_type("assets/app.js") == "text/javascript; charset=utf-8"
+    assert site_content_type("assets/logo.svg") == "image/svg+xml"
+    assert site_content_type("assets/font.woff2") == "font/woff2"
+    assert site_content_type("assets/blob.bin") == "application/octet-stream"
+}
+
+test "site serves built files, index negotiation, redirects and refusals" {
+    provide { SiteStatic("/site"), std.sys.MemFs } {
+        assert site_test_seed()
+
+        let home: http.Response = http.call(http.Method.Get, "/", "Accept: text/html")
+        assert home.status == 200u16
+        assert home.content_type == "text/html; charset=utf-8"
+        assert home.header("Cache-Control") == Option<str>.Some("no-cache")
+        assert home.header("Vary") == Option<str>.Some("Accept")
+        assert home.header("X-Content-Type-Options") == Option<str>.Some("nosniff")
+        assert home.header("Referrer-Policy") == Option<str>.Some("strict-origin-when-cross-origin")
+        assert site_test_text(home) == "<h1>home</h1>"
+
+        let star: http.Response = http.call(http.Method.Get, "/", "Accept: */*")
+        assert star.status == 200u16
+        assert star.content_type == "text/html; charset=utf-8"
+
+        let md: http.Response = http.call(http.Method.Get, "/", "Accept: text/markdown")
+        assert md.status == 200u16
+        assert md.content_type == "text/markdown; charset=utf-8"
+        assert md.header("Cache-Control") == Option<str>.Some("public, max-age=3600")
+        assert md.header("Vary") == Option<str>.Some("Accept")
+        assert site_test_text(md) == "# agent\n"
+
+        let js: http.Response = http.call(http.Method.Get, "/assets/app.js")
+        assert js.status == 200u16
+        assert js.content_type == "text/javascript; charset=utf-8"
+        assert js.header("Cache-Control") == Option<str>.Some("public, max-age=3600")
+        assert js.header("Vary") == Option<str>.None
+        assert site_test_text(js) == "console.log(1);"
+
+        let svg_head: http.Response = http.call(http.Method.Head, "/assets/logo.svg")
+        assert svg_head.status == 200u16
+        assert svg_head.content_type == "image/svg+xml"
+
+        let direct_md: http.Response = http.call(http.Method.Get, "/agent.md", "Accept: text/html")
+        assert direct_md.status == 200u16
+        assert direct_md.content_type == "text/markdown; charset=utf-8"
+
+        let redirect: http.Response = http.call(http.Method.Get, "/docs/guide?ref=nav")
+        assert redirect.status == 301u16
+        assert redirect.header("Location") == Option<str>.Some("/docs/guide/?ref=nav")
+
+        let guide: http.Response = http.call(http.Method.Get, "/docs/guide/")
+        assert guide.status == 200u16
+        assert guide.content_type == "text/html; charset=utf-8"
+        assert site_test_text(guide) == "<h1>guide</h1>"
+
+        let plain: http.Response = http.call(http.Method.Get, "/docs/plain/")
+        assert plain.status == 200u16
+        assert plain.content_type == "text/markdown; charset=utf-8"
+        assert site_test_text(plain) == "# plain\n"
+
+        let missing: http.Response = http.call(http.Method.Get, "/missing")
+        assert missing.status == 404u16
+        assert missing.content_type == "text/plain; charset=utf-8"
+        assert missing.header("Cache-Control") == Option<str>.Some("no-store")
+
+        assert http.call(http.Method.Get, "/%2e%2e/license").status == 400u16
+        assert http.call(http.Method.Get, "/assets/%00x").status == 400u16
+        assert http.call(http.Method.Get, "/assets%5capp.js").status == 400u16
+        assert http.call(http.Method.Get, "/bad%zz").status == 400u16
+        let post: http.Response = http.call(http.Method.Post, "/")
+        assert post.status == 405u16
+    }
+}

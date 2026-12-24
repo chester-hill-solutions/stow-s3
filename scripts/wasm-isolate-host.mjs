@@ -1,4 +1,4 @@
-// Boots stow's wasm runtime inside a V8 realm shaped like an edge isolate.
+// Boots stow's Blood WASM runtime inside a V8 realm shaped like an edge isolate.
 //
 // An isolate is V8 plus Web APIs: no require, no process, no Buffer, no fs, no
 // net, no setImmediate. Node's vm.createContext produces exactly that shape — a
@@ -75,13 +75,14 @@ export function importSurface(bytes) {
 /**
  * Boot the runtime and return a handle.
  *
- * `waitForPublish` is how long to wait for the runtime to appear on the global.
- * A caller that measures a workload wants the boot time too, so this is a
- * parameter rather than a fixed internal wait.
+ * The JS loader is evaluated inside the sandbox, with only Web-standard globals
+ * present. WebAssembly.instantiate is wrapped only to keep the instance so linear
+ * memory can be measured; the runtime never observes the wrapper beyond that.
  */
-export async function bootIsolate({ waitForPublish = 2000 } = {}) {
+export async function bootIsolate({ wasmPath } = {}) {
   // Deliberately Web-standard only. If this list is missing something stow needs,
   // the boot fails and the failure names it.
+  let instance;
   const sandbox = {
     crypto: globalThis.crypto,
     performance: globalThis.performance,
@@ -92,7 +93,17 @@ export async function bootIsolate({ waitForPublish = 2000 } = {}) {
     clearTimeout,
     queueMicrotask,
     console: { log() {}, error() {}, warn() {} },
-    WebAssembly,
+    WebAssembly: {
+      instantiate: async (...args) => {
+        const result = await WebAssembly.instantiate(...args);
+        instance = result.instance;
+        return result;
+      },
+      compile: (...args) => WebAssembly.compile(...args),
+      Memory: WebAssembly.Memory,
+      Suspending: WebAssembly.Suspending,
+      promising: WebAssembly.promising,
+    },
     // Absent on purpose, as an isolate has none of them: require, process,
     // Buffer, module, __dirname, global, setImmediate, fs, net.
   };
@@ -100,50 +111,39 @@ export async function bootIsolate({ waitForPublish = 2000 } = {}) {
   sandbox.self = sandbox;
 
   const context = vm.createContext(sandbox);
-  vm.runInContext(await readFile(join(distDir, "wasm_exec.js"), "utf8"), context, {
-    filename: "wasm_exec.js",
-  });
+  const loaderSource = (await readFile(join(distDir, "wasm-runtime.js"), "utf8"))
+    .replace(/\bexport\s+/g, "");
+  vm.runInContext(loaderSource, context, { filename: "wasm-runtime.js" });
+  if (typeof sandbox.instantiateBloodWasm !== "function") {
+    throw new Error("the Blood WASM loader did not initialize in the isolate");
+  }
 
-  const wasmBytes = await readFile(join(distDir, "stow-runtime.wasm"));
+  const wasmBytes = await readFile(wasmPath ?? join(distDir, "stow-runtime.wasm"));
   const surface = importSurface(wasmBytes);
 
-  const go = new context.Go();
-  const { instance } = await WebAssembly.instantiate(wasmBytes, go.importObject);
-
-  // main() parks on a channel until exit() is called, so go.run() is started and
-  // deliberately not awaited: it settles only after the caller is finished.
-  const runSettled = go.run(instance).then((code) => ({ settled: true, code }));
-  runSettled.catch(() => ({ settled: true, code: null }));
-
   const started = performance.now();
-  let published = false;
-  for (let i = 0; i < waitForPublish; i++) {
-    if (typeof sandbox.stow === "object" && sandbox.stow !== null) {
-      published = true;
-      break;
-    }
-    await new Promise((r) => setTimeout(r, 5));
-  }
+  const bridge = await sandbox.instantiateBloodWasm(wasmBytes);
   const bootMs = performance.now() - started;
-
-  if (!published) {
-    throw new Error("the runtime never published globalThis.stow in an isolate-like realm");
+  if (instance === undefined) {
+    throw new Error("the runtime did not instantiate inside an isolate-like realm");
   }
 
   const call = (payload) =>
-    JSON.parse(sandbox.stow.call(JSON.stringify({ version: PROTOCOL_VERSION, ...payload })));
+    JSON.parse(bridge.call(JSON.stringify({ version: PROTOCOL_VERSION, ...payload })));
+  const settled = () => Promise.resolve({ settled: true, code: null });
 
   return {
     call,
     bootMs,
-    published,
+    published: true,
     surface,
     wasmBytes,
     sandbox,
-    memoryBytes: () => instance.exports.mem.buffer.byteLength,
-    stowKeys: () => Object.keys(sandbox.stow).sort(),
-    exit: () => sandbox.stow.exit(),
-    settled: () => runSettled,
+    memoryBytes: () => instance.exports.memory.buffer.byteLength,
+    stowKeys: () => Object.keys(bridge).sort(),
+    exit: () => bridge.exit(),
+    close: () => bridge.close(),
+    settled,
   };
 }
 

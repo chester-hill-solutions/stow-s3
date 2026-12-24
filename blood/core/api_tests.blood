@@ -1,0 +1,47 @@
+namespace stow_blood;
+
+test "blood Store API lifecycle" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let store: Store = Store.open_memory()
+        assert store.create_bucket("api-bucket").is_ok()
+        let opts: PutOptions = PutOptions.default()
+        opts.content_type = "text/plain"
+        opts.metadata.push(MetaPair { key: "x-amz-meta-owner", value: "blood" })
+        let data: Vec<u8> = std.bytes.of_str("hello")
+        let meta: ObjectMeta = try { store.put_object("api-bucket", "dir/hello.txt", data, opts)? }
+        catch { StoreError { .. } => empty_meta() }
+        assert meta.etag == "\"5d41402abc4b2a76b9719d911017c592\""
+        let got: ObjectEntry = try { store.get_object("api-bucket", "dir/hello.txt")? }
+        catch { StoreError { .. } => ObjectEntry { data: Vec.new<u8>(), meta: empty_meta() } }
+        assert got.data.len() == 5u64
+        assert store.head_object("api-bucket", "dir/hello.txt").is_ok()
+        let listed: Result<ListResult, StoreError> = store.list_objects("api-bucket", ListOptions.default())
+        assert listed is .Ok(_)
+        let batch: DeleteManyResult = store.delete_objects("api-bucket", ["dir/hello.txt", "missing"])
+        assert batch.error is .None
+        assert batch.deleted.len() == 2u64
+        assert store.get_object("api-bucket", "dir/hello.txt").is_err()
+    }
+}
+
+test "blood Store API filesystem persistence" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let temp = std.r#test.TempDir.with_prefix("stow-api-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir: str = std.r#test.TempDir.path(temp)
+        let store: Store = match Store.open_filesystem(dir) {
+            .Ok(value) => value,
+            .Err(_) => return,
+        }
+        assert store.create_bucket("api-persist").is_ok()
+        assert store.put_object("api-persist", "key", std.bytes.of_str("durable"), PutOptions.default()).is_ok()
+        let reopened: Store = match Store.open_filesystem(dir) {
+            .Ok(value) => value,
+            .Err(_) => return,
+        }
+        assert reopened.head_object("api-persist", "key").is_ok()
+        let got: ObjectEntry = try { reopened.get_object("api-persist", "key")? }
+        catch { StoreError { .. } => ObjectEntry { data: Vec.new<u8>(), meta: empty_meta() } }
+        assert got.data.len() == 7u64
+    }
+}

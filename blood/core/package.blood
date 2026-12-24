@@ -1,0 +1,7 @@
+/// Core storage model, filesystem persistence, save requests and wire protocol
+/// for Stow. No HTTP or TLS dependency: the C ABI links this package alone.
+Package {
+    name: "stow_core"
+    caps: [.Clock, .Fs, .Random]
+    test_caps: [.Env]
+}

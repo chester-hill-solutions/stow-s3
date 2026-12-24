@@ -46,7 +46,7 @@ test("public output contains complete guides and excludes build tools, source fi
     assert.doesNotMatch(html, /href="[^"]*\/(?:history|adr|assessment-evidence|benchmarks)\//);
     assert.doesNotMatch(html, /href="[^"]*\/(?:storage-foundation-plan|planning-index|implementation-\d|release-verification-\d)/);
   }
-  for (const name of ["serve.py", "build.mjs", "package.json", "cloudflare.config.ts", "wrangler.config.ts", ".env", "design", "redesign-plan.md"]) {
+  for (const name of ["build.mjs", "package.json", "cloudflare.config.ts", "wrangler.config.ts", ".env", "design", "redesign-plan.md"]) {
     await assert.rejects(access(join(output, name)));
   }
   const home = await readFile(join(output, "index.html"), "utf8");

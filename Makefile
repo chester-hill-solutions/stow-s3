@@ -4,33 +4,67 @@ BINARY := bin/stow-s3
 GO_TOOLCHAIN := $(shell tr -d '\r\n' < .go-version)
 PINNED_GO := GOTOOLCHAIN=go$(GO_TOOLCHAIN) go
 
-build:
-	# Match the release build exactly, so a local binary is the binary that ships.
-	$(PINNED_GO) build -trimpath -ldflags "-s -w" -o $(BINARY) ./cmd/stow-s3
+# The native binary is the standalone Blood application.
+build: blood-app
+	mkdir -p bin
+	cp bin/stow-blood $(BINARY)
 
-# -trimpath matches the native build and is what makes the artifact reproducible
-# across directories. Without it the wasm embeds its source path, so the
-# committed artifact never matches a build from a fresh clone and check-generated
-# fails for a reason unrelated to the source.
+# The Blood storage backend lives in blood/ and is linked through cgo. Its
+# generated static library is not committed, so build it before compiling Go
+# with the Blood backend.
+BLOOD ?= $(HOME)/.blood/bin/blood
+blood-build:
+	mkdir -p blood/target
+	cd blood && $(BLOOD) build stow_cabi --emit staticlib --emit-header target/stow_blood.h -o target/libstow_blood.a
+blood-check:
+	cd blood && $(BLOOD) check
+blood-lint:
+	cd blood && $(BLOOD) lint
+blood-test:
+	cd blood && $(BLOOD) test
+blood-build-cdylib:
+	mkdir -p blood/target
+	cd blood && $(BLOOD) build stow_blood --emit cdylib --emit-header target/stow_blood.h -o target/libstow_blood.$$(if [ "$$(uname)" = Darwin ]; then echo dylib; else echo so; fi)
+# The standalone Blood application: an S3-compatible server implemented in Blood.
+BLOOD_TARGET ?=
+blood-app:
+	mkdir -p bin
+	cd blood && $(BLOOD) build stow_blood.main --release --opt z --lto full $(if $(BLOOD_TARGET),--target $(BLOOD_TARGET)) -o ../bin/stow-blood
+blood-app-plain:
+	mkdir -p bin
+	cd blood && $(BLOOD) build stow_plain.main --release --opt z --lto full $(if $(BLOOD_TARGET),--target $(BLOOD_TARGET)) -o ../bin/stow-blood-plain
+blood-app-dev:
+	mkdir -p bin
+	cd blood && $(BLOOD) build stow_blood.main --dev -o ../bin/stow-blood
+blood-app-smoke: blood-app-dev
+	./bin/stow-blood --help
+# Runs the Blood checks and tests, the storage contract, the S3 conformance
+# corpus and the black-box tests against the standalone Blood application.
+test-blood: blood-check blood-lint blood-test blood-build blood-app-dev blood-app-plain
+	$(PINNED_GO) test ./internal/storage/blood ./internal/storage ./internal/runtime ./internal/embedded ./internal/s3api ./pkg/stow -count=1
+	STOW_CONFORMANCE_BACKEND=blood-memory $(PINNED_GO) test ./conformance -count=1
+	STOW_CONFORMANCE_BACKEND=blood $(PINNED_GO) test ./conformance -count=1
+	STOW_CONFORMANCE_BACKEND=runtime STOW_CONFORMANCE_RUNTIME_BACKEND=blood $(PINNED_GO) test ./conformance -count=1
+	STOW_CONFORMANCE_EXTERNAL=blood $(PINNED_GO) test ./conformance -count=1
+	STOW_CONFORMANCE_EXTERNAL=blood STOW_BLOOD_APP=$(CURDIR)/bin/stow-blood-plain $(PINNED_GO) test ./conformance -count=1
+	STOW_BLOOD_APP=$(CURDIR)/bin/stow-blood $(PINNED_GO) test ./conformance/bloodapp -run 'TestBlood(MCP|Workspace|OutboxProto|Cache|Site)' -count=1
+	STOW_CONTRACT_BINARY=$(CURDIR)/bin/stow-blood $(PINNED_GO) test ./conformance -run TestWorkspaceContractHoldsInTheCLI -count=1
+
+# The Blood wasm runtime is the browser and Node embedded backend. Release z
+# optimization keeps the committed artifact small, and the build is deterministic
+# so check-generated sees a real source change rather than a rebuilt binary.
 build-wasm:
 	mkdir -p bin
-	GOTOOLCHAIN=go$(GO_TOOLCHAIN) GOOS=js GOARCH=wasm go build -buildvcs=false -trimpath -ldflags "-s -w" -o bin/stow-runtime.wasm ./cmd/stow-wasm
+	cd blood && $(BLOOD) build stow_wasm --target wasm32-unknown-unknown --emit cdylib --release --opt z -o ../bin/stow-runtime.wasm
 
-test:
+test: blood-build
 	$(PINNED_GO) test ./...
 
-test-race:
+test-race: blood-build
 	$(PINNED_GO) test -race ./...
 
-test-conformance:
-	STOW_CONFORMANCE_BACKEND=memory $(PINNED_GO) test ./conformance/... -count=1 -v
-	STOW_CONFORMANCE_BACKEND=filesystem $(PINNED_GO) test ./conformance/... -count=1 -v
-	STOW_CONFORMANCE_BACKEND=runtime STOW_CONFORMANCE_RUNTIME_BACKEND=memory $(PINNED_GO) test ./conformance/... -count=1 -v
-	STOW_CONFORMANCE_BACKEND=runtime STOW_CONFORMANCE_RUNTIME_BACKEND=filesystem $(PINNED_GO) test ./conformance/... -count=1 -v
-	# The adapter contract has no multipart operation, so this lane runs the shared
-	# corpus and its own package rather than the protocol tests that require one.
-	STOW_CONFORMANCE_BACKEND=adapter $(PINNED_GO) test ./conformance -run TestSharedCorpus -count=1 -v
-	STOW_CONFORMANCE_BACKEND=adapter $(PINNED_GO) test ./conformance/corpus -count=1 -v
+test-conformance: build blood-build
+	STOW_CONFORMANCE_EXTERNAL=blood STOW_BLOOD_APP=$(CURDIR)/bin/stow-blood $(PINNED_GO) test ./conformance/... -count=1 -v
 
 # NPM_INSTALL installs everything, then removes exactly the thing that breaks
 # the tests: the four bundled carrier binaries.
@@ -74,9 +108,6 @@ test-python: build
 
 test-wasm: build-wasm
 	$(NPM_INSTALL) && npm run build
-	STOW_GO_WASM_ROOT="$$($(PINNED_GO) env GOROOT)" \
-	  GOTOOLCHAIN=go$(GO_TOOLCHAIN) GOOS=js GOARCH=wasm go test \
-	  -exec 'node "$(CURDIR)/scripts/run-go-wasm-test.mjs"' ./cmd/stow-wasm
 	node --test wasm/runtime.test.mjs
 
 # Both suites use the pinned MCP SDK from the browser extension.
@@ -104,7 +135,7 @@ test-benchmark:
 
 test-all: build test test-race test-conformance test-node test-python test-wasm test-agent test-benchmark
 
-lint:
+lint: blood-build
 	$(PINNED_GO) vet ./...
 
 check-generated: build-wasm
@@ -112,7 +143,7 @@ check-generated: build-wasm
 	node scripts/check-generated.mjs
 
 format-check:
-	@test -z "$$(gofmt -l $$(find cmd internal conformance tools pkg -name '*.go' -type f))" || (gofmt -l $$(find cmd internal conformance tools pkg -name '*.go' -type f); exit 1)
+	@test -z "$$(gofmt -l $$(find internal conformance tools pkg -name '*.go' -type f))" || (gofmt -l $$(find internal conformance tools pkg -name '*.go' -type f); exit 1)
 
 check-go-quality:
 	node scripts/check-go-quality.mjs

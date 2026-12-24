@@ -1,9 +1,12 @@
 package conformance_test
 
 import (
+	"bufio"
 	"context"
 	"net/http"
 	"os"
+	"os/exec"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -19,6 +22,7 @@ import (
 	"github.com/chester-hill-solutions/stow-s3/internal/runtime"
 	"github.com/chester-hill-solutions/stow-s3/internal/s3api"
 	"github.com/chester-hill-solutions/stow-s3/internal/storage"
+	"github.com/chester-hill-solutions/stow-s3/internal/storage/blood"
 	"github.com/chester-hill-solutions/stow-s3/internal/storage/fs"
 	"github.com/chester-hill-solutions/stow-s3/pkg/stow/persistence/directory"
 )
@@ -72,6 +76,18 @@ func newConformanceStore(t *testing.T) storage.Store {
 			t.Fatalf("filesystem store: %v", err)
 		}
 		return store
+	case "blood":
+		store, err := blood.NewFilesystemStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("blood filesystem store: %v", err)
+		}
+		return store
+	case "blood-memory":
+		store, err := blood.NewMemoryStore()
+		if err != nil {
+			t.Fatalf("blood memory store: %v", err)
+		}
+		return store
 	case "runtime":
 		return newRuntimeConformanceStore(t)
 	case "adapter":
@@ -101,6 +117,13 @@ func newRuntimeConformanceStore(t *testing.T) storage.Store {
 		}
 		backing = store
 		runtimeBackend = runtime.BackendFilesystem
+	} else if os.Getenv("STOW_CONFORMANCE_RUNTIME_BACKEND") == "blood" {
+		store, err := blood.NewFilesystemStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("runtime blood store: %v", err)
+		}
+		backing = store
+		runtimeBackend = runtime.BackendBlood
 	}
 	instance, err := runtime.OpenWithStore(runtime.Options{
 		Backend:    runtimeBackend,
@@ -119,6 +142,10 @@ func newRuntimeConformanceStore(t *testing.T) storage.Store {
 
 func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
+
+	if os.Getenv("STOW_CONFORMANCE_EXTERNAL") == "blood" {
+		return newBloodAppTestEnv(t)
+	}
 
 	creds := auth.Credentials{
 		AccessKeyID:     "AKIACONFORMANCETEST01",
@@ -178,6 +205,83 @@ func newTestEnv(t *testing.T) *testEnv {
 		Client:   client,
 		Presign:  s3.NewPresignClient(client),
 		Endpoint: endpoint,
+		Status:   status,
+	}
+}
+
+func parseBloodReadyLine(line string) (string, string, string) {
+	var endpoint, accessKey, secretKey string
+	for _, field := range strings.Fields(line) {
+		switch {
+		case strings.HasPrefix(field, "endpoint="):
+			endpoint = strings.TrimPrefix(field, "endpoint=")
+		case strings.HasPrefix(field, "access_key="):
+			accessKey = strings.TrimPrefix(field, "access_key=")
+		case strings.HasPrefix(field, "secret_key="):
+			secretKey = strings.TrimPrefix(field, "secret_key=")
+		}
+	}
+	return endpoint, accessKey, secretKey
+}
+
+func waitBloodReady(t *testing.T, cmd *exec.Cmd, stdout interface{ Read([]byte) (int, error) }) string {
+	t.Helper()
+	readyCh := make(chan string, 1)
+	go func() {
+		scanner := bufio.NewScanner(stdout)
+		for scanner.Scan() {
+			line := scanner.Text()
+			if strings.HasPrefix(line, "STOW_READY ") {
+				select {
+				case readyCh <- line:
+				default:
+				}
+			}
+		}
+	}()
+	select {
+	case line := <-readyCh:
+		return line
+	case <-time.After(10 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatalf("blood app did not print STOW_READY")
+		return ""
+	}
+}
+
+func newBloodAppTestEnv(t *testing.T) *testEnv {
+	t.Helper()
+	binary := os.Getenv("STOW_BLOOD_APP")
+	if binary == "" {
+		binary = "../bin/stow-blood"
+	}
+	cmd := exec.Command(binary, "--port", "0", "--data-dir", t.TempDir())
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("blood app stdout pipe: %v", err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start blood app %s: %v", binary, err)
+	}
+	line := waitBloodReady(t, cmd, stdout)
+	endpoint, accessKey, secretKey := parseBloodReadyLine(line)
+	if endpoint == "" {
+		_ = cmd.Process.Kill()
+		t.Fatalf("blood app ready line missing endpoint: %q", line)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+	})
+	creds := auth.Credentials{AccessKeyID: accessKey, SecretAccessKey: secretKey}
+	status := &responseStatusCapture{}
+	client := newS3Client(t, endpoint, creds, status)
+	return &testEnv{
+		t:        t,
+		Client:   client,
+		Presign:  s3.NewPresignClient(client),
+		Endpoint: endpoint,
+		Creds:    creds,
 		Status:   status,
 	}
 }

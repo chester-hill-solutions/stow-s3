@@ -1,0 +1,137 @@
+/// Workspace command dispatcher. The workspace backend is still being ported;
+/// this exposes the complete verb surface and per-verb help.
+namespace stow_blood;
+
+priv fn workspace_verbs() -> Vec<str> {
+    ["adopt", "apply", "checkpoint", "collect", "delta", "destroy", "diff", "export", "handoff", "import", "list", "prepare", "preview", "prune", "restore", "resume", "serve"]
+}
+
+priv fn workspace_verb_known(name: str) -> bool {
+    let verbs: Vec<str> = workspace_verbs()
+    for verb in verbs {
+        if verb == name { return true }
+    }
+    false
+}
+
+priv fn workspace_usage() -> str {
+    let verbs: Vec<str> = workspace_verbs()
+    let out: str = "usage: stow-s3 workspace <"
+    for i in 0..verbs.len() {
+        if i > 0u64 { out.push("|") }
+        out.push(verbs[i])
+    }
+    out.push(">")
+    out
+}
+
+priv fn workspace_print_help() needs { std.sys.Stdio } {
+    print_out("${workspace_usage()}\n")
+    let verbs: Vec<str> = workspace_verbs()
+    for verb in verbs {
+        print_out("  stow-s3 workspace ${verb} --help\n")
+    }
+}
+
+priv fn workspace_verb_help(verb: str) needs { std.sys.Stdio } {
+    if verb == "prepare" {
+        std.sys.Stdio.eprintln("usage: stow-s3 workspace prepare --manifest FILE [--version]\n")
+    } else if verb == "resume" {
+        std.sys.Stdio.eprintln("usage: stow-s3 workspace resume (--id ID | --handoff FILE) [--registry-dir DIR] [--team TEAM]\n")
+    } else if verb == "list" || verb == "collect" || verb == "prune" {
+        std.sys.Stdio.eprintln("usage: stow-s3 workspace ${verb} [--registry-dir DIR] [--team TEAM] [--include-adopted]\n")
+    } else if verb == "checkpoint" {
+        std.sys.Stdio.eprintln("usage: stow-s3 workspace checkpoint --id ID [--parent CP] [--max-bytes N] [--max-files N] [--include-sensitive] [--policy FILE] [--request-key KEY] [--resolve] [--registry-dir DIR] [--team TEAM]\n")
+    } else if verb == "preview" {
+        std.sys.Stdio.eprintln("usage: stow-s3 workspace preview --archive FILE [--max-bytes N] [--max-files N]\n")
+    } else if verb == "restore" {
+        std.sys.Stdio.eprintln("usage: stow-s3 workspace restore --checkpoint-id CP --root DIR [--workspace-id ID] [--registry-dir DIR] [--team TEAM]\n")
+    } else if verb == "diff" {
+        std.sys.Stdio.eprintln("usage: stow-s3 workspace diff --from CP --to CP [--registry-dir DIR] [--team TEAM]\n")
+    } else if verb == "export" {
+        std.sys.Stdio.eprintln("usage: stow-s3 workspace export --checkpoint-id CP --output FILE [--max-bytes N] [--max-files N] [--include-sensitive] [--portable] [--registry-dir DIR] [--team TEAM]\n")
+    } else if verb == "import" {
+        std.sys.Stdio.eprintln("usage: stow-s3 workspace import --archive FILE [--input FILE] [--max-bytes N] [--max-files N] [--include-sensitive] [--registry-dir DIR] [--team TEAM]\n")
+    } else if verb == "handoff" {
+        std.sys.Stdio.eprintln("usage: stow-s3 workspace handoff --id ID [--checkpoint-id CP] [--archive FILE] [--output FILE] [--registry-dir DIR] [--team TEAM]\n")
+    } else if verb == "adopt" {
+        std.sys.Stdio.eprintln("usage: stow-s3 workspace adopt --handoff FILE [--input FILE] --root DIR [--expect-sha256 HEX] [--include-sensitive] [--max-bytes N] [--max-files N] [--registry-dir DIR] [--team TEAM]\n")
+    } else if verb == "delta" {
+        std.sys.Stdio.eprintln("usage: stow-s3 workspace delta --from CP1 --to CP2 --output FILE [--max-bytes N] [--max-files N] [--include-sensitive] [--registry-dir DIR] [--team TEAM]\n")
+    } else if verb == "apply" {
+        std.sys.Stdio.eprintln("usage: stow-s3 workspace apply --delta FILE --base CP [--expect-sha256 HEX] [--include-sensitive] [--registry-dir DIR] [--team TEAM]\n")
+    } else if verb == "destroy" {
+        std.sys.Stdio.eprintln("usage: stow-s3 workspace destroy --id ID [--registry-dir DIR] [--team TEAM]\n")
+    } else if verb == "serve" {
+        std.sys.Stdio.eprintln("usage: stow-s3 workspace serve --id ID [--registry-dir DIR] [--team TEAM] [--ready-fd N] [--parent-pid PID] [--max-request-bytes N] [--max-concurrent-requests N]\n")
+    } else {
+        std.sys.Stdio.eprintln("usage: stow-s3 workspace ${verb} [--registry-dir DIR] [--team TEAM] [--include-adopted] [--id ID] [--help] [--version]\n")
+    }
+}
+
+pub fn run_workspace_cmd(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.os.Libc, std.sys.Signals, std.sys.Net, std.sys.Poll, std.sys.Process } {
+    if args.len() <= start {
+        std.sys.Stdio.eprintln(workspace_usage())
+        return 1u8
+    }
+    let first: str = args[start]
+    if first == "--version" || first == "-version" || first == "-v" || first == "version" {
+        print_out("stow-s3 ${STOW_VERSION}\n")
+        return 0u8
+    }
+    if first == "--help" || first == "-h" || first == "--h" || first == "-help" || first == "help" {
+        workspace_print_help()
+        return 0u8
+    }
+    if !workspace_verb_known(first) {
+        std.sys.Stdio.eprintln("unknown workspace command \"${first}\"")
+        std.sys.Stdio.eprintln(workspace_usage())
+        return 1u8
+    }
+    if start + 1u64 < args.len() {
+        let second: str = args[start + 1u64]
+        if second == "--help" || second == "-h" || second == "--h" || second == "-help" || second == "help" {
+            workspace_verb_help(first)
+            return 0u8
+        }
+    }
+    let ok: bool = if first == "prepare" {
+        ws_prepare(args, start + 1u64)
+    } else if first == "list" {
+        ws_list(args, start + 1u64)
+    } else if first == "resume" {
+        ws_resume(args, start + 1u64)
+    } else if first == "destroy" {
+        ws_destroy(args, start + 1u64)
+    } else if first == "checkpoint" {
+        ws_checkpoint_cmd(args, start + 1u64)
+    } else if first == "preview" {
+        ws_preview_cmd(args, start + 1u64)
+    } else if first == "restore" {
+        ws_restore_cmd(args, start + 1u64)
+    } else if first == "diff" {
+        ws_diff_cmd(args, start + 1u64)
+    } else if first == "export" {
+        ws_export_cmd(args, start + 1u64)
+    } else if first == "import" {
+        ws_import_cmd(args, start + 1u64)
+    } else if first == "handoff" {
+        ws_handoff_cmd(args, start + 1u64)
+    } else if first == "adopt" {
+        ws_adopt_cmd(args, start + 1u64)
+    } else if first == "delta" {
+        wd_delta_cmd(args, start + 1u64)
+    } else if first == "apply" {
+        wd_apply_cmd(args, start + 1u64)
+    } else if first == "prune" {
+        ws_prune_cmd(args, start + 1u64)
+    } else if first == "collect" {
+        ws_collect_cmd(args, start + 1u64)
+    } else if first == "serve" {
+        ws_serve_cmd(args, start + 1u64)
+    } else {
+        std.sys.Stdio.eprintln("stow_blood: workspace ${first} backend is not ported to Blood yet")
+        false
+    }
+    if ok { 0u8 } else { 1u8 }
+}

@@ -1,0 +1,332 @@
+/// `stow-s3 prewarm`: fetch exact upstream keys into the run-through cache.
+namespace stow_blood;
+
+priv struct PrewarmOutcome {
+    key: str,
+    kind: str,
+    bytes: u64,
+    reason: str,
+}
+
+priv struct PrewarmOptions {
+    bucket: str,
+    keys: str,
+    keys_file: str,
+    data_dir: str,
+    cache_dir: str,
+    offline: bool,
+    allow_insecure: bool,
+    help: bool,
+    version: bool,
+    parse_error: str,
+}
+
+priv fn prewarm_parse_i64(value: str, fallback: i64) -> i64 {
+    try { std.num.parse_i64(value)? }
+    catch { std.Malformed { .. } => fallback, std.Overflow { .. } => fallback }
+}
+
+priv fn prewarm_parse_args(args: Vec<str>, start: u64) -> PrewarmOptions {
+    let opts: PrewarmOptions = PrewarmOptions {
+        bucket: "", keys: "", keys_file: "", data_dir: "", cache_dir: "", offline: false,
+        allow_insecure: false, help: false, version: false, parse_error: "",
+    }
+    let i: u64 = start
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--help" || arg == "-h" {
+            opts.help = true
+        } else if arg == "--version" || arg == "-version" || arg == "-v" {
+            opts.version = true
+        } else if arg == "--offline" {
+            opts.offline = true
+        } else if arg.starts_with("--offline=") {
+            opts.offline = mcp_parse_bool_flag(arg[10u64..arg.len()], false)
+        } else if arg == "--allow-insecure-upstream" {
+            opts.allow_insecure = true
+        } else if arg == "--bucket" && i + 1u64 < args.len() {
+            opts.bucket = args[i + 1u64].clone()
+            i += 1u64
+        } else if arg.starts_with("--bucket=") {
+            opts.bucket = arg[9u64..arg.len()].clone()
+        } else if arg == "--keys" && i + 1u64 < args.len() {
+            opts.keys = args[i + 1u64].clone()
+            i += 1u64
+        } else if arg.starts_with("--keys=") {
+            opts.keys = arg[7u64..arg.len()].clone()
+        } else if arg == "--keys-file" && i + 1u64 < args.len() {
+            opts.keys_file = args[i + 1u64].clone()
+            i += 1u64
+        } else if arg.starts_with("--keys-file=") {
+            opts.keys_file = arg[12u64..arg.len()].clone()
+        } else if arg == "--data-dir" && i + 1u64 < args.len() {
+            opts.data_dir = args[i + 1u64].clone()
+            i += 1u64
+        } else if arg.starts_with("--data-dir=") {
+            opts.data_dir = arg[11u64..arg.len()].clone()
+        } else if arg == "--cache-dir" && i + 1u64 < args.len() {
+            opts.cache_dir = args[i + 1u64].clone()
+            i += 1u64
+        } else if arg.starts_with("--cache-dir=") {
+            opts.cache_dir = arg[12u64..arg.len()].clone()
+        } else {
+            opts.parse_error = "unknown prewarm flag ${arg}"
+        }
+        i += 1u64
+    }
+    opts
+}
+
+pub fn prewarm_parse_keys(flag_value: str, keys_file: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    if flag_value != "" && keys_file != "" {
+        return Result<Vec<str>, str>.Err("pass --keys or --keys-file, not both")
+    }
+    let raw: str = flag_value.clone()
+    if keys_file != "" {
+        raw = try { std.sys.Fs.read_text(keys_file)? }
+        catch { std.sys.IoError { .. } => return Result<Vec<str>, str>.Err("read the key list: cannot read ${keys_file}"), std.Malformed { .. } => return Result<Vec<str>, str>.Err("read the key list: not UTF-8") }
+    }
+    let keys: Vec<str> = Vec.new<str>()
+    let lines: Vec<str> = raw.lines()
+    for line in lines {
+        let trimmed_line: str = std.text.trim(line)
+        if trimmed_line == "" || trimmed_line.starts_with("#") {
+            continue
+        }
+        let parts: Vec<str> = trimmed_line.split(",")
+        for part in parts {
+            let key: str = std.text.trim(part)
+            if key == "" { continue }
+            if key.contains("*") || key.contains("?") || key.contains("[") || key.contains("]") {
+                return Result<Vec<str>, str>.Err("key \"${key}\" looks like a pattern; prewarm takes exact keys, not globs")
+            }
+            let duplicate: bool = false
+            for existing in keys {
+                if existing == key { duplicate = true }
+            }
+            if !duplicate { keys.push(key.clone()) }
+        }
+    }
+    Result<Vec<str>, str>.Ok(keys)
+}
+
+priv fn prewarm_json_entry(bucket: str, key: str, cached: bool, bytes: u64, reason: str) -> str {
+    let out: str = "{\"bucket\":"
+    out.push(json_string(bucket))
+    out.push(",\"key\":")
+    out.push(json_string(key))
+    out.push(",\"cached\":${json_bool(cached)},\"bytes\":${bytes}")
+    if reason != "" {
+        out.push(",\"reason\":")
+        out.push(json_string(reason))
+    }
+    out.push("}")
+    out
+}
+
+priv fn prewarm_report(bucket: str, results: Vec<str>, warmed: u64, failed: u64, skipped: u64) -> str {
+    let out: str = "{\"version\":1,\"bucket\":"
+    out.push(json_string(bucket))
+    out.push(",\"results\":[")
+    for i in 0..results.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(results[i])
+    }
+    out.push("],\"warmed\":${warmed},\"failed\":${failed},\"skipped\":${skipped}}")
+    out
+}
+
+pub fn run_prewarm(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client, std.sys.Process } {
+    let opts: PrewarmOptions = prewarm_parse_args(args, start)
+    if opts.version {
+        print_out("stow-s3 ${STOW_VERSION}\n")
+        return 0u8
+    }
+    if opts.help {
+        print_out("usage: stow-s3 prewarm --bucket BUCKET (--keys a,b | --keys-file FILE) [--data-dir DIR] [--cache-dir DIR] [--offline] [--allow-insecure-upstream] [--version]\n")
+        return 0u8
+    }
+    if opts.parse_error != "" {
+        std.sys.Stdio.eprintln("prewarm: ${opts.parse_error}")
+        return 1u8
+    }
+    if opts.bucket == "" {
+        std.sys.Stdio.eprintln("prewarm: prewarm requires --bucket")
+        return 1u8
+    }
+    let keys: Vec<str> = match prewarm_parse_keys(opts.keys, opts.keys_file) {
+        .Ok(value) => value,
+        .Err(message) => {
+            std.sys.Stdio.eprintln("prewarm: ${message}")
+            return 1u8
+        },
+    }
+    if keys.len() == 0u64 {
+        std.sys.Stdio.eprintln("prewarm: prewarm requires at least one key: pass --keys or --keys-file")
+        return 1u8
+    }
+    let config: UpstreamConfig = upstream_from_env()
+    config.allow_insecure_http = opts.allow_insecure
+    let offline: bool = opts.offline
+    if !offline {
+        match std.sys.Env.var("STOW_OFFLINE") {
+            .Some(raw) => {
+                let value: str = std.text.lower(std.text.trim(raw))
+                if value == "1" || value == "true" || value == "yes" || value == "on" { offline = true }
+            },
+            .None => {},
+        }
+    }
+    if !offline && !UpstreamConfig.configured(config) {
+        std.sys.Stdio.eprintln("prewarm: prewarm needs an upstream (set STOW_*, S3_*, or AWS_* env vars); pass --offline to read the cache without one")
+        return 1u8
+    }
+    if !offline {
+        let err: str = upstream_config_error(config)
+        if err != "" {
+            std.sys.Stdio.eprintln("prewarm: ${err}")
+            return 1u8
+        }
+    }
+    let mut_cache_dir: str = if opts.cache_dir != "" { opts.cache_dir.clone() } else if opts.data_dir != "" { "${opts.data_dir}/cache" } else { ".stow/cache" }
+    match std.sys.Env.var("STOW_CACHE_DIR") {
+        .Some(raw) => if std.text.trim(raw) != "" { mut_cache_dir = std.text.trim(raw) },
+        .None => {},
+    }
+    let cache_dir: str = mut_cache_dir
+    let cache_max_bytes: i64 = match std.sys.Env.var("STOW_CACHE_MAX_BYTES") {
+        .Some(raw) => parse_i64_arg(std.text.trim(raw), 0i64),
+        .None => 0i64,
+    }
+    let cache_max_objects: i64 = match std.sys.Env.var("STOW_CACHE_MAX_OBJECTS") {
+        .Some(raw) => parse_i64_arg(std.text.trim(raw), 0i64),
+        .None => 0i64,
+    }
+    let cache_ttl_ns: i64 = match std.sys.Env.var("STOW_CACHE_TTL") {
+        .Some(raw) => parse_duration_ns(std.text.trim(raw), 0i64),
+        .None => 0i64,
+    }
+    if cache_max_bytes < 0i64 || cache_max_objects < 0i64 || cache_ttl_ns < 0i64 {
+        std.sys.Stdio.eprintln("prewarm: invalid cache limit environment")
+        return 1u8
+    }
+    let rt: RunthroughRuntime = match RunthroughRuntime.open(config, cache_dir, if cache_max_bytes > 0i64 { cache_max_bytes.to_u64() } else { 0u64 }, if cache_max_objects > 0i64 { cache_max_objects.to_u64() } else { 0u64 }, cache_ttl_ns, offline, false) {
+        .Ok(value) => {
+            let mut_rt: RunthroughRuntime = value
+            mut_rt.local_dir = if opts.data_dir != "" { opts.data_dir.clone() } else { ".stow" }
+            runthrough_recover_prepared(mut mut_rt)
+            runthrough_hold_evictions(mut mut_rt)
+            mut_rt
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("prewarm: ${e.message}")
+            return 1u8
+        },
+    }
+    let shared: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>> = std.sync.Shared.new_mutex<RunthroughRuntime>(rt)
+    defer std.sync.Shared.release_mutex<RunthroughRuntime>(move shared)
+    let local: Store = match Store.open_filesystem(if opts.data_dir != "" { opts.data_dir.clone() } else { ".stow" }) {
+        .Ok(value) => value,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("prewarm: ${e.message}")
+            return 1u8
+        },
+    }
+    match local.create_bucket(opts.bucket) { .Ok(_) => {}, .Err(_) => {} }
+    let outcomes: Vec<PrewarmOutcome> = Vec.new<PrewarmOutcome>()
+    let allow_insecure: bool = config.allow_insecure_http
+    let outcome: Result<(), str> = {
+            let _ = allow_insecure
+            for key in keys {
+                let entry: Result<ObjectEntry, StoreError> = std.sync.Shared.with_mutex<RunthroughRuntime, Result<ObjectEntry, StoreError>>(shared, |mut state: RunthroughRuntime| -> Result<ObjectEntry, StoreError> {
+                    if offline {
+                        return Result<ObjectEntry, StoreError>.Err(StoreError { code: "Offline", message: "offline" })
+                    }
+                    if local.head_object(opts.bucket, key).is_ok() {
+                        return Result<ObjectEntry, StoreError>.Err(StoreError { code: "LocalHeld", message: "held in the local store, so it was never a cache candidate" })
+                    }
+                    match upstream_get(state.upstream, opts.bucket, key) {
+                        .Ok(fetched) => {
+                            runthrough_cache_put(mut state, opts.bucket, key, fetched)
+                            Result<ObjectEntry, StoreError>.Ok(ObjectEntry { data: Vec.new<u8>(), meta: empty_meta() })
+                        },
+                        .Err(e) => Result<ObjectEntry, StoreError>.Err(e),
+                    }
+                })
+                match entry {
+                    .Err(e) => {
+                        if e.code == "Offline" {
+                            let cached: Option<ObjectMeta> = std.sync.Shared.with_mutex<RunthroughRuntime, Option<ObjectMeta>>(shared, |mut state: RunthroughRuntime| -> Option<ObjectMeta> {
+                                match rt_entry_index(state, opts.bucket, key) {
+                                    .Some(i) => {
+                                        let now_ns: i64 = std.time.wall_ns()
+                                        if state.entries[i].expires_ns > 0i64 && state.entries[i].expires_ns <= now_ns {
+                                            Option<ObjectMeta>.None
+                                        } else {
+                                            Option<ObjectMeta>.Some(clone_meta(state.entries[i].meta))
+                                        }
+                                    },
+                                    .None => Option<ObjectMeta>.None,
+                                }
+                            })
+                            match cached {
+                                .Some(meta) => outcomes.push(PrewarmOutcome { key: key.clone(), kind: "cached", bytes: meta.size, reason: "" }),
+                                .None => outcomes.push(PrewarmOutcome { key: key.clone(), kind: "offline", bytes: 0u64, reason: "offline" }),
+                            }
+                        } else if e.code == "LocalHeld" {
+                            outcomes.push(PrewarmOutcome { key: key.clone(), kind: "failed", bytes: 0u64, reason: e.message.clone() })
+                        } else if e.code == "ObjectNotFound" {
+                            outcomes.push(PrewarmOutcome { key: key.clone(), kind: "failed", bytes: 0u64, reason: "not-found" })
+                        } else {
+                            outcomes.push(PrewarmOutcome { key: key.clone(), kind: "failed", bytes: 0u64, reason: "error: ${e.message}" })
+                        }
+                    },
+                    .Ok(_) => outcomes.push(PrewarmOutcome { key: key.clone(), kind: "fetched", bytes: 0u64, reason: "" }),
+                }
+            }
+            std.sync.Shared.with_mutex<RunthroughRuntime, ()>(shared, |mut state: RunthroughRuntime| -> () {
+                runthrough_release_evictions(mut state)
+            })
+        Result<(), str>.Ok(())
+    }
+    let _ = outcome
+    let results: Vec<str> = Vec.new<str>()
+    let warmed: u64 = 0u64
+    let failed: u64 = 0u64
+    let skipped: u64 = 0u64
+    for item in outcomes {
+        if item.kind == "cached" {
+            warmed += 1u64
+            results.push(prewarm_json_entry(opts.bucket, item.key, true, item.bytes, ""))
+        } else if item.kind == "fetched" {
+            let cached: Option<ObjectMeta> = std.sync.Shared.with_mutex<RunthroughRuntime, Option<ObjectMeta>>(shared, |mut state: RunthroughRuntime| -> Option<ObjectMeta> {
+                match rt_entry_index(state, opts.bucket, item.key) {
+                    .Some(i) => Option<ObjectMeta>.Some(clone_meta(state.entries[i].meta)),
+                    .None => Option<ObjectMeta>.None,
+                }
+            })
+            match cached {
+                .Some(meta) => {
+                    warmed += 1u64
+                    results.push(prewarm_json_entry(opts.bucket, item.key, true, meta.size, ""))
+                },
+                .None => {
+                    failed += 1u64
+                    results.push(prewarm_json_entry(opts.bucket, item.key, false, 0u64, "not in the cache: the limits did not leave room for it"))
+                },
+            }
+        } else if item.kind == "offline" {
+            skipped += 1u64
+            results.push(prewarm_json_entry(opts.bucket, item.key, false, 0u64, "offline"))
+        } else {
+            failed += 1u64
+            results.push(prewarm_json_entry(opts.bucket, item.key, false, 0u64, item.reason))
+        }
+    }
+    print_out("${prewarm_report(opts.bucket, results, warmed, failed, skipped)}\n")
+    if failed > 0u64 {
+        std.sys.Stdio.eprintln("prewarm: prewarm could not warm ${failed} of ${keys.len()} keys")
+        return 1u8
+    }
+    0u8
+}

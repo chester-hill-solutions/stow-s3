@@ -1,0 +1,687 @@
+namespace stow_wasm;
+
+priv fn host_quote(s: str) -> str { json_str(s) }
+
+pub fn parse_host_object(cur: std.json.Cursor) -> stow_blood.ObjectMeta {
+    let bucket: str = cur_str(cur, "bucket", "")
+    let key: str = cur_str(cur, "key", "")
+    let size_i: i64 = cur_i64(cur, "size", 0i64)
+    let size: u64 = if size_i < 0i64 { 0u64 } else { size_i.to_u64() }
+    let etag: str = cur_str(cur, "etag", "")
+    let content_type: str = cur_str(cur, "contentType", "")
+    let metadata: Vec<stow_blood.MetaPair> = parse_metadata_field(cur)
+    let last_modified: str = cur_str(cur, "lastModified", "")
+    stow_blood.ObjectMeta {
+        bucket, key, version_id: "", size, etag, content_type, last_modified, metadata,
+        checksum_algorithm: "", checksum_value: "",
+    }
+}
+
+priv fn host_head(host_id: u64, bucket: str, key: str) -> Result<stow_blood.ObjectMeta, OpResult> needs { WasmHost } {
+    let req: str = "{\"version\":2,\"op\":\"headObject\",\"bucket\":"
+    req.push(host_quote(bucket))
+    req.push(",\"key\":")
+    req.push(host_quote(key))
+    req.push("}")
+    let reply: HostReply = host_call(host_id, req, Vec.new<u8>())
+    if !reply.ok { return Result<stow_blood.ObjectMeta, OpResult>.Err(op_err(reply.code.clone(), reply.message.clone())) }
+    let cur: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(reply.result))
+    Result<stow_blood.ObjectMeta, OpResult>.Ok(parse_host_object(cur))
+}
+
+pub fn host_object_size(host_id: u64, bucket: str, key: str) -> Result<(i64, bool), OpResult> needs { WasmHost } {
+    match host_head(host_id, bucket, key) {
+        .Ok(meta) => Result<(i64, bool), OpResult>.Ok((meta.size.to_i64(), true)),
+        .Err(e) => {
+            if e.code == "object_not_found" {
+                Result<(i64, bool), OpResult>.Ok((0i64, false))
+            } else {
+                Result<(i64, bool), OpResult>.Err(e)
+            }
+        },
+    }
+}
+
+priv fn host_req_object(op: str, bucket: str, key: str) -> str {
+    let out: str = "{\"version\":2,\"op\":"
+    out.push(host_quote(op))
+    out.push(",\"bucket\":")
+    out.push(host_quote(bucket))
+    out.push(",\"key\":")
+    out.push(host_quote(key))
+    out.push("}")
+    out
+}
+
+pub fn copy_slice(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    for i in 0..data.len() { out.push(data[i]) }
+    out
+}
+
+pub fn host_list_usage(host_id: u64) -> Result<(i64, i64), str> needs { WasmHost } {
+    let req: str = "{\"version\":2,\"op\":\"listBuckets\"}"
+    let reply: HostReply = host_call(host_id, req, Vec.new<u8>())
+    if !reply.ok { return Result<(i64, i64), str>.Err(reply.message) }
+    let cur: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(reply.result))
+    let buckets_field: Option<std.json.Cursor> = try { cur.opt_field("buckets")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+    let mut_bytes: i64 = 0i64
+    let mut_objs: i64 = 0i64
+    match buckets_field {
+        .Some(buckets) => {
+            let mut_bucket_cur: std.json.Cursor = buckets
+            let running: bool = true
+            while running {
+                let elem: Option<std.json.Cursor> = try { mut_bucket_cur.next_elem()? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+                match elem {
+                    .None => running = false,
+                    .Some(bcursor) => {
+                        let name: str = cur_str(bcursor, "name", "")
+                        if name == "" { continue }
+                        let mut_cursor: str = ""
+                        let mut_more: bool = true
+                        while mut_more {
+                            let list_req: str = "{\"version\":2,\"op\":\"listObjects\",\"bucket\":"
+                            list_req.push(host_quote(name))
+                            list_req.push(",\"list\":{\"prefix\":\"\",\"delimiter\":\"\",\"cursor\":")
+                            list_req.push(host_quote(mut_cursor))
+                            list_req.push(",\"limit\":1000}}")
+                            let lr: HostReply = host_call(host_id, list_req, Vec.new<u8>())
+                            if !lr.ok { return Result<(i64, i64), str>.Err(lr.message) }
+                            let lcur: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(lr.result))
+                            let objs_field: Option<std.json.Cursor> = try { lcur.opt_field("objects")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+                            match objs_field {
+                                .Some(objs) => {
+                                    let walk: std.json.Cursor = objs
+                                    let orun: bool = true
+                                    while orun {
+                                        let oi: Option<std.json.Cursor> = try { walk.next_elem()? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+                                        match oi {
+                                            .None => orun = false,
+                                            .Some(oc) => {
+                                                let sz: i64 = cur_i64(oc, "size", 0i64)
+                                                mut_bytes += sz
+                                                mut_objs += 1i64
+                                            },
+                                        }
+                                    }
+                                },
+                                .None => {},
+                            }
+                            let truncated: bool = cur_bool(lcur, "truncated", false)
+                            let next: str = cur_str(lcur, "nextCursor", "")
+                            if !truncated || next == "" || next == mut_cursor {
+                                mut_more = false
+                            } else {
+                                mut_cursor = next
+                            }
+                        }
+                    },
+                }
+            }
+        },
+        .None => {},
+    }
+    Result<(i64, i64), str>.Ok((mut_bytes, mut_objs))
+}
+
+pub fn runtime_open_host(host_id: u64, req: WasmRequest) -> Result<WasmRuntime, OpResult> needs { std.sys.Clock, std.sys.Fs, std.sys.Random, WasmHost } {
+    if req.max_bytes < 0i64 || req.max_objects < 0i64 || req.max_multipart < 0i64 {
+        return Result<WasmRuntime, OpResult>.Err(op_err("runtime_error", "runtime quotas must not be negative"))
+    }
+    let max_bytes: i64 = if req.max_bytes == 0i64 { DEFAULT_MAX_BYTES } else { req.max_bytes }
+    let max_objects: i64 = if req.max_objects == 0i64 { DEFAULT_MAX_OBJECTS } else { req.max_objects }
+    let max_multipart: i64 = if req.max_multipart == 0i64 { DEFAULT_MAX_MULTIPART } else { req.max_multipart }
+    let usage: (i64, i64) = match host_list_usage(host_id) {
+        .Ok(v) => v,
+        .Err(message) => return Result<WasmRuntime, OpResult>.Err(op_err("runtime_error", message)),
+    }
+    if usage.0 > max_bytes || usage.1 > max_objects {
+        return Result<WasmRuntime, OpResult>.Err(op_err("quota_exceeded", "stow: runtime quota exceeded"))
+    }
+    let store: stow_blood.Store = stow_blood.Store.open_memory()
+    Result<WasmRuntime, OpResult>.Ok(WasmRuntime {
+        backend: "host", host_id, store,
+        max_bytes, max_objects, max_multipart,
+        usage_bytes: usage.0, usage_objects: usage.1, reserved_bytes: 0i64, reserved_objects: 0i64, closed: false,
+        observations: Vec.new<WasmObservation>(), reads: Vec.new<WasmReadSession>(), writes: Vec.new<WasmWriteSession>(),
+    })
+}
+
+priv fn host_read_all_chunk(host_id: u64, host_token: str, offset: u64, length: u64) -> Result<Vec<u8>, OpResult> needs { WasmHost } {
+    let req: str = "{\"version\":2,\"op\":\"readObject\",\"token\":"
+    req.push(host_quote(host_token))
+    req.push(",\"offset\":${offset},\"length\":${length}}")
+    let reply: HostReply = host_call(host_id, req, Vec.new<u8>())
+    if !reply.ok { return Result<Vec<u8>, OpResult>.Err(op_err(reply.code.clone(), reply.message.clone())) }
+    if reply.data.len() != length {
+        return Result<Vec<u8>, OpResult>.Err(op_err("runtime_error", "unexpected EOF"))
+    }
+    Result<Vec<u8>, OpResult>.Ok(reply.data)
+}
+
+priv fn host_open_read(host_id: u64, bucket: str, key: str) -> Result<(str, stow_blood.ObjectMeta), OpResult> needs { WasmHost } {
+    let reply: HostReply = host_call(host_id, host_req_object("openObject", bucket, key), Vec.new<u8>())
+    if !reply.ok { return Result<(str, stow_blood.ObjectMeta), OpResult>.Err(op_err(reply.code.clone(), reply.message.clone())) }
+    let cur: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(reply.result))
+    let host_token: str = cur_str(cur, "token", "")
+    let obj_field: Option<std.json.Cursor> = try { cur.opt_field("object")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+    let meta: stow_blood.ObjectMeta = match obj_field {
+        .Some(oc) => parse_host_object(oc),
+        .None => return Result<(str, stow_blood.ObjectMeta), OpResult>.Err(op_err("runtime_error", "host object metadata missing")),
+    }
+    if host_token == "" {
+        let _ = host_call(host_id, host_req_object("closeObject", "", host_token), Vec.new<u8>())
+        return Result<(str, stow_blood.ObjectMeta), OpResult>.Err(op_err("runtime_error", "host reader has no token"))
+    }
+    Result<(str, stow_blood.ObjectMeta), OpResult>.Ok((host_token, meta))
+}
+
+priv fn host_close_read(host_id: u64, host_token: str) -> Result<(), OpResult> needs { WasmHost } {
+    let req: str = "{\"version\":2,\"op\":\"closeObject\",\"token\":"
+    req.push(host_quote(host_token))
+    req.push("}")
+    let reply: HostReply = host_call(host_id, req, Vec.new<u8>())
+    if !reply.ok { return Result<(), OpResult>.Err(op_err(reply.code.clone(), reply.message.clone())) }
+    Result<(), OpResult>.Ok(())
+}
+
+priv fn host_read_full(host_id: u64, bucket: str, key: str) -> Result<(Vec<u8>, stow_blood.ObjectMeta), OpResult> needs { WasmHost } {
+    let opened: (str, stow_blood.ObjectMeta) = match host_open_read(host_id, bucket, key) {
+        .Ok(v) => v,
+        .Err(e) => return Result<(Vec<u8>, stow_blood.ObjectMeta), OpResult>.Err(e),
+    }
+    let host_token: str = opened.0
+    let meta: stow_blood.ObjectMeta = opened.1
+    let data: Vec<u8> = Vec.new<u8>()
+    let size: u64 = meta.size
+    let offset: u64 = 0u64
+    let failed: Option<OpResult> = Option<OpResult>.None
+    while offset < size && failed is .None {
+        let take: u64 = if size - offset > CHUNK_LIMIT { CHUNK_LIMIT } else { size - offset }
+        match host_read_all_chunk(host_id, host_token, offset, take) {
+            .Ok(chunk) => {
+                for i in 0..chunk.len() { data.push(chunk[i]) }
+                offset += take
+            },
+            .Err(e) => failed = Option<OpResult>.Some(e),
+        }
+    }
+    let _ = host_close_read(host_id, host_token)
+    match failed {
+        .Some(e) => Result<(Vec<u8>, stow_blood.ObjectMeta), OpResult>.Err(e),
+        .None => Result<(Vec<u8>, stow_blood.ObjectMeta), OpResult>.Ok((data, meta)),
+    }
+}
+
+pub fn host_dispatch(mut rt: WasmRuntime, req: WasmRequest, mode: u32, data: [u8]) -> OpResult needs { std.sys.Clock, std.sys.Fs, std.sys.Random, WasmHost } {
+    if mode != 2u32 && req.op != "capabilities" && req.op != "usage" && req.op != "listBuckets" {
+        // Go rejects every sync call on a host handle; keep that contract for all ops,
+        // including streams. Capabilities/usage still route through the same async path in JS.
+    }
+    if req.op == "capabilities" {
+        return op_ok_result(capabilities_json(rt))
+    }
+    if req.op == "usage" {
+        return op_ok_result("{\"bytes\":${rt.usage_bytes},\"objects\":${rt.usage_objects}}")
+    }
+    if req.op == "createBucket" {
+        match stow_blood.validate_bucket_name(req.bucket.clone()) {
+            .Err(e) => return map_store_error(e),
+            .Ok(_) => {},
+        }
+        let r: str = "{\"version\":2,\"op\":\"createBucket\",\"bucket\":"
+        r.push(host_quote(req.bucket.clone()))
+        r.push("}")
+        let reply: HostReply = host_call(rt.host_id, r, Vec.new<u8>())
+        if !reply.ok { return op_err(reply.code.clone(), reply.message.clone()) }
+        return op_ok_void()
+    }
+    if req.op == "deleteBucket" {
+        match stow_blood.validate_bucket_name(req.bucket.clone()) {
+            .Err(e) => return map_store_error(e),
+            .Ok(_) => {},
+        }
+        let r: str = "{\"version\":2,\"op\":\"deleteBucket\",\"bucket\":"
+        r.push(host_quote(req.bucket.clone()))
+        r.push("}")
+        let reply: HostReply = host_call(rt.host_id, r, Vec.new<u8>())
+        if !reply.ok { return op_err(reply.code.clone(), reply.message.clone()) }
+        return op_ok_void()
+    }
+    if req.op == "listBuckets" {
+        let reply: HostReply = host_call(rt.host_id, "{\"version\":2,\"op\":\"listBuckets\"}", Vec.new<u8>())
+        if !reply.ok { return op_err(reply.code.clone(), reply.message.clone()) }
+        let cur: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(reply.result))
+        let bf: Option<std.json.Cursor> = try { cur.opt_field("buckets")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+        let out: str = "{\"buckets\":["
+        match bf {
+            .Some(buckets) => {
+                let walk: std.json.Cursor = buckets
+                let first: bool = true
+                let running: bool = true
+                while running {
+                    let elem: Option<std.json.Cursor> = try { walk.next_elem()? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+                    match elem {
+                        .None => running = false,
+                        .Some(bc) => {
+                            if !first { out.push(",") }
+                            first = false
+                            let name: str = cur_str(bc, "name", "")
+                            let created: str = cur_str(bc, "creationDate", "")
+                            out.push("{\"name\":")
+                            out.push(host_quote(name))
+                            out.push(",\"creationDate\":")
+                            out.push(host_quote(created))
+                            out.push("}")
+                        },
+                    }
+                }
+            },
+            .None => {},
+        }
+        out.push("]}")
+        return op_ok_result(out)
+    }
+    if req.op == "putObject" {
+        match stow_blood.validate_bucket_name(req.bucket.clone()) { .Err(e) => return map_store_error(e), .Ok(_) => {} }
+        match stow_blood.validate_key(req.key.clone()) { .Err(e) => return map_store_error(e), .Ok(_) => {} }
+        let bytes: Vec<u8> = match parse_data_bytes(req.clone(), mode, data) {
+            .Ok(v) => v,
+            .Err(message) => return op_err("runtime_error", message),
+        }
+        let old: (i64, bool) = match host_object_size(rt.host_id, req.bucket.clone(), req.key.clone()) {
+            .Ok(v) => v,
+            .Err(e) => return e,
+        }
+        let size: i64 = bytes.len().to_i64()
+        if !quota_check(rt, old.1, old.0, size) {
+            return op_err("quota_exceeded", "stow: runtime quota exceeded")
+        }
+        let start: str = "{\"version\":2,\"op\":\"startPut\",\"bucket\":"
+        start.push(host_quote(req.bucket.clone()))
+        start.push(",\"key\":")
+        start.push(host_quote(req.key.clone()))
+        if req.content_type != "" {
+            start.push(",\"contentType\":")
+            start.push(host_quote(req.content_type.clone()))
+        }
+        if req.metadata.len() > 0u64 {
+            start.push(",\"metadata\":")
+            start.push(metadata_json(stow_blood.clone_pairs(req.metadata.clone())))
+        }
+        if req.if_match != "" {
+            start.push(",\"ifMatch\":")
+            start.push(host_quote(req.if_match.clone()))
+        }
+        if req.if_none_match != "" {
+            start.push(",\"ifNoneMatch\":")
+            start.push(host_quote(req.if_none_match.clone()))
+        }
+        start.push("}")
+        let start_reply: HostReply = host_call(rt.host_id, start, Vec.new<u8>())
+        if !start_reply.ok { return op_err(start_reply.code.clone(), start_reply.message.clone()) }
+        let start_cur: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(start_reply.result))
+        let upload_token: str = cur_str(start_cur, "token", "")
+        if upload_token == "" { return op_err("runtime_error", "host upload has no token") }
+        let offset: u64 = 0u64
+        while offset < bytes.len() {
+            let take: u64 = if bytes.len() - offset > CHUNK_LIMIT { CHUNK_LIMIT } else { bytes.len() - offset }
+            let chunk: Vec<u8> = Vec.new<u8>()
+            for i in 0..take { chunk.push(bytes[offset + i]) }
+            let wreq: str = "{\"version\":2,\"op\":\"writePut\",\"token\":"
+            wreq.push(host_quote(upload_token))
+            wreq.push(",\"offset\":${offset}}")
+            let wr: HostReply = host_call(rt.host_id, wreq, chunk)
+            if !wr.ok {
+                let ab: str = "{\"version\":2,\"op\":\"abortPut\",\"token\":"
+                ab.push(host_quote(upload_token))
+                ab.push("}")
+                let _ = host_call(rt.host_id, ab, Vec.new<u8>())
+                return op_err(wr.code.clone(), wr.message.clone())
+            }
+            offset += take
+        }
+        let etag: str = stow_blood.etag_for(bytes.view_of())
+        let last_modified: str = now_rfc3339_go()
+        let creq: str = "{\"version\":2,\"op\":\"commitPut\",\"token\":"
+        creq.push(host_quote(upload_token.clone()))
+        creq.push(",\"size\":${size},\"etag\":")
+        creq.push(host_quote(etag))
+        creq.push(",\"lastModified\":")
+        creq.push(host_quote(last_modified))
+        creq.push("}")
+        let cr: HostReply = host_call(rt.host_id, creq, Vec.new<u8>())
+        if !cr.ok {
+            let ab: str = "{\"version\":2,\"op\":\"abortPut\",\"token\":"
+            ab.push(host_quote(upload_token))
+            ab.push("}")
+            let _ = host_call(rt.host_id, ab, Vec.new<u8>())
+            return op_err(cr.code.clone(), cr.message.clone())
+        }
+        apply_usage_put(mut rt, old.1, old.0, size)
+        let ccur: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(cr.result))
+        let meta: stow_blood.ObjectMeta = parse_host_object(ccur)
+        return op_ok_result(object_result_json(meta, Vec.new<u8>(), false, mode == 0u32))
+    }
+    if req.op == "getObject" {
+        match stow_blood.validate_bucket_name(req.bucket.clone()) { .Err(e) => return map_store_error(e), .Ok(_) => {} }
+        match stow_blood.validate_key(req.key.clone()) { .Err(e) => return map_store_error(e), .Ok(_) => {} }
+        match host_read_full(rt.host_id, req.bucket.clone(), req.key.clone()) {
+            .Ok(pair) => {
+                let result: str = object_result_json(pair.1, pair.0.clone(), true, mode == 0u32)
+                if mode != 0u32 {
+                    return op_ok_data(result, pair.0, true)
+                }
+                return op_ok_result(result)
+            },
+            .Err(e) => return e,
+        }
+    }
+    if req.op == "headObject" {
+        match stow_blood.validate_bucket_name(req.bucket.clone()) { .Err(e) => return map_store_error(e), .Ok(_) => {} }
+        match stow_blood.validate_key(req.key.clone()) { .Err(e) => return map_store_error(e), .Ok(_) => {} }
+        match host_head(rt.host_id, req.bucket.clone(), req.key.clone()) {
+            .Ok(meta) => return op_ok_result(object_result_json(meta, Vec.new<u8>(), false, mode == 0u32)),
+            .Err(e) => return e,
+        }
+    }
+    if req.op == "deleteObject" {
+        match stow_blood.validate_bucket_name(req.bucket.clone()) { .Err(e) => return map_store_error(e), .Ok(_) => {} }
+        match stow_blood.validate_key(req.key.clone()) { .Err(e) => return map_store_error(e), .Ok(_) => {} }
+        let old: (i64, bool) = match host_object_size(rt.host_id, req.bucket.clone(), req.key.clone()) {
+            .Ok(v) => v,
+            .Err(e) => return e,
+        }
+        let r: str = host_req_object("deleteObject", req.bucket.clone(), req.key.clone())
+        let reply: HostReply = host_call(rt.host_id, r, Vec.new<u8>())
+        if !reply.ok { return op_err(reply.code.clone(), reply.message.clone()) }
+        apply_usage_delete(mut rt, old.1, old.0)
+        return op_ok_void()
+    }
+    if req.op == "listObjects" {
+        let opts: stow_blood.ListOptions = match list_options(req.clone()) {
+            .Ok(v) => v,
+            .Err(e) => return e,
+        }
+        let r: str = "{\"version\":2,\"op\":\"listObjects\",\"bucket\":"
+        r.push(host_quote(req.bucket.clone()))
+        r.push(",\"list\":{\"prefix\":")
+        r.push(host_quote(req.list_prefix.clone()))
+        r.push(",\"delimiter\":")
+        r.push(host_quote(req.list_delimiter.clone()))
+        r.push(",\"cursor\":")
+        r.push(host_quote(req.list_cursor.clone()))
+        r.push(",\"limit\":${opts.max_keys}}}")
+        let reply: HostReply = host_call(rt.host_id, r, Vec.new<u8>())
+        if !reply.ok { return op_err(reply.code.clone(), reply.message.clone()) }
+        return op_ok_result(reply.result)
+    }
+    if req.op == "copyObject" {
+        let src_bucket: str = if req.source_bucket != "" { req.source_bucket.clone() } else { req.bucket.clone() }
+        let src_key: str = if req.source_key != "" { req.source_key.clone() } else { req.key.clone() }
+        match stow_blood.validate_bucket_name(src_bucket.clone()) { .Err(e) => return map_store_error(e), .Ok(_) => {} }
+        match stow_blood.validate_key(src_key.clone()) { .Err(e) => return map_store_error(e), .Ok(_) => {} }
+        match stow_blood.validate_bucket_name(req.destination_bucket.clone()) { .Err(e) => return map_store_error(e), .Ok(_) => {} }
+        match stow_blood.validate_key(req.destination_key.clone()) { .Err(e) => return map_store_error(e), .Ok(_) => {} }
+        let source_meta: stow_blood.ObjectMeta = match host_head(rt.host_id, src_bucket.clone(), src_key.clone()) {
+            .Ok(v) => v,
+            .Err(e) => return e,
+        }
+        let dst: (i64, bool) = match host_object_size(rt.host_id, req.destination_bucket.clone(), req.destination_key.clone()) {
+            .Ok(v) => v,
+            .Err(e) => return e,
+        }
+        if !quota_check(rt, dst.1, dst.0, source_meta.size.to_i64()) {
+            return op_err("quota_exceeded", "stow: runtime quota exceeded")
+        }
+        let r: str = "{\"version\":2,\"op\":\"copyObject\",\"sourceBucket\":"
+        r.push(host_quote(src_bucket))
+        r.push(",\"sourceKey\":")
+        r.push(host_quote(src_key))
+        r.push(",\"destinationBucket\":")
+        r.push(host_quote(req.destination_bucket.clone()))
+        r.push(",\"destinationKey\":")
+        r.push(host_quote(req.destination_key.clone()))
+        r.push("}")
+        let reply: HostReply = host_call(rt.host_id, r, Vec.new<u8>())
+        if !reply.ok { return op_err(reply.code.clone(), reply.message.clone()) }
+        apply_usage_put(mut rt, dst.1, dst.0, source_meta.size.to_i64())
+        let cur: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(reply.result))
+        let meta: stow_blood.ObjectMeta = parse_host_object(cur)
+        return op_ok_result(object_result_json(meta, Vec.new<u8>(), false, mode == 0u32))
+    }
+    if req.op == "getObjectRange" {
+        if req.range_length > CHUNK_LIMIT.to_i64() {
+            return op_err("runtime_error", "binary object range exceeds 262144 bytes")
+        }
+        if req.range_offset < 0i64 || req.range_length < 0i64 {
+            return op_err("runtime_error", "object range exceeds object size")
+        }
+        let opened: (str, stow_blood.ObjectMeta) = match host_open_read(rt.host_id, req.bucket.clone(), req.key.clone()) {
+            .Ok(v) => v,
+            .Err(e) => return e,
+        }
+        let host_token: str = opened.0
+        let meta: stow_blood.ObjectMeta = opened.1
+        let size: i64 = meta.size.to_i64()
+        if req.range_offset > size || req.range_length > size - req.range_offset {
+            let _ = host_close_read(rt.host_id, host_token)
+            return op_err("runtime_error", "object range exceeds object size")
+        }
+        let out_data: Vec<u8> = if req.range_length == 0i64 { Vec.new<u8>() } else {
+            match host_read_all_chunk(rt.host_id, host_token.clone(), req.range_offset.to_u64(), req.range_length.to_u64()) {
+                .Ok(v) => v,
+                .Err(e) => { let _ = host_close_read(rt.host_id, host_token); return e },
+            }
+        }
+        let _ = host_close_read(rt.host_id, host_token)
+        let result: str = object_result_json(meta, out_data.clone(), true, mode == 0u32)
+        if mode != 0u32 { return op_ok_data(result, out_data, true) }
+        return op_ok_result(result)
+    }
+    if req.op == "openObjectRead" {
+        if mode != 2u32 { return op_err("runtime_error", "object streams require asynchronous dispatch") }
+        if stream_count(rt) >= MAX_STREAMS { return op_err("quota_exceeded", "stow: runtime quota exceeded") }
+        let opened: (str, stow_blood.ObjectMeta) = match host_open_read(rt.host_id, req.bucket.clone(), req.key.clone()) {
+            .Ok(v) => v,
+            .Err(e) => return e,
+        }
+        let token: str = random_token()
+        let size: u64 = opened.1.size
+        let out: str = "{\"token\":"
+        out.push(json_str(token.clone()))
+        out.push(",\"object\":")
+        out.push(object_result_json(opened.1, Vec.new<u8>(), false, false))
+        out.push("}")
+        rt.reads.push(WasmReadSession { token, host_token: opened.0, data: Vec.new<u8>(), offset: 0u64, size, host: true })
+        return op_ok_result(out)
+    }
+    if req.op == "readObjectChunk" {
+        if req.length < 1i64 || req.length > CHUNK_LIMIT.to_i64() {
+            return op_err("runtime_error", "invalid stream chunk length")
+        }
+        let idx_opt: Option<u64> = read_session_index(rt, req.token)
+        let idx: u64 = match idx_opt { .Some(v) => v, .None => return op_err("runtime_error", "object stream is not open") }
+        let size: u64 = rt.reads[idx].size
+        let offset: u64 = rt.reads[idx].offset
+        let host_token: str = rt.reads[idx].host_token.clone()
+        if offset >= size { return op_ok_data("{\"eof\":true}", Vec.new<u8>(), true) }
+        let want: u64 = req.length.to_u64()
+        let remaining: u64 = size - offset
+        let take: u64 = if want > remaining { remaining } else { want }
+        match host_read_all_chunk(rt.host_id, host_token, offset, take) {
+            .Ok(chunk) => {
+                rt.reads[idx].offset += take
+                return op_ok_data("{\"eof\":false}", chunk, true)
+            },
+            .Err(e) => return e,
+        }
+    }
+    if req.op == "closeObjectRead" {
+        let idx_opt: Option<u64> = read_session_index(rt, req.token)
+        let idx: u64 = match idx_opt { .Some(v) => v, .None => return op_ok_void() }
+        let host_token: str = rt.reads[idx].host_token.clone()
+        match host_close_read(rt.host_id, host_token) {
+            .Ok(_) => {
+                remove_read_session(mut rt, req.token)
+                return op_ok_void()
+            },
+            .Err(e) => return e,
+        }
+    }
+    if req.op == "openObjectWrite" {
+        if mode != 2u32 || !req.has_size || req.size < 0i64 {
+            return op_err("runtime_error", "stream writes require asynchronous dispatch and a non-negative declared size")
+        }
+        if stream_count(rt) >= MAX_STREAMS { return op_err("quota_exceeded", "stow: runtime quota exceeded") }
+        match stow_blood.validate_bucket_name(req.bucket.clone()) { .Err(e) => return map_store_error(e), .Ok(_) => {} }
+        match stow_blood.validate_key(req.key.clone()) { .Err(e) => return map_store_error(e), .Ok(_) => {} }
+        let old: (i64, bool) = match host_object_size(rt.host_id, req.bucket.clone(), req.key.clone()) {
+            .Ok(v) => v,
+            .Err(e) => return e,
+        }
+        if !quota_check(rt, old.1, old.0, req.size) {
+            return op_err("quota_exceeded", "stow: runtime quota exceeded")
+        }
+        let start: str = "{\"version\":2,\"op\":\"startPut\",\"bucket\":"
+        start.push(host_quote(req.bucket.clone()))
+        start.push(",\"key\":")
+        start.push(host_quote(req.key.clone()))
+        if req.content_type != "" { start.push(",\"contentType\":"); start.push(host_quote(req.content_type.clone())) }
+        if req.metadata.len() > 0u64 { start.push(",\"metadata\":"); start.push(metadata_json(stow_blood.clone_pairs(req.metadata.clone()))) }
+        if req.if_match != "" { start.push(",\"ifMatch\":"); start.push(host_quote(req.if_match.clone())) }
+        if req.if_none_match != "" { start.push(",\"ifNoneMatch\":"); start.push(host_quote(req.if_none_match.clone())) }
+        start.push("}")
+        let sr: HostReply = host_call(rt.host_id, start, Vec.new<u8>())
+        if !sr.ok { return op_err(sr.code.clone(), sr.message.clone()) }
+        let scur: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(sr.result))
+        let host_token: str = cur_str(scur, "token", "")
+        if host_token == "" { return op_err("runtime_error", "host upload has no token") }
+        let res_bytes: i64 = if req.size > old.0 { req.size - old.0 } else { 0i64 }
+        let res_objects: i64 = if !old.1 { 1i64 } else { 0i64 }
+        rt.reserved_bytes += res_bytes
+        rt.reserved_objects += res_objects
+        let token: str = random_token()
+        let session: WasmWriteSession = WasmWriteSession {
+            token: token.clone(), host_token, data: Vec.new<u8>(), accepted: 0u64, size: req.size.to_u64(), host: true,
+            bucket: req.bucket.clone(), key: req.key.clone(), old_size: old.0, existed: old.1,
+            reserved_bytes: res_bytes, reserved_objects: res_objects,
+            content_type: req.content_type.clone(), metadata: stow_blood.clone_pairs(req.metadata.clone()),
+            if_match: req.if_match.clone(), if_none_match: req.if_none_match.clone(),
+        }
+        rt.writes.push(move session)
+        let out: str = "{\"token\":"
+        out.push(json_str(token))
+        out.push("}")
+        return op_ok_result(out)
+    }
+    if req.op == "writeObjectChunk" {
+        let idx_opt: Option<u64> = write_session_index(rt, req.token)
+        let idx: u64 = match idx_opt { .Some(v) => v, .None => return op_err("runtime_error", "object write is not open") }
+        let len: u64 = data.len()
+        if len > CHUNK_LIMIT || len > rt.writes[idx].size - rt.writes[idx].accepted {
+            return op_err("runtime_error", "stream chunk exceeds bound or declared size")
+        }
+        let host_token: str = rt.writes[idx].host_token.clone()
+        let offset: u64 = rt.writes[idx].accepted
+        let wreq: str = "{\"version\":2,\"op\":\"writePut\",\"token\":"
+        wreq.push(host_quote(host_token))
+        wreq.push(",\"offset\":${offset}}")
+        let wr: HostReply = host_call(rt.host_id, wreq, copy_slice(data))
+        if !wr.ok { return op_err(wr.code.clone(), wr.message.clone()) }
+        for i in 0..data.len() { rt.writes[idx].data.push(data[i]) }
+        rt.writes[idx].accepted += len
+        return op_ok_void()
+    }
+    if req.op == "abortObjectWrite" {
+        let removed: Option<WasmWriteSession> = remove_write_session(mut rt, req.token)
+        match removed {
+            .Some(session) => {
+                rt.reserved_bytes -= session.reserved_bytes
+                rt.reserved_objects -= session.reserved_objects
+                let ab: str = "{\"version\":2,\"op\":\"abortPut\",\"token\":"
+                ab.push(host_quote(session.host_token))
+                ab.push("}")
+                let _ = host_call(rt.host_id, ab, Vec.new<u8>())
+            },
+            .None => {},
+        }
+        return op_ok_void()
+    }
+    if req.op == "commitObjectWrite" {
+        let removed: Option<WasmWriteSession> = remove_write_session(mut rt, req.token)
+        let session: WasmWriteSession = match removed { .Some(v) => v, .None => return op_err("runtime_error", "object write is not open") }
+        rt.reserved_bytes -= session.reserved_bytes
+        rt.reserved_objects -= session.reserved_objects
+        if session.accepted != session.size { return op_err("runtime_error", "stream is shorter than declared size") }
+        let size: i64 = session.size.to_i64()
+        if !quota_check(rt, session.existed, session.old_size, size) {
+            let ab: str = "{\"version\":2,\"op\":\"abortPut\",\"token\":"
+            ab.push(host_quote(session.host_token.clone()))
+            ab.push("}")
+            let _ = host_call(rt.host_id, ab, Vec.new<u8>())
+            return op_err("quota_exceeded", "stow: runtime quota exceeded")
+        }
+        let etag: str = stow_blood.etag_for(session.data.view_of())
+        let last_modified: str = now_rfc3339_go()
+        let creq: str = "{\"version\":2,\"op\":\"commitPut\",\"token\":"
+        creq.push(host_quote(session.host_token.clone()))
+        creq.push(",\"size\":${size},\"etag\":")
+        creq.push(host_quote(etag))
+        creq.push(",\"lastModified\":")
+        creq.push(host_quote(last_modified))
+        creq.push("}")
+        let cr: HostReply = host_call(rt.host_id, creq, Vec.new<u8>())
+        if !cr.ok {
+            let ab: str = "{\"version\":2,\"op\":\"abortPut\",\"token\":"
+            ab.push(host_quote(session.host_token))
+            ab.push("}")
+            let _ = host_call(rt.host_id, ab, Vec.new<u8>())
+            return op_err(cr.code.clone(), cr.message.clone())
+        }
+        apply_usage_put(mut rt, session.existed, session.old_size, size)
+        let cur: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(cr.result))
+        let meta: stow_blood.ObjectMeta = parse_host_object(cur)
+        return op_ok_result(object_result_json(meta, Vec.new<u8>(), false, mode == 0u32))
+    }
+    if req.op == "close" {
+        for i in 0..rt.writes.len() {
+            let session: WasmWriteSession = rt.writes[i].clone()
+            rt.reserved_bytes -= session.reserved_bytes
+            rt.reserved_objects -= session.reserved_objects
+            let ab: str = "{\"version\":2,\"op\":\"abortPut\",\"token\":"
+            ab.push(host_quote(session.host_token))
+            ab.push("}")
+            let _ = host_call(rt.host_id, ab, Vec.new<u8>())
+        }
+        for i in 0..rt.reads.len() {
+            let session: WasmReadSession = rt.reads[i].clone()
+            let _ = host_close_read(rt.host_id, session.host_token)
+        }
+        rt.reads = Vec.new<WasmReadSession>()
+        rt.writes = Vec.new<WasmWriteSession>()
+        let reply: HostReply = host_call(rt.host_id, "{\"version\":2,\"op\":\"close\"}", Vec.new<u8>())
+        rt.closed = true
+        if !reply.ok { return op_err(reply.code.clone(), reply.message.clone()) }
+        return op_ok_void()
+    }
+    if req.op == "reset" {
+        return op_err("runtime_error", "runtime reset is unsupported for an externally managed store")
+    }
+    if req.op == "readForSave" {
+        return op_err("guarded_saves_unsupported", "guarded saves unsupported")
+    }
+    if req.op == "saveObject" {
+        if req.request_key != "" { return op_err("save_requests_unsupported", "stow: durable save requests unsupported") }
+        if req.observation_token == "" && !req.replace { return op_err("invalid_save_condition", "stow: invalid guarded save condition") }
+        return op_err("guarded_saves_unsupported", "guarded saves unsupported")
+    }
+    if req.op == "resolveSave" {
+        return op_err("save_requests_unsupported", "stow: durable save requests unsupported")
+    }
+    if req.op == "releaseObservation" {
+        return op_ok_void()
+    }
+    op_err("runtime_error", "unknown operation \"${req.op}\"")
+}

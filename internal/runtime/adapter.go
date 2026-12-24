@@ -10,8 +10,6 @@ import (
 	"github.com/chester-hill-solutions/stow-s3/internal/storage"
 )
 
-// StoreAdapter exposes an Instance through the storage.Store compatibility
-// contract. All operations pass through the instance so runtime lifecycle,
 // quotas, and usage accounting remain authoritative.
 type StoreAdapter struct {
 	instance *Instance
@@ -164,9 +162,6 @@ func (a *StoreAdapter) CopyObject(ctx context.Context, srcBucket, srcKey, dstBuc
 	return objectMeta(&object), err
 }
 
-// CopyObjectCond is the conditional form, and it is here rather than only on the
-// stores so that a server built on the runtime gets the same atomicity the stores
-// have. Without it the S3 layer's conditional copy would fall back to checking a
 // version it observed and then copying whatever is current, which is the window
 // the capability exists to close.
 func (a *StoreAdapter) CopyObjectCond(ctx context.Context, req storage.CopyRequest) (*storage.ObjectMeta, error) {

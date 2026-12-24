@@ -1,0 +1,1030 @@
+/// Go-compatible checkpoint manifests, tar.gz archives, preview, import and handoff helpers.
+namespace stow_blood;
+
+priv struct WcFile {
+    path: str,
+    size: u64,
+    mode: u64,
+    sha256: str,
+}
+
+priv struct WcObject {
+    bucket: str,
+    key: str,
+    payload: str,
+    size: u64,
+    sha256: str,
+    content_type: str,
+    metadata: Vec<MetaPair>,
+    checksum_algorithm: str,
+    checksum_value: str,
+    checksum_type: str,
+}
+
+priv struct WcManifest {
+    version: u64,
+    id: str,
+    workspace_id: str,
+    parent_id: str,
+    created: str,
+    files: Vec<WcFile>,
+    excluded: Vec<str>,
+    bytes: u64,
+    primary_bucket: str,
+    buckets: Vec<str>,
+    objects: Vec<WcObject>,
+    payloads: Vec<WcFile>,
+    working_directory: str,
+    provenance_json: str,
+}
+
+priv struct WcArchiveFile {
+    path: str,
+    data: Vec<u8>,
+}
+
+priv struct WcArchive {
+    manifest: WcManifest,
+    manifest_text: str,
+    files: Vec<WcArchiveFile>,
+}
+
+priv fn wca_sha256(data: [u8]) -> str {
+    let digest: [u8; 32] = std.crypto.sha256(data)
+    std.enc.hex_str(digest)
+}
+
+priv fn wca_lower(text: str) -> str {
+    std.text.lower(text)
+}
+
+priv fn wca_basename(path: str) -> str {
+    let slash: Option<u64> = Option<u64>.None
+    for i in 0..path.len() {
+        if path.byte(i) == 47u8 { slash = Option<u64>.Some(i) }
+    }
+    match slash {
+        .Some(pos) => path[pos + 1u64..path.len()].clone(),
+        .None => path.clone(),
+    }
+}
+
+priv fn wca_sensitive(path: str) -> bool {
+    let clean: str = wca_lower(path)
+    let base: str = wca_basename(clean)
+    if base == ".env" || base.starts_with(".env.") || base == ".npmrc" || base == ".netrc"
+        || base == "credentials" || base == "credentials.json" || base == "service-account.json"
+        || base == "id_rsa" || base.starts_with("id_rsa.")
+        || base == "id_ed25519" || base.starts_with("id_ed25519.")
+        || base.ends_with(".pem") || base.ends_with(".key")
+        || base.ends_with(".p12") || base.ends_with(".pfx") {
+        return true
+    }
+    if clean.starts_with(".aws/credentials") || clean.contains("/.aws/credentials")
+        || clean.starts_with(".ssh/") || clean.contains("/.ssh/")
+        || clean.starts_with(".config/gcloud/credentials.db") || clean.contains("/.config/gcloud/credentials.db") {
+        return true
+    }
+    false
+}
+
+priv fn wca_valid_path(path: str) -> bool {
+    if path == "" || path == "." || path.starts_with("/") || path.contains("\\") || path.contains(":") || path.contains("//") {
+        return false
+    }
+    let parts: Vec<str> = path.split("/")
+    for i in 0..parts.len() {
+        let part: str = parts[i]
+        if part == "" || part == "." || part == ".." { return false }
+        let lower: str = wca_lower(part)
+        if lower == ".git" { return false }
+        if i == 0u64 && lower == ".stow" { return false }
+    }
+    true
+}
+
+priv fn wca_valid_sha(value: str) -> bool {
+    if value.len() != 64u64 { return false }
+    for i in 0..value.len() {
+        let c: u8 = value.byte(i)
+        let ok: bool = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8) || (c >= 65u8 && c <= 70u8)
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn wca_valid_id(id: str) -> bool {
+    if id.len() != 27u64 || !id.starts_with("cp_") { return false }
+    for i in 3u64..id.len() {
+        let c: u8 = id.byte(i)
+        if !((c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)) { return false }
+    }
+    true
+}
+
+priv fn wca_valid_workspace_id(id: str) -> bool {
+    if id.len() == 0u64 || id.len() > 128u64 { return false }
+    for i in 0..id.len() {
+        let c: u8 = id.byte(i)
+        if !((c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 95u8) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ws_scan_walk(root: str, rel: str, include_sensitive: bool, mut files: Vec<WcFile>, mut excluded: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    let dir: str = if rel == "" { root.clone() } else { std.path.join(root, rel) }
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? }
+        catch { std.sys.IoError { .. } => return Option<str>.Some("scan checkpoint inputs: failed to list workspace") }
+    for entry in entries {
+        let name: str = entry.name.clone()
+        if name == "." || name == ".." { continue }
+        let lower: str = wca_lower(name)
+        if lower == ".git" { continue }
+        if rel == "" && lower == ".stow" { continue }
+        let child: str = if rel == "" { name.clone() } else { "${rel}/${name}" }
+        let full: str = std.path.join(root, child)
+        if entry.kind is std.sys.FileKind.Dir {
+            match ws_scan_walk(root, child, include_sensitive, mut files, mut excluded) {
+                .Some(message) => return Option<str>.Some(message),
+                .None => {},
+            }
+        } else if entry.kind is std.sys.FileKind.Symlink {
+            return Option<str>.Some("checkpoint refuses symbolic link \"${child}\"")
+        } else if !(entry.kind is std.sys.FileKind.File) {
+            return Option<str>.Some("checkpoint supports regular files only: \"${child}\"")
+        } else if !include_sensitive && wca_sensitive(child) {
+            excluded.push(child.clone())
+        } else if !wca_valid_path(child) {
+            return Option<str>.Some("checkpoint path is not portable: \"${child}\"")
+        } else {
+            let data: Option<Vec<u8>> = ws_read_bytes(full.clone())
+            let bytes: Vec<u8> = match data { .Some(value) => value, .None => return Option<str>.Some("scan checkpoint inputs: failed to read \"${child}\"") }
+            let mode_value: u64 = try { let st: std.sys.Stat = std.sys.Fs.stat(full)?; let raw: u64 = (st.mode.to_u64()) & 511u64; if raw == 0u64 { 420u64 } else { raw } }
+                catch { std.sys.IoError { .. } => 420u64 }
+            files.push(WcFile { path: child.clone(), size: bytes.len(), mode: mode_value, sha256: wca_sha256(bytes.view_of()) })
+        }
+    }
+    Option<str>.None
+}
+
+priv fn ws_scan(root: str, include_sensitive: bool) -> Result<(Vec<WcFile>, Vec<str>), str> needs { std.sys.Fs } {
+    let files: Vec<WcFile> = Vec.new<WcFile>()
+    let excluded: Vec<str> = Vec.new<str>()
+    match ws_scan_walk(root, "", include_sensitive, mut files, mut excluded) {
+        .Some(message) => Result<(Vec<WcFile>, Vec<str>), str>.Err(message),
+        .None => {
+            files.sort_by(|a: WcFile, b: WcFile| -> std.Ordering { a.path.cmp(b.path) })
+            excluded.sort()
+            Result<(Vec<WcFile>, Vec<str>), str>.Ok((files, excluded))
+        },
+    }
+}
+
+priv fn wca_file_json(file: WcFile) -> str {
+    let out: str = "{\"path\":"
+    out.push(json_string(file.path))
+    out.push(",\"size\":${file.size},\"mode\":${file.mode},\"sha256\":")
+    out.push(json_string(file.sha256))
+    out.push("}")
+    out
+}
+
+priv fn wca_metadata_json(metadata: Vec<MetaPair>) -> str {
+    let out: str = "{"
+    for i in 0..metadata.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(json_string(metadata[i].key))
+        out.push(":")
+        out.push(json_string(metadata[i].value))
+    }
+    out.push("}")
+    out
+}
+
+priv fn wca_object_json(object: WcObject) -> str {
+    let out: str = "{\"bucket\":"
+    out.push(json_string(object.bucket))
+    out.push(",\"key\":")
+    out.push(json_string(object.key))
+    out.push(",\"payload\":")
+    out.push(json_string(object.payload))
+    out.push(",\"size\":${object.size},\"sha256\":")
+    out.push(json_string(object.sha256))
+    out.push(",\"content_type\":")
+    out.push(json_string(object.content_type))
+    if object.metadata.len() > 0u64 {
+        out.push(",\"metadata\":")
+        out.push(wca_metadata_json(object.metadata))
+    }
+    if object.checksum_algorithm != "" {
+        out.push(",\"checksum_algorithm\":")
+        out.push(json_string(object.checksum_algorithm))
+    }
+    if object.checksum_value != "" {
+        out.push(",\"checksum_value\":")
+        out.push(json_string(object.checksum_value))
+    }
+    if object.checksum_type != "" {
+        out.push(",\"checksum_type\":")
+        out.push(json_string(object.checksum_type))
+    }
+    out.push("}")
+    out
+}
+
+priv fn wca_manifest_json(manifest: WcManifest) -> str {
+    let out: str = "{"
+    if manifest.provenance_json != "" {
+        out.push("\"provenance\":${manifest.provenance_json},")
+    }
+    if manifest.primary_bucket != "" {
+        out.push("\"primary_bucket\":")
+        out.push(json_string(manifest.primary_bucket))
+        out.push(",")
+    }
+    if manifest.buckets.len() > 0u64 {
+        out.push("\"buckets\":[")
+        for i in 0..manifest.buckets.len() {
+            if i > 0u64 { out.push(",") }
+            out.push(json_string(manifest.buckets[i]))
+        }
+        out.push("],")
+    }
+    if manifest.objects.len() > 0u64 {
+        out.push("\"objects\":[")
+        for i in 0..manifest.objects.len() {
+            if i > 0u64 { out.push(",") }
+            out.push(wca_object_json(manifest.objects[i]))
+        }
+        out.push("],")
+    }
+    if manifest.payloads.len() > 0u64 {
+        out.push("\"payloads\":[")
+        for i in 0..manifest.payloads.len() {
+            if i > 0u64 { out.push(",") }
+            out.push(wca_file_json(manifest.payloads[i]))
+        }
+        out.push("],")
+    }
+    if manifest.working_directory != "" {
+        out.push("\"working_directory\":")
+        out.push(json_string(manifest.working_directory))
+        out.push(",")
+    }
+    out.push("\"version\":${manifest.version},\"id\":")
+    out.push(json_string(manifest.id))
+    out.push(",\"workspace_id\":")
+    out.push(json_string(manifest.workspace_id))
+    if manifest.parent_id != "" {
+        out.push(",\"parent_id\":")
+        out.push(json_string(manifest.parent_id))
+    }
+    out.push(",\"created\":")
+    out.push(json_string(manifest.created))
+    out.push(",\"files\":[")
+    for i in 0..manifest.files.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(wca_file_json(manifest.files[i]))
+    }
+    out.push("]")
+    if manifest.excluded.len() > 0u64 {
+        out.push(",\"excluded\":[")
+        for i in 0..manifest.excluded.len() {
+            if i > 0u64 { out.push(",") }
+            out.push(json_string(manifest.excluded[i]))
+        }
+        out.push("]")
+    }
+    out.push("}")
+    out
+}
+
+priv fn wca_parse_json_files(cursor: std.json.Cursor) -> Result<Vec<WcFile>, str> {
+    let out: Vec<WcFile> = Vec.new<WcFile>()
+    let files_field: Option<std.json.Cursor> = try { cursor.opt_field("files")? }
+        catch { std.json.Bad { .. } => return Result<Vec<WcFile>, str>.Err("decode checkpoint manifest: bad JSON") }
+    match files_field {
+        .None => {},
+        .Some(start_cursor) => {
+            let arr: std.json.Cursor = start_cursor
+            loop {
+                let next: Option<std.json.Cursor> = try { arr.next_elem()? }
+                    catch { std.json.Bad { .. } => return Result<Vec<WcFile>, str>.Err("decode checkpoint manifest: bad files") }
+                match next {
+                    .None => break,
+                    .Some(item) => {
+                        let path: str = try { item.str_or("path", "")? }
+                            catch { std.json.Bad { .. } => return Result<Vec<WcFile>, str>.Err("decode checkpoint manifest: bad file") }
+                        let sha: str = try { item.str_or("sha256", "")? }
+                            catch { std.json.Bad { .. } => return Result<Vec<WcFile>, str>.Err("decode checkpoint manifest: bad file") }
+                        let size: u64 = try { item.u64_or("size", 0u64)? }
+                            catch { std.json.Bad { .. } => return Result<Vec<WcFile>, str>.Err("decode checkpoint manifest: bad file") }
+                        let mode: u64 = try { item.u64_or("mode", 420u64)? }
+                            catch { std.json.Bad { .. } => return Result<Vec<WcFile>, str>.Err("decode checkpoint manifest: bad file") }
+                        out.push(WcFile { path, size, mode, sha256: sha })
+                    },
+                }
+            }
+        },
+    }
+    Result<Vec<WcFile>, str>.Ok(out)
+}
+
+priv fn wca_parse_excluded(cursor: std.json.Cursor) -> Result<Vec<str>, str> {
+    let out: Vec<str> = Vec.new<str>()
+    let field: Option<std.json.Cursor> = try { cursor.opt_field("excluded")? }
+        catch { std.json.Bad { .. } => return Result<Vec<str>, str>.Err("decode checkpoint manifest: bad excluded") }
+    match field {
+        .None => {},
+        .Some(start_cursor) => {
+            let arr: std.json.Cursor = start_cursor
+            loop {
+                let next: Option<std.json.Cursor> = try { arr.next_elem()? }
+                    catch { std.json.Bad { .. } => return Result<Vec<str>, str>.Err("decode checkpoint manifest: bad excluded") }
+                match next {
+                    .None => break,
+                    .Some(item) => {
+                        let value: str = try { item.as_str()? }
+                            catch { std.json.Bad { .. } => return Result<Vec<str>, str>.Err("decode checkpoint manifest: bad excluded") }
+                        out.push(value)
+                    },
+                }
+            }
+        },
+    }
+    Result<Vec<str>, str>.Ok(out)
+}
+
+priv fn wca_parse_buckets(cursor: std.json.Cursor) -> Result<Vec<str>, str> {
+    let out: Vec<str> = Vec.new<str>()
+    let field: Option<std.json.Cursor> = try { cursor.opt_field("buckets")? }
+        catch { std.json.Bad { .. } => return Result<Vec<str>, str>.Err("decode checkpoint manifest: bad JSON") }
+    match field {
+        .None => {},
+        .Some(start_cursor) => {
+            let arr: std.json.Cursor = start_cursor
+            loop {
+                let next: Option<std.json.Cursor> = try { arr.next_elem()? }
+                    catch { std.json.Bad { .. } => return Result<Vec<str>, str>.Err("decode checkpoint manifest: bad buckets") }
+                match next {
+                    .None => break,
+                    .Some(item) => {
+                        let value: str = try { item.as_str()? }
+                            catch { std.json.Bad { .. } => return Result<Vec<str>, str>.Err("decode checkpoint manifest: bad buckets") }
+                        out.push(value)
+                    },
+                }
+            }
+        },
+    }
+    Result<Vec<str>, str>.Ok(out)
+}
+
+priv fn wca_parse_objects(cursor: std.json.Cursor) -> Result<Vec<WcObject>, str> {
+    let out: Vec<WcObject> = Vec.new<WcObject>()
+    let field: Option<std.json.Cursor> = try { cursor.opt_field("objects")? }
+        catch { std.json.Bad { .. } => return Result<Vec<WcObject>, str>.Err("decode checkpoint manifest: bad JSON") }
+    match field {
+        .None => {},
+        .Some(start_cursor) => {
+            let arr: std.json.Cursor = start_cursor
+            loop {
+                let next: Option<std.json.Cursor> = try { arr.next_elem()? }
+                    catch { std.json.Bad { .. } => return Result<Vec<WcObject>, str>.Err("decode checkpoint manifest: bad objects") }
+                match next {
+                    .None => break,
+                    .Some(item) => {
+                        let bucket: str = match ws_cursor_str(item, "bucket") { .Some(v) => v, .None => return Result<Vec<WcObject>, str>.Err("decode checkpoint manifest: bad object") }
+                        let key: str = match ws_cursor_str(item, "key") { .Some(v) => v, .None => return Result<Vec<WcObject>, str>.Err("decode checkpoint manifest: bad object") }
+                        let payload: str = match ws_cursor_str(item, "payload") { .Some(v) => v, .None => return Result<Vec<WcObject>, str>.Err("decode checkpoint manifest: bad object") }
+                        let size: u64 = match ws_cursor_u64(item, "size") { .Some(v) => v, .None => return Result<Vec<WcObject>, str>.Err("decode checkpoint manifest: bad object") }
+                        let sha: str = match ws_cursor_str(item, "sha256") { .Some(v) => v, .None => return Result<Vec<WcObject>, str>.Err("decode checkpoint manifest: bad object") }
+                        let content_type: str = ws_cursor_str(item, "content_type") ?? ""
+                        let metadata: Vec<MetaPair> = match wca_parse_object_metadata(item) {
+                            .Ok(v) => v,
+                            .Err(e) => return Result<Vec<WcObject>, str>.Err(e),
+                        }
+                        let checksum_algorithm: str = ws_cursor_str(item, "checksum_algorithm") ?? ""
+                        let checksum_value: str = ws_cursor_str(item, "checksum_value") ?? ""
+                        let checksum_type: str = ws_cursor_str(item, "checksum_type") ?? ""
+                        out.push(WcObject { bucket, key, payload, size, sha256: sha, content_type, metadata, checksum_algorithm, checksum_value, checksum_type })
+                    },
+                }
+            }
+        },
+    }
+    Result<Vec<WcObject>, str>.Ok(out)
+}
+
+priv fn wca_parse_object_metadata(item: std.json.Cursor) -> Result<Vec<MetaPair>, str> {
+    let out: Vec<MetaPair> = Vec.new<MetaPair>()
+    let field: Option<std.json.Cursor> = try { item.opt_field("metadata")? }
+        catch { std.json.Bad { .. } => return Result<Vec<MetaPair>, str>.Err("decode checkpoint manifest: bad object metadata") }
+    let meta_cursor: std.json.Cursor = match field {
+        .None => return Result<Vec<MetaPair>, str>.Ok(out),
+        .Some(v) => v,
+    }
+    loop {
+        let next: Option<std.json.Field> = try { meta_cursor.next_field()? }
+            catch { std.json.Bad { .. } => return Result<Vec<MetaPair>, str>.Err("decode checkpoint manifest: bad object metadata") }
+        match next {
+            .None => break,
+            .Some(entry) => {
+                let key: str = match try { Option<str>.Some(entry.key_str()?) } catch { std.json.Bad { .. } => Option<str>.None } {
+                    .Some(v) => v,
+                    .None => return Result<Vec<MetaPair>, str>.Err("decode checkpoint manifest: bad object metadata"),
+                }
+                let value: str = match try { Option<str>.Some(entry.value.as_str()?) } catch { std.json.Bad { .. } => Option<str>.None } {
+                    .Some(v) => v,
+                    .None => return Result<Vec<MetaPair>, str>.Err("decode checkpoint manifest: bad object metadata"),
+                }
+                out.push(MetaPair { key, value })
+            },
+        }
+    }
+    Result<Vec<MetaPair>, str>.Ok(out)
+}
+
+priv fn wca_parse_provenance(cursor: std.json.Cursor) -> str {
+    let field: Option<std.json.Cursor> = try { cursor.opt_field("provenance")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+    match field {
+        .None => "",
+        .Some(raw_cursor) => {
+            let raw_text: str = match try { Option<str>.Some(std.text.from_utf8_lossy(raw_cursor.raw()?)) } catch { std.json.Bad { .. } => Option<str>.None } {
+                .Some(v) => v,
+                .None => return "",
+            }
+            if std.text.trim(raw_text) == "null" { return "" }
+            raw_text
+        },
+    }
+}
+
+priv fn wca_portable_key_forbidden(key: str) -> bool {
+    let normalized: str = key.replace("\\", "/")
+    let parts: Vec<str> = normalized.split("/")
+    for part in parts {
+        let lower: str = std.text.lower(part)
+        if lower == ".git" || lower == ".stow" { return true }
+    }
+    false
+}
+
+priv fn wca_metadata_valid(metadata: Vec<MetaPair>) -> bool {
+    let seen: Vec<str> = Vec.new<str>()
+    let size: u64 = 0u64
+    for pair in metadata {
+        let key: str = pair.key.clone()
+        let value: str = pair.value.clone()
+        if key == "" || key != std.text.lower(key.clone()) { return false }
+        if key.starts_with("x-amz-meta-") { return false }
+        if value.contains("\\r") || value.contains("\\n") { return false }
+        for i in 0..key.len() {
+            let c: u8 = key.byte(i)
+            let digit: bool = c >= 48u8 && c <= 57u8
+            let lower: bool = c >= 97u8 && c <= 122u8
+            let symbol: bool = c == 33u8 || c == 35u8 || c == 36u8 || c == 37u8 || c == 38u8 || c == 39u8 || c == 42u8 || c == 43u8 || c == 45u8 || c == 46u8 || c == 94u8 || c == 95u8 || c == 96u8 || c == 124u8 || c == 126u8
+            if !digit && !lower && !symbol { return false }
+        }
+        for existing in seen {
+            if existing == key { return false }
+        }
+        seen.push(key.clone())
+        size += key.len + value.len
+    }
+    size <= 2048u64
+}
+
+priv fn wca_valid_payloads(payloads: Vec<WcFile>) -> bool {
+    let seen: Vec<str> = Vec.new<str>()
+    for payload in payloads {
+        if payload.path.len() != 64u64 || !wca_valid_sha(payload.path.clone()) || payload.mode != 384u64 { return false }
+        for existing in seen {
+            if existing == payload.path { return false }
+        }
+        seen.push(payload.path.clone())
+    }
+    true
+}
+
+priv fn wca_payload_lookup(files: Vec<WcFile>, payloads: Vec<WcFile>, name: str) -> Option<WcFile> {
+    if name.starts_with("files/") {
+        let rel: str = name[6u64..name.len()].clone()
+        for file in files {
+            if file.path == rel { return Option<WcFile>.Some(WcFile { path: file.path.clone(), size: file.size, mode: file.mode, sha256: file.sha256.clone() }) }
+        }
+        return Option<WcFile>.None
+    }
+    if name.starts_with("objects/") {
+        let rel: str = name[8u64..name.len()].clone()
+        for payload in payloads {
+            if payload.path == rel { return Option<WcFile>.Some(WcFile { path: payload.path.clone(), size: payload.size, mode: payload.mode, sha256: payload.sha256.clone() }) }
+        }
+    }
+    Option<WcFile>.None
+}
+
+priv fn wca_validate_portable(version: u64, primary_bucket: str, buckets: Vec<str>, objects: Vec<WcObject>, payloads: Vec<WcFile>, files: Vec<WcFile>, working_directory: str, provenance_json: str) -> bool {
+    if version == 1u64 {
+        if primary_bucket != "" || buckets.len() > 0u64 || objects.len() > 0u64 || payloads.len() > 0u64 || working_directory != "" || provenance_json != "" { return false }
+        return true
+    }
+    if version != 2u64 { return false }
+    if objects.len() > 100000u64 || buckets.len() > 100000u64 { return false }
+    if !wca_valid_payloads(payloads.clone()) { return false }
+    let bucket_set: Vec<str> = Vec.new<str>()
+    for bucket in buckets {
+        if validate_bucket_name(bucket.clone()).is_err() { return false }
+        for existing in bucket_set { if existing == bucket { return false } }
+        bucket_set.push(bucket.clone())
+    }
+    let primary_ok: bool = false
+    for bucket in bucket_set { if bucket == primary_bucket { primary_ok = true } }
+    if !primary_ok { return false }
+    if working_directory != "." && !wca_valid_path(working_directory.clone()) { return false }
+    let identities: Vec<str> = Vec.new<str>()
+    let referenced: Vec<str> = Vec.new<str>()
+    for object in objects {
+        let bucket_ok: bool = false
+        for bucket in bucket_set { if bucket == object.bucket { bucket_ok = true } }
+        if !bucket_ok || validate_key(object.key.clone()).is_err() || wca_portable_key_forbidden(object.key.clone()) { return false }
+        let identity: str = "${object.bucket.len}:${object.bucket}${object.key}"
+        for existing in identities { if existing == identity { return false } }
+        identities.push(identity)
+        let expected: Option<WcFile> = wca_payload_lookup(files, payloads, object.payload.clone())
+        let payload: WcFile = match expected {
+            .Some(v) => v,
+            .None => return false,
+        }
+        if payload.size != object.size || payload.sha256 != object.sha256 { return false }
+        if object.payload.starts_with("files/") && (object.bucket != primary_bucket || object.payload != "files/${object.key}") { return false }
+        if !wca_metadata_valid(object.metadata.clone()) || object.content_type.len() > 1024u64 || object.content_type.contains("\\r") || object.content_type.contains("\\n") { return false }
+        if object.checksum_algorithm != "" || object.checksum_value != "" || object.checksum_type != "" {
+            if object.checksum_type != "FULL_OBJECT" || object.checksum_value == "" || compute_checksum(object.checksum_algorithm.clone(), std.bytes.of_str("")).is_err() { return false }
+        }
+        referenced.push(object.payload.clone())
+    }
+    for payload in payloads {
+        let name: str = "objects/${payload.path}"
+        let used: bool = false
+        for object_payload in referenced.clone() { if object_payload == name { used = true } }
+        if !used { return false }
+    }
+    true
+}priv fn wca_parse_json_payloads(cursor: std.json.Cursor) -> Result<Vec<WcFile>, str> {
+    let out: Vec<WcFile> = Vec.new<WcFile>()
+    let field: Option<std.json.Cursor> = try { cursor.opt_field("payloads")? }
+        catch { std.json.Bad { .. } => return Result<Vec<WcFile>, str>.Err("decode checkpoint manifest: bad JSON") }
+    match field {
+        .None => {},
+        .Some(start_cursor) => {
+            let arr: std.json.Cursor = start_cursor
+            loop {
+                let next: Option<std.json.Cursor> = try { arr.next_elem()? }
+                    catch { std.json.Bad { .. } => return Result<Vec<WcFile>, str>.Err("decode checkpoint manifest: bad payloads") }
+                match next {
+                    .None => break,
+                    .Some(item) => {
+                        let path: str = match ws_cursor_str(item, "path") { .Some(v) => v, .None => return Result<Vec<WcFile>, str>.Err("decode checkpoint manifest: bad payload") }
+                        let sha: str = match ws_cursor_str(item, "sha256") { .Some(v) => v, .None => return Result<Vec<WcFile>, str>.Err("decode checkpoint manifest: bad payload") }
+                        let size: u64 = match ws_cursor_u64(item, "size") { .Some(v) => v, .None => return Result<Vec<WcFile>, str>.Err("decode checkpoint manifest: bad payload") }
+                        let mode: u64 = ws_cursor_u64(item, "mode") ?? 420u64
+                        out.push(WcFile { path, size, mode, sha256: sha })
+                    },
+                }
+            }
+        },
+    }
+    Result<Vec<WcFile>, str>.Ok(out)
+}
+priv fn wca_parse_manifest(text: str) -> Result<WcManifest, str> {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let root: std.json.Cursor = std.json.Cursor.new(bytes)
+    let version: u64 = try { root.u64_or("version", 0u64)? }
+        catch { std.json.Bad { .. } => return Result<WcManifest, str>.Err("decode checkpoint manifest: bad JSON") }
+    let id: str = try { root.str_or("id", "")? }
+        catch { std.json.Bad { .. } => return Result<WcManifest, str>.Err("decode checkpoint manifest: bad JSON") }
+    let workspace_id: str = try { root.str_or("workspace_id", "")? }
+        catch { std.json.Bad { .. } => return Result<WcManifest, str>.Err("decode checkpoint manifest: bad JSON") }
+    let parent_id: str = try { root.str_or("parent_id", "")? }
+        catch { std.json.Bad { .. } => return Result<WcManifest, str>.Err("decode checkpoint manifest: bad JSON") }
+    let created: str = try { root.str_or("created", "")? }
+        catch { std.json.Bad { .. } => return Result<WcManifest, str>.Err("decode checkpoint manifest: bad JSON") }
+    let files: Vec<WcFile> = match wca_parse_json_files(root) { .Ok(v) => v, .Err(e) => return Result<WcManifest, str>.Err(e) }
+    let excluded: Vec<str> = match wca_parse_excluded(root) { .Ok(v) => v, .Err(e) => return Result<WcManifest, str>.Err(e) }
+    let primary_bucket: str = ws_cursor_str(root, "primary_bucket") ?? ""
+    let buckets: Vec<str> = match wca_parse_buckets(root) { .Ok(v) => v, .Err(e) => return Result<WcManifest, str>.Err(e) }
+    let objects: Vec<WcObject> = match wca_parse_objects(root) { .Ok(v) => v, .Err(e) => return Result<WcManifest, str>.Err(e) }
+    let payloads: Vec<WcFile> = match wca_parse_json_payloads(root) { .Ok(v) => v, .Err(e) => return Result<WcManifest, str>.Err(e) }
+    let working_directory: str = ws_cursor_str(root, "working_directory") ?? ""
+    let provenance_json: str = wca_parse_provenance(root)
+    if (version != 1u64 && version != 2u64) || !wca_valid_id(id) || !wca_valid_workspace_id(workspace_id) {
+        return Result<WcManifest, str>.Err("stow: unsupported or invalid checkpoint manifest")
+    }
+    let total: u64 = 0u64
+    for f in files.clone() {
+        if !wca_valid_path(f.path) || !wca_valid_sha(f.sha256) || f.mode > 511u64 {
+            return Result<WcManifest, str>.Err("stow: checkpoint manifest has invalid file metadata")
+        }
+        total += f.size
+    }
+    for payload in payloads.clone() {
+        if payload.size > std.u64.MAX - total { return Result<WcManifest, str>.Err("stow: checkpoint manifest size overflow") }
+        total += payload.size
+    }
+    if !wca_validate_portable(version, primary_bucket.clone(), buckets.clone(), objects.clone(), payloads.clone(), files.clone(), working_directory.clone(), provenance_json.clone()) {
+        return Result<WcManifest, str>.Err("stow: unsupported or invalid checkpoint manifest")
+    }
+    Result<WcManifest, str>.Ok(WcManifest {
+        version, id, workspace_id, parent_id, created, files, excluded, bytes: total,
+        primary_bucket, buckets, objects, payloads, working_directory, provenance_json,
+    })
+}
+
+priv fn wca_archive_limit(value: i64, fallback: u64) -> u64 {
+    if value > 0i64 { value.to_u64() } else { fallback }
+}
+
+priv fn ws_write_new(path: str, data: [u8]) -> Option<str> needs { std.sys.Fs } {
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if exists { return Option<str>.Some("destination already exists: ${path}") }
+    if ws_write(path, data) { Option<str>.None } else { Option<str>.Some("failed to write ${path}") }
+}
+
+priv fn wca_write_manifest_file(registry: str, manifest: WcManifest) -> Option<str> needs { std.sys.Fs } {
+    let dir: str = std.path.join(std.path.join(registry, "checkpoints"), manifest.id)
+    let files_dir: str = std.path.join(dir, "files")
+    wc_make_dir(files_dir)
+    let manifest_text: str = wca_manifest_json(manifest)
+    if !ws_write(std.path.join(dir, "manifest.json"), std.bytes.of_str(manifest_text)) {
+        return Option<str>.Some("write checkpoint manifest failed")
+    }
+    Option<str>.None
+}
+
+priv fn wca_export_archive(registry: str, cp_id: str, output: str, max_bytes: i64, max_files: i64, include_sensitive: bool) -> Result<(), str> needs { std.sys.Fs } {
+    if cp_id == "" || output == "" { return Result<(), str>.Err("workspace export requires --checkpoint-id and --output") }
+    if max_bytes < 0i64 || max_files < 0i64 { return Result<(), str>.Err("workspace export limits must not be negative") }
+    let manifest_path: str = wc_cp_manifest(registry, cp_id)
+    let manifest_text: str = match ws_read_text(manifest_path) { .Some(v) => v, .None => return Result<(), str>.Err("checkpoint not found: ${cp_id}") }
+    let manifest: WcManifest = match wca_parse_manifest(manifest_text) { .Ok(v) => v, .Err(e) => return Result<(), str>.Err(e) }
+    if manifest.id != cp_id { return Result<(), str>.Err("checkpoint manifest identity mismatch") }
+    if (manifest.files.len() + manifest.payloads.len()).to_i64() > wca_archive_limit(max_files, 100000u64).to_i64() {
+        return Result<(), str>.Err("stow: checkpoint file count exceeds archive limit")
+    }
+    if manifest.bytes > wca_archive_limit(max_bytes, 1073741824u64) {
+        return Result<(), str>.Err("stow: checkpoint bytes exceed archive limit")
+    }
+    for object in manifest.objects.clone() {
+        if wca_portable_key_forbidden(object.key.clone()) {
+            return Result<(), str>.Err("stow: checkpoint contains excluded object key ${object.key}")
+        }
+    }
+    if !include_sensitive {
+        for f in manifest.files.clone() {
+            if wca_sensitive(f.path) {
+                return Result<(), str>.Err("stow: checkpoint includes sensitive-looking path ${f.path} (explicit opt-in required)")
+            }
+        }
+        for object in manifest.objects.clone() {
+            if wca_sensitive(object.key.replace("\\", "/")) {
+                return Result<(), str>.Err("stow: checkpoint contains excluded object key ${object.key}")
+            }
+        }
+    }
+    let exists: bool = try { std.sys.Fs.exists(output)? } catch { std.sys.IoError { .. } => false }
+    if exists { return Result<(), str>.Err("archive destination already exists: ${output}") }
+    let manifest_json: str = wca_manifest_json(manifest)
+    let wrapper: str = "{\"format_version\":${manifest.version},\"manifest\":${manifest_json}}"
+    let tar_out: Vec<u8> = Vec.new<u8>()
+    let writer: tar.Writer = tar.Writer.new()
+    let header_bytes: Vec<u8> = std.bytes.of_str(wrapper)
+    let mh: tar.Header = tar.Header.file("manifest.json", header_bytes.len())
+    mh.mode = 384u32
+    mh.mtime = 0i64
+    let _ = try { writer.write_entry(mh, header_bytes.view_of(), mut tar_out)?; true }
+        catch { _ => return Result<(), str>.Err("stow: write checkpoint archive manifest failed") }
+    let files_dir: str = wc_cp_files_dir(registry, cp_id)
+    for f in manifest.files.clone() {
+        let data: Option<Vec<u8>> = ws_read_bytes(std.path.join(files_dir, f.path.clone()))
+        let bytes: Vec<u8> = match data { .Some(v) => v, .None => return Result<(), str>.Err("checkpoint payload missing: ${f.path}") }
+        if bytes.len() != f.size || wca_sha256(bytes.view_of()) != f.sha256 {
+            return Result<(), str>.Err("stow: checkpoint payload failed integrity validation: ${f.path}")
+        }
+        let name: str = "files/${f.path}"
+        let fh: tar.Header = tar.Header.file(name, bytes.len())
+        fh.mode = 384u32
+        fh.mtime = 0i64
+        let _ = try { writer.write_entry(fh, bytes.view_of(), mut tar_out)?; true }
+            catch { _ => return Result<(), str>.Err("stow: write checkpoint archive entry failed") }
+    }
+    let objects_dir: str = std.path.join(wc_cp_dir(registry, cp_id), "objects")
+    let sorted_payloads: Vec<WcFile> = manifest.payloads.clone()
+    sorted_payloads.sort_by(|a: WcFile, b: WcFile| -> std.Ordering { a.path.cmp(b.path) })
+    for p in sorted_payloads {
+        let data: Option<Vec<u8>> = ws_read_bytes("${objects_dir}/${p.path}")
+        let bytes: Vec<u8> = match data { .Some(v) => v, .None => return Result<(), str>.Err("checkpoint payload missing: ${p.path}") }
+        if bytes.len() != p.size || wca_sha256(bytes.view_of()) != p.sha256 {
+            return Result<(), str>.Err("stow: checkpoint payload failed integrity validation: ${p.path}")
+        }
+        let name: str = "objects/${p.path}"
+        let fh: tar.Header = tar.Header.file(name, bytes.len())
+        fh.mode = 384u32
+        fh.mtime = 0i64
+        let _ = try { writer.write_entry(fh, bytes.view_of(), mut tar_out)?; true }
+            catch { _ => return Result<(), str>.Err("stow: write checkpoint archive entry failed") }
+    }
+    let _ = try { writer.finish(mut tar_out)?; true }
+        catch { _ => return Result<(), str>.Err("stow: finish checkpoint archive failed") }
+    let compressed: Vec<u8> = std.compress.gzip.compress(tar_out.view_of())
+    match ws_write_new(output, compressed.view_of()) {
+        .Some(message) => Result<(), str>.Err(message),
+        .None => Result<(), str>.Ok(()),
+    }
+}
+
+priv fn wca_read_archive(path: str, max_bytes: i64, max_files: i64, include_sensitive: bool) -> Result<WcArchive, str> needs { std.sys.Fs } {
+    if max_bytes < 0i64 || max_files < 0i64 {
+        return Result<WcArchive, str>.Err("stow: checkpoint archive limits must not be negative")
+    }
+    let raw: Option<Vec<u8>> = ws_read_bytes(path)
+    let compressed: Vec<u8> = match raw { .Some(v) => v, .None => return Result<WcArchive, str>.Err("read checkpoint archive: failed") }
+    let byte_limit: u64 = wca_archive_limit(max_bytes, 1073741824u64)
+    let decompress_limit: u64 = if byte_limit > std.u64.MAX - 33554432u64 { std.u64.MAX } else { byte_limit + 33554432u64 }
+    let decompressed: Vec<u8> = try { std.compress.gzip.decompress(compressed.view_of(), decompress_limit)? } catch { _ => return Result<WcArchive, str>.Err("stow: open checkpoint archive: invalid gzip stream") }
+    wca_parse_tar(decompressed, max_bytes, max_files, include_sensitive)
+}
+
+priv fn wca_parse_tar(tar_bytes: Vec<u8>, max_bytes: i64, max_files: i64, include_sensitive: bool) -> Result<WcArchive, str> needs { } {
+    let reader: tar.Reader = tar.Reader.new()
+    reader.push(tar_bytes.view_of())
+    let files: Vec<WcArchiveFile> = Vec.new<WcArchiveFile>()
+    let manifest: Option<WcManifest> = Option<WcManifest>.None
+    let manifest_text: str = ""
+    let current_path: str = ""
+    let current_kind: Option<tar.Kind> = Option<tar.Kind>.None
+    let current_size: u64 = 0u64
+    let current_data: Vec<u8> = Vec.new<u8>()
+    let seen_count: u64 = 0u64
+    let first: bool = true
+    let failed: Option<str> = Option<str>.None
+    let done: bool = false
+    loop {
+        let step: tar.Step = try { reader.next()? } catch { _ => return Result<WcArchive, str>.Err("stow: read checkpoint archive entry failed") }
+        match step {
+            .Entry { header } => {
+                current_path = header.path.clone()
+                current_kind = Option<tar.Kind>.Some(header.kind)
+                current_size = header.size
+                current_data.clear()
+                if first {
+                    first = false
+                    if current_path != "manifest.json" || !(header.kind is tar.Kind.Regular) || header.size > 16777216u64 {
+                        failed = Option<str>.Some("stow: checkpoint archive must begin with a bounded manifest.json")
+                        break
+                    }
+                } else if !current_path.starts_with("files/") && !current_path.starts_with("objects/") {
+                    failed = Option<str>.Some("stow: unexpected or invalid checkpoint archive entry")
+                    break
+                }
+            },
+            .Data { at, len } => {
+                let buf: [u8] = reader.buffer()
+                if at + len > buf.len {
+                    failed = Option<str>.Some("stow: checkpoint archive data out of bounds")
+                    break
+                }
+                current_data.push_bytes(buf[at..at + len])
+            },
+            .EntryEnd => {
+                let kind: tar.Kind = match current_kind {
+                    .Some(v) => v,
+                    .None => { failed = Option<str>.Some("stow: checkpoint archive entry state invalid"); break },
+                }
+                if !(kind is tar.Kind.Regular) || current_data.len() != current_size {
+                    failed = Option<str>.Some("stow: unexpected or invalid checkpoint archive entry")
+                    break
+                }
+                if current_path == "manifest.json" {
+                    if seen_count != 0u64 { failed = Option<str>.Some("stow: duplicate manifest in checkpoint archive"); break }
+                    let wrapper_text: str = std.text.from_utf8_lossy(current_data.view_of())
+                    let wrapper_bytes: Vec<u8> = std.bytes.of_str(wrapper_text)
+                    let wroot: std.json.Cursor = std.json.Cursor.new(wrapper_bytes)
+                    let fv_result: Result<u64, std.json.Bad> = try { Result<u64, std.json.Bad>.Ok(wroot.u64_or("format_version", 0u64)?) } catch { e => Result<u64, std.json.Bad>.Err(e) }
+                    let fv: u64 = match fv_result {
+                        .Ok(v) => v,
+                        .Err(_) => { failed = Option<str>.Some("decode checkpoint archive manifest: bad JSON"); break },
+                    }
+                    let mc_result: Result<std.json.Cursor, std.json.Bad> = try { Result<std.json.Cursor, std.json.Bad>.Ok(wroot.field("manifest")?) } catch { e => Result<std.json.Cursor, std.json.Bad>.Err(e) }
+                    let mc: std.json.Cursor = match mc_result {
+                        .Ok(v) => v,
+                        .Err(_) => { failed = Option<str>.Some("decode checkpoint archive manifest: missing manifest"); break },
+                    }
+                    let mraw_result: Result<[u8], std.json.Bad> = try { Result<[u8], std.json.Bad>.Ok(mc.raw()?) } catch { e => Result<[u8], std.json.Bad>.Err(e) }
+                    let mraw: [u8] = match mraw_result {
+                        .Ok(v) => v,
+                        .Err(_) => { failed = Option<str>.Some("decode checkpoint archive manifest: bad raw"); break },
+                    }
+                    manifest_text = std.text.from_utf8_lossy(mraw)
+                    let parsed: WcManifest = match wca_parse_manifest(manifest_text.clone()) {
+                        .Ok(v) => v,
+                        .Err(e) => { failed = Option<str>.Some(e); break },
+                    }
+                    if fv != parsed.version { failed = Option<str>.Some("stow: unsupported or invalid checkpoint archive"); break }
+                    if ((parsed.files.len() + parsed.payloads.len()).to_i64() > wca_archive_limit(max_files, 100000u64).to_i64()) {
+                        failed = Option<str>.Some("stow: checkpoint file count exceeds limit"); break
+                    }
+                    if parsed.bytes > wca_archive_limit(max_bytes, 1073741824u64) {
+                        failed = Option<str>.Some("stow: checkpoint bytes exceed limit"); break
+                    }
+                    for object in parsed.objects.clone() {
+                        if wca_portable_key_forbidden(object.key.clone()) {
+                            failed = Option<str>.Some("stow: checkpoint contains excluded object key ${object.key}"); break
+                        }
+                    }
+                    if failed is .Some(_) { break }
+                    if !include_sensitive {
+                        for f in parsed.files.clone() {
+                            if wca_sensitive(f.path) {
+                                failed = Option<str>.Some("stow: checkpoint includes sensitive-looking path ${f.path} (explicit opt-in required)")
+                                break
+                            }
+                        }
+                        if failed is .Some(_) { break }
+                        for object in parsed.objects.clone() {
+                            if wca_sensitive(object.key.replace("\\", "/")) {
+                                failed = Option<str>.Some("stow: checkpoint contains excluded object key ${object.key}")
+                                break
+                            }
+                        }
+                        if failed is .Some(_) { break }
+                    }
+                    manifest = Option<WcManifest>.Some(parsed)
+                    seen_count += 1u64
+                } else {
+                    let expected_manifest: WcManifest = match manifest { .Some(v) => v, .None => { failed = Option<str>.Some("stow: checkpoint archive manifest is missing"); break } }
+                    let wanted: Option<WcFile> = wca_payload_lookup(expected_manifest.files.clone(), expected_manifest.payloads.clone(), current_path.clone())
+                    let file: WcFile = match wanted { .Some(v) => v, .None => { failed = Option<str>.Some("stow: unexpected checkpoint archive entry"); break } }
+                    let rel: str = if current_path.starts_with("files/") { current_path[6u64..current_path.len()].clone() } else { current_path[8u64..current_path.len()].clone() }
+                    if file.size != current_data.len() || !wca_valid_path(rel) || wca_sha256(current_data.view_of()) != file.sha256 {
+                        failed = Option<str>.Some("stow: checkpoint archive file failed integrity validation")
+                        break
+                    }
+                    let duplicate: bool = false
+                    for existing in files { if existing.path == current_path { duplicate = true; break } }
+                    if duplicate { failed = Option<str>.Some("stow: duplicate checkpoint archive entry"); break }
+                    files.push(WcArchiveFile { path: current_path.clone(), data: current_data.clone() })
+                    seen_count += 1u64
+                }
+            },
+            .End => { done = true; break },
+            .NeedMore => { failed = Option<str>.Some("stow: checkpoint archive is truncated"); break },
+        }
+    }
+    if failed is .Some(message) { return Result<WcArchive, str>.Err(message) }
+    if !done { return Result<WcArchive, str>.Err("stow: checkpoint archive is truncated") }
+    let _ = try { reader.expect_end()?; true }
+        catch { _ => return Result<WcArchive, str>.Err("stow: checkpoint archive has unexpected trailing data") }
+    let final_manifest: WcManifest = match manifest { .Some(v) => v, .None => return Result<WcArchive, str>.Err("stow: checkpoint archive is missing its manifest") }
+    if seen_count != final_manifest.files.len() + final_manifest.payloads.len() + 1u64 {
+        return Result<WcArchive, str>.Err("stow: checkpoint archive is missing files")
+    }
+    Result<WcArchive, str>.Ok(WcArchive { manifest: final_manifest, manifest_text, files })
+}
+
+priv fn wca_preview_json(archive: WcArchive) -> str {
+    let manifest: WcManifest = archive.manifest
+    let sorted_files: Vec<WcFile> = manifest.files.clone()
+    sorted_files.sort_by(|a: WcFile, b: WcFile| -> std.Ordering { a.path.cmp(b.path) })
+    let out: str = "{\"version\":${manifest.version},"
+    if manifest.primary_bucket != "" {
+        out.push("\"primary_bucket\":")
+        out.push(json_string(manifest.primary_bucket))
+        out.push(",")
+    }
+    if manifest.buckets.len() > 0u64 {
+        out.push("\"buckets\":[")
+        for i in 0..manifest.buckets.len() {
+            if i > 0u64 { out.push(",") }
+            out.push(json_string(manifest.buckets[i]))
+        }
+        out.push("],")
+    }
+    if manifest.objects.len() > 0u64 {
+        out.push("\"objects\":[")
+        for i in 0..manifest.objects.len() {
+            if i > 0u64 { out.push(",") }
+            out.push(wca_object_json(manifest.objects[i]))
+        }
+        out.push("],")
+    }
+    out.push("\"checkpoint_id\":")
+    out.push(json_string(manifest.id))
+    out.push(",\"workspace_id\":")
+    out.push(json_string(manifest.workspace_id))
+    if manifest.parent_id != "" {
+        out.push(",\"parent_checkpoint_id\":")
+        out.push(json_string(manifest.parent_id))
+    }
+    out.push(",\"files\":[")
+    let sensitive: Vec<str> = Vec.new<str>()
+    for i in 0..sorted_files.len() {
+        let f: WcFile = sorted_files[i]
+        if i > 0u64 { out.push(",") }
+        out.push("{\"path\":")
+        out.push(json_string(f.path))
+        out.push(",\"size\":${f.size},\"mode\":${f.mode},\"sha256\":")
+        out.push(json_string(f.sha256))
+        out.push("}")
+        if wca_sensitive(f.path) { sensitive.push(f.path.clone()) }
+    }
+    for object in manifest.objects.clone() {
+        if wca_sensitive(object.key.replace("\\", "/")) {
+            sensitive.push("s3://${object.bucket}/${object.key}")
+        }
+    }
+    out.push("]")
+    if manifest.excluded.len() > 0u64 {
+        out.push(",\"excluded_sensitive_paths\":[")
+        for i in 0..manifest.excluded.len() {
+            if i > 0u64 { out.push(",") }
+            out.push(json_string(manifest.excluded[i]))
+        }
+        out.push("]")
+    }
+    sensitive.sort()
+    if sensitive.len() > 0u64 {
+        out.push(",\"sensitive_paths\":[")
+        for i in 0..sensitive.len() {
+            if i > 0u64 { out.push(",") }
+            out.push(json_string(sensitive[i]))
+        }
+        out.push("]")
+    }
+    out.push(",\"bytes\":${manifest.bytes}}")
+    out
+}
+
+priv fn wca_result_json(manifest: WcManifest) -> str {
+    let out: str = "{\"version\":${manifest.version}"
+    if manifest.objects.len() > 0u64 {
+        out.push(",\"objects\":${manifest.objects.len()}")
+    }
+    out.push(",\"checkpoint_id\":")
+    out.push(json_string(manifest.id))
+    out.push(",\"workspace_id\":")
+    out.push(json_string(manifest.workspace_id))
+    if manifest.parent_id != "" {
+        out.push(",\"parent_checkpoint_id\":")
+        out.push(json_string(manifest.parent_id))
+    }
+    out.push(",\"created\":")
+    out.push(json_string(manifest.created))
+    out.push(",\"files\":${manifest.files.len()},\"bytes\":${manifest.bytes}")
+    if manifest.excluded.len() > 0u64 {
+        out.push(",\"excluded_sensitive_paths\":[")
+        for i in 0..manifest.excluded.len() {
+            if i > 0u64 { out.push(",") }
+            out.push(json_string(manifest.excluded[i]))
+        }
+        out.push("]")
+    }
+    out.push("}")
+    out
+}
+
+priv fn wca_import_archive(registry: str, path: str, max_bytes: i64, max_files: i64, include_sensitive: bool) -> Result<WcManifest, str> needs { std.sys.Fs } {
+    let archive: WcArchive = match wca_read_archive(path, max_bytes, max_files, include_sensitive) {
+        .Ok(v) => v,
+        .Err(e) => return Result<WcManifest, str>.Err(e),
+    }
+    let manifest: WcManifest = archive.manifest
+    let cp_dir: str = wc_cp_dir(registry, manifest.id)
+    let manifest_path: str = std.path.join(cp_dir, "manifest.json")
+    let exists: bool = try { std.sys.Fs.exists(manifest_path.clone())? } catch { std.sys.IoError { .. } => false }
+    if exists {
+        match ws_read_text(manifest_path) {
+            .Some(existing) => {
+                if std.text.trim(existing) == std.text.trim(archive.manifest_text) || std.text.trim(existing) == std.text.trim(wca_manifest_json(manifest)) {
+                    return Result<WcManifest, str>.Ok(manifest)
+                }
+                return Result<WcManifest, str>.Err("stow: checkpoint ${manifest.id} already exists with different content")
+            },
+            .None => return Result<WcManifest, str>.Err("stow: checkpoint destination is unreadable"),
+        }
+    }
+    let files_dir: str = std.path.join(cp_dir, "files")
+    wc_make_dir(files_dir)
+    for file in archive.files {
+        let full: str = "${cp_dir}/${file.path}"
+        if !ws_write(full, file.data) {
+            return Result<WcManifest, str>.Err("stow: extract checkpoint file ${file.path} failed")
+        }
+    }
+    if !ws_write(manifest_path, std.bytes.of_str(archive.manifest_text)) {
+        return Result<WcManifest, str>.Err("stow: write checkpoint manifest failed")
+    }
+    Result<WcManifest, str>.Ok(manifest)
+}

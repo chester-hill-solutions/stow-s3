@@ -1,0 +1,931 @@
+/// Entry point for the Blood-native Stow application.
+namespace stow_blood;
+
+priv struct CliOptions {
+    port: u16,
+    data_dir: str,
+    backend: str,
+    access_key: str,
+    secret_key: str,
+    signing_region: str,
+    admin_token: str,
+    cors_origins: Vec<str>,
+    read_only: bool,
+    max_bytes: i64,
+    max_objects: i64,
+    max_request_bytes: i64,
+    max_concurrent_requests: i64,
+    mode: str,
+    offline: bool,
+    cache_dir: str,
+    cache_max_bytes: i64,
+    cache_max_objects: i64,
+    cache_ttl_ns: i64,
+    allow_insecure_upstream: bool,
+    host: str,
+    base_host: str,
+    allow_insecure_remote: bool,
+    allow_live_writes: bool,
+    access_key_set: bool,
+    secret_key_set: bool,
+    parent_pid: i32,
+    ready_fd: i32,
+    tls_cert: str,
+    tls_key: str,
+    help: bool,
+    version: bool,
+    parse_error: str,
+}
+
+priv fn print_out(text: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(text))? }
+    catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln(text) }
+}
+
+priv fn parse_port(value: str, fallback: u16) -> u16 {
+    let parsed: Option<u64> = try { Option<u64>.Some(std.num.parse_u64(value)?) }
+    catch { std.Malformed { .. } => Option<u64>.None, std.Overflow { .. } => Option<u64>.None }
+    match parsed {
+        .Some(v) => if v <= 65535u64 { v.to_u16() } else { fallback },
+        .None => fallback,
+    }
+}
+
+priv fn parse_duration_ns(value: str, fallback: i64) -> i64 {
+    let text: str = std.text.trim(value)
+    if text == "0" { return 0i64 }
+    if text == "" { return fallback }
+    let unit: str = "s"
+    let digits: str = text.clone()
+    if text.ends_with("ns") {
+        unit = "ns"
+        digits = text[0u64..text.len() - 2u64].clone()
+    } else if text.ends_with("ms") {
+        unit = "ms"
+        digits = text[0u64..text.len() - 2u64].clone()
+    } else if text.ends_with("s") {
+        unit = "s"
+        digits = text[0u64..text.len() - 1u64].clone()
+    } else if text.ends_with("m") {
+        unit = "m"
+        digits = text[0u64..text.len() - 1u64].clone()
+    } else if text.ends_with("h") {
+        unit = "h"
+        digits = text[0u64..text.len() - 1u64].clone()
+    }
+    let number: Option<i64> = try { Option<i64>.Some(std.num.parse_i64(digits)?) }
+        catch { std.Malformed { .. } => Option<i64>.None, std.Overflow { .. } => Option<i64>.None }
+    let n: i64 = match number { .Some(v) => v, .None => return fallback }
+    if n < 0i64 { return fallback }
+    if unit == "ns" { return n }
+    if unit == "ms" { return n * 1_000_000i64 }
+    if unit == "m" { return n * 60_000_000_000i64 }
+    if unit == "h" { return n * 3_600_000_000_000i64 }
+    n * 1_000_000_000i64
+}
+
+priv fn parse_i64_arg(value: str, fallback: i64) -> i64 {
+    let parsed: Option<i64> = try { Option<i64>.Some(std.num.parse_i64(value)?) }
+    catch { std.Malformed { .. } => Option<i64>.None, std.Overflow { .. } => Option<i64>.None }
+    match parsed {
+        .Some(v) => v,
+        .None => fallback,
+    }
+}
+
+priv fn parse_i32(value: str, fallback: i32) -> i32 {
+    let parsed: Option<i64> = try { Option<i64>.Some(std.num.parse_i64(value)?) }
+    catch { std.Malformed { .. } => Option<i64>.None, std.Overflow { .. } => Option<i64>.None }
+    match parsed {
+        .Some(v) => if v >= -2147483648i64 && v <= 2147483647i64 { v.to_i32() } else { fallback },
+        .None => fallback,
+    }
+}
+
+priv fn write_ready_fd(fd: i32, payload: str) -> bool needs { std.os.Libc } {
+    try { std.os.write_raw_all(fd, std.bytes.of_str(payload))?; true }
+    catch { std.os.Errno { .. } => false }
+}
+
+priv fn startup_banner(cli: CliOptions) -> str needs { std.sys.Env } {
+    let mode: str = if cli.mode == "run-through" { "run-through" } else { "local" }
+    let out: str = "stow mode: ${mode}\n"
+    if mode == "run-through" {
+        let upstream: UpstreamConfig = upstream_from_env()
+        let host: str = upstream_redact_endpoint(upstream.endpoint)
+        if host == "" { host = "(not set)" }
+        out.push("  upstream: ${host} (credentials redacted)\n")
+        if upstream.bucket_filter != "" {
+            out.push("  upstream bucket filter: ${upstream.bucket_filter}\n")
+        }
+        out.push("  cache policy: ${policy_from_env()}\n")
+        out.push("  revalidation: enabled (ETag/Last-Modified)\n")
+        if cli.cache_dir != "" {
+            out.push("  cache dir: ${cli.cache_dir}\n")
+        }
+    } else {
+        out.push("  cache policy: none\n")
+    }
+    let write_policy: str = if mode == "run-through" {
+        if cli.allow_live_writes { "allowLiveWrites" } else if policy_from_env() == "mirrorWrites" { "mirrorWrites-disabled" } else { "local-only" }
+    } else { "local-only" }
+    if write_policy == "mirrorWrites" {
+        out.push("  WARNING: mirrorWrites propagates supported mutations upstream\n")
+    } else if write_policy == "mirrorWrites-disabled" {
+        out.push("  WARNING: mirrorWrites is configured but upstream writes are not authorized; mutations are refused when upstream use is enabled for the object and stay local otherwise\n")
+    }
+    out.push("  write policy: ${write_policy}\n")
+    if mode == "local" {
+        out.push("  upstream: not in use; run-through requires --mode run-through or STOW_MODE=run-through\n")
+    } else {
+        out.push("  override: --mode local or STOW_MODE=local forces local-only\n")
+        if !cli.allow_live_writes {
+            out.push("  hint: set STOW_ALLOW_LIVE_WRITES=true to propagate writes upstream\n")
+        }
+    }
+    out
+}
+
+priv fn announce_ready(cli: CliOptions, kind: str, port: u16, scheme: str) -> bool needs { std.sys.Stdio, std.sys.Env, std.os.Libc } {
+    let mode: str = if cli.mode == "run-through" { "run-through" } else { "local" }
+    print_out(startup_banner(cli.clone()))
+    print_out("stow listening on ${scheme}://127.0.0.1:${port} (mode=${mode})\n")
+    std.sys.Stdio.eprintln("stow-blood mode=${mode} backend=${kind} data-dir=${cli.data_dir} scheme=${scheme}")
+    if cli.ready_fd >= 0i32 {
+        let persistent: str = if kind == "filesystem" { "true" } else { "false" }
+        let max_bytes_ready: i64 = if cli.max_bytes > 0i64 { cli.max_bytes } else { 0i64 }
+        let max_objects_ready: i64 = if cli.max_objects > 0i64 { cli.max_objects } else { 0i64 }
+        let ready_json: str = "{\"protocolVersion\":1,\"binaryVersion\":\"0.4.4\",\"endpoint\":\"${scheme}://127.0.0.1:${port}\",\"region\":\"${cli.signing_region}\",\"accessKeyId\":\"${cli.access_key}\",\"secretAccessKey\":\"${cli.secret_key}\",\"mode\":\"${mode}\",\"backend\":\"${cli.backend}\",\"capabilities\":{\"persistent\":${persistent},\"multipart\":true,\"upstream\":${if mode == "run-through" { "true" } else { "false" }},\"conditionalWrites\":true,\"presignedUrls\":true,\"maxBytes\":${max_bytes_ready},\"maxMultipartUploads\":1024,\"maxObjects\":${max_objects_ready},\"maxRequestBytes\":${cli.max_request_bytes},\"maxConcurrentRequests\":${cli.max_concurrent_requests}}}\n"
+        return write_ready_fd(cli.ready_fd, ready_json)
+    }
+    print_out("STOW_READY endpoint=${scheme}://127.0.0.1:${port} access_key=${cli.access_key} secret_key=${cli.secret_key} mode=${mode}\n")
+    true
+}
+
+priv fn random_credentials_key(byte_count: u64) -> str needs { std.sys.Random } {
+    let raw: Vec<u8> = std.sys.Random.bytes(byte_count) ?? Vec.new<u8>()
+    std.enc.hex_str(raw)
+}
+
+priv fn parse_args() -> CliOptions needs { std.sys.Env, std.sys.Random } {
+    let cli: CliOptions = CliOptions {
+        port: 9000u16,
+        data_dir: ".stow",
+        backend: "filesystem",
+        access_key: "STOWBLOODACCESSKEY",
+        secret_key: "STOWBLOODSECRETKEY0123456789ABCDEF",
+        signing_region: "us-east-1",
+        admin_token: "",
+        cors_origins: Vec.new<str>(),
+        read_only: false,
+        max_bytes: 0i64,
+        max_objects: 0i64,
+        max_request_bytes: 8388608i64,
+        max_concurrent_requests: 16i64,
+        mode: "local",
+        offline: false,
+        cache_dir: "",
+        cache_max_bytes: 0i64,
+        cache_max_objects: 0i64,
+        cache_ttl_ns: 0i64,
+        allow_insecure_upstream: false,
+        host: "127.0.0.1",
+        base_host: "",
+        allow_insecure_remote: false,
+        allow_live_writes: false,
+        access_key_set: false,
+        secret_key_set: false,
+        parent_pid: 0i32,
+        ready_fd: -1i32,
+        tls_cert: "",
+        tls_key: "",
+        help: false,
+        version: false,
+        parse_error: "",
+    }
+    match std.sys.Env.var("STOW_MODE") {
+        .Some(raw) => {
+            let value: str = std.text.lower(std.text.trim(raw))
+            if value == "run-through" || value == "runthrough" { cli.mode = "run-through" }
+        },
+        .None => {},
+    }
+    match std.sys.Env.var("STOW_OFFLINE") {
+        .Some(raw) => {
+            let value: str = std.text.lower(std.text.trim(raw))
+            if value == "1" || value == "true" || value == "yes" || value == "on" { cli.offline = true }
+        },
+        .None => {},
+    }
+    match std.sys.Env.var("STOW_CACHE_DIR") {
+        .Some(raw) => if std.text.trim(raw) != "" { cli.cache_dir = std.text.trim(raw) },
+        .None => {},
+    }
+    match std.sys.Env.var("STOW_CACHE_MAX_BYTES") {
+        .Some(raw) => {
+            let parsed: i64 = parse_i64_arg(std.text.trim(raw), -1i64)
+            if parsed >= 0i64 { cli.cache_max_bytes = parsed }
+        },
+        .None => {},
+    }
+    match std.sys.Env.var("STOW_CACHE_MAX_OBJECTS") {
+        .Some(raw) => {
+            let parsed: i64 = parse_i64_arg(std.text.trim(raw), -1i64)
+            if parsed >= 0i64 { cli.cache_max_objects = parsed }
+        },
+        .None => {},
+    }
+    match std.sys.Env.var("STOW_CACHE_TTL") {
+        .Some(raw) => {
+            let parsed: i64 = parse_duration_ns(std.text.trim(raw), -1i64)
+            if parsed >= 0i64 { cli.cache_ttl_ns = parsed }
+        },
+        .None => {},
+    }
+    let args: Vec<str> = std.os.args()
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg: str = args[i]
+        if arg == "--help" || arg == "-h" {
+            cli.help = true
+        } else if arg == "--version" || arg == "-version" || arg == "-v" {
+            cli.version = true
+        } else if arg == "--memory" {
+            cli.backend = "memory"
+        } else if arg == "--backend" && i + 1u64 < args.len() {
+            cli.backend = std.text.lower(args[i + 1u64])
+            i += 1u64
+        } else if arg.starts_with("--backend=") {
+            let raw: str = arg[10u64..arg.len()].clone()
+            cli.backend = std.text.lower(raw)
+        } else if arg == "--port" && i + 1u64 < args.len() {
+            cli.port = parse_port(args[i + 1u64], cli.port)
+            i += 1u64
+        } else if arg.starts_with("--port=") {
+            cli.port = parse_port(arg[7u64..arg.len()], cli.port)
+        } else if arg == "--data-dir" && i + 1u64 < args.len() {
+            cli.data_dir = args[i + 1u64].clone()
+            i += 1u64
+        } else if arg.starts_with("--data-dir=") {
+            cli.data_dir = arg[11u64..arg.len()].clone()
+        } else if arg == "--access-key" && i + 1u64 < args.len() {
+            cli.access_key = args[i + 1u64].clone()
+            cli.access_key_set = true
+            i += 1u64
+        } else if arg.starts_with("--access-key=") {
+            cli.access_key = arg[13u64..arg.len()].clone()
+            cli.access_key_set = true
+        } else if arg == "--secret-key" && i + 1u64 < args.len() {
+            cli.secret_key = args[i + 1u64].clone()
+            cli.secret_key_set = true
+            i += 1u64
+        } else if arg.starts_with("--secret-key=") {
+            cli.secret_key = arg[13u64..arg.len()].clone()
+            cli.secret_key_set = true
+        } else if arg == "--region" && i + 1u64 < args.len() {
+            cli.signing_region = args[i + 1u64].clone()
+            i += 1u64
+        } else if arg.starts_with("--region=") {
+            cli.signing_region = arg[9u64..arg.len()].clone()
+        } else if arg == "--ready-fd" && i + 1u64 < args.len() {
+            cli.ready_fd = parse_i32(args[i + 1u64], cli.ready_fd)
+            i += 1u64
+        } else if arg.starts_with("--ready-fd=") {
+            cli.ready_fd = parse_i32(arg[11u64..arg.len()], cli.ready_fd)
+        } else if arg == "--tls-cert" && i + 1u64 < args.len() {
+            cli.tls_cert = args[i + 1u64].clone()
+            i += 1u64
+        } else if arg.starts_with("--tls-cert=") {
+            cli.tls_cert = arg[11u64..arg.len()].clone()
+        } else if arg == "--tls-key" && i + 1u64 < args.len() {
+            cli.tls_key = args[i + 1u64].clone()
+            i += 1u64
+        } else if arg.starts_with("--tls-key=") {
+            cli.tls_key = arg[10u64..arg.len()].clone()
+        } else if arg == "--admin-token" && i + 1u64 < args.len() {
+            cli.admin_token = args[i + 1u64].clone()
+            i += 1u64
+        } else if arg.starts_with("--admin-token=") {
+            cli.admin_token = arg[14u64..arg.len()].clone()
+        } else if arg == "--cors-origin" && i + 1u64 < args.len() {
+            let origin: str = args[i + 1u64].clone()
+            if std.text.trim(origin) == "" {
+                cli.parse_error = "--cors-origin must not be empty"
+            }
+            cli.cors_origins.push(origin)
+            i += 1u64
+        } else if arg.starts_with("--cors-origin=") {
+            let origin: str = arg[13u64..arg.len()].clone()
+            if std.text.trim(origin) == "" {
+                cli.parse_error = "--cors-origin must not be empty"
+            }
+            cli.cors_origins.push(origin)
+        } else if arg == "--mode" && i + 1u64 < args.len() {
+            let mode: str = std.text.lower(std.text.trim(args[i + 1u64]))
+            if mode == "run-through" || mode == "runthrough" {
+                cli.mode = "run-through"
+            } else if mode == "" || mode == "local" || mode == "auto" {
+                cli.mode = "local"
+            } else {
+                cli.parse_error = "invalid --mode (want local or run-through)"
+            }
+            i += 1u64
+        } else if arg.starts_with("--mode=") {
+            let mode: str = std.text.lower(std.text.trim(arg[7u64..arg.len()]))
+            if mode == "run-through" || mode == "runthrough" {
+                cli.mode = "run-through"
+            } else if mode == "" || mode == "local" || mode == "auto" {
+                cli.mode = "local"
+            } else {
+                cli.parse_error = "invalid --mode (want local or run-through)"
+            }
+        } else if arg == "--offline" {
+            cli.offline = true
+        } else if arg.starts_with("--offline=") {
+            cli.offline = mcp_parse_bool_flag(arg[10u64..arg.len()], false)
+        } else if arg == "--allow-insecure-upstream" {
+            cli.allow_insecure_upstream = true
+        } else if arg.starts_with("--allow-insecure-upstream=") {
+            cli.allow_insecure_upstream = mcp_parse_bool_flag(arg[26u64..arg.len()], false)
+        } else if arg == "--cache-dir" && i + 1u64 < args.len() {
+            cli.cache_dir = args[i + 1u64].clone()
+            i += 1u64
+        } else if arg.starts_with("--cache-dir=") {
+            cli.cache_dir = arg[12u64..arg.len()].clone()
+        } else if arg == "--host" && i + 1u64 < args.len() {
+            cli.host = std.text.trim(args[i + 1u64]).clone()
+            i += 1u64
+        } else if arg.starts_with("--host=") {
+            cli.host = std.text.trim(arg[7u64..arg.len()]).clone()
+        } else if arg == "--base-host" && i + 1u64 < args.len() {
+            cli.base_host = std.text.trim(args[i + 1u64]).clone()
+            i += 1u64
+        } else if arg.starts_with("--base-host=") {
+            cli.base_host = std.text.trim(arg[12u64..arg.len()]).clone()
+        } else if arg == "--allow-insecure-remote" {
+            cli.allow_insecure_remote = true
+        } else if arg.starts_with("--allow-insecure-remote=") {
+            cli.allow_insecure_remote = mcp_parse_bool_flag(arg[24u64..arg.len()], false)
+        } else if arg == "--parent-pid" && i + 1u64 < args.len() {
+            cli.parent_pid = parse_i32(args[i + 1u64], 0i32)
+            i += 1u64
+        } else if arg.starts_with("--parent-pid=") {
+            cli.parent_pid = parse_i32(arg[13u64..arg.len()], 0i32)
+        } else if arg == "--allow-live-writes" {
+            cli.allow_live_writes = true
+        } else if arg.starts_with("--allow-live-writes=") {
+            cli.allow_live_writes = mcp_parse_bool_flag(arg[20u64..arg.len()], false)
+        } else if arg == "--cache-max-bytes" && i + 1u64 < args.len() {
+            cli.cache_max_bytes = parse_i64_arg(args[i + 1u64], -1i64)
+            if cli.cache_max_bytes < 0i64 { cli.parse_error = "--cache-max-bytes must not be negative" }
+            i += 1u64
+        } else if arg.starts_with("--cache-max-bytes=") {
+            cli.cache_max_bytes = parse_i64_arg(arg[18u64..arg.len()], -1i64)
+            if cli.cache_max_bytes < 0i64 { cli.parse_error = "--cache-max-bytes must not be negative" }
+        } else if arg == "--cache-max-objects" && i + 1u64 < args.len() {
+            cli.cache_max_objects = parse_i64_arg(args[i + 1u64], -1i64)
+            if cli.cache_max_objects < 0i64 { cli.parse_error = "--cache-max-objects must not be negative" }
+            i += 1u64
+        } else if arg.starts_with("--cache-max-objects=") {
+            cli.cache_max_objects = parse_i64_arg(arg[20u64..arg.len()], -1i64)
+            if cli.cache_max_objects < 0i64 { cli.parse_error = "--cache-max-objects must not be negative" }
+        } else if arg == "--cache-ttl" && i + 1u64 < args.len() {
+            cli.cache_ttl_ns = parse_duration_ns(args[i + 1u64], -1i64)
+            if cli.cache_ttl_ns < 0i64 { cli.parse_error = "invalid --cache-ttl duration" }
+            i += 1u64
+        } else if arg.starts_with("--cache-ttl=") {
+            cli.cache_ttl_ns = parse_duration_ns(arg[12u64..arg.len()], -1i64)
+            if cli.cache_ttl_ns < 0i64 { cli.parse_error = "invalid --cache-ttl duration" }
+        } else if arg == "--read-only" {
+            cli.read_only = true
+        } else if arg.starts_with("--read-only=") {
+            cli.read_only = mcp_parse_bool_flag(arg[12u64..arg.len()], false)
+        } else if arg == "--allow-public-admin" {
+            cli.help = cli.help
+        } else if arg.starts_with("--allow-public-admin=") {
+            cli.help = cli.help
+        } else if arg == "--max-bytes" && i + 1u64 < args.len() {
+            cli.max_bytes = parse_i64_arg(args[i + 1u64], -1i64)
+            if cli.max_bytes < 0i64 { cli.parse_error = "--max-bytes must not be negative" }
+            i += 1u64
+        } else if arg.starts_with("--max-bytes=") {
+            cli.max_bytes = parse_i64_arg(arg[12u64..arg.len()], -1i64)
+            if cli.max_bytes < 0i64 { cli.parse_error = "--max-bytes must not be negative" }
+        } else if arg == "--max-objects" && i + 1u64 < args.len() {
+            cli.max_objects = parse_i64_arg(args[i + 1u64], -1i64)
+            if cli.max_objects < 0i64 { cli.parse_error = "--max-objects must not be negative" }
+            i += 1u64
+        } else if arg.starts_with("--max-objects=") {
+            cli.max_objects = parse_i64_arg(arg[14u64..arg.len()], -1i64)
+            if cli.max_objects < 0i64 { cli.parse_error = "--max-objects must not be negative" }
+        } else if arg == "--max-request-bytes" && i + 1u64 < args.len() {
+            cli.max_request_bytes = parse_i64_arg(args[i + 1u64], -1i64)
+            if cli.max_request_bytes <= 0i64 { cli.parse_error = "--max-request-bytes must be positive" }
+            i += 1u64
+        } else if arg.starts_with("--max-request-bytes=") {
+            cli.max_request_bytes = parse_i64_arg(arg[20u64..arg.len()], -1i64)
+            if cli.max_request_bytes <= 0i64 { cli.parse_error = "--max-request-bytes must be positive" }
+        } else if arg == "--max-concurrent-requests" && i + 1u64 < args.len() {
+            cli.max_concurrent_requests = parse_i64_arg(args[i + 1u64], -1i64)
+            if cli.max_concurrent_requests <= 0i64 { cli.parse_error = "--max-concurrent-requests must be positive" }
+            i += 1u64
+        } else if arg.starts_with("--max-concurrent-requests=") {
+            cli.max_concurrent_requests = parse_i64_arg(arg[25u64..arg.len()], -1i64)
+            if cli.max_concurrent_requests <= 0i64 { cli.parse_error = "--max-concurrent-requests must be positive" }
+        }
+        i += 1u64
+    }
+    if !cli.access_key_set {
+        match std.sys.Env.var("STOW_LOCAL_ACCESS_KEY_ID") {
+            .Some(value) => if std.text.trim(value) != "" { cli.access_key = std.text.trim(value); cli.access_key_set = true },
+            .None => {},
+        }
+    }
+    if !cli.secret_key_set {
+        match std.sys.Env.var("STOW_LOCAL_SECRET_ACCESS_KEY") {
+            .Some(value) => if std.text.trim(value) != "" { cli.secret_key = std.text.trim(value); cli.secret_key_set = true },
+            .None => {},
+        }
+    }
+    if !cli.access_key_set {
+        cli.access_key = random_credentials_key(10u64)
+    }
+    if !cli.secret_key_set {
+        cli.secret_key = random_credentials_key(20u64)
+    }
+    if !cli.allow_live_writes {
+        match std.sys.Env.var("STOW_ALLOW_LIVE_WRITES") {
+            .Some(raw) => {
+                let value: str = std.text.lower(std.text.trim(raw))
+                if value == "1" || value == "true" || value == "yes" || value == "on" { cli.allow_live_writes = true }
+            },
+            .None => {},
+        }
+    }
+    if cli.admin_token == "" {
+        match std.sys.Env.var("STOW_ADMIN_TOKEN") {
+            .Some(value) => cli.admin_token = std.text.trim(value),
+            .None => {},
+        }
+    }
+    cli
+}
+
+priv fn parse_ipv4_bits(host: str) -> Option<u32> {
+    if host == "localhost" { return Option<u32>.Some(2130706433u32) }
+    if host == "0.0.0.0" { return Option<u32>.Some(0u32) }
+    let parts: Vec<str> = host.split(".")
+    if parts.len() != 4u64 { return Option<u32>.None }
+    let value: u32 = 0u32
+    for part in parts {
+        let n: Option<u64> = try { Option<u64>.Some(std.num.parse_u64(part)?) }
+            catch { std.Malformed { .. } => Option<u64>.None, std.Overflow { .. } => Option<u64>.None }
+        match n {
+            .Some(v) => { if v > 255u64 { return Option<u32>.None }; value = (value << 8u32) | v.to_u32() },
+            .None => return Option<u32>.None,
+        }
+    }
+    Option<u32>.Some(value)
+}
+
+priv fn host_is_loopback(host: str) -> bool {
+    match parse_ipv4_bits(host) {
+        .Some(bits) => (bits >> 24u32) == 127u32,
+        .None => false,
+    }
+}
+
+priv fn app_config(cli: CliOptions, listen: str) -> StowAppConfig needs { std.sys.Clock, std.sys.Env } {
+    let upstream_host_value: str = if cli.mode == "run-through" { upstream_redact_endpoint(upstream_from_env().endpoint) } else { "" }
+    let origins: Vec<str> = Vec.new<str>()
+    for origin in cli.cors_origins {
+        origins.push(origin.clone())
+    }
+    StowAppConfig {
+        cors_origins: origins,
+        admin_token: cli.admin_token.clone(),
+        trust_loopback_admin: host_is_loopback(cli.host),
+        listen: listen.clone(),
+        mode: if cli.mode == "run-through" { "run-through" } else { "local" },
+        signing_region: cli.signing_region.clone(),
+        cache_policy: if cli.mode == "run-through" { policy_from_env() } else { "none" },
+        write_policy: if cli.mode == "run-through" { if cli.allow_live_writes { "allowLiveWrites" } else if policy_from_env() == "mirrorWrites" { "mirrorWrites-disabled" } else { "local-only" } } else { "local-only" },
+        upstream_host: upstream_host_value,
+        version: STOW_VERSION,
+        started_ns: std.time.wall_ns(),
+        read_only: cli.read_only,
+        max_bytes: if cli.max_bytes > 0i64 { cli.max_bytes.to_u64() } else { 0u64 },
+        max_objects: if cli.max_objects > 0i64 { cli.max_objects.to_u64() } else { 0u64 },
+        max_request_bytes: cli.max_request_bytes.to_u64(),
+        max_concurrent_requests: cli.max_concurrent_requests.to_u64(),
+        base_host: cli.base_host.clone(),
+    }
+}
+
+priv fn policy_from_env() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("STOW_POLICY") {
+        .Some(raw) => {
+            let value: str = std.text.trim(raw)
+            if value == "mirrorWrites" { return "mirrorWrites" }
+            "readThroughCache"
+        },
+        .None => "readThroughCache",
+    }
+}
+
+priv fn make_runtime(cli: CliOptions) -> Result<std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, str> needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if cli.mode != "run-through" {
+        return Result<std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, str>.Ok(std.sync.Shared.new_mutex<RunthroughRuntime>(RunthroughRuntime.disabled()))
+    }
+    let config: UpstreamConfig = upstream_from_env()
+    config.allow_insecure_http = cli.allow_insecure_upstream
+    if !UpstreamConfig.configured(config) {
+        return Result<std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, str>.Err("run-through mode requires upstream credentials (set STOW_*, S3_*, or AWS_* env vars)")
+    }
+    let err: str = upstream_config_error(config)
+    if err != "" {
+        return Result<std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, str>.Err(err)
+    }
+    let offline: bool = cli.offline
+    let cache_dir: str = if cli.cache_dir != "" { cli.cache_dir.clone() } else { "${cli.data_dir}/cache" }
+    match RunthroughRuntime.open(config, cache_dir, if cli.cache_max_bytes > 0i64 { cli.cache_max_bytes.to_u64() } else { 0u64 }, if cli.cache_max_objects > 0i64 { cli.cache_max_objects.to_u64() } else { 0u64 }, if cli.cache_ttl_ns > 0i64 { cli.cache_ttl_ns } else { 0i64 }, offline, true) {
+        .Ok(rt) => {
+            rt.allow_live_writes = cli.allow_live_writes
+            rt.local_dir = cli.data_dir.clone()
+            rt.policy = policy_from_env()
+            if cli.backend != "memory" { runthrough_recover_prepared(mut rt) }
+            Result<std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, str>.Ok(std.sync.Shared.new_mutex<RunthroughRuntime>(rt))
+        },
+        .Err(e) => Result<std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, str>.Err(e.message.clone()),
+    }
+}
+
+priv layer ParentTicker(pid: i32): http.Ticker needs { std.sys.Process } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        if pid <= 0i32 { return http.TickAction.Continue }
+        let alive: bool = try { std.sys.Process.kill(pid.to_u64(), 0)?; true }
+            catch { std.os.Errno { .. } => false }
+        if alive { http.TickAction.Continue } else { http.TickAction.Stop }
+    }
+}
+
+priv fn run_tls(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, http.Client, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    if cli.tls_cert == "" || cli.tls_key == "" {
+        std.sys.Stdio.eprintln("stow_blood: both --tls-cert and --tls-key are required")
+        return 1u8
+    }
+    let chain: Vec<u8> = try { std.sys.Fs.read(cli.tls_cert)? }
+    catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("stow_blood: failed to read TLS certificate ${cli.tls_cert}")
+        return 1u8
+    } }
+    let key_pem: Vec<u8> = try { std.sys.Fs.read(cli.tls_key)? }
+    catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("stow_blood: failed to read TLS key ${cli.tls_key}")
+        return 1u8
+    } }
+    let tls_bind_addr: u32 = parse_ipv4_bits(cli.host) ?? http.LOOPBACK
+    let tls_tick: Option<u64> = if cli.parent_pid > 0i32 { Option<u64>.Some(500u64) } else { Option<u64>.None }
+    let (server, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { addr: tls_bind_addr, port: cli.port, config: http.Config { max_body: cli.max_request_bytes.to_u64() + 1u64 }, max_conns: cli.max_concurrent_requests.to_u64(), tick_ms: tls_tick })?
+    let names: Vec<str> = ["localhost"]
+    let identity: tls.ServerIdentity = try { tls.ServerIdentity.from_pem(chain, key_pem, names)? }
+    catch {
+        tls.ServerConfigError.EmptyChain
+        | tls.ServerConfigError.ChainTooLarge
+        | tls.ServerConfigError.BadPem
+        | tls.ServerConfigError.EncryptedKey
+        | tls.ServerConfigError.UnsupportedKey
+        | tls.ServerConfigError.KeyMismatch
+        | tls.ServerConfigError.BadChain { .. }
+        | tls.ServerConfigError.BadFallback
+        | tls.ServerConfigError.BadName => {
+            std.sys.Stdio.eprintln("stow_blood: invalid TLS certificate or key")
+            server.close()
+            handle.release()
+            return 1u8
+        },
+    }
+    let tls_server: tls.TlsServer = try { tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], alpn: ["http/1.1"] })? }
+    catch {
+        tls.ServerConfigError.EmptyChain
+        | tls.ServerConfigError.ChainTooLarge
+        | tls.ServerConfigError.BadPem
+        | tls.ServerConfigError.EncryptedKey
+        | tls.ServerConfigError.UnsupportedKey
+        | tls.ServerConfigError.KeyMismatch
+        | tls.ServerConfigError.BadChain { .. }
+        | tls.ServerConfigError.BadFallback
+        | tls.ServerConfigError.BadName => {
+            std.sys.Stdio.eprintln("stow_blood: invalid TLS server configuration")
+            server.close()
+            handle.release()
+            return 1u8
+        },
+    }
+    let tls_port: u16 = server.port()
+    let kind: str = if cli.backend == "memory" { "memory" } else { "filesystem" }
+    if !announce_ready(cli, kind, tls_port, "https") {
+        std.sys.Stdio.eprintln("stow_blood: failed to write ready message")
+        server.close()
+        handle.release()
+        tls_server.close()
+        return 1u8
+    }
+    let tls_config: StowAppConfig = app_config(cli, "127.0.0.1:${tls_port}")
+    let tls_outcome: Result<(), str> = provide {
+        StowAppConfigured(shared, creds, tls_config, runtime),
+        http.Exchange.FromApp,
+        ParentTicker(cli.parent_pid),
+        http.SseHub.None,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+    } {
+        try {
+            server.run_tls(move tls_server)?
+            Result<(), str>.Ok(())
+        } catch {
+            std.sys.IoError { .. } => Result<(), str>.Err("server i/o error"),
+            http.RouteConflict.Duplicate { .. }
+            | http.RouteConflict.AmbiguousParam { .. }
+            | http.RouteConflict.AmbiguousAffix { .. }
+            | http.RouteConflict.DuplicateRouteId { .. }
+            | http.RouteConflict.InvalidPattern { .. }
+            | http.RouteConflict.BacktrackLimitExceeded { .. } => Result<(), str>.Err("route conflict"),
+        }
+    }
+    handle.release()
+    match tls_outcome {
+        .Ok(_) => 0u8,
+        .Err(message) => {
+            std.sys.Stdio.eprintln("stow_blood: ${message}")
+            1u8
+        },
+    }
+}
+
+priv fn backend_kind(name: str) -> Option<str> {
+    if name == "memory" {
+        return Option<str>.Some("memory")
+    }
+    if name == "filesystem" || name == "blood" {
+        return Option<str>.Some("filesystem")
+    }
+    Option<str>.None
+}
+
+priv fn print_help() needs { std.sys.Stdio } {
+    print_out("usage: stow-s3 <command> [flags]\n\ncommands:\n  serve       start the S3-compatible server\n  doctor      report whether this machine can run a stow-s3 session\n  mcp         expose scoped storage tools over stdio and HTTP\n  prewarm     fetch exact keys into the read-through cache\n  workspace   manage workspaces, checkpoints, archives and handoffs\n  site        serve the built marketing site for local preview\n\n")
+    print_out("serve flags: [--port N] [--data-dir DIR] [--backend blood|filesystem|memory] [--memory]\n")
+    print_out("       [--access-key KEY] [--secret-key SECRET] [--region REGION] [--ready-fd N]\n")
+    print_out("       [--tls-cert FILE --tls-key FILE] [--admin-token TOKEN] [--cors-origin ORIGIN]...\n")
+    print_out("       [--mode local|run-through] [--offline] [--allow-insecure-upstream] [--cache-dir DIR]\n")
+    print_out("       [--host HOST] [--base-host HOST] [--allow-insecure-remote] [--parent-pid PID]\n")
+    print_out("       [--allow-live-writes] [--cache-max-bytes N] [--cache-max-objects N] [--cache-ttl DURATION]\n")
+    print_out("       [--read-only] [--allow-public-admin] [--max-bytes N] [--max-objects N]\n")
+    print_out("       [--max-request-bytes N] [--max-concurrent-requests N] [--help] [--version]\n")
+    print_out("  S3-compatible storage server on 127.0.0.1 (default --port 9000, --data-dir .stow, --backend filesystem, --region us-east-1).\n")
+}
+
+priv fn open_cli_store(cli: CliOptions) -> Option<(StoreState, i32)> needs { std.sys.Stdio, std.sys.Fs, std.sys.Random } {
+    let kind: str = match backend_kind(cli.backend) {
+        .Some(value) => value,
+        .None => {
+            std.sys.Stdio.eprintln("stow_blood: unknown backend ${cli.backend} (want blood, filesystem or memory)")
+            return Option<(StoreState, i32)>.None
+        },
+    }
+    let lock_fd: i32 = if kind == "filesystem" { lock_dir(cli.data_dir) } else { -1i32 }
+    if kind == "filesystem" && lock_fd < 0i32 {
+        std.sys.Stdio.eprintln("stow_blood: data directory is already in use: ${cli.data_dir}")
+        return Option<(StoreState, i32)>.None
+    }
+    match load_state(kind, cli.data_dir) {
+        .Ok(state) => Option<(StoreState, i32)>.Some((state, lock_fd)),
+        .Err(e) => {
+            std.sys.Stdio.eprintln("stow_blood: ${e.message}")
+            unlock_dir(lock_fd)
+            Option<(StoreState, i32)>.None
+        },
+    }
+}
+
+priv fn serve_plain(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, kind: str, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, http.Client, std.sys.Env, std.sys.Process } {
+    let bind_addr: u32 = parse_ipv4_bits(cli.host) ?? http.LOOPBACK
+    let listener: std.os.Fd = try { http.listen_on(bind_addr, cli.port)? }
+    catch { std.sys.IoError { .. } => {
+        std.sys.Stdio.eprintln("stow_blood: failed to listen on 127.0.0.1:${cli.port}")
+        return 1u8
+    } }
+    let actual_port: u16 = try { std.sys.Net.local_port(listener)? }
+    catch { std.sys.IoError { .. } => cli.port }
+    if !announce_ready(cli, kind, actual_port, "http") {
+        std.sys.Stdio.eprintln("stow_blood: failed to write ready message")
+        std.sys.Net.close_quiet(move listener)
+        return 1u8
+    }
+    let tick_setting: Option<u64> = if cli.parent_pid > 0i32 { Option<u64>.Some(500u64) } else { Option<u64>.None }
+    let options: http.ServeOptions = http.ServeOptions {
+        addr: bind_addr,
+        config: http.Config { max_body: cli.max_request_bytes.to_u64() + 1u64 },
+        max_conns: cli.max_concurrent_requests.to_u64(),
+        tick_ms: tick_setting,
+    }
+    let plain_config: StowAppConfig = app_config(cli, "127.0.0.1:${actual_port}")
+    let outcome: Result<(), str> = provide { StowAppConfigured(shared, creds, plain_config, runtime) } {
+        try {
+            http.serve_on(listener, options, |_ms: u64| -> http.TickAction {
+                if cli.parent_pid > 0i32 {
+                    let alive: bool = try { std.sys.Process.kill(cli.parent_pid.to_u64(), 0)?; true }
+                        catch { std.os.Errno { .. } => false }
+                    if !alive { return http.TickAction.Stop }
+                }
+                http.TickAction.Continue
+            })?
+            Result<(), str>.Ok(())
+        } catch {
+            std.sys.IoError { .. } => Result<(), str>.Err("server i/o error"),
+            http.RouteConflict.Duplicate { .. }
+            | http.RouteConflict.AmbiguousParam { .. }
+            | http.RouteConflict.AmbiguousAffix { .. }
+            | http.RouteConflict.DuplicateRouteId { .. }
+            | http.RouteConflict.InvalidPattern { .. }
+            | http.RouteConflict.BacktrackLimitExceeded { .. } => Result<(), str>.Err("route conflict"),
+        }
+    }
+    std.sys.Net.close_quiet(move listener)
+    match outcome {
+        .Ok(_) => 0u8,
+        .Err(message) => {
+            std.sys.Stdio.eprintln("stow_blood: ${message}")
+            1u8
+        },
+    }
+}
+
+priv fn dispatch_before_serve() -> Option<u8> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.os.Libc, http.Client, std.sys.Signals } {
+    let args: Vec<str> = std.os.args()
+    if args.len() > 0u64 {
+        let cmd: str = args[0u64]
+        if cmd == "--version" || cmd == "-version" || cmd == "-v" || cmd == "version" {
+            print_out("stow-s3 0.4.4\n")
+            return Option<u8>.Some(0u8)
+        }
+        if cmd == "doctor" {
+            return Option<u8>.Some(run_doctor(args, 1u64))
+        }
+        if cmd == "mcp" {
+            if mcp_args_are_workspace(args, 1u64) {
+                return Option<u8>.Some(run_mcp_workspace(args, 1u64))
+            }
+            return Option<u8>.Some(run_mcp(args, 1u64))
+        }
+        if cmd == "prewarm" {
+            return Option<u8>.Some(run_prewarm(args, 1u64))
+        }
+        if cmd == "workspace" {
+            return Option<u8>.Some(run_workspace_cmd(args, 1u64))
+        }
+        if cmd == "site" {
+            return Option<u8>.Some(run_site_cmd(args, 1u64))
+        }
+        if !cmd.starts_with("-") && cmd != "serve" {
+            std.sys.Stdio.eprintln("stow_blood: unknown command ${cmd}")
+            return Option<u8>.Some(1u8)
+        }
+    }
+    Option<u8>.None
+}
+
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.os.Libc, http.Client, std.sys.Signals } {
+    match dispatch_before_serve() {
+        .Some(code) => return code,
+        .None => {},
+    }
+    let cli: CliOptions = parse_args()
+    if cli.parse_error != "" {
+        std.sys.Stdio.eprintln("stow_blood: ${cli.parse_error}")
+        return 1u8
+    }
+    if parse_ipv4_bits(cli.host) is .None || (!host_is_loopback(cli.host) && !cli.allow_insecure_remote) {
+        std.sys.Stdio.eprintln("stow_blood: refusing to serve on ${cli.host}: pass --allow-insecure-remote to accept a non-loopback listener")
+        return 1u8
+    }
+    if !host_is_loopback(cli.host) {
+        if !cli.access_key_set || !cli.secret_key_set {
+            std.sys.Stdio.eprintln("stow_blood: serving on ${cli.host} requires --access-key and --secret-key (or STOW_LOCAL_ACCESS_KEY_ID and STOW_LOCAL_SECRET_ACCESS_KEY)")
+            return 1u8
+        }
+        if std.text.trim(cli.admin_token) == "" {
+            std.sys.Stdio.eprintln("stow_blood: serving on ${cli.host} requires --admin-token (or STOW_ADMIN_TOKEN)")
+            return 1u8
+        }
+    }
+    if cli.version {
+        print_out("stow-s3 0.4.4\n")
+        return 0u8
+    }
+    if cli.help {
+        print_help()
+        return 0u8
+    }
+    let opened: Option<(StoreState, i32)> = open_cli_store(cli)
+    let (state, lock_fd) = match opened {
+        .Some(pair) => pair,
+        .None => return 1u8,
+    }
+    defer unlock_dir(lock_fd)
+    let shared: std.sync.Shared<std.sync.Mutex<StoreState>> = std.sync.Shared.new_mutex<StoreState>(state)
+    defer std.sync.Shared.release_mutex<StoreState>(move shared)
+    let runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>> = match make_runtime(cli) {
+        .Ok(value) => value,
+        .Err(message) => {
+            std.sys.Stdio.eprintln("stow_blood: ${message}")
+            return 1u8
+        },
+    }
+    defer std.sync.Shared.release_mutex<RunthroughRuntime>(move runtime)
+    let creds: Credentials = Credentials {
+        access_key: cli.access_key.clone(),
+        secret_key: cli.secret_key.clone(),
+        signing_region: cli.signing_region.clone(),
+    }
+    let kind: str = if cli.backend == "memory" { "memory" } else { "filesystem" }
+    if cli.tls_cert != "" || cli.tls_key != "" {
+        let tls_code: u8 = try { run_tls(cli, shared, creds, runtime)? }
+        catch { std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("stow_blood: failed to listen on 127.0.0.1:${cli.port}")
+            1u8
+        } }
+        return tls_code
+    }
+    serve_plain(cli, shared, creds, kind, runtime)
+}
+
+/// Entry for a build without TLS code linked in: same flags and storage, plain HTTP only.
+pub fn run_plain() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.os.Libc, http.Client, std.sys.Signals } {
+    match dispatch_before_serve() {
+        .Some(code) => return code,
+        .None => {},
+    }
+    let cli: CliOptions = parse_args()
+    if cli.parse_error != "" {
+        std.sys.Stdio.eprintln("stow_blood: ${cli.parse_error}")
+        return 1u8
+    }
+    if parse_ipv4_bits(cli.host) is .None || (!host_is_loopback(cli.host) && !cli.allow_insecure_remote) {
+        std.sys.Stdio.eprintln("stow_blood: refusing to serve on ${cli.host}: pass --allow-insecure-remote to accept a non-loopback listener")
+        return 1u8
+    }
+    if !host_is_loopback(cli.host) {
+        if !cli.access_key_set || !cli.secret_key_set {
+            std.sys.Stdio.eprintln("stow_blood: serving on ${cli.host} requires --access-key and --secret-key (or STOW_LOCAL_ACCESS_KEY_ID and STOW_LOCAL_SECRET_ACCESS_KEY)")
+            return 1u8
+        }
+        if std.text.trim(cli.admin_token) == "" {
+            std.sys.Stdio.eprintln("stow_blood: serving on ${cli.host} requires --admin-token (or STOW_ADMIN_TOKEN)")
+            return 1u8
+        }
+    }
+    if cli.version {
+        print_out("stow-s3 0.4.4\n")
+        return 0u8
+    }
+    if cli.help {
+        print_help()
+        return 0u8
+    }
+    if cli.tls_cert != "" || cli.tls_key != "" {
+        std.sys.Stdio.eprintln("stow_blood: TLS is not available in this build")
+        return 1u8
+    }
+    let opened: Option<(StoreState, i32)> = open_cli_store(cli)
+    let (state, lock_fd) = match opened {
+        .Some(pair) => pair,
+        .None => return 1u8,
+    }
+    defer unlock_dir(lock_fd)
+    let shared: std.sync.Shared<std.sync.Mutex<StoreState>> = std.sync.Shared.new_mutex<StoreState>(state)
+    defer std.sync.Shared.release_mutex<StoreState>(move shared)
+    let runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>> = match make_runtime(cli) {
+        .Ok(value) => value,
+        .Err(message) => {
+            std.sys.Stdio.eprintln("stow_blood: ${message}")
+            return 1u8
+        },
+    }
+    defer std.sync.Shared.release_mutex<RunthroughRuntime>(move runtime)
+    let creds: Credentials = Credentials {
+        access_key: cli.access_key.clone(),
+        secret_key: cli.secret_key.clone(),
+        signing_region: cli.signing_region.clone(),
+    }
+    let kind: str = if cli.backend == "memory" { "memory" } else { "filesystem" }
+    serve_plain(cli, shared, creds, kind, runtime)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        run()
+    }
+}
+

@@ -1,0 +1,147 @@
+/// Persisted workspace capture policy record decoding and authorization.
+namespace stow_blood;
+
+priv struct WpPolicyEntry {
+    ns: str,
+    collection: str,
+    kind: str,
+    exact: str,
+    prefix: str,
+    effect: str,
+    operations: Vec<str>,
+}
+
+priv fn wp_policy_parse_ops(item: std.json.Cursor) -> Result<Vec<str>, str> {
+    let out: Vec<str> = Vec.new<str>()
+    let field: Option<std.json.Cursor> = try { item.opt_field("operations")? } catch { std.json.Bad { .. } => return Result<Vec<str>, str>.Err("policy record is damaged") }
+    let arr: std.json.Cursor = match field { .Some(v) => v, .None => return Result<Vec<str>, str>.Err("policy record is damaged") }
+    loop {
+        let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { std.json.Bad { .. } => return Result<Vec<str>, str>.Err("policy record is damaged") }
+        match next {
+            .None => break,
+            .Some(value) => match try { Option<str>.Some(value.as_str()?) } catch { std.json.Bad { .. } => Option<str>.None } {
+                .Some(op) => out.push(op),
+                .None => return Result<Vec<str>, str>.Err("policy record is damaged"),
+            },
+        }
+    }
+    Result<Vec<str>, str>.Ok(out)
+}
+
+priv fn wp_policy_parse_entries(root: std.json.Cursor) -> Result<Vec<WpPolicyEntry>, str> {
+    let out: Vec<WpPolicyEntry> = Vec.new<WpPolicyEntry>()
+    let field: Option<std.json.Cursor> = try { root.opt_field("entries")? } catch { std.json.Bad { .. } => return Result<Vec<WpPolicyEntry>, str>.Err("policy record is damaged") }
+    let arr: std.json.Cursor = match field { .Some(v) => v, .None => return Result<Vec<WpPolicyEntry>, str>.Err("policy record is damaged") }
+    loop {
+        let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { std.json.Bad { .. } => return Result<Vec<WpPolicyEntry>, str>.Err("policy record is damaged") }
+        match next {
+            .None => break,
+            .Some(item) => {
+                let ns: str = match ws_cursor_str(item, "namespace") { .Some(v) => v, .None => return Result<Vec<WpPolicyEntry>, str>.Err("policy record is damaged") }
+                let collection: str = match ws_cursor_str(item, "collection") { .Some(v) => v, .None => return Result<Vec<WpPolicyEntry>, str>.Err("policy record is damaged") }
+                let kind: str = match ws_cursor_str(item, "kind") { .Some(v) => v, .None => return Result<Vec<WpPolicyEntry>, str>.Err("policy record is damaged") }
+                let exact: str = ws_cursor_str(item, "exact") ?? ""
+                let prefix: str = ws_cursor_str(item, "prefix") ?? ""
+                let effect: str = match ws_cursor_str(item, "effect") { .Some(v) => v, .None => return Result<Vec<WpPolicyEntry>, str>.Err("policy record is damaged") }
+                let operations: Vec<str> = match wp_policy_parse_ops(item) {
+                    .Ok(v) => v,
+                    .Err(e) => return Result<Vec<WpPolicyEntry>, str>.Err(e),
+                }
+                out.push(WpPolicyEntry { ns, collection, kind, exact, prefix, effect, operations })
+            },
+        }
+    }
+    Result<Vec<WpPolicyEntry>, str>.Ok(out)
+}
+
+priv fn wp_policy_canonical(version: u64, sequence: u64, revision: str, issued: str, expires: str, entries: Vec<WpPolicyEntry>) -> str {
+    let out: str = "{\"version\":${version},\"sequence\":${sequence},\"revision\":"
+    out.push(json_string(revision))
+    out.push(",\"issued\":")
+    out.push(json_string(issued))
+    out.push(",\"expires\":")
+    out.push(json_string(expires))
+    out.push(",\"entries\":[")
+    for i in 0..entries.len() {
+        if i > 0u64 { out.push(",") }
+        let entry: WpPolicyEntry = entries[i]
+        out.push("{\"namespace\":")
+        out.push(json_string(entry.ns))
+        out.push(",\"collection\":")
+        out.push(json_string(entry.collection))
+        out.push(",\"kind\":")
+        out.push(json_string(entry.kind))
+        if entry.exact != "" {
+            out.push(",\"exact\":")
+            out.push(json_string(entry.exact))
+        }
+        if entry.prefix != "" {
+            out.push(",\"prefix\":")
+            out.push(json_string(entry.prefix))
+        }
+        out.push(",\"effect\":")
+        out.push(json_string(entry.effect))
+        out.push(",\"operations\":[")
+        for oi in 0..entry.operations.len() {
+            if oi > 0u64 { out.push(",") }
+            out.push(json_string(entry.operations[oi]))
+        }
+        out.push("]}")
+    }
+    out.push("],\"integrity\":\"\"}")
+    out
+}
+
+/// Returns None when the persisted policy allows a direct capture of wid,
+/// or an error message describing why it does not.
+pub fn ws_policy_authorize(path: str, wid: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+    if !exists { return Option<str>.Some("no policy revision has been written") }
+    let raw: Vec<u8> = match ws_read_bytes(path) { .Some(v) => v, .None => return Option<str>.Some("no policy revision has been written") }
+    if raw.len() == 0u64 { return Option<str>.Some("no policy revision has been written") }
+    if raw.len() > 4194304u64 || !std.bytes.is_valid_utf8(raw.view_of()) {
+        return Option<str>.Some("policy record is damaged")
+    }
+    let text: str = std.text.from_utf8_lossy(raw.view_of())
+    let cursor: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(text))
+    let version: u64 = match ws_cursor_u64(cursor, "version") { .Some(v) => v, .None => return Option<str>.Some("policy record is damaged") }
+    let sequence: u64 = match ws_cursor_u64(cursor, "sequence") { .Some(v) => v, .None => return Option<str>.Some("policy record is damaged") }
+    let revision: str = match ws_cursor_str(cursor, "revision") { .Some(v) => v, .None => return Option<str>.Some("policy record is damaged") }
+    let issued: str = match ws_cursor_str(cursor, "issued") { .Some(v) => v, .None => return Option<str>.Some("policy record is damaged") }
+    let expires: str = match ws_cursor_str(cursor, "expires") { .Some(v) => v, .None => return Option<str>.Some("policy record is damaged") }
+    let integrity: str = match ws_cursor_str(cursor, "integrity") { .Some(v) => v, .None => return Option<str>.Some("policy record is damaged") }
+    let entries: Vec<WpPolicyEntry> = match wp_policy_parse_entries(cursor) {
+        .Ok(v) => v,
+        .Err(e) => return Option<str>.Some(e),
+    }
+    if version != 1u64 || integrity.len() != 64u64 { return Option<str>.Some("policy record is damaged") }
+    let canonical: str = wp_policy_canonical(version, sequence, revision.clone(), issued.clone(), expires.clone(), entries.clone())
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str("stow-policy-v1")
+    buf.push_byte(0u8)
+    buf.push_str(canonical)
+    let digest: [u8; 32] = std.crypto.sha256(buf.view_of())
+    if std.enc.hex_str(digest) != integrity { return Option<str>.Some("policy record is damaged") }
+    if expires != "0001-01-01T00:00:00Z" && !expires.starts_with("0001-01-01T") {
+        match try { Option<std.time.Timestamp>.Some(std.time.parse_rfc3339(expires.clone())?) } catch { std.Malformed { .. } => Option<std.time.Timestamp>.None } {
+            .Some(ts) => if std.time.wall_ns() > ts.ns { return Option<str>.Some("policy revision is past its freshness deadline") },
+            .None => return Option<str>.Some("policy record is damaged"),
+        }
+    }
+    let allowed: bool = false
+    let denied: bool = false
+    for entry in entries {
+        if entry.ns != "runtime" || entry.collection != wid || entry.kind != "workspace" { continue }
+        let matches: bool = if entry.exact != "" { false } else if entry.prefix != "" { false } else { true }
+        if !matches { continue }
+        let permits: bool = false
+        for op in entry.operations { if op == "workspace.capture" { permits = true } }
+        if !permits { continue }
+        if entry.effect == "deny" { denied = true; break }
+        if entry.effect == "allow" { allowed = true }
+    }
+    if denied || !allowed {
+        return Option<str>.Some("operation \"workspace.capture\" is not permitted by the policy in force (environment grants: all)")
+    }
+    Option<str>.None
+}

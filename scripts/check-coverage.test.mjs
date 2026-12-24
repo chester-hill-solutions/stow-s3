@@ -145,6 +145,12 @@ test("a lowered stored baseline fails even when the tree meets it", () => {
   assert.match(problems[1], /example\/pkg: the stored floor was lowered/);
 });
 
+test("a lower floor passes history when production code was removed and coverage held", () => {
+  const current = { coveredStatements: 3500, percentage: 78.0, totalStatements: 4500, packages: { "example/pkg": { coveredStatements: 3500, totalStatements: 4500 } } };
+  const previous = { coveredStatements: 4000, percentage: 75.0, totalStatements: 5300, packages: { "example/pkg": { coveredStatements: 3500, totalStatements: 4500 }, "example/removed": { coveredStatements: 500, totalStatements: 800 } } };
+  assert.deepEqual(coverageProblems(current, current, previous, 1), []);
+});
+
 test("a raised stored baseline passes the history check", () => {
   const problems = coverageProblems(
     measured(4000, 65.0),

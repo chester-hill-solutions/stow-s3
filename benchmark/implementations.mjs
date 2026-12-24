@@ -5,9 +5,9 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { waitForReady } from "../packages/stow-s3/dist/ready-reader.js";
 import { stopChild } from "../packages/stow-s3/dist/start.js";
-import { authenticatedReady, benchmarkClient, firstWriteProbe } from "./client.mjs";
+import { authenticatedReady, firstWriteProbe } from "./client.mjs";
 
-export const targets = ["stow-memory", "s3proxy-memory", "stow-filesystem", "s3proxy-filesystem", "minio-filesystem", "rustfs-filesystem", "stow-memory-before", "stow-filesystem-before", "stow-memory-profile", "stow-memory-baseline", "stow-memory-staging", "stow-memory-after"];
+export const targets = ["stow-memory", "s3proxy-memory", "stow-filesystem", "s3proxy-filesystem", "minio-filesystem", "rustfs-filesystem"];
 
 export function validateTarget(input) {
   if (!targets.includes(input.target)) throw new Error("unknown benchmark target");
@@ -32,11 +32,11 @@ export async function launchTarget(input, root, port = 8080) {
   const began = performance.now();
   try {
     if (input.target.startsWith("stow-")) {
-      const before = input.target.endsWith("-before");
-      const profiling = input.target === "stow-memory-profile";
-      const variant = input.target.match(/^stow-memory-(baseline|staging|after)$/)?.[1];
-      child = spawn(variant ? `bin/stow-s3-${variant}` : profiling ? "bin/stow-s3-profile" : before ? "bin/stow-s3-before" : "bin/stow-s3", ["serve", "--mode", "local", "--host", "[::]", "--port", String(port),
-        "--backend", input.target.slice(5).replace(/-(before|profile|baseline|staging|after)$/, ""), "--data-dir", directory, "--ready-fd", "3", "--parent-pid", String(process.pid),
+      const adminToken = randomBytes(16).toString("hex");
+      child = spawn("bin/stow-s3", ["serve", "--mode", "local", "--host", "0.0.0.0", "--allow-insecure-remote", "--port", String(port),
+        "--backend", input.target.slice(5), "--data-dir", directory,
+        "--access-key", credentials.accessKeyId, "--secret-key", credentials.secretAccessKey, "--admin-token", adminToken,
+        "--ready-fd", "3", "--parent-pid", String(process.pid),
         "--max-bytes", String(input.maxBytes), "--max-objects", String(input.maxObjects),
         "--max-request-bytes", String(Math.max(input.bytes, 1048576)), "--max-concurrent-requests", String(input.serverConcurrency)],
       { env, stdio: ["ignore", "pipe", "pipe", "pipe"] });
@@ -77,7 +77,7 @@ export async function launchTarget(input, root, port = 8080) {
         const bootstrap = benchmarkClient(endpoint, { region: message.region, credentials: message }, 1, 30000);
         try {
           const first = await firstWriteProbe(bootstrap.client, firstBody);
-          return { child, credentials: message, directory, profiling: input.target === "stow-memory-profile", startupMs, firstWriteMs: first.writtenAt - began,
+          return { child, credentials: message, directory, startupMs, firstWriteMs: first.writtenAt - began,
             firstWriteBytes: first.bytes, firstWriteVerified: first.verified,
             async close() { await stopChild(child); await rm(directory, { recursive: true, force: true }); } };
         } finally { bootstrap.close(); }

@@ -1,0 +1,90 @@
+/// Workspace recovery-hold journal checks shared with the Go registry.
+namespace stow_blood;
+
+priv fn wsh_now_ns() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns()
+}
+
+priv fn wsh_expired(raw: str, now_ns: i64) -> bool {
+    if raw == "" || raw.starts_with("0001-01-01T00:00:00") {
+        return false
+    }
+    let parsed: Option<std.time.Timestamp> = try { Option<std.time.Timestamp>.Some(std.time.parse_rfc3339(raw)?) }
+        catch { std.Malformed { .. } => Option<std.time.Timestamp>.None }
+    match parsed {
+        .Some(ts) => ts.ns <= now_ns,
+        .None => true,
+    }
+}
+
+/// Returns the refusal message when a pending, unexpired recovery hold names
+/// the workspace or checkpoint. Corrupt hold state also refuses, fail-closed.
+pub fn ws_recovery_hold_message(registry: str, workspace_id: str, checkpoint_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let meta: str = std.path.join(registry, ".stow")
+    let hold_path: str = std.path.join(meta.clone(), "recovery-holds.json")
+    let identity_path: str = std.path.join(meta, "recovery-holds.identity")
+    let hold_exists: bool = try { std.sys.Fs.exists(hold_path.clone())? } catch { std.sys.IoError { .. } => false }
+    let identity_exists: bool = try { std.sys.Fs.exists(identity_path.clone())? } catch { std.sys.IoError { .. } => false }
+    if !hold_exists {
+        if identity_exists {
+            return Option<str>.Some("workspace: recovery hold state unreadable")
+        }
+        return Option<str>.None
+    }
+    let text: str = match ws_read_text(hold_path) { .Some(v) => v, .None => return Option<str>.Some("workspace: recovery hold state unreadable") }
+    if text.len > 2097152u64 {
+        return Option<str>.Some("workspace: recovery hold state unreadable")
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
+    let identity: str = ws_cursor_str(cursor, "identity") ?? ""
+    let version: u64 = ws_cursor_u64(cursor, "version") ?? 0u64
+    if identity.len() != 32u64 || version != 1u64 {
+        return Option<str>.Some("workspace: recovery hold state unreadable")
+    }
+    let identity_text: str = match ws_read_text(identity_path) { .Some(v) => v, .None => return Option<str>.Some("workspace: recovery hold state unreadable") }
+    if identity_text != identity {
+        return Option<str>.Some("workspace: recovery hold state unreadable")
+    }
+    let holds_field: Option<std.json.Cursor> = try { cursor.opt_field("holds")? } catch { std.json.Bad { .. } => return Option<str>.Some("workspace: recovery hold state unreadable") }
+    let holds_cursor: std.json.Cursor = match holds_field {
+        .Some(v) => v,
+        .None => return Option<str>.Some("workspace: recovery hold state unreadable"),
+    }
+    let now_ns: i64 = wsh_now_ns()
+    loop {
+        let next: Option<std.json.Cursor> = try { holds_cursor.next_elem()? } catch { std.json.Bad { .. } => return Option<str>.Some("workspace: recovery hold state unreadable") }
+        match next {
+            .None => break,
+            .Some(hold) => {
+                let state: str = ws_cursor_str(hold, "state") ?? ""
+                if state != "pending" { continue }
+                let expires: str = ws_cursor_str(hold, "expires_at") ?? ""
+                if wsh_expired(expires, now_ns) { continue }
+                let refs_field: Option<std.json.Cursor> = try { hold.opt_field("references")? } catch { std.json.Bad { .. } => return Option<str>.Some("workspace: recovery hold state unreadable") }
+                let refs: std.json.Cursor = match refs_field {
+                    .Some(v) => v,
+                    .None => return Option<str>.Some("workspace: recovery hold state unreadable"),
+                }
+                loop {
+                    let ref_next: Option<std.json.Cursor> = try { refs.next_elem()? } catch { std.json.Bad { .. } => return Option<str>.Some("workspace: recovery hold state unreadable") }
+                    match ref_next {
+                        .None => break,
+                        .Some(reference) => {
+                            let ref_workspace: str = ws_cursor_str(reference, "workspace_id") ?? ""
+                            let ref_checkpoint: str = ws_cursor_str(reference, "checkpoint_id") ?? ""
+                            if (workspace_id != "" && ref_workspace == workspace_id) || (checkpoint_id != "" && ref_checkpoint == checkpoint_id) {
+                                let hold_id: str = ws_cursor_str(hold, "id") ?? ""
+                                if hold_id == "" {
+                                    return Option<str>.Some("workspace: recovery hold state unreadable")
+                                }
+                                return Option<str>.Some("workspace: retained recovery dependency: ${hold_id}")
+                            }
+                        },
+                    }
+                }
+            },
+        }
+    }
+    Option<str>.None
+}

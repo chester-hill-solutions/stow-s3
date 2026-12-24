@@ -2,12 +2,14 @@ import type { AsyncWasmBridge } from "./wasm-bridge.js";
 import { WorkerEmbeddedHost, type WorkerHostOptions } from "./worker-host.js";
 export interface BrowserWasmOptions {
     wasmUrl?: string | URL;
+    /** Ignored compatibility option; Blood WASM needs no separate runtime JS asset. */
     runtimeUrl?: string | URL;
 }
 export interface BrowserWasmBridge extends AsyncWasmBridge {
+    call(request: string): string;
     close(): Promise<void>;
 }
-/** Loads Go in the current realm; use within a custom worker to supply host storage. */
+/** Loads the Blood WASM runtime in the current realm; use within a custom worker to supply host storage. */
 export declare function loadBrowserWasmBridge(options?: BrowserWasmOptions): Promise<BrowserWasmBridge>;
 export interface BrowserWorkerHostOptions extends WorkerHostOptions {
     /** Custom module worker entry may instantiate its own persistence adapter. */

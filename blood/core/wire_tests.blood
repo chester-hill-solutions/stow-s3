@@ -1,0 +1,127 @@
+namespace stow_blood;
+
+priv fn ok_data(resp: str) -> bool {
+    std.text.starts_with(resp, "{\"ok\":true")
+}
+
+test "wire protocol object operations" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let s: StoreState = new_state("memory", "")
+        let r1: str = dispatch(mut s, std.bytes.of_str("{\"op\":\"create_bucket\",\"bucket\":\"alpha\"}"))
+        assert ok_data(r1)
+        let r2: str = dispatch(mut s, std.bytes.of_str("{\"op\":\"create_bucket\",\"bucket\":\"alpha\"}"))
+        assert !ok_data(r2)
+        assert r2.contains("\"error\":\"BucketExists\"")
+
+        let put: str = dispatch(mut s, std.bytes.of_str("{\"op\":\"put_object\",\"bucket\":\"alpha\",\"key\":\"a/one.txt\",\"body\":\"aGVsbG8=\",\"content_type\":\"text/plain\",\"metadata\":[[\"owner\",\"blood\"]]}"))
+        assert ok_data(put)
+        assert put.contains("\"etag\":\"\\\"5d41402abc4b2a76b9719d911017c592\\\"\"")
+
+        let get: str = dispatch(mut s, std.bytes.of_str("{\"op\":\"get_object\",\"bucket\":\"alpha\",\"key\":\"a/one.txt\"}"))
+        assert ok_data(get)
+        assert get.contains("\"body\":\"aGVsbG8=\"")
+        assert get.contains("\"owner\",\"blood\"")
+
+        let head: str = dispatch(mut s, std.bytes.of_str("{\"op\":\"head_object\",\"bucket\":\"alpha\",\"key\":\"a/one.txt\"}"))
+        assert ok_data(head)
+        assert head.contains("\"size\":5")
+
+        let list: str = dispatch(mut s, std.bytes.of_str("{\"op\":\"list_objects_v2\",\"bucket\":\"alpha\",\"prefix\":\"\",\"delimiter\":\"/\",\"max_keys\":10}"))
+        assert ok_data(list)
+        assert list.contains("\"common_prefixes\":[\"a/\"]")
+        assert list.contains("\"key_count\":1")
+
+        let delete_all: str = dispatch(mut s, std.bytes.of_str("{\"op\":\"delete_objects\",\"bucket\":\"alpha\",\"keys\":[\"a/one.txt\",\"missing\"]}"))
+        assert ok_data(delete_all)
+        assert delete_all.contains("\"deleted\":[\"a/one.txt\",\"missing\"]")
+
+        let missing: str = dispatch(mut s, std.bytes.of_str("{\"op\":\"head_object\",\"bucket\":\"alpha\",\"key\":\"a/one.txt\"}"))
+        assert !ok_data(missing)
+        assert missing.contains("\"error\":\"ObjectNotFound\"")
+    }
+}
+
+test "wire protocol preconditions and checksum" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let s: StoreState = new_state("memory", "")
+        assert ok_data(dispatch(mut s, std.bytes.of_str("{\"op\":\"create_bucket\",\"bucket\":\"alpha\"}")))
+        let ok_put: str = dispatch(mut s, std.bytes.of_str("{\"op\":\"put_object\",\"bucket\":\"alpha\",\"key\":\"k\",\"body\":\"aGVsbG8=\",\"checksum_algorithm\":\"crc32\",\"checksum_value\":\"NhCmhg==\"}"))
+        assert ok_data(ok_put)
+        assert ok_put.contains("\"checksum_algorithm\":\"CRC32\"")
+        let bad_crc: str = dispatch(mut s, std.bytes.of_str("{\"op\":\"put_object\",\"bucket\":\"alpha\",\"key\":\"k2\",\"body\":\"aGVsbG8=\",\"checksum_algorithm\":\"CRC32\",\"checksum_value\":\"AAAA\"}"))
+        assert !ok_data(bad_crc)
+        assert bad_crc.contains("\"error\":\"ChecksumMismatch\"")
+        let if_none: str = dispatch(mut s, std.bytes.of_str("{\"op\":\"put_object\",\"bucket\":\"alpha\",\"key\":\"k\",\"body\":\"eA==\",\"if_none_match\":\"*\"}"))
+        assert !ok_data(if_none)
+        assert if_none.contains("\"error\":\"PreconditionFailed\"")
+        let copy_ok: str = dispatch(mut s, std.bytes.of_str("{\"op\":\"copy_object\",\"source_bucket\":\"alpha\",\"source_key\":\"k\",\"dest_bucket\":\"alpha\",\"dest_key\":\"copied\",\"source_if_match\":\"\\\"5d41402abc4b2a76b9719d911017c592\\\"\"}"))
+        assert ok_data(copy_ok)
+        let copy_bad: str = dispatch(mut s, std.bytes.of_str("{\"op\":\"copy_object\",\"source_bucket\":\"alpha\",\"source_key\":\"k\",\"dest_bucket\":\"alpha\",\"dest_key\":\"copied2\",\"source_if_none_match\":\"*\"}"))
+        assert !ok_data(copy_bad)
+        assert copy_bad.contains("\"error\":\"PreconditionFailed\"")
+    }
+}
+
+test "wire protocol multipart and filesystem persistence" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let temp = std.r#test.TempDir.with_prefix("stow-blood-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base: str = std.r#test.TempDir.path(temp)
+        let s: StoreState = new_state("filesystem", base)
+        assert ok_data(dispatch(mut s, std.bytes.of_str("{\"op\":\"create_bucket\",\"bucket\":\"uploads\"}")))
+        let created: str = dispatch(mut s, std.bytes.of_str("{\"op\":\"create_multipart\",\"bucket\":\"uploads\",\"key\":\"big\",\"content_type\":\"application/json\",\"metadata\":[[\"a\",\"b\"]]}"))
+        assert ok_data(created)
+
+        let marker: str = "\"upload_id\":\""
+        let at: u64 = try { created.find(marker)? } catch { std.NotFound { .. } => 0u64 }
+        assert at > 0u64
+        let rest: str = created[at + marker.len()..created.len()]
+        let end: u64 = try { rest.find("\"")? } catch { std.NotFound { .. } => 0u64 }
+        assert end == 32u64
+        let upload_id: str = rest[0..end]
+
+        let part_req: str = "{\"op\":\"upload_part\",\"upload_id\":\"${upload_id}\",\"part_number\":1,\"body\":\"aGVsbG8=\"}"
+        let part_resp: str = dispatch(mut s, std.bytes.of_str(part_req))
+        assert ok_data(part_resp)
+
+        let etag: str = "\"5d41402abc4b2a76b9719d911017c592\""
+        let complete_req: str = "{\"op\":\"complete_multipart\",\"upload_id\":\"${upload_id}\",\"parts\":[{\"part_number\":1,\"etag\":"
+        complete_req.push(std.json.encode(etag))
+        complete_req.push("}]}")
+        let complete: str = dispatch(mut s, std.bytes.of_str(complete_req))
+        assert ok_data(complete)
+        assert complete.contains("\"content_type\":\"application/json\"")
+        assert complete.contains("\"size\":5")
+
+        // Reopen from disk and check that the completed object is there.
+        let reopened: StoreState = try { load_state("filesystem", base)? } catch { StoreError { .. } => new_state("memory", "") }
+        let head: str = dispatch(mut reopened, std.bytes.of_str("{\"op\":\"head_object\",\"bucket\":\"uploads\",\"key\":\"big\"}"))
+        assert ok_data(head)
+        assert head.contains("\"etag\":\"\\\"5d41402abc4b2a76b9719d911017c592\\\"\"")
+    }
+}
+test "wire protocol raw keys and save requests" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let s: StoreState = new_state("memory", "")
+        assert ok_data(dispatch(mut s, std.bytes.of_str("{\"op\":\"create_bucket\",\"bucket\":\"alpha\"}")))
+        // "raw/key" -> cmF3L2tleQ==; 0xff -> /w==
+        let put: str = dispatch(mut s, std.bytes.of_str("{\"op\":\"put_object\",\"bucket\":\"alpha\",\"key_b64\":\"cmF3L2tleQ==\",\"body\":\"aGVsbG8=\",\"guard_present\":true,\"guard_absent\":true,\"request_key\":\"req-1\"}"))
+        assert ok_data(put)
+        let get: str = dispatch(mut s, std.bytes.of_str("{\"op\":\"get_object\",\"bucket\":\"alpha\",\"key_b64\":\"cmF3L2tleQ==\"}"))
+        assert ok_data(get)
+        assert get.contains("\"key\":\"raw/key\"")
+        let bad_key: str = dispatch(mut s, std.bytes.of_str("{\"op\":\"put_object\",\"bucket\":\"alpha\",\"key_b64\":\"/w==\",\"body\":\"aGVsbG8=\"}"))
+        assert !ok_data(bad_key)
+        assert bad_key.contains("\"error\":\"InvalidKey\"")
+        let replay: str = dispatch(mut s, std.bytes.of_str("{\"op\":\"replay_save_request\",\"bucket\":\"alpha\",\"key_b64\":\"cmF3L2tleQ==\",\"body\":\"aGVsbG8=\",\"guard_present\":true,\"guard_absent\":true,\"request_key\":\"req-1\"}"))
+        assert ok_data(replay)
+        assert replay.contains("\"found\":true")
+        assert replay.contains("\"outcome\":\"committed\"")
+        let conflict: str = dispatch(mut s, std.bytes.of_str("{\"op\":\"replay_save_request\",\"bucket\":\"alpha\",\"key_b64\":\"cmF3L2tleQ==\",\"body\":\"b3RoZXI=\",\"guard_present\":true,\"guard_absent\":true,\"request_key\":\"req-1\"}"))
+        assert ok_data(conflict)
+        assert conflict.contains("\"error\":\"SaveRequestConflict\"")
+        let resolved: str = dispatch(mut s, std.bytes.of_str("{\"op\":\"resolve_save_request\",\"bucket\":\"alpha\",\"key_b64\":\"cmF3L2tleQ==\",\"request_key\":\"req-1\"}"))
+        assert ok_data(resolved)
+        assert resolved.contains("\"meta\":{")
+    }
+}

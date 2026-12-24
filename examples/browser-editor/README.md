@@ -1,6 +1,6 @@
 # Browser file editor
 
-This demo stores file stages in IndexedDB with the Go WASM runtime.
+This demo stores file stages in IndexedDB with the Blood WASM runtime.
 It supports undo/redo, offline reload and explicit sync to a private native S3 fixture.
 The fixture uses generated local credentials and makes no cloud requests.
 

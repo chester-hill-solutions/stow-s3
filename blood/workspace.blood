@@ -1,0 +1,9 @@
+/// Workspace for Stow's Blood packages: the storage core, the S3 app, and the
+/// C ABI static library linked into the Go adapter.
+Workspace {
+    members: ["core", "app", "cabi", "plain", "wasm"]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

@@ -53,6 +53,8 @@ jobs:
         with:
           go-version-file: .go-version
           cache: true
+      - name: Set up Blood
+        uses: ./.github/actions/setup-blood
       - name: Set up Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -96,8 +98,9 @@ jobs:
             platform_tag: manylinux_2_17_aarch64
           - os: darwin
             arch: amd64
-            runner: macos-15-intel
+            runner: macos-15
             platform_tag: macosx_11_0_x86_64
+            blood_target: x86_64-apple-darwin
           - os: darwin
             arch: arm64
             runner: macos-15
@@ -111,13 +114,15 @@ jobs:
         with:
           go-version-file: .go-version
           cache: true
+      - name: Set up Blood
+        uses: ./.github/actions/setup-blood
 
       - name: Build
         env:
-          GOOS: ${{ matrix.os }}
-          GOARCH: ${{ matrix.arch }}
-          CGO_ENABLED: "0"
-        run: go build -trimpath -ldflags "-s -w" -o stow-s3 ./cmd/stow-s3
+          BLOOD_TARGET: ${{ matrix.blood_target }}
+        run: |
+          make build
+          cp bin/stow-s3 stow-s3
 
       - name: Package
         run: tar -czf stow-${{ matrix.os }}-${{ matrix.arch }}.tar.gz stow-s3 LICENSE README.md
@@ -320,7 +325,7 @@ jobs:
           ' "$package_metadata" "${RELEASE_VERSION#v}"
           tar -tzf "$package_file" > "$RUNNER_TEMP/npm-package-files.txt"
           grep -Fxq package/dist/stow-runtime.wasm "$RUNNER_TEMP/npm-package-files.txt"
-          grep -Fxq package/dist/wasm_exec.js "$RUNNER_TEMP/npm-package-files.txt"
+          grep -Fxq package/dist/wasm-runtime.js "$RUNNER_TEMP/npm-package-files.txt"
 
       # Each platform package carries the native binary for exactly one os/cpu
       # pair. They are packed from the artifacts this same run built, so a
