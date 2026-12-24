@@ -85,8 +85,8 @@ claim that those newly identified gaps were already tested or resolved.
   [import](../../../pkg/stow/checkpoint_import.go) and
   [delta application](../../../pkg/stow/delta_apply.go):
   reuse existing versioned state and define any new context preservation end to end.
-- [Native storage composition](../../../cmd/stow-s3/store.go),
-  [runtime adapter](../../../cmd/stow-s3/runtime_store.go),
+- Native storage composition (`cmd/stow-s3/store.go`),
+  runtime adapter (`cmd/stow-s3/runtime_store.go`),
   [workspace storage](../../../internal/storage/workspace):
   extend for the shared directory/S3 surface; avoid a second synchronized store.
 - [TypeScript workspace wrapper](../../../packages/stow-s3/src/workspace.ts)

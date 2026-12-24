@@ -37,7 +37,7 @@ later confirmed old and retry-owned test containers absent. Native-amd64 CI and
 C2 remain prior evidence, not results from these QEMU runs.
 
 Reuse [native Workspace usage](../guides/portable-workspace-usage.md),
-[workspace serve](../../cmd/stow-s3/workspace_serve.go) and the
+[workspace serve](../../blood/app/workspace_serve.blood) and the
 [versioned launcher/readiness path](../../packages/stow-s3/src/workspace-serve.ts).
 Do not change the default generic `serve` profile, infer a workspace from cwd,
 open an independent store over the same data, or add an execution framework.

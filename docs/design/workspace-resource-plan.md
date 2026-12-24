@@ -71,7 +71,7 @@ settle how an attachment prevents collection if the original caller exits.
 Relevant source: [OpenWorkspace](../../pkg/stow/workspace.go),
 [session lock](../../internal/storage/workspace/session.go),
 [collection](../../internal/storage/workspace/registry.go) and
-[MCP fixture](../../internal/mcpstorage/server_test.go).
+MCP fixture (`internal/mcpstorage/server_test.go`).
 
 ## Orchestration pattern and team
 
@@ -331,8 +331,8 @@ remote assets. CLI and plain resources must remain useful without the App UI.
 | --- | --- | --- |
 | Directory and bucket over the same bytes | [Workspace](../../pkg/stow/workspace.go), [workspace store](../../internal/storage/workspace/objects.go), [facade](../../pkg/stow/workspace_facade.go) | A scoped read attachment that can coexist with a caller using the directory. |
 | Confined reads | [Rooted reads](../../internal/storage/workspace/rooted_reads.go), existing root/symlink tests | Apply confinement to traversal, metadata, previews and checkpoint payload access. |
-| Workspace MCP | [Server](../../internal/mcpstorage/server.go), capture/inspection/handoff adapters | File resources, resource-only profile, lifecycle and explicit feature negotiation. |
-| Object MCP | [Object server](../../internal/mcpstorage/object_server.go), [browser](../../internal/mcpstorage/browser.go) | Share transport/UI utilities where semantics match; preserve distinct backends and limits. |
+| Workspace MCP | Server (`blood/app/mcp_workspace.blood`), capture/inspection/handoff adapters | File resources, resource-only profile, lifecycle and explicit feature negotiation. |
+| Object MCP | Object server (`blood/app/mcp.blood`), browser (`blood/app/browser.html.gz`) | Share transport/UI utilities where semantics match; preserve distinct backends and limits. |
 | Safe writes | [Runtime managed saves](../../internal/runtime/guarded_save.go), durable native receipts | Workspace qualification under W02; an object-store token cannot be reused as a workspace token. |
 | Access control | Existing authority, resource policy and W04 enforcement work | Audit workspace file/list/checkpoint paths and enforce host-selected exposure before disclosure. |
 | Saved files and transfer | Checkpoint capture, archive, restore and adoption | Authorized checkpoint read view, retained lifetime, destination references and bounded range reads. |

@@ -1,9 +1,11 @@
 # Stow in Blood
 
-This directory contains both the Blood implementation of Stow's object-store
-backend (compiled to a C-ABI static library and linked into the Go server
-through `internal/storage/blood`) and a standalone Blood application, `stow_blood.main`,
-that serves an S3-compatible HTTP API on top of that backend.
+This directory contains the Blood implementation of Stow: the object-store
+backend (also compiled to a C-ABI static library linked into the Go API surface
+through `internal/storage/blood`) and the standalone Blood application,
+`stow_blood.main`, that implements the S3-compatible HTTP server, CLI, workspace
+commands and MCP profiles. The Go server and CLI have been removed; Go remains
+one of the public API surfaces (`pkg/stow`) alongside TypeScript and Python.
 
 Blood is fetched and installed from
 <https://github.com/anomalyco/blood>; the project follows the instructions in
@@ -39,6 +41,7 @@ Everything below is implemented in Blood, under `namespace stow_blood`:
 | `app/prewarm.blood` | `stow-s3 prewarm`: exact-key list parsing (comma/file/comment/dedupe/pattern refusal), online fetch into the cache through the run-through runtime, offline cache reporting, and JSON result summary. |
 | `app/mcp.blood` | `stow-s3 mcp` object profile: newline-delimited JSON-RPC 2.0 on stdio or streamable HTTP with the five bounded object tools (`stow_object_read_for_save`, `stow_object_save`, `stow_object_resolve_save`, `stow_object_release_observation`, `stow_object_capabilities`), guarded saves, request-key replay/resolve, observation tokens and the read-only browser resource. |
 | `app/mcp_workspace.blood`, `app/mcp_workspace_files.blood`, `app/mcp_workspace_handoff.blood` | `stow-s3 mcp` workspace profile: inspect, checkpoints, file resources/editing with binary MIME/blob content, 64-entry/5-minute observation tokens, bounded paged directory observations, handoff export/adopt, browser resource, reader/session/checkpoint locks, recovery-hold enforcement and request-key receipts. |
+| `app/mcp_browser.blood`, `app/browser_asset.blood` | Shared embedded read-only browser UI for the object and workspace MCP profiles: gzip/base64 asset decoding, Go-compatible `_meta.ui` response, workspace overview bootstrap injection, and resource serving for `ui://stow/browser-v1` / `ui://stow/workspace-browser-v1`. `extensions/stow/build.mjs` regenerates the asset files and checks them with `--check`. |
 | `app/workspace_backend.blood` | Workspace registry (Go-compatible `<registry>/<id>.json` entries, `.stow` identity manifest/index, team partitions), `prepare`/`list`/`resume`/`destroy` with task manifests, limits, TTL and handoff resume. |
 | `app/workspace_checkpoints.blood` | `workspace checkpoint`, `preview`, `restore`, `diff`, `export`, `import`, `handoff`, `adopt`, `prune`/`collect` and `serve` over Go-compatible manifests and archives. |
 | `app/workspace_archive.blood` | Go-compatible checkpoint manifests (path/size/mode/sha256), sensitive-path exclusions, gzip+tar checkpoint archives, verified preview/import and payload integrity checks. |
@@ -54,11 +57,9 @@ resolution, guarded writes, save-request replay, persistence, listing and
 multipart assembly — happens in Blood.
 
 `make build` produces this Blood application at `bin/stow-s3` (also
-`bin/stow-blood`) with no Go in the binary. The Go server can still be built explicitly with
-`go build ./cmd/stow-s3`; in that build `openLocalStore` routes all
-three local backend names (`filesystem`, `memory`, `blood`) through this Blood
-library. The untagged stub exists only so wasm and non-cgo builds still
-compile.
+`bin/stow-blood`) with no Go in the binary. The Go API surface's embedded runtime
+and C-ABI adapter remain for `pkg/stow`; they are library code, not a server or
+CLI implementation.
 
 ## Build and test
 
@@ -71,8 +72,8 @@ cd blood && blood check && blood lint && blood test
 # Build the static library used by cgo (stow_core + stow_cabi only, no HTTP/TLS)
 cd blood && blood build stow_cabi --emit staticlib -o target/libstow_blood.a
 
-# Go tests against the Blood backend (from the repository root)
-go test ./internal/storage/blood ./internal/storage ./internal/runtime ./internal/embedded ./cmd/stow-s3 ./pkg/stow -count=1
+# Go API-surface tests against the Blood backend (from the repository root)
+go test ./internal/storage/blood ./internal/storage ./internal/runtime ./internal/embedded ./internal/s3api ./pkg/stow -count=1
 
 # S3 conformance against the Blood backend
 STOW_CONFORMANCE_BACKEND=blood-memory go test ./conformance -count=1
@@ -81,6 +82,9 @@ STOW_CONFORMANCE_BACKEND=runtime STOW_CONFORMANCE_RUNTIME_BACKEND=blood go test 
 
 # Run the S3 conformance suite against the standalone Blood app binary
 STOW_CONFORMANCE_EXTERNAL=blood go test ./conformance -count=1
+
+# Black-box Blood application tests (MCP, workspace, cache, outbox, parent watch)
+STOW_BLOOD_APP=$PWD/bin/stow-blood go test ./conformance/bloodapp -count=1
 ```
 
 The root `Makefile` wraps these as `make blood-check`, `make blood-lint`,
@@ -113,14 +117,8 @@ using `BoundServer.run_tls`; without them it serves plain HTTP on loopback. The
 complete shared S3 conformance suite passes against this binary with
 `STOW_CONFORMANCE_EXTERNAL=blood`.
 
-On non-cgo or non-Unix targets the adapter compiles to a stub. On native
-builds the Blood backend is the default. To build the Go server:
-
-```sh
-make blood-build   # builds blood/target/libstow_blood.a
-go build -o bin/stow-s3-go ./cmd/stow-s3
-./bin/stow-s3-go serve --port 0 --backend blood --data-dir .stow
-```
+On non-cgo or non-Unix targets the Go adapter compiles to a stub. On native
+builds the Blood backend is the default for the Go API surface as well.
 
 ## Wire protocol
 
@@ -188,7 +186,7 @@ For a durable store use `Store.open_filesystem(dir)`; every mutating `Store`
 method persists automatically. For the HTTP surface, pass `store.shared()` and
 `Credentials` to the public `stow_blood.StowApp` layer.
 
-## Go server feature coverage
+## Blood application feature coverage
 
 Ported to the Blood application: `serve`, `doctor`, CORS configuration,
 `--admin-token`, `prewarm` (online fetch into cache and offline reporting),
@@ -209,7 +207,10 @@ object and workspace profiles over stdio and streamable HTTP (`--object-dir`,
 
 Persisted workspace authority masks and policy versions survive resume and gate workspace serving; direct CLI capture policy records are enforced. Go `WorkspaceOptions.Policy` and authority callback sources remain part of the Go embedding API surface.
 
-The Blood binary is the native application build; the Go packages remain the public embedding API surface, and Go-format interop (registry, checkpoints, archives, outbox, cache state and provenance) is Go-compatible in both directions.
+The Blood binary is the only application build. The Go packages remain one public
+API surface alongside TypeScript and Python; Go-format interop (registry,
+checkpoints, archives, outbox, cache state and provenance) is compatible in both
+directions with the Go API surface.
 
 ## Why any code is not Blood
 
@@ -223,9 +224,10 @@ minimum needed to expose the library to Stow's existing Go API and test harness:
   bucket/key validation, checksums, preconditions, guarded-write fingerprints,
   save-request meaning, multipart assembly, listing and persistence are all in
   Blood.
-- `pkg/stow`, the S3 server, the npm client and the Python client are the public
-  Go/TypeScript/Python surfaces that call the backend; they are consumers rather
-  than alternative backend implementations.
+- `pkg/stow` is the public Go API surface, with `internal/runtime`, `internal/s3api`,
+  `internal/storage` and their workspace/checkpoint helpers providing its in-process
+  embedded runtime and S3 facade. The npm and Python clients call the Blood binary
+  directly. These are consumers and API surfaces, not the standalone server.
 - `cmd/stow-wasm` targets `js/wasm`, where cgo cannot link a native Blood
   archive; the untagged build therefore keeps the embedded Go memory store as a
   wasm-only fallback. Native builds (`make build`) are the Blood application;

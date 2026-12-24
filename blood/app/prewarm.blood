@@ -143,7 +143,7 @@ pub fn run_prewarm(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.
         return 0u8
     }
     if opts.help {
-        print_out("usage: stow-s3 prewarm --bucket BUCKET (--keys a,b | --keys-file FILE) [--data-dir DIR] [--cache-dir DIR] [--offline]\n")
+        print_out("usage: stow-s3 prewarm --bucket BUCKET (--keys a,b | --keys-file FILE) [--data-dir DIR] [--cache-dir DIR] [--offline] [--allow-insecure-upstream] [--version]\n")
         return 0u8
     }
     if opts.parse_error != "" {

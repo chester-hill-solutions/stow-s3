@@ -25,7 +25,7 @@ unavoidable, put it in its own commit and say so.
 
 ## Adding a workspace verb
 
-The verb list is a table in `cmd/stow-s3/workspace.go` and the usage line is
+The verb list is a table in `blood/app/workspace_cmd.blood` and the usage line is
 derived from it, so the entry is the source of truth. Then add the TypeScript and
 Python wrappers and a step to `conformance/workspace/cases.json`. That case file
 is read by three independent drivers; a driver with a private copy of it would be

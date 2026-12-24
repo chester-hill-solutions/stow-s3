@@ -1,7 +1,7 @@
 /// `workspace serve`: announce the workspace readiness record and wait for signals.
 namespace stow_blood;
 
-pub fn ws_serve_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Signals, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+pub fn ws_serve_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Signals, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } {
     let id: str = ws_flag(args, start, "id")
     if id == "" { std.sys.Stdio.eprintln("workspace serve requires --id"); return false }
     let team: str = ws_flag(args, start, "team")
@@ -65,16 +65,25 @@ pub fn ws_serve_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Stdio, s
     }
     let created: str = if ws_field(record, "created") != "" { ws_field(record, "created") } else { std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() }) }
     let serve_creds: Credentials = Credentials { access_key: access_key.clone(), secret_key: secret_key.clone(), signing_region: "us-east-1" }
+    let parent_pid: i32 = parse_i32(ws_flag(args, start, "parent-pid"), 0i32)
+    let tick_setting: Option<u64> = if parent_pid > 0i32 { Option<u64>.Some(500u64) } else { Option<u64>.None }
     let options: http.ServeOptions = http.ServeOptions {
         addr: http.LOOPBACK,
         config: http.Config { max_body: max_request_bytes.to_u64() },
         max_conns: max_concurrent.to_u64(),
-        tick_ms: Option<u64>.None,
+        tick_ms: tick_setting,
         drain_ms: 5000u64,
     }
     let outcome: Result<(), str> = provide { WorkspaceServeApp(root.clone(), bucket.clone(), serve_creds, created, authority_mask) } {
         try {
-            http.serve_on_signals(listener, watcher, options, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
+            http.serve_on_signals(listener, watcher, options, |_ms: u64| -> http.TickAction {
+                if parent_pid > 0i32 {
+                    let alive: bool = try { std.sys.Process.kill(parent_pid.to_u64(), 0)?; true }
+                        catch { std.os.Errno { .. } => false }
+                    if !alive { return http.TickAction.Stop }
+                }
+                http.TickAction.Continue
+            })?
             Result<(), str>.Ok(())
         } catch {
             std.sys.IoError { .. } => Result<(), str>.Err("workspace serve: server i/o error"),

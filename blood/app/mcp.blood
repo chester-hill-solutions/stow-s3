@@ -741,16 +741,48 @@ priv fn mcp_capabilities_tool(config: McpObjectConfig) -> str {
 
 priv fn mcp_tools_json(browser: bool) -> str {
     let out: str = "{\"tools\":["
-    out.push("{\"name\":\"stow_object_read_for_save\",\"title\":\"Read an object for saving\",\"description\":\"Read one object's bytes and metadata from the configured bucket and return a short-lived comparison token. Use it before a guarded save, or to check what a key contains; do not use it to browse the bucket, which stow_browser pages by prefix. The token expires, so save promptly. Returns outcome observed, base64 bytes, ETag and observation_token; refusals carry a next step.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"}},\"required\":[\"key\"],\"additionalProperties\":false},\"annotations\":{\"title\":\"Read an object for saving\",\"readOnlyHint\":true,\"openWorldHint\":false}},")
-    out.push("{\"name\":\"stow_object_save\",\"title\":\"Save an object\",\"description\":\"Save one object using the observation token from stow_object_read_for_save, or replace true to overwrite deliberately. Persist request_key before calling: retrying with the same key returns the original receipt instead of a second write, and that is the only safe retry. Do not reuse a key for a different body or path. Returns outcome committed, not_committed or unknown, metadata, and a next step on refusal.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"data_base64\":{\"type\":\"string\"},\"content_type\":{\"type\":\"string\"},\"metadata\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"observation_token\":{\"type\":\"string\"},\"replace\":{\"type\":\"boolean\"},\"request_key\":{\"type\":\"string\"}},\"required\":[\"key\",\"data_base64\",\"request_key\"],\"additionalProperties\":false},\"annotations\":{\"title\":\"Save an object\",\"destructiveHint\":true,\"openWorldHint\":false}},")
-    out.push("{\"name\":\"stow_object_resolve_save\",\"title\":\"Resolve an object save\",\"description\":\"Return the retained result of an earlier object save, identified by its original request key. Use it after a timeout, a dropped reply or outcome unknown; never use it to start a new save. It is safe to call repeatedly. Returns the same receipt with replayed true.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"request_key\":{\"type\":\"string\"}},\"required\":[\"key\",\"request_key\"],\"additionalProperties\":false},\"annotations\":{\"title\":\"Resolve an object save\",\"readOnlyHint\":true,\"openWorldHint\":false}},")
-    out.push("{\"name\":\"stow_object_release_observation\",\"title\":\"Release an object observation\",\"description\":\"Release a live object observation token and stop counting it against the observation limit. Use it when the edit will not happen; an unknown or expired token is an error. Saved receipts are unaffected.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"observation_token\":{\"type\":\"string\"}},\"required\":[\"observation_token\"],\"additionalProperties\":false},\"annotations\":{\"title\":\"Release an object observation\",\"destructiveHint\":false,\"openWorldHint\":false}},")
-    out.push("{\"name\":\"stow_object_capabilities\",\"title\":\"Inspect object capabilities\",\"description\":\"Report the configured object profile: allowed bucket, byte and object bounds, observation limits and whether saves are enabled. Use it when a call was refused for a bound you do not know. Read-only, and it does not disclose host paths.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false},\"annotations\":{\"title\":\"Inspect object capabilities\",\"readOnlyHint\":true,\"openWorldHint\":false}}")
+    out.push("{\"name\":\"stow_object_read_for_save\",\"title\":\"Read an object for saving\",\"description\":\"Read one object's bytes and metadata from the configured bucket and return a short-lived comparison token. Use it before a guarded save, or to check what a key contains; do not use it to browse the bucket, which stow_browser pages by prefix. The token expires, so save promptly. Returns outcome observed, base64 bytes, ETag and observation_token; refusals carry a next step.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"}},\"required\":[\"key\"],\"additionalProperties\":false},\"annotations\":{\"title\":\"Read an object for saving\",\"readOnlyHint\":true,\"openWorldHint\":false},\"outputSchema\":{\"type\":\"object\",\"properties\":{\"version\":{\"type\":\"integer\"},\"outcome\":{\"type\":\"string\"},\"available\":{\"type\":\"boolean\"},\"object\":{\"type\":[\"null\",\"object\"],\"properties\":{\"key\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"etag\":{\"type\":\"string\"},\"content_type\":{\"type\":\"string\"},\"metadata\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"last_modified\":{\"type\":\"string\"},\"data_base64\":{\"type\":\"string\"}},\"required\":[\"key\",\"size\",\"etag\",\"last_modified\"],\"additionalProperties\":false},\"observation_token\":{\"type\":\"string\"},\"absent\":{\"type\":\"boolean\"},\"replayed\":{\"type\":\"boolean\"},\"released\":{\"type\":\"boolean\"},\"capabilities\":{\"type\":[\"null\",\"object\"],\"properties\":{\"backend\":{\"type\":\"string\"},\"persistent\":{\"type\":\"boolean\"},\"guarded_saves\":{\"type\":\"boolean\"},\"durable_save_requests\":{\"type\":\"boolean\"},\"read_only\":{\"type\":\"boolean\"},\"max_object_bytes\":{\"type\":\"integer\"},\"max_observations\":{\"type\":\"integer\"},\"observation_ttl_seconds\":{\"type\":\"integer\"},\"max_response_bytes\":{\"type\":\"integer\"},\"max_tool_arguments_bytes\":{\"type\":\"integer\"},\"max_concurrent_calls\":{\"type\":\"integer\"}},\"required\":[\"backend\",\"persistent\",\"guarded_saves\",\"durable_save_requests\",\"read_only\",\"max_object_bytes\",\"max_observations\",\"observation_ttl_seconds\",\"max_response_bytes\",\"max_tool_arguments_bytes\",\"max_concurrent_calls\"],\"additionalProperties\":false},\"error\":{\"type\":[\"null\",\"object\"],\"properties\":{\"code\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}},\"required\":[\"code\",\"message\"],\"additionalProperties\":false}},\"required\":[\"version\",\"outcome\",\"available\",\"absent\",\"replayed\"],\"additionalProperties\":false}},")
+    out.push("{\"name\":\"stow_object_save\",\"title\":\"Save an object\",\"description\":\"Save one object using the observation token from stow_object_read_for_save, or replace true to overwrite deliberately. Persist request_key before calling: retrying with the same key returns the original receipt instead of a second write, and that is the only safe retry. Do not reuse a key for a different body or path. Returns outcome committed, not_committed or unknown, metadata, and a next step on refusal.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"data_base64\":{\"type\":\"string\"},\"content_type\":{\"type\":\"string\"},\"metadata\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"observation_token\":{\"type\":\"string\"},\"replace\":{\"type\":\"boolean\"},\"request_key\":{\"type\":\"string\"}},\"required\":[\"key\",\"data_base64\",\"request_key\"],\"additionalProperties\":false},\"annotations\":{\"title\":\"Save an object\",\"destructiveHint\":true,\"openWorldHint\":false},\"outputSchema\":{\"type\":\"object\",\"properties\":{\"version\":{\"type\":\"integer\"},\"outcome\":{\"type\":\"string\"},\"available\":{\"type\":\"boolean\"},\"object\":{\"type\":[\"null\",\"object\"],\"properties\":{\"key\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"etag\":{\"type\":\"string\"},\"content_type\":{\"type\":\"string\"},\"metadata\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"last_modified\":{\"type\":\"string\"},\"data_base64\":{\"type\":\"string\"}},\"required\":[\"key\",\"size\",\"etag\",\"last_modified\"],\"additionalProperties\":false},\"observation_token\":{\"type\":\"string\"},\"absent\":{\"type\":\"boolean\"},\"replayed\":{\"type\":\"boolean\"},\"released\":{\"type\":\"boolean\"},\"capabilities\":{\"type\":[\"null\",\"object\"],\"properties\":{\"backend\":{\"type\":\"string\"},\"persistent\":{\"type\":\"boolean\"},\"guarded_saves\":{\"type\":\"boolean\"},\"durable_save_requests\":{\"type\":\"boolean\"},\"read_only\":{\"type\":\"boolean\"},\"max_object_bytes\":{\"type\":\"integer\"},\"max_observations\":{\"type\":\"integer\"},\"observation_ttl_seconds\":{\"type\":\"integer\"},\"max_response_bytes\":{\"type\":\"integer\"},\"max_tool_arguments_bytes\":{\"type\":\"integer\"},\"max_concurrent_calls\":{\"type\":\"integer\"}},\"required\":[\"backend\",\"persistent\",\"guarded_saves\",\"durable_save_requests\",\"read_only\",\"max_object_bytes\",\"max_observations\",\"observation_ttl_seconds\",\"max_response_bytes\",\"max_tool_arguments_bytes\",\"max_concurrent_calls\"],\"additionalProperties\":false},\"error\":{\"type\":[\"null\",\"object\"],\"properties\":{\"code\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}},\"required\":[\"code\",\"message\"],\"additionalProperties\":false}},\"required\":[\"version\",\"outcome\",\"available\",\"absent\",\"replayed\"],\"additionalProperties\":false}},")
+    out.push("{\"name\":\"stow_object_resolve_save\",\"title\":\"Resolve an object save\",\"description\":\"Return the retained result of an earlier object save, identified by its original request key. Use it after a timeout, a dropped reply or outcome unknown; never use it to start a new save. It is safe to call repeatedly. Returns the same receipt with replayed true.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"request_key\":{\"type\":\"string\"}},\"required\":[\"key\",\"request_key\"],\"additionalProperties\":false},\"annotations\":{\"title\":\"Resolve an object save\",\"readOnlyHint\":true,\"openWorldHint\":false},\"outputSchema\":{\"type\":\"object\",\"properties\":{\"version\":{\"type\":\"integer\"},\"outcome\":{\"type\":\"string\"},\"available\":{\"type\":\"boolean\"},\"object\":{\"type\":[\"null\",\"object\"],\"properties\":{\"key\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"etag\":{\"type\":\"string\"},\"content_type\":{\"type\":\"string\"},\"metadata\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"last_modified\":{\"type\":\"string\"},\"data_base64\":{\"type\":\"string\"}},\"required\":[\"key\",\"size\",\"etag\",\"last_modified\"],\"additionalProperties\":false},\"observation_token\":{\"type\":\"string\"},\"absent\":{\"type\":\"boolean\"},\"replayed\":{\"type\":\"boolean\"},\"released\":{\"type\":\"boolean\"},\"capabilities\":{\"type\":[\"null\",\"object\"],\"properties\":{\"backend\":{\"type\":\"string\"},\"persistent\":{\"type\":\"boolean\"},\"guarded_saves\":{\"type\":\"boolean\"},\"durable_save_requests\":{\"type\":\"boolean\"},\"read_only\":{\"type\":\"boolean\"},\"max_object_bytes\":{\"type\":\"integer\"},\"max_observations\":{\"type\":\"integer\"},\"observation_ttl_seconds\":{\"type\":\"integer\"},\"max_response_bytes\":{\"type\":\"integer\"},\"max_tool_arguments_bytes\":{\"type\":\"integer\"},\"max_concurrent_calls\":{\"type\":\"integer\"}},\"required\":[\"backend\",\"persistent\",\"guarded_saves\",\"durable_save_requests\",\"read_only\",\"max_object_bytes\",\"max_observations\",\"observation_ttl_seconds\",\"max_response_bytes\",\"max_tool_arguments_bytes\",\"max_concurrent_calls\"],\"additionalProperties\":false},\"error\":{\"type\":[\"null\",\"object\"],\"properties\":{\"code\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}},\"required\":[\"code\",\"message\"],\"additionalProperties\":false}},\"required\":[\"version\",\"outcome\",\"available\",\"absent\",\"replayed\"],\"additionalProperties\":false}},")
+    out.push("{\"name\":\"stow_object_release_observation\",\"title\":\"Release an object observation\",\"description\":\"Release a live object observation token and stop counting it against the observation limit. Use it when the edit will not happen; an unknown or expired token is an error. Saved receipts are unaffected.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"observation_token\":{\"type\":\"string\"}},\"required\":[\"observation_token\"],\"additionalProperties\":false},\"annotations\":{\"title\":\"Release an object observation\",\"destructiveHint\":false,\"openWorldHint\":false},\"outputSchema\":{\"type\":\"object\",\"properties\":{\"version\":{\"type\":\"integer\"},\"outcome\":{\"type\":\"string\"},\"available\":{\"type\":\"boolean\"},\"object\":{\"type\":[\"null\",\"object\"],\"properties\":{\"key\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"etag\":{\"type\":\"string\"},\"content_type\":{\"type\":\"string\"},\"metadata\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"last_modified\":{\"type\":\"string\"},\"data_base64\":{\"type\":\"string\"}},\"required\":[\"key\",\"size\",\"etag\",\"last_modified\"],\"additionalProperties\":false},\"observation_token\":{\"type\":\"string\"},\"absent\":{\"type\":\"boolean\"},\"replayed\":{\"type\":\"boolean\"},\"released\":{\"type\":\"boolean\"},\"capabilities\":{\"type\":[\"null\",\"object\"],\"properties\":{\"backend\":{\"type\":\"string\"},\"persistent\":{\"type\":\"boolean\"},\"guarded_saves\":{\"type\":\"boolean\"},\"durable_save_requests\":{\"type\":\"boolean\"},\"read_only\":{\"type\":\"boolean\"},\"max_object_bytes\":{\"type\":\"integer\"},\"max_observations\":{\"type\":\"integer\"},\"observation_ttl_seconds\":{\"type\":\"integer\"},\"max_response_bytes\":{\"type\":\"integer\"},\"max_tool_arguments_bytes\":{\"type\":\"integer\"},\"max_concurrent_calls\":{\"type\":\"integer\"}},\"required\":[\"backend\",\"persistent\",\"guarded_saves\",\"durable_save_requests\",\"read_only\",\"max_object_bytes\",\"max_observations\",\"observation_ttl_seconds\",\"max_response_bytes\",\"max_tool_arguments_bytes\",\"max_concurrent_calls\"],\"additionalProperties\":false},\"error\":{\"type\":[\"null\",\"object\"],\"properties\":{\"code\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}},\"required\":[\"code\",\"message\"],\"additionalProperties\":false}},\"required\":[\"version\",\"outcome\",\"available\",\"absent\",\"replayed\"],\"additionalProperties\":false}},")
+    out.push("{\"name\":\"stow_object_capabilities\",\"title\":\"Inspect object capabilities\",\"description\":\"Report the configured object profile: allowed bucket, byte and object bounds, observation limits and whether saves are enabled. Use it when a call was refused for a bound you do not know. Read-only, and it does not disclose host paths.\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false},\"annotations\":{\"title\":\"Inspect object capabilities\",\"readOnlyHint\":true,\"openWorldHint\":false},\"outputSchema\":{\"type\":\"object\",\"properties\":{\"version\":{\"type\":\"integer\"},\"outcome\":{\"type\":\"string\"},\"available\":{\"type\":\"boolean\"},\"object\":{\"type\":[\"null\",\"object\"],\"properties\":{\"key\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"etag\":{\"type\":\"string\"},\"content_type\":{\"type\":\"string\"},\"metadata\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"last_modified\":{\"type\":\"string\"},\"data_base64\":{\"type\":\"string\"}},\"required\":[\"key\",\"size\",\"etag\",\"last_modified\"],\"additionalProperties\":false},\"observation_token\":{\"type\":\"string\"},\"absent\":{\"type\":\"boolean\"},\"replayed\":{\"type\":\"boolean\"},\"released\":{\"type\":\"boolean\"},\"capabilities\":{\"type\":[\"null\",\"object\"],\"properties\":{\"backend\":{\"type\":\"string\"},\"persistent\":{\"type\":\"boolean\"},\"guarded_saves\":{\"type\":\"boolean\"},\"durable_save_requests\":{\"type\":\"boolean\"},\"read_only\":{\"type\":\"boolean\"},\"max_object_bytes\":{\"type\":\"integer\"},\"max_observations\":{\"type\":\"integer\"},\"observation_ttl_seconds\":{\"type\":\"integer\"},\"max_response_bytes\":{\"type\":\"integer\"},\"max_tool_arguments_bytes\":{\"type\":\"integer\"},\"max_concurrent_calls\":{\"type\":\"integer\"}},\"required\":[\"backend\",\"persistent\",\"guarded_saves\",\"durable_save_requests\",\"read_only\",\"max_object_bytes\",\"max_observations\",\"observation_ttl_seconds\",\"max_response_bytes\",\"max_tool_arguments_bytes\",\"max_concurrent_calls\"],\"additionalProperties\":false},\"error\":{\"type\":[\"null\",\"object\"],\"properties\":{\"code\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}},\"required\":[\"code\",\"message\"],\"additionalProperties\":false}},\"required\":[\"version\",\"outcome\",\"available\",\"absent\",\"replayed\"],\"additionalProperties\":false}}")
     if browser {
-        out.push(",{\"name\":\"stow_browser\",\"title\":\"Stow bucket browser\",\"description\":\"Open the read-only bucket browser through bounded resources.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false},\"annotations\":{\"title\":\"Stow bucket browser\",\"readOnlyHint\":true,\"openWorldHint\":false}}")
+        out.push(",{\"name\":\"stow_browser\",\"title\":\"Stow bucket browser\",\"description\":\"Browse a bounded page in the configured bucket by key prefix. This browser never saves or deletes objects.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"prefix\":{\"type\":\"string\"},\"cursor\":{\"type\":\"string\"}},\"additionalProperties\":false},\"annotations\":{\"title\":\"Stow bucket browser\",\"readOnlyHint\":true,\"openWorldHint\":false},\"outputSchema\":{\"type\":\"object\",\"properties\":{\"bucket\":{\"type\":\"string\"},\"items\":{\"type\":[\"null\",\"array\"],\"items\":{\"type\":\"object\",\"properties\":{\"type\":{\"type\":\"string\"},\"uri\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"mimeType\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"}},\"required\":[\"type\",\"uri\",\"name\",\"mimeType\",\"size\"],\"additionalProperties\":false}},\"truncated\":{\"type\":\"boolean\"},\"next_cursor\":{\"type\":\"string\"},\"max_bytes\":{\"type\":\"integer\"}},\"required\":[\"bucket\",\"items\",\"truncated\",\"max_bytes\"],\"additionalProperties\":false}}")
+        out.push(",{\"name\":\"stow_object_mentions\",\"title\":\"Find object mentions\",\"description\":\"Find up to 50 object references by key prefix in the configured bucket.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"],\"additionalProperties\":false},\"outputSchema\":{\"type\":\"object\",\"properties\":{\"items\":{\"type\":[\"null\",\"array\"],\"items\":{\"type\":\"object\",\"properties\":{\"type\":{\"type\":\"string\"},\"uri\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"mimeType\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"}},\"required\":[\"type\",\"uri\",\"name\",\"mimeType\",\"size\"],\"additionalProperties\":false}}},\"required\":[\"items\"],\"additionalProperties\":false},\"annotations\":{\"title\":\"Find object mentions\",\"readOnlyHint\":true,\"openWorldHint\":false}}")
     }
     out.push("]}")
     out
+}
+
+priv fn mcp_object_uri(bucket: str, key: str) -> str {
+    let encoded: str = std.enc.base64_str(std.bytes.of_str(key), std.enc.Base64.UrlNoPad)
+    "stow://objects/${bucket}/${encoded}"
+}
+
+priv fn mcp_browser_item_json(meta: ObjectMeta, bucket: str) -> str {
+    let mime: str = if meta.content_type != "" { meta.content_type.clone() } else { "application/octet-stream" }
+    let out: str = "{\"type\":\"resource_link\",\"uri\":"
+    out.push(json_string(mcp_object_uri(bucket, meta.key)))
+    out.push(",\"name\":")
+    out.push(json_string(meta.key))
+    out.push(",\"mimeType\":")
+    out.push(json_string(mime))
+    out.push(",\"size\":${meta.size}}")
+    out
+}
+
+priv fn mcp_browser_items(store: Store, config: McpObjectConfig, prefix: str, cursor: str, max_keys: u64) -> Option<(str, bool, str)> {
+    match store.list_objects(config.bucket, ListOptions { prefix: prefix.clone(), delimiter: "", continuation_token: cursor.clone(), max_keys: max_keys, start_after: "" }) {
+        .Err(_) => Option<(str, bool, str)>.None,
+        .Ok(page) => {
+            let items: str = ""
+            for i in 0..page.objects.len() {
+                if i > 0u64 { items.push(",") }
+                items.push(mcp_browser_item_json(page.objects[i], config.bucket))
+            }
+            Option<(str, bool, str)>.Some((items, page.is_truncated, page.next_continuation_token))
+        },
+    }
 }
 
 priv fn mcp_tool_call(mut store: Store, mut obs: McpObservations, config: McpObjectConfig, name: str, args: std.json.Cursor, args_len: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
@@ -763,26 +795,40 @@ priv fn mcp_tool_call(mut store: Store, mut obs: McpObservations, config: McpObj
     if name == "stow_object_release_observation" { return mcp_release_tool(mut obs, args) }
     if name == "stow_object_capabilities" { return mcp_capabilities_tool(config) }
     if name == "stow_browser" {
-        let out: str = "{\"version\":1,\"outcome\":\"ok\",\"available\":true,\"items\":["
-        match store.list_objects(config.bucket, ListOptions { prefix: "", delimiter: "", continuation_token: "", max_keys: 1000u64, start_after: "" }) {
-            .Ok(result) => {
-                for i in 0..result.objects.len() {
-                    if i > 0u64 { out.push(",") }
-                    out.push("{\"key\":")
-                    out.push(json_string(result.objects[i].key.clone()))
-                    out.push(",\"uri\":")
-                    let item_uri: str = "stow://objects/"
-                    item_uri.push(config.bucket)
-                    item_uri.push("/")
-                    item_uri.push(result.objects[i].key)
-                    out.push(json_string(item_uri))
-                    out.push("}")
+        if !config.browser { return mcp_envelope_err("unknown", false, "invalid") }
+        let prefix: str = mcp_arg_str(args, "prefix")
+        let cursor: str = mcp_arg_str(args, "cursor")
+        if prefix.len > 1024u64 || cursor.len > 4096u64 { return mcp_envelope_err("unknown", false, "invalid") }
+        match mcp_browser_items(store, config, prefix, cursor, 50u64) {
+            .Some(page) => {
+                let out: str = "{\"bucket\":"
+                out.push(json_string(config.bucket))
+                out.push(",\"items\":[")
+                out.push(page.0)
+                out.push("],\"truncated\":${json_bool(page.1)}")
+                if page.1 && page.2 != "" {
+                    out.push(",\"next_cursor\":")
+                    out.push(json_string(page.2))
                 }
+                out.push(",\"max_bytes\":${config.max_object_bytes}}")
+                return out
             },
-            .Err(_) => {},
+            .None => return mcp_envelope_err("unknown", false, "unavailable"),
         }
-        out.push("]}")
-        return out
+    }
+    if name == "stow_object_mentions" {
+        if !config.browser { return mcp_envelope_err("unknown", false, "invalid") }
+        let query: str = mcp_arg_str(args, "query")
+        if query.len > 1024u64 { return mcp_envelope_err("unknown", false, "invalid") }
+        match mcp_browser_items(store, config, query, "", 50u64) {
+            .Some(page) => {
+                let out: str = "{\"items\":["
+                out.push(page.0)
+                out.push("]}")
+                return out
+            },
+            .None => return mcp_envelope_err("unknown", false, "unavailable"),
+        }
     }
     mcp_envelope_err("unknown", false, "invalid")
 }
@@ -854,28 +900,55 @@ pub fn mcp_handle_line(mut store: Store, mut obs: McpObservations, config: McpOb
     if method == "resources/list" {
         let res: str = "{\"resources\":[]}"
         if config.browser {
-            res = "{\"resources\":[{\"uri\":\"ui://stow/browser-v1\",\"name\":\"Stow bucket browser\",\"mimeType\":\"text/html; profile=mcp-app\"}]}"
+            res = "{\"resources\":[{\"uri\":\"ui://stow/browser-v1\",\"name\":\"Stow bucket browser\",\"mimeType\":\"text/html;profile=mcp-app\"}]}"
+        }
+        return Option<str>.Some(mcp_simple_result(id_raw, res))
+    }
+    if method == "resources/templates/list" {
+        let res: str = "{\"resourceTemplates\":[]}"
+        if config.browser {
+            res = "{\"resourceTemplates\":[{\"uriTemplate\":\"stow://objects/{bucket}/{key}\",\"name\":\"Configured bucket object\",\"description\":\"Bounded current object contents; the key is an opaque base64url identifier.\"}]}"
         }
         return Option<str>.Some(mcp_simple_result(id_raw, res))
     }
     if method == "resources/read" {
         let uri: str = match params_field { .Some(params) => mcp_arg_str(params, "uri"), .None => "" }
         if uri == "ui://stow/browser-v1" {
-            let result: str = "{\"contents\":[{\"uri\":\"ui://stow/browser-v1\",\"mimeType\":\"text/html; profile=mcp-app\",\"text\":\"<!doctype html><title>Stow bucket browser</title><h1>Stow bucket browser</h1>\"}]}"
-            return Option<str>.Some(mcp_simple_result(id_raw, result))
+            if !config.browser { return Option<str>.Some(mcp_json_error_response(id_raw, -32602i64, "resource not found")) }
+            match mcp_browser_html() {
+                .Some(html) => return Option<str>.Some(mcp_simple_result(id_raw, mcp_browser_ui_result_json(uri, html))),
+                .None => return Option<str>.Some(mcp_json_error_response(id_raw, -32603i64, "browser UI unavailable")),
+            }
         }
         let prefix: str = "stow://objects/"
         prefix.push(config.bucket)
         prefix.push("/")
-        if uri.starts_with(prefix) {
-            let key: str = uri[prefix.len..uri.len()].clone()
+        if uri.starts_with(prefix) && uri.len <= 2048u64 {
+            let encoded_key: str = uri[prefix.len..uri.len()].clone()
+            let decoded: Vec<u8> = try { std.enc.base64_decode_vec(std.bytes.of_str(encoded_key), std.enc.Base64.UrlNoPad)? } catch { std.Malformed { .. } => Vec.new<u8>() }
+            let key: str = std.text.from_utf8_lossy(decoded.view_of())
+            if key == "" || !std.bytes.is_valid_utf8(decoded.view_of()) || validate_key(key).is_err() || mcp_object_uri(config.bucket, key) != uri {
+                return Option<str>.Some(mcp_json_error_response(id_raw, -32602i64, "resource not found"))
+            }
             match store.get_object(config.bucket, key) {
                 .Ok(entry) => {
-                    let text: str = std.text.from_utf8_lossy(entry.data)
+                    if entry.data.len() > config.max_object_bytes {
+                        return Option<str>.Some(mcp_json_error_response(id_raw, -32602i64, "resource not found"))
+                    }
+                    let mime: str = if entry.meta.content_type != "" { entry.meta.content_type.clone() } else { "application/octet-stream" }
+                    let is_text: bool = (mime.starts_with("text/") || mime == "application/json") && std.bytes.is_valid_utf8(entry.data.view_of())
                     let result: str = "{\"contents\":[{\"uri\":"
                     result.push(json_string(uri))
-                    result.push(",\"mimeType\":\"text/plain\",\"text\":")
-                    result.push(json_string(text))
+                    result.push(",\"mimeType\":")
+                    result.push(json_string(mime))
+                    if is_text && entry.data.len() > 0u64 {
+                        result.push(",\"text\":")
+                        result.push(json_string(std.text.from_utf8_lossy(entry.data.view_of())))
+                    } else {
+                        result.push(",\"blob\":")
+                        let encoded: str = if entry.data.len() > 0u64 { std.enc.base64_str(entry.data, std.enc.Base64.Standard) } else { "" }
+                        result.push(json_string(encoded))
+                    }
                     result.push("}]}")
                     return Option<str>.Some(mcp_simple_result(id_raw, result))
                 },
@@ -895,11 +968,14 @@ pub fn mcp_handle_line(mut store: Store, mut obs: McpObservations, config: McpOb
 
 priv fn mcp_print_help() needs { std.sys.Stdio } {
     print_out("usage: stow-s3 mcp [flags]\n")
-    print_out("  --object-dir DIR --bucket NAME   object-store profile (Blood-supported)\n")
+    print_out("  --object-dir DIR --bucket NAME   object-store profile\n")
     print_out("  --max-bytes N --max-objects N --max-object-bytes N --max-observations N\n")
     print_out("  --create-bucket --read-only --browser\n")
-    print_out("  --registry-dir DIR --workspace-id ID --timeout DUR   workspace profile (Go server only for now)\n")
-    print_out("  --http-addr HOST:PORT --mcp-token TOKEN --workspace-files --resources-only --workspace-edit\n")
+    print_out("  --registry-dir DIR --workspace-id ID --timeout DURATION\n")
+    print_out("  --checkpoint-id ID --workspace-files --workspace-edit --resources-only\n")
+    print_out("  --read-root PATH --write-root PATH --coordination MODE --max-file-bytes N\n")
+    print_out("  --export-root DIR --adopt-root DIR --recover-file-saves\n")
+    print_out("  --http-addr HOST:PORT --mcp-token TOKEN --allow-insecure-remote --help --version\n")
 }
 
 pub fn mcp_http_object_exchange(config: McpObjectConfig, mut obs: McpObservations, body: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {

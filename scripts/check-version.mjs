@@ -12,7 +12,7 @@ import { manifestProblems } from "./npm-publication.mjs";
 // matching: every version here is found by a regex or a JSON field, and a pattern
 // that no longer matches yields undefined. Treating that as agreement would make
 // the gate pass because it could not see.
-export function versionProblems({ goVersion, packageVersion, pythonProjectVersion, pythonInitVersion }) {
+export function versionProblems({ goVersion, bloodVersion, packageVersion, pythonProjectVersion, pythonInitVersion }) {
   const problems = [];
   if (!goVersion) {
     // The Go constant is the anchor every other version is compared against, so
@@ -21,6 +21,11 @@ export function versionProblems({ goVersion, packageVersion, pythonProjectVersio
     // independent of the anchor and is still checked.
     problems.push("internal/version/version.go declares no version");
   } else {
+    if (!bloodVersion) {
+      problems.push("blood/app/admin_cors.blood declares no STOW_VERSION");
+    } else if (bloodVersion !== goVersion) {
+      problems.push(`version mismatch: internal/version=${goVersion}, blood/app/admin_cors.blood=${bloodVersion}`);
+    }
     if (goVersion !== packageVersion) {
       problems.push(`version mismatch: internal/version=${goVersion}, packages/stow-s3=${packageVersion}`);
     }
@@ -55,9 +60,9 @@ export function registryProblems(manifest) {
 // It is a pure function of the discovered strings, like versionProblems above, so a
 // test can drive it. This version is separate from the build version: the record
 // can gain a field while the build number stays where it is.
-export function readinessProtocolProblems({ goProtocol, typescriptProtocol, pythonProtocol }) {
-  if (!goProtocol) {
-    return ["internal/ready/ready.go no longer declares ProtocolVersion"];
+export function readinessProtocolProblems({ bloodProtocol, typescriptProtocol, pythonProtocol }) {
+  if (!bloodProtocol) {
+    return ["blood/app/main.blood no longer declares readiness protocolVersion"];
   }
   if (!typescriptProtocol) {
     return ["packages/stow-s3/src/ready.ts no longer declares READY_PROTOCOL_VERSION"];
@@ -65,9 +70,9 @@ export function readinessProtocolProblems({ goProtocol, typescriptProtocol, pyth
   if (!pythonProtocol) {
     return ["packages/stow-s3-py/src/stow_s3/ready.py no longer declares READY_PROTOCOL_VERSION"];
   }
-  if (goProtocol !== typescriptProtocol || goProtocol !== pythonProtocol) {
+  if (bloodProtocol !== typescriptProtocol || bloodProtocol !== pythonProtocol) {
     return [
-      `readiness protocol version differs between writer and readers: Go ${goProtocol}, TypeScript ${typescriptProtocol}, Python ${pythonProtocol}`,
+      `readiness protocol version differs between writer and readers: Blood ${bloodProtocol}, TypeScript ${typescriptProtocol}, Python ${pythonProtocol}`,
     ];
   }
   return [];
@@ -90,16 +95,23 @@ export function capabilityFieldNames({ text, marker, terminators, pattern }) {
   return names.length > 0 ? names : null;
 }
 
-export function readinessCapabilitySets({ goReady, tsReady, pyReady }) {
+export function bloodReadyCapabilityNames(text) {
+  const line = text.split("\n").find((entry) => entry.includes("let ready_json: str ="));
+  if (!line) return null;
+  const decoded = line.replaceAll('\\"', '"');
+  const marker = '"capabilities":';
+  const at = decoded.indexOf(marker);
+  if (at === -1) return null;
+  const capabilities = decoded.slice(at + marker.length);
+  const names = [...capabilities.matchAll(/"([A-Za-z0-9_]+)":/g)].map((match) => match[1]);
+  return names.length > 0 ? names : null;
+}
+
+export function readinessCapabilitySets({ bloodReady, tsReady, pyReady }) {
   return [
       {
-        language: "Go",
-        names: capabilityFieldNames({
-          text: goReady,
-          marker: "type Capabilities struct {",
-          terminators: ["\n}"],
-          pattern: /json:"([A-Za-z0-9_]+)(?:,[^"]*)?"/g,
-        }),
+        language: "Blood",
+        names: bloodReadyCapabilityNames(bloodReady),
       },
       {
         language: "TypeScript",
@@ -177,6 +189,8 @@ export function optionalLockProblems(optional, lock) {
 const root = resolve(import.meta.dirname, "..");
 const goSource = readFileSync(resolve(root, "internal/version/version.go"), "utf8");
 const goVersion = goSource.match(/const Version = "([^"]+)"/)?.[1];
+const bloodSource = readFileSync(resolve(root, "blood/app/admin_cors.blood"), "utf8");
+const bloodVersion = bloodSource.match(/pub const STOW_VERSION: str = "([^"]+)"/)?.[1];
 const packageJson = JSON.parse(readFileSync(resolve(root, "packages/stow-s3/package.json"), "utf8"));
 const problems = registryProblems(packageJson);
 
@@ -208,6 +222,7 @@ const pythonInitVersion = pythonInit.match(/^__version__ = "([^"]+)"/m)?.[1];
 problems.push(
   ...versionProblems({
     goVersion,
+    bloodVersion,
     packageVersion: packageJson.version,
     pythonProjectVersion: pythonVersion,
     pythonInitVersion,
@@ -273,12 +288,11 @@ if (declared.length > 0) {
 // Go, in GOOS/GOARCH form, while the manifests use npm's cpu names, so the two
 // are translated rather than compared as strings.
 const NPM_CPU_TO_GOARCH = { x64: "amd64", arm64: "arm64" };
-const doctorSource = readFileSync(resolve(root, "cmd/stow-s3/doctor.go"), "utf8");
-const doctorList = doctorSource.match(/var supportedPlatforms = \[\]string\{([^}]*)\}/s)?.[1];
-if (!doctorList) {
-  problems.push("cmd/stow-s3/doctor.go no longer declares supportedPlatforms");
+const doctorSource = readFileSync(resolve(root, "blood/app/doctor.blood"), "utf8");
+const declaredPlatforms = [...doctorSource.matchAll(/"((?:darwin|linux|windows)\/(?:amd64|arm64))"/g)].map((m) => m[1]);
+if (declaredPlatforms.length === 0) {
+  problems.push("blood/app/doctor.blood no longer declares supported platforms");
 } else {
-  const declaredPlatforms = [...doctorList.matchAll(/"([a-z0-9]+)\/([a-z0-9]+)"/g)].map((m) => `${m[1]}/${m[2]}`);
   const shippedPlatforms = PLATFORM_PACKAGES.map((p) => `${p.os}/${NPM_CPU_TO_GOARCH[p.cpu] ?? p.cpu}`);
   const missingFromDoctor = shippedPlatforms.filter((p) => !declaredPlatforms.includes(p));
   const missingFromRelease = declaredPlatforms.filter((p) => !shippedPlatforms.includes(p));
@@ -325,12 +339,12 @@ if (!goMarker) {
 // restates the protocol version and each reader rejects any other value. A drift
 // would leave one client refusing a server the other accepts. The build version is
 // gated above; this is the wire version, which moves on its own.
-const goReady = readFileSync(resolve(root, "internal/ready/ready.go"), "utf8");
+const bloodReady = readFileSync(resolve(root, "blood/app/main.blood"), "utf8");
 const tsReady = readFileSync(resolve(root, "packages/stow-s3/src/ready.ts"), "utf8");
 const pyReady = readFileSync(resolve(root, "packages/stow-s3-py/src/stow_s3/ready.py"), "utf8");
 problems.push(
   ...readinessProtocolProblems({
-    goProtocol: goReady.match(/^const ProtocolVersion = (\d+)/m)?.[1],
+    bloodProtocol: bloodReady.match(/\\"protocolVersion\\":(\d+)/)?.[1],
     typescriptProtocol: tsReady.match(/^export const READY_PROTOCOL_VERSION = (\d+);/m)?.[1],
     pythonProtocol: pyReady.match(/^READY_PROTOCOL_VERSION = (\d+)/m)?.[1],
   }),
@@ -341,7 +355,7 @@ problems.push(
 // declarations are compared here.
 problems.push(
   ...capabilityProblems({
-    sets: readinessCapabilitySets({ goReady, tsReady, pyReady }),
+    sets: readinessCapabilitySets({ bloodReady, tsReady, pyReady }),
   }),
 );
 

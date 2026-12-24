@@ -39,21 +39,15 @@ blood-app-dev:
 blood-app-smoke: blood-app-dev
 	./bin/stow-blood --help
 # Runs the Blood checks and tests, the storage contract, the S3 conformance
-# corpus and the CLI backend tests against the Blood backend.
-PERF_OPS ?= 500
-blood-perf: blood-app blood-build
-	mkdir -p bin
-	CGO_ENABLED=0 $(PINNED_GO) build -trimpath -ldflags "-s -w" -o bin/stow-s3-go ./cmd/stow-s3
-	$(PINNED_GO) test -run '^$$' -bench 'BenchmarkStore' -benchmem -benchtime=1s ./internal/storage/blood
-	$(PINNED_GO) run ./tools/bloodperf --blood bin/stow-blood --go-binary bin/stow-s3-go --ops $(PERF_OPS)
+# corpus and the black-box tests against the standalone Blood application.
 test-blood: blood-check blood-lint blood-test blood-build blood-app-dev blood-app-plain
-	$(PINNED_GO) test ./internal/storage/blood ./internal/storage ./internal/runtime ./internal/embedded ./cmd/stow-s3 ./pkg/stow -count=1
+	$(PINNED_GO) test ./internal/storage/blood ./internal/storage ./internal/runtime ./internal/embedded ./internal/s3api ./pkg/stow -count=1
 	STOW_CONFORMANCE_BACKEND=blood-memory $(PINNED_GO) test ./conformance -count=1
 	STOW_CONFORMANCE_BACKEND=blood $(PINNED_GO) test ./conformance -count=1
 	STOW_CONFORMANCE_BACKEND=runtime STOW_CONFORMANCE_RUNTIME_BACKEND=blood $(PINNED_GO) test ./conformance -count=1
 	STOW_CONFORMANCE_EXTERNAL=blood $(PINNED_GO) test ./conformance -count=1
 	STOW_CONFORMANCE_EXTERNAL=blood STOW_BLOOD_APP=$(CURDIR)/bin/stow-blood-plain $(PINNED_GO) test ./conformance -count=1
-	STOW_BLOOD_APP=$(CURDIR)/bin/stow-blood $(PINNED_GO) test ./cmd/stow-s3 -run 'TestBlood(MCP|Workspace|OutboxProto|Cache)' -count=1
+	STOW_BLOOD_APP=$(CURDIR)/bin/stow-blood $(PINNED_GO) test ./conformance/bloodapp -run 'TestBlood(MCP|Workspace|OutboxProto|Cache)' -count=1
 	STOW_CONTRACT_BINARY=$(CURDIR)/bin/stow-blood $(PINNED_GO) test ./conformance -run TestWorkspaceContractHoldsInTheCLI -count=1
 
 # -trimpath matches the native build and is what makes the artifact reproducible
@@ -70,15 +64,8 @@ test: blood-build
 test-race: blood-build
 	$(PINNED_GO) test -race ./...
 
-test-conformance: blood-build
-	STOW_CONFORMANCE_BACKEND=memory $(PINNED_GO) test ./conformance/... -count=1 -v
-	STOW_CONFORMANCE_BACKEND=filesystem $(PINNED_GO) test ./conformance/... -count=1 -v
-	STOW_CONFORMANCE_BACKEND=runtime STOW_CONFORMANCE_RUNTIME_BACKEND=memory $(PINNED_GO) test ./conformance/... -count=1 -v
-	STOW_CONFORMANCE_BACKEND=runtime STOW_CONFORMANCE_RUNTIME_BACKEND=filesystem $(PINNED_GO) test ./conformance/... -count=1 -v
-	# The adapter contract has no multipart operation, so this lane runs the shared
-	# corpus and its own package rather than the protocol tests that require one.
-	STOW_CONFORMANCE_BACKEND=adapter $(PINNED_GO) test ./conformance -run TestSharedCorpus -count=1 -v
-	STOW_CONFORMANCE_BACKEND=adapter $(PINNED_GO) test ./conformance/corpus -count=1 -v
+test-conformance: blood-app
+	STOW_CONFORMANCE_EXTERNAL=blood STOW_BLOOD_APP=$(CURDIR)/bin/stow-blood $(PINNED_GO) test ./conformance/... -count=1 -v
 
 # NPM_INSTALL installs everything, then removes exactly the thing that breaks
 # the tests: the four bundled carrier binaries.

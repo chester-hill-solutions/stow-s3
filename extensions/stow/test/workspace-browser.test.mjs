@@ -25,7 +25,7 @@ test('generated workspace view navigates through an SDK bridge and survives keyb
   const built = await build({ absWorkingDir: root, entryPoints: ['test/workspace-host-fixture.ts'], bundle: true,
     format: 'esm', platform: 'browser', target: 'es2022', write: false });
   const hostScript = built.outputFiles[0].text;
-  const generatedHtml = gunzipSync(readFileSync(`${root}../../internal/mcpstorage/browser.html.gz`)).toString('utf8');
+  const generatedHtml = gunzipSync(readFileSync(`${root}../../blood/app/browser.html.gz`)).toString('utf8');
   const bootstrap = '<script type="application/json" id="stow-bootstrap">{"mode":"workspace","overview_uri":"stow://workspaces/ui-test/v1"}</script>';
   const workspaceHtml = generatedHtml.replace('</head>', `${bootstrap}</head>`)
     .replace('<script type="module">', '<script type="module">document.documentElement.dataset.testAppExecuting = "true";');

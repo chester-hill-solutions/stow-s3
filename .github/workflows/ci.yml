@@ -82,6 +82,25 @@ jobs:
       - name: Test with race detector
         run: make test-race
 
+  blood:
+    name: Blood application
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: .go-version
+          cache: true
+      - name: Set up Blood
+        uses: ./.github/actions/setup-blood
+
+      - name: Blood checks, application tests and conformance
+        run: make test-blood
+
   filesystem-platforms:
     name: Filesystem tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -343,11 +362,14 @@ jobs:
       - name: Set up Blood
         uses: ./.github/actions/setup-blood
 
-      # This is the whole reason the job exists. The kill test SIGKILLs the
-      # watched parent so no close handler runs, which is the only case where
+      # This is the whole reason the job exists. The kill test lets the watched
+      # parent exit so no close handler runs, which is the only case where
       # the kernel mechanism is the sole thing that can save the child.
+      - name: Build Blood application
+        run: make blood-app-dev
+
       - name: Parent-death watch
-        run: go test -race -run 'TestWatch|TestChildExitsWhenParentIsKilled|TestValidate' -v ./internal/parentwatch/
+        run: STOW_BLOOD_APP=${GITHUB_WORKSPACE}/bin/stow-blood go test -race -run 'TestBlood(Serve|WorkspaceServe)ExitsWhenParentGone' -v ./conformance/bloodapp
 
       # The Go build must also work on the platform it ships to, which a
       # cross-compiled release artifact alone does not prove.

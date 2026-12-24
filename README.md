@@ -841,8 +841,9 @@ make test-all
 make standards
 ```
 
-`make test-all` covers the Go server, the shared conformance suite across every
-backend, the TypeScript client, the Python client, and the WebAssembly bridge.
+`make test-all` covers the Go API surface, the shared conformance suite against the
+Blood backends and standalone application, the TypeScript client, the Python client,
+and the WebAssembly bridge.
 `make standards` checks formatting, race safety, documentation and quality
 ratchets. New debt and stale debt baselines both fail; the coverage gate separately
 reports improvements above its floor.
@@ -859,9 +860,9 @@ To update the toolchain, change both version files, rebuild, and commit the outp
 
 | Folder | Contents |
 | --- | --- |
-| [cmd/](cmd) | Native server and WebAssembly entry points |
-| [pkg/stow/](pkg/stow) | Public Go API |
-| [internal/](internal) | Storage backends, protocol handling and runtime internals |
+| [cmd/](cmd) | WebAssembly bridge entry point for the Go API surface |
+| [pkg/stow/](pkg/stow) | Public Go API surface |
+| [internal/](internal) | Go API internals (embedded runtime, S3 facade, storage and workspace) |
 | [packages/](packages) | TypeScript, Python and native platform packages |
 | [conformance/](conformance) | Shared compatibility and workspace cases |
 | [examples/](examples) and [extensions/](extensions) | Runnable integrations and the optional MCP browser |

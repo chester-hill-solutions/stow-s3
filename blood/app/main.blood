@@ -674,10 +674,15 @@ priv fn backend_kind(name: str) -> Option<str> {
 }
 
 priv fn print_help() needs { std.sys.Stdio } {
-    print_out("usage: stow-s3 <command> [flags]\n\ncommands:\n  serve       start the S3-compatible server\n  doctor      report whether this machine can run a stow-s3 session\n  mcp         expose scoped storage tools over stdio (object profile)\n\n")
-    print_out("serve flags: [--port N] [--data-dir DIR] [--backend blood|filesystem|memory]\n")
-    print_out("       [--access-key KEY] [--secret-key SECRET] [--region REGION] [--tls-cert FILE --tls-key FILE]\n")
-    print_out("       [--admin-token TOKEN] [--cors-origin ORIGIN]...\n")
+    print_out("usage: stow-s3 <command> [flags]\n\ncommands:\n  serve       start the S3-compatible server\n  doctor      report whether this machine can run a stow-s3 session\n  mcp         expose scoped storage tools over stdio and HTTP\n  prewarm     fetch exact keys into the read-through cache\n  workspace   manage workspaces, checkpoints, archives and handoffs\n\n")
+    print_out("serve flags: [--port N] [--data-dir DIR] [--backend blood|filesystem|memory] [--memory]\n")
+    print_out("       [--access-key KEY] [--secret-key SECRET] [--region REGION] [--ready-fd N]\n")
+    print_out("       [--tls-cert FILE --tls-key FILE] [--admin-token TOKEN] [--cors-origin ORIGIN]...\n")
+    print_out("       [--mode local|run-through] [--offline] [--allow-insecure-upstream] [--cache-dir DIR]\n")
+    print_out("       [--host HOST] [--base-host HOST] [--allow-insecure-remote] [--parent-pid PID]\n")
+    print_out("       [--allow-live-writes] [--cache-max-bytes N] [--cache-max-objects N] [--cache-ttl DURATION]\n")
+    print_out("       [--read-only] [--allow-public-admin] [--max-bytes N] [--max-objects N]\n")
+    print_out("       [--max-request-bytes N] [--max-concurrent-requests N] [--help] [--version]\n")
     print_out("  S3-compatible storage server on 127.0.0.1 (default --port 9000, --data-dir .stow, --backend filesystem, --region us-east-1).\n")
 }
 

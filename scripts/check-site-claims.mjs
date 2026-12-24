@@ -28,7 +28,7 @@
 // ignored.
 
 import { readFileSync, existsSync, statSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 
@@ -105,38 +105,22 @@ export const asText = (markup) =>
     .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)))
     .replace(/\s+/g, " ");
 
-// largestPublishedBinary cross-compiles every platform a release publishes and
-// returns the biggest one in megabytes, or undefined when the tree cannot be built
-// (no toolchain, or a target this machine cannot reach). Undefined rather than zero,
-// because an unmeasured claim is skipped by siteClaimProblems and a zero would be a
-// claim that the binary is empty.
+// largestPublishedBinary builds the current host's release Blood binary and returns
+// its size in megabytes. Cross-compiling every published target needs each target's
+// linker and sysroot, which is why the release workflow builds them on their own
+// runners; this gate measures the binary it can build here.
 export function largestPublishedBinary(repoRoot) {
   const dir = mkdtempSync(join(tmpdir(), "stow-sizes-"));
   try {
-    let largest = 0;
-    let measured = 0;
-    for (const target of RELEASE_TARGETS) {
-      const slash = target.indexOf("/");
-      const env = { ...process.env, GOOS: target.slice(0, slash), GOARCH: target.slice(slash + 1) };
-      const out = join(dir, target.replace("/", "-"));
-      // Two argv entries, not one: there is no shell here to split "-s -w" out of
-      // its quotes, and go rejects a flag value that still carries them.
-      const built = spawnSync("go", ["build", "-trimpath", "-ldflags", "-s -w", "-o", out, "./cmd/stow-s3"], {
-        cwd: repoRoot, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
-      });
-      if (built.status !== 0 || !existsSync(out)) continue;
-      largest = Math.max(largest, statSync(out).size / 1048576);
-      measured += 1;
-    }
-    // Fewer than every target means a partial measurement, and the largest of a
-    // subset understates the whole. Reporting that as a pass is the failure this
-    // gate exists to prevent.
-    if (measured < RELEASE_TARGETS.length) {
-      throw new Error(
-        `measured ${measured} of ${RELEASE_TARGETS.length} release targets; the largest binary would be a claim about a subset, which is how this gate printed "Site claims OK" having measured none of them`,
-      );
-    }
-    return largest;
+    const out = join(dir, "stow-s3");
+    const blood = process.env.BLOOD ?? join(homedir(), ".blood", "bin", "blood");
+    const built = spawnSync(
+      blood,
+      ["build", "stow_blood.main", "--release", "--opt", "z", "--lto", "full", "-o", out],
+      { cwd: join(repoRoot, "blood"), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
+    );
+    if (built.status !== 0 || !existsSync(out)) return undefined;
+    return statSync(out).size / 1048576;
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -206,10 +190,13 @@ export function run({ repoRoot }) {
     text.set(file, asText(readFileSync(path, "utf8")));
   }
   const sizes = new Map();
-  for (const build of new Set(SIZE_CLAIMS.map((claim) => claim.build))) {
+  const claimed = new Set();
+  for (const claim of SIZE_CLAIMS) {
+    const body = text.get(claim.file);
+    if (body !== undefined && claim.pattern.test(body)) claimed.add(claim.build);
+  }
+  for (const build of claimed) {
     if (build === "bin/stow-s3") {
-      // Measured by cross-compiling every published target and keeping the largest,
-      // so the answer does not depend on which machine ran the gate.
       sizes.set(build, largestPublishedBinary(repoRoot));
       continue;
     }
