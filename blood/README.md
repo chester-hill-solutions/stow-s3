@@ -47,6 +47,7 @@ Everything below is implemented in Blood, under `namespace stow_blood`:
 | `app/workspace_archive.blood` | Go-compatible checkpoint manifests (path/size/mode/sha256), sensitive-path exclusions, gzip+tar checkpoint archives, verified preview/import and payload integrity checks. |
 | `app/workspace_delta.blood` | Go-compatible delta documents (`base_id`, `target_id`, changes, base64 content) with digest verification, precondition/conflict refusals and checkpoint-producing apply. |
 | `app/mcp_http.blood` | Streamable HTTP MCP transport for object and workspace profiles: loopback/consent/token exposure checks, bearer auth, JSON responses and signal shutdown. |
+| `app/upstream_watch.blood` | Optional run-through upstream metadata watcher: bounded paged scans per bucket/prefix, persisted listing index, upstream change/delete tracking, bounded async body prefetch, and watch counters in admin inspect/metrics. |
 | `app/site_serve.blood` | `stow-s3 site serve`: Blood-native static file server for the built marketing site with markdown content negotiation, cache/security headers, directory redirects and path traversal refusal. |
 | `app/main.blood` | `stow_blood.main`: CLI dispatch (`serve`, `doctor`, `mcp`, `prewarm`, `workspace`, `site`), flags (`--port`, `--data-dir`, `--backend`, `--memory`, `--tls-cert`, `--tls-key`, `--admin-token`, `--cors-origin`, `--read-only`, `--max-bytes`, `--max-objects`, `--max-request-bytes`, `--max-concurrent-requests`, `--ready-fd`, `--help`, `--version`), opens the Blood store, prints the readiness line and serves the HTTP API. |
 | `plain/main.blood` | `stow_plain.main`: entry point for the TLS-less build; same flags and storage, plain HTTP only. |
@@ -189,7 +190,7 @@ method persists automatically. For the HTTP surface, pass `store.shared()` and
 
 ## Blood application feature coverage
 
-Ported to the Blood application: `serve`, `doctor`, `site serve`, CORS configuration,
+Ported to the Blood application: `serve`, `doctor`, `site serve`, optional run-through upstream metadata watcher (`--upstream-watch`), CORS configuration,
 `--admin-token`, `prewarm` (online fetch into cache and offline reporting),
 `STOW_MODE`, `STOW_OFFLINE`, `STOW_CACHE_DIR`/`STOW_CACHE_MAX_BYTES`/`STOW_CACHE_MAX_OBJECTS`/`STOW_CACHE_TTL` environment defaults, `--mode run-through` read-through GET/HEAD, cache-aware listing, `--allow-live-writes`
 with a durable JSON outbox, `/_stow/outbox/retry` and `/_stow/outbox/discard`,

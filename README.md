@@ -743,7 +743,9 @@ Reads can fetch and cache upstream objects. Local writes stay authoritative, and
 live propagation requires separate consent.
 
 The [run-through guide](docs/guides/run-through.md) covers configuration, bucket scoping,
-prewarming, TTL and cache limits. The [outbox guide](docs/guides/outbox.md) explains
+prewarming, TTL and cache limits. An optional `--upstream-watch` poller keeps a
+persisted local metadata index for faster listings and can prefetch changed keys.
+The [outbox guide](docs/guides/outbox.md) explains
 conditional propagation, bounded retries, terminal conflicts and lost replies.
 
 ### Working with the network gone

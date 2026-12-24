@@ -173,6 +173,55 @@ Choose the style your provider supports. Unknown values fail at startup.
 Setting an addressing style does not enable run-through mode.
 Virtual-hosted addressing needs a hostname; for an IP endpoint, the AWS SDK keeps the bucket in the path.
 
+## Optional upstream metadata watcher
+
+For filesystem-like clients that browse many keys, an opt-in watcher keeps a local
+upstream metadata index so online and offline listings do not have to call
+upstream every time:
+
+```sh
+STOW_ENDPOINT=https://s3.example.com STOW_BUCKET=datasets \
+stow-s3 serve --mode run-through \
+  --data-dir /srv/stow/data --cache-dir /srv/stow/cache \
+  --upstream-watch --upstream-watch-interval 30s \
+  --upstream-watch-prefix photos/
+```
+
+Flags and environment defaults:
+
+- `--upstream-watch` (`STOW_UPSTREAM_WATCH=true`) enables the watcher. It requires
+  run-through mode and does nothing in local or offline mode.
+- `--upstream-watch-interval DURATION` (`STOW_UPSTREAM_WATCH_INTERVAL`, default
+  `30s`) is the full-scan interval per scope. Pages within a scan advance at most
+  once per second.
+- `--upstream-watch-prefix PREFIX` (repeatable, `STOW_UPSTREAM_WATCH_PREFIX` for
+  one value) limits each scope. With no prefix, the watcher scans the whole
+  locally created bucket. A listing is served from the index only when its prefix
+  is covered by a completed watched scope; other prefixes fall back to upstream
+  when online.
+- `--upstream-watch-prefetch` (`STOW_UPSTREAM_WATCH_PREFETCH=true`) queues newly
+  found or changed keys for asynchronous body prefetch into the cache.
+
+Behavior and limits:
+
+- The watcher polls only local buckets allowed by `STOW_BUCKET`. It advances one
+  `ListObjectsV2` page of up to 1,000 keys per scope per tick and stops a scan
+  above 100,000 pending keys. Failed scans keep the previous index and retry at
+  the tick cadence.
+- A completed scan replaces that scope's metadata snapshot. New or changed keys
+  update counters and, when prefetch is enabled, a bounded queue (4,096 keys;
+  up to 8 fetches per tick). Upstream deletions evict only the cache copy of the
+  key; local authoritative objects are never removed or overwritten.
+- The metadata index is persisted at `<cache-dir>/upstream-index.json`. Listing
+  entries remain available after a restart, including an offline restart, while
+  body reads still require a cached or prefetched object.
+- `GET`/`HEAD` of an object continues to revalidate online as before; the watcher
+  speeds listings and optional body prefetch rather than per-object revalidation.
+- `/_stow/inspect` reports `watch_enabled`, `watch_scanning`, `watch_scans`,
+  `watch_entries`, `watch_changed`, `watch_deleted`, prefetch counters,
+  `watch_last_ok` and `watch_last_error`. `/_stow/metrics` exports matching
+  `stow_upstream_watch_*` counters and gauges.
+
 ## Live writes
 
 Local data is authoritative. Upstream propagation requires all of these:

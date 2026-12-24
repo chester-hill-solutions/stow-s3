@@ -1,0 +1,38 @@
+namespace stow_blood;
+
+test "upstream watch lists and persists a completed metadata index" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let ok: bool = try {
+            std.sys.Fs.make_dir_all("/cache")?
+            let rt: RunthroughRuntime = RunthroughRuntime.disabled()
+            rt.cache_dir = "/cache"
+            rt.watch_enabled = true
+            let added: bool = rt_watch_add_scope(mut rt, "bucket", "docs/")
+            let idx: Option<u64> = rt_watch_scope_index(rt, "bucket", "docs/")
+            match idx {
+                .Some(value) => {
+                    rt.watch_scopes[value].entries.push(ObjectMeta {
+                        bucket: "bucket", key: "docs/a.txt", version_id: "", size: 5u64, etag: "\"e1\"",
+                        content_type: "text/plain", last_modified: "2026-12-24T00:00:00Z",
+                        metadata: Vec.new<MetaPair>(), checksum_algorithm: "", checksum_value: "",
+                    })
+                    rt.watch_scopes[value].complete = true
+                },
+                .None => {},
+            }
+            runthrough_watch_persist(rt)
+            let loaded: RunthroughRuntime = RunthroughRuntime.disabled()
+            loaded.cache_dir = "/cache"
+            loaded.watch_enabled = true
+            runthrough_watch_load(mut loaded)
+            let listed: bool = match runthrough_watch_list_metas(loaded, "bucket", "docs/") {
+                .Some(items) => items.len() == 1u64 && items[0u64].key == "docs/a.txt" && items[0u64].etag == "\"e1\"",
+                .None => false,
+            }
+            let outside_ok: bool = runthrough_watch_list_metas(loaded, "bucket", "other/") is .None
+            let uncovered_ok: bool = runthrough_watch_list_metas(loaded, "bucket", "") is .None
+            added && listed && outside_ok && uncovered_ok && runthrough_watch_entry_count(loaded) == 1u64
+        } catch { std.sys.IoError { .. } => false }
+        assert ok
+    }
+}

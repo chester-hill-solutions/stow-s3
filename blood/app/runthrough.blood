@@ -64,6 +64,21 @@ pub struct RunthroughRuntime {
     pub evictions: u64,
     pub evictions_held: u64,
     pub provenance: Vec<(str, str, bool, bool)>,
+    pub watch_enabled: bool,
+    pub watch_interval_ns: i64,
+    pub watch_prefixes: Vec<str>,
+    pub watch_prefetch: bool,
+    pub watch_scopes: Vec<WatchScope>,
+    pub watch_cursor: u64,
+    pub watch_prefetch_queue: Vec<(str, str)>,
+    pub watch_scans: u64,
+    pub watch_scanned: u64,
+    pub watch_changed: u64,
+    pub watch_deleted: u64,
+    pub watch_prefetch_ok: u64,
+    pub watch_prefetch_failed: u64,
+    pub watch_last_ok_ns: i64,
+    pub watch_last_error: str,
 }
 
 pub fn RunthroughRuntime.disabled() -> RunthroughRuntime needs { std.sys.Random } {
@@ -92,6 +107,10 @@ pub fn RunthroughRuntime.disabled() -> RunthroughRuntime needs { std.sys.Random 
         evictions: 0u64,
         evictions_held: 0u64,
         provenance: Vec.new<(str, str, bool, bool)>(),
+        watch_enabled: false, watch_interval_ns: 0i64, watch_prefixes: Vec.new<str>(), watch_prefetch: false,
+        watch_scopes: Vec.new<WatchScope>(), watch_cursor: 0u64, watch_prefetch_queue: Vec.new<(str, str)>(),
+        watch_scans: 0u64, watch_scanned: 0u64, watch_changed: 0u64, watch_deleted: 0u64,
+        watch_prefetch_ok: 0u64, watch_prefetch_failed: 0u64, watch_last_ok_ns: 0i64, watch_last_error: "",
     }
 }
 
@@ -303,8 +322,13 @@ pub fn RunthroughRuntime.open(config: UpstreamConfig, cache_dir: str, max_bytes:
         upstream: upstream_copy, cache, cache_dir: cache_dir.clone(), max_bytes, max_objects, ttl_ns,
         entries: Vec.new<CacheEntry>(), hits: 0u64, misses: 0u64, evictions: 0u64, evictions_held: 0u64,
         provenance: loaded.3,
+        watch_enabled: false, watch_interval_ns: 0i64, watch_prefixes: Vec.new<str>(), watch_prefetch: false,
+        watch_scopes: Vec.new<WatchScope>(), watch_cursor: 0u64, watch_prefetch_queue: Vec.new<(str, str)>(),
+        watch_scans: 0u64, watch_scanned: 0u64, watch_changed: 0u64, watch_deleted: 0u64,
+        watch_prefetch_ok: 0u64, watch_prefetch_failed: 0u64, watch_last_ok_ns: 0i64, watch_last_error: "",
     }
     runthrough_reconcile_cache(mut mut_rt)
+    runthrough_watch_load(mut mut_rt)
     Result<RunthroughRuntime, StoreError>.Ok(mut_rt)
 }
 priv fn rt_entry_index(rt: RunthroughRuntime, bucket: str, key: str) -> Option<u64> {
@@ -646,10 +670,22 @@ pub struct CacheSnapshot {
     pub outbox_attempts: u64,
     pub outbox_last_error: str,
     pub outbox_entries: Vec<OutboxEntry>,
+    pub watch_enabled: bool,
+    pub watch_scanning: bool,
+    pub watch_scans: u64,
+    pub watch_entries: u64,
+    pub watch_scanned: u64,
+    pub watch_changed: u64,
+    pub watch_deleted: u64,
+    pub watch_prefetch_ok: u64,
+    pub watch_prefetch_failed: u64,
+    pub watch_prefetch_pending: u64,
+    pub watch_last_ok_ns: i64,
+    pub watch_last_error: str,
 }
 
 pub fn CacheSnapshot.empty() -> CacheSnapshot {
-    CacheSnapshot { hits: 0u64, misses: 0u64, evictions: 0u64, entries: Vec.new<CacheSnapshotEntry>(), outbox_pending: 0u64, outbox_terminal: 0u64, outbox_prepared: 0u64, outbox_attempts: 0u64, outbox_last_error: "", outbox_entries: Vec.new<OutboxEntry>() }
+    CacheSnapshot { hits: 0u64, misses: 0u64, evictions: 0u64, entries: Vec.new<CacheSnapshotEntry>(), outbox_pending: 0u64, outbox_terminal: 0u64, outbox_prepared: 0u64, outbox_attempts: 0u64, outbox_last_error: "", outbox_entries: Vec.new<OutboxEntry>(), watch_enabled: false, watch_scanning: false, watch_scans: 0u64, watch_entries: 0u64, watch_scanned: 0u64, watch_changed: 0u64, watch_deleted: 0u64, watch_prefetch_ok: 0u64, watch_prefetch_failed: 0u64, watch_prefetch_pending: 0u64, watch_last_ok_ns: 0i64, watch_last_error: "" }
 }
 
 pub fn runthrough_snapshot(rt: RunthroughRuntime) -> CacheSnapshot needs { std.sys.Clock } {
@@ -675,7 +711,9 @@ pub fn runthrough_snapshot(rt: RunthroughRuntime) -> CacheSnapshot needs { std.s
     }
     let out_entries: Vec<OutboxEntry> = Vec.new<OutboxEntry>()
     for e in rt.outbox { out_entries.push(rt_outbox_copy(e)) }
-    CacheSnapshot { hits: rt.hits, misses: rt.misses, evictions: rt.evictions, entries, outbox_pending: pending, outbox_terminal: terminal, outbox_prepared: prepared_count, outbox_attempts: rt.outbox_attempts, outbox_last_error: rt.outbox_last_error.clone(), outbox_entries: out_entries }
+    let watch_entries: u64 = runthrough_watch_entry_count(rt)
+    let watch_scanning: bool = runthrough_watch_scanning(rt)
+    CacheSnapshot { hits: rt.hits, misses: rt.misses, evictions: rt.evictions, entries, outbox_pending: pending, outbox_terminal: terminal, outbox_prepared: prepared_count, outbox_attempts: rt.outbox_attempts, outbox_last_error: rt.outbox_last_error.clone(), outbox_entries: out_entries, watch_enabled: rt.watch_enabled, watch_scanning, watch_scans: rt.watch_scans, watch_entries, watch_scanned: rt.watch_scanned, watch_changed: rt.watch_changed, watch_deleted: rt.watch_deleted, watch_prefetch_ok: rt.watch_prefetch_ok, watch_prefetch_failed: rt.watch_prefetch_failed, watch_prefetch_pending: rt.watch_prefetch_queue.len(), watch_last_ok_ns: rt.watch_last_ok_ns, watch_last_error: rt.watch_last_error.clone() }
 }
 
 
@@ -690,8 +728,34 @@ pub fn runthrough_list_metas(rt: RunthroughRuntime, bucket: str, prefix: str) ->
         if e.expires_ns > 0i64 && e.expires_ns <= now_ns { continue }
         cache_items.push(clone_meta(e.meta))
     }
+    let watched: Option<Vec<ObjectMeta>> = runthrough_watch_list_metas(rt, bucket, prefix)
     if rt.offline || !rt_bucket_allowed(rt, bucket) {
-        return cache_items
+        match watched {
+            .Some(items) => {
+                let merged: Vec<ObjectMeta> = Vec.new<ObjectMeta>()
+                for item in items { merged.push(clone_meta(item)) }
+                for item in cache_items {
+                    let seen: bool = false
+                    for existing in merged { if existing.key == item.key { seen = true; break } }
+                    if !seen { merged.push(clone_meta(item)) }
+                }
+                return merged
+            },
+            .None => return cache_items,
+        }
+    }
+    match watched {
+        .Some(items) => {
+            let merged: Vec<ObjectMeta> = Vec.new<ObjectMeta>()
+            for item in items { merged.push(clone_meta(item)) }
+            for item in cache_items {
+                let seen: bool = false
+                for existing in merged { if existing.key == item.key { seen = true; break } }
+                if !seen { merged.push(clone_meta(item)) }
+            }
+            return merged
+        },
+        .None => {},
     }
     let out: Vec<ObjectMeta> = Vec.new<ObjectMeta>()
     let token: str = ""
