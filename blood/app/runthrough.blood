@@ -30,7 +30,11 @@ pub struct OutboxEntry {
     pub last_error: str,
     pub claim_owner: str,
     pub claim_until: str,
+    pub claim_token: u64,
     pub attempted: bool,
+    pub prepared_owner: str,
+    pub prepared_until: str,
+    pub prepared_token: u64,
     pub payload_missing: bool,
 }
 
@@ -43,6 +47,7 @@ pub struct RunthroughRuntime {
     pub outbox_path: str,
     pub outbox: Vec<OutboxEntry>,
     pub outbox_seq: u64,
+    pub outbox_next_token: u64,
     pub outbox_attempts: u64,
     pub outbox_last_error: str,
     pub upstream: UpstreamConfig,
@@ -67,6 +72,7 @@ pub fn RunthroughRuntime.disabled() -> RunthroughRuntime needs { std.sys.Random 
         outbox_path: "",
         outbox: Vec.new<OutboxEntry>(),
         outbox_seq: 0u64,
+        outbox_next_token: 0u64,
         outbox_attempts: 0u64,
         outbox_last_error: "",
         upstream: UpstreamConfig.disabled(),
@@ -115,7 +121,9 @@ priv fn rt_outbox_copy(e: OutboxEntry) -> OutboxEntry {
         if_match: e.if_match.clone(), if_none_match: e.if_none_match.clone(), prepared: e.prepared,
         created_at: e.created_at.clone(), attempts: e.attempts, next_attempt: e.next_attempt.clone(),
         terminal: e.terminal, last_error: e.last_error.clone(), claim_owner: e.claim_owner.clone(),
-        claim_until: e.claim_until.clone(), attempted: e.attempted, payload_missing: e.payload_missing,
+        claim_until: e.claim_until.clone(), claim_token: e.claim_token, attempted: e.attempted,
+        prepared_owner: e.prepared_owner.clone(), prepared_until: e.prepared_until.clone(), prepared_token: e.prepared_token,
+        payload_missing: e.payload_missing,
     }
 }
 
@@ -167,28 +175,33 @@ priv fn rt_parse_outbox_entry(cursor: std.json.Cursor, fallback_id: str) -> Opti
         last_error: rt_cstr_or(cursor, "last_error", ""),
         claim_owner: rt_cstr_or(cursor, "claim_owner", ""),
         claim_until: rt_cstr_or(cursor, "claim_until", ""),
+        claim_token: rt_cu64(cursor, "claim_token") ?? 0u64,
         attempted: rt_cbool(cursor, "attempted") ?? false,
+        prepared_owner: rt_cstr_or(cursor, "prepared_owner", ""),
+        prepared_until: rt_cstr_or(cursor, "prepared_until", ""),
+        prepared_token: rt_cu64(cursor, "prepared_token") ?? 0u64,
         payload_missing: false,
     })
 }
 
-priv fn rt_load_outbox(path: str) -> (Vec<OutboxEntry>, u64) needs { std.sys.Fs } {
+priv fn rt_load_outbox(path: str) -> (Vec<OutboxEntry>, u64, u64) needs { std.sys.Fs } {
     let raw: Option<Vec<u8>> = ws_read_bytes(path.clone())
-    let data: Vec<u8> = match raw { .Some(v) => v, .None => return (Vec.new<OutboxEntry>(), 0u64) }
+    let data: Vec<u8> = match raw { .Some(v) => v, .None => return (Vec.new<OutboxEntry>(), 0u64, 0u64) }
     if op_is_proto(data.view_of()) {
-        let decoded: (Vec<OutboxEntry>, u64) = op_decode_proto(data.view_of())
+        let decoded: (Vec<OutboxEntry>, u64, u64) = op_decode_proto(data.view_of())
         let entries: Vec<OutboxEntry> = op_overlay_extras(path, decoded.0)
-        return (entries, decoded.1)
+        return (entries, decoded.1, decoded.2)
     }
     let text: str = std.text.from_utf8_lossy(data.view_of())
     rt_load_outbox_json(text)
 }
 
-priv fn rt_load_outbox_json(raw: str) -> (Vec<OutboxEntry>, u64) {
+priv fn rt_load_outbox_json(raw: str) -> (Vec<OutboxEntry>, u64, u64) {
     let loaded: Vec<OutboxEntry> = Vec.new<OutboxEntry>()
     let bytes: Vec<u8> = std.bytes.of_str(raw)
     let root: std.json.Cursor = std.json.Cursor.new(bytes)
     let seq: u64 = rt_cu64(root, "seq") ?? 0u64
+    let next_token: u64 = rt_cu64(root, "next_token") ?? 0u64
     let entries_field: Option<std.json.Cursor> = try { root.opt_field("entries")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
     match entries_field {
         .None => {
@@ -232,11 +245,14 @@ priv fn rt_load_outbox_json(raw: str) -> (Vec<OutboxEntry>, u64) {
         },
     }
     let max_seq: u64 = seq
-    for e in loaded {
+    let max_token: u64 = next_token
+    for e in loaded.clone() {
         let parsed: u64 = rt_parse_seq(e.id.clone())
         if parsed > max_seq { max_seq = parsed }
+        if e.claim_token > max_token { max_token = e.claim_token }
+        if e.prepared_token > max_token { max_token = e.prepared_token }
     }
-    (loaded, max_seq)
+    (loaded, max_seq, max_token)
 }
 
 pub fn RunthroughRuntime.open(config: UpstreamConfig, cache_dir: str, max_bytes: u64, max_objects: u64, ttl_ns: i64, offline: bool, revalidate: bool) -> Result<RunthroughRuntime, StoreError> needs { std.sys.Fs, std.sys.Random } {
@@ -250,10 +266,10 @@ pub fn RunthroughRuntime.open(config: UpstreamConfig, cache_dir: str, max_bytes:
         virtual_hosted: config.virtual_hosted, allow_insecure_http: config.allow_insecure_http,
     }
     let outbox_path: str = std.path.join(cache_dir, "outbox.json")
-    let loaded: (Vec<OutboxEntry>, u64) = rt_load_outbox(outbox_path.clone())
+    let loaded: (Vec<OutboxEntry>, u64, u64) = rt_load_outbox(outbox_path.clone())
     Result<RunthroughRuntime, StoreError>.Ok(RunthroughRuntime {
         enabled: true, offline, revalidate, allow_live_writes: false, policy: "readThroughCache", outbox_path,
-        outbox: loaded.0, outbox_seq: loaded.1, outbox_attempts: 0u64, outbox_last_error: "",
+        outbox: loaded.0, outbox_seq: loaded.1, outbox_next_token: loaded.2, outbox_attempts: 0u64, outbox_last_error: "",
         upstream: upstream_copy, cache, cache_dir: cache_dir.clone(), max_bytes, max_objects, ttl_ns,
         entries: Vec.new<CacheEntry>(), hits: 0u64, misses: 0u64, evictions: 0u64,
     })
@@ -439,13 +455,14 @@ pub struct CacheSnapshot {
     pub entries: Vec<CacheSnapshotEntry>,
     pub outbox_pending: u64,
     pub outbox_terminal: u64,
+    pub outbox_prepared: u64,
     pub outbox_attempts: u64,
     pub outbox_last_error: str,
     pub outbox_entries: Vec<OutboxEntry>,
 }
 
 pub fn CacheSnapshot.empty() -> CacheSnapshot {
-    CacheSnapshot { hits: 0u64, misses: 0u64, evictions: 0u64, entries: Vec.new<CacheSnapshotEntry>(), outbox_pending: 0u64, outbox_terminal: 0u64, outbox_attempts: 0u64, outbox_last_error: "", outbox_entries: Vec.new<OutboxEntry>() }
+    CacheSnapshot { hits: 0u64, misses: 0u64, evictions: 0u64, entries: Vec.new<CacheSnapshotEntry>(), outbox_pending: 0u64, outbox_terminal: 0u64, outbox_prepared: 0u64, outbox_attempts: 0u64, outbox_last_error: "", outbox_entries: Vec.new<OutboxEntry>() }
 }
 
 pub fn runthrough_snapshot(rt: RunthroughRuntime) -> CacheSnapshot needs { std.sys.Clock } {
@@ -460,12 +477,13 @@ pub fn runthrough_snapshot(rt: RunthroughRuntime) -> CacheSnapshot needs { std.s
     }
     let pending: u64 = 0u64
     let terminal: u64 = 0u64
+    let prepared_count: u64 = 0u64
     for e in rt.outbox {
-        if e.terminal { terminal += 1u64 } else { pending += 1u64 }
+        if e.prepared { prepared_count += 1u64 } else if e.terminal { terminal += 1u64 } else { pending += 1u64 }
     }
     let out_entries: Vec<OutboxEntry> = Vec.new<OutboxEntry>()
     for e in rt.outbox { out_entries.push(rt_outbox_copy(e)) }
-    CacheSnapshot { hits: rt.hits, misses: rt.misses, evictions: rt.evictions, entries, outbox_pending: pending, outbox_terminal: terminal, outbox_attempts: rt.outbox_attempts, outbox_last_error: rt.outbox_last_error.clone(), outbox_entries: out_entries }
+    CacheSnapshot { hits: rt.hits, misses: rt.misses, evictions: rt.evictions, entries, outbox_pending: pending, outbox_terminal: terminal, outbox_prepared: prepared_count, outbox_attempts: rt.outbox_attempts, outbox_last_error: rt.outbox_last_error.clone(), outbox_entries: out_entries }
 }
 
 
@@ -562,7 +580,7 @@ priv fn outbox_entry_json(e: OutboxEntry) -> str {
 
 priv fn outbox_persist(rt: RunthroughRuntime) needs { std.sys.Fs } {
     if rt.outbox_path == "" { return }
-    let encoded: Vec<u8> = op_encode_proto(rt.outbox, rt.outbox_seq)
+    let encoded: Vec<u8> = op_encode_proto(rt.outbox, rt.outbox_seq, rt.outbox_next_token)
     let _ = try { std.sys.Fs.write_atomic(rt.outbox_path, encoded.view_of())?; true }
         catch { std.sys.IoError { .. } => false }
     op_persist_extras(rt.outbox_path, rt.outbox)
@@ -602,6 +620,71 @@ priv fn rt_meta_equal(a: Vec<MetaPair>, b: Vec<MetaPair>) -> bool {
     true
 }
 
+priv fn rt_parse_timestamp_ns(text: str) -> Option<i64> {
+    if text == "" || text == "0001-01-01T00:00:00Z" || text.starts_with("0001-01-01T") {
+        return Option<i64>.None
+    }
+    match try { Option<std.time.Timestamp>.Some(std.time.parse_rfc3339(text)?) } catch { std.Malformed { .. } => Option<std.time.Timestamp>.None } {
+        .Some(ts) => Option<i64>.Some(ts.ns),
+        .None => Option<i64>.None,
+    }
+}
+
+priv fn rt_outbox_due(e: OutboxEntry, now_ns: i64) -> bool {
+    match rt_parse_timestamp_ns(e.next_attempt.clone()) {
+        .Some(ts_ns) => now_ns >= ts_ns,
+        .None => true,
+    }
+}
+
+priv fn rt_outbox_delay_ns(prior_attempts: u64) -> i64 {
+    let attempts: u64 = if prior_attempts < 1u64 { 1u64 } else if prior_attempts > 6u64 { 6u64 } else { prior_attempts }
+    let ceiling_raw: u64 = 1_000_000_000u64 << (attempts - 1u64)
+    let ceiling: i64 = ceiling_raw.to_i64()
+    let floor: i64 = ceiling / 2i64
+    floor + (ceiling - floor) / 2i64
+}
+
+priv fn rt_upstream_http_status(message: str) -> i64 {
+    let lower: str = std.text.lower(message.clone())
+    let marker: str = "http "
+    match try { Option<u64>.Some(lower.find(marker)?) } catch { std.NotFound { .. } => Option<u64>.None } {
+        .None => 0i64,
+        .Some(pos) => {
+            let rest: str = lower[pos + marker.len..lower.len()].clone()
+            let end: u64 = 0u64
+            for i in 0..rest.len() {
+                let c: u8 = rest.byte(i)
+                if c >= 48u8 && c <= 57u8 {
+                    end = i + 1u64
+                } else if end > 0u64 {
+                    break
+                } else {
+                    break
+                }
+            }
+            if end == 0u64 { return 0i64 }
+            let digits: str = rest[0u64..end].clone()
+            match try { Option<i64>.Some(std.num.parse_i64(digits)?) } catch { std.Malformed { .. } => Option<i64>.None, std.Overflow { .. } => Option<i64>.None } {
+                .Some(v) => v,
+                .None => 0i64,
+            }
+        },
+    }
+}
+
+priv fn rt_outbox_error_terminal(e: StoreError) -> bool {
+    if e.code == "PreconditionFailed" || e.code == "InvalidRequest" || e.code == "ChecksumMismatch" || e.code == "InvalidKey" {
+        return true
+    }
+    if e.code == "UpstreamError" {
+        let status: i64 = rt_upstream_http_status(e.message.clone())
+        if status >= 400i64 && status < 500i64 && status != 408i64 && status != 429i64 {
+            return true
+        }
+    }
+    false
+}
 priv fn rt_outbox_reconcile(rt: RunthroughRuntime, index: u64) -> bool needs { http.Client, std.sys.Clock } {
     let entry: OutboxEntry = rt.outbox[index]
     if entry.operation == "put" {
@@ -640,14 +723,18 @@ pub fn runthrough_outbox_process(mut rt: RunthroughRuntime, id: str) -> () needs
         .Some(value) => value,
         .None => return,
     }
+    if rt.outbox[index].prepared { return }
+    let now_ns: i64 = std.time.wall_ns()
+    if !rt_outbox_due(rt.outbox[index], now_ns) { return }
     let operation: str = rt.outbox[index].operation.clone()
     let bucket: str = rt.outbox[index].bucket.clone()
     let key: str = rt.outbox[index].key.clone()
     for i in 0..index {
-        if !rt.outbox[i].terminal && rt.outbox[i].bucket == bucket && rt.outbox[i].key == key {
+        if !rt.outbox[i].terminal && !rt.outbox[i].prepared && rt.outbox[i].bucket == bucket && rt.outbox[i].key == key {
             return
         }
     }
+    let prior_attempts: u64 = rt.outbox[index].attempts
     let attempted_before: bool = rt.outbox[index].attempted
     if attempted_before {
         if rt_outbox_reconcile(rt, index) {
@@ -682,8 +769,15 @@ pub fn runthrough_outbox_process(mut rt: RunthroughRuntime, id: str) -> () needs
             rt_outbox_drop(mut rt, index)
         },
         .Err(e) => {
+            let terminal: bool = rt_outbox_error_terminal(e)
             rt.outbox[index].last_error = e.message.clone()
-            rt.outbox[index].terminal = e.code == "PreconditionFailed"
+            rt.outbox[index].terminal = terminal
+            if terminal {
+                rt.outbox[index].next_attempt = ""
+            } else {
+                let retry_ns: i64 = std.time.wall_ns() + rt_outbox_delay_ns(prior_attempts)
+                rt.outbox[index].next_attempt = std.time.format_rfc3339(std.time.Timestamp { ns: retry_ns })
+            }
             rt.outbox_last_error = e.message.clone()
             outbox_persist(rt)
         },
@@ -701,7 +795,8 @@ pub fn runthrough_outbox_enqueue(mut rt: RunthroughRuntime, operation: str, buck
         source_bucket: "", source_key: "", version: "", content_type: content_type.clone(),
         metadata: clone_pairs(metadata), data: encoded, if_match: if_match.clone(), if_none_match: if_none_match.clone(),
         prepared: false, created_at, attempts: 0u64, next_attempt: "", terminal: false, last_error: "",
-        claim_owner: "", claim_until: "", attempted: false, payload_missing: false,
+        claim_owner: "", claim_until: "", claim_token: 0u64, attempted: false,
+        prepared_owner: "", prepared_until: "", prepared_token: 0u64, payload_missing: false,
     })
     outbox_persist(rt)
     runthrough_outbox_process(mut rt, id)
@@ -709,8 +804,9 @@ pub fn runthrough_outbox_enqueue(mut rt: RunthroughRuntime, operation: str, buck
 
 pub fn runthrough_retry_outbox(mut rt: RunthroughRuntime) -> bool needs { std.sys.Fs, std.sys.Clock, http.Client } {
     let ids: Vec<str> = Vec.new<str>()
+    let now_ns: i64 = std.time.wall_ns()
     for e in rt.outbox {
-        if !e.terminal { ids.push(e.id.clone()) }
+        if !e.terminal && !e.prepared && rt_outbox_due(e, now_ns) { ids.push(e.id.clone()) }
     }
     for id in ids { runthrough_outbox_process(mut rt, id) }
     true

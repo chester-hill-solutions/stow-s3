@@ -55,11 +55,22 @@ priv fn op_encode_entry(e: OutboxEntry) -> Vec<u8> {
     op_write_bytes_field(mut out, 18u64, e.claim_owner)
     let claim_until: str = if e.claim_until == "0001-01-01T00:00:00Z" { "" } else { e.claim_until.clone() }
     op_write_bytes_field(mut out, 19u64, claim_until)
+    if e.claim_token > 0u64 {
+        op_write_tag(mut out, 20u64, 0u64)
+        op_write_varint(mut out, e.claim_token)
+    }
     op_write_bool_field(mut out, 21u64, e.attempted)
+    op_write_bytes_field(mut out, 22u64, e.prepared_owner)
+    let prepared_until: str = if e.prepared_until == "0001-01-01T00:00:00Z" { "" } else { e.prepared_until.clone() }
+    op_write_bytes_field(mut out, 23u64, prepared_until)
+    if e.prepared_token > 0u64 {
+        op_write_tag(mut out, 24u64, 0u64)
+        op_write_varint(mut out, e.prepared_token)
+    }
     out
 }
 
-priv fn op_encode_proto(entries: Vec<OutboxEntry>, seq: u64) -> Vec<u8> {
+priv fn op_encode_proto(entries: Vec<OutboxEntry>, seq: u64, next_token: u64) -> Vec<u8> {
     let sorted: Vec<OutboxEntry> = Vec.new<OutboxEntry>()
     for e in entries { sorted.push(rt_outbox_copy(e)) }
     sorted.sort_by(|a: OutboxEntry, b: OutboxEntry| -> std.Ordering { a.id.cmp(b.id) })
@@ -76,6 +87,10 @@ priv fn op_encode_proto(entries: Vec<OutboxEntry>, seq: u64) -> Vec<u8> {
     if seq > 0u64 {
         op_write_tag(mut payload, 5u64, 0u64)
         op_write_varint(mut payload, seq)
+    }
+    if next_token > 0u64 {
+        op_write_tag(mut payload, 6u64, 0u64)
+        op_write_varint(mut payload, next_token)
     }
     let out: Vec<u8> = Vec.new<u8>()
     let magic: Vec<u8> = std.bytes.of_str("STOWOUT4")
@@ -122,7 +137,8 @@ priv fn op_decode_entry(data: [u8]) -> Option<OutboxEntry> {
         id: "", operation: "", bucket: "", key: "", source_bucket: "", source_key: "", version: "",
         content_type: "", metadata: Vec.new<MetaPair>(), data: "", if_match: "", if_none_match: "",
         prepared: false, created_at: "", attempts: 0u64, next_attempt: "", terminal: false,
-        last_error: "", claim_owner: "", claim_until: "", attempted: false, payload_missing: false,
+        last_error: "", claim_owner: "", claim_until: "", claim_token: 0u64, attempted: false,
+        prepared_owner: "", prepared_until: "", prepared_token: 0u64, payload_missing: false,
     }
     let identity: str = ""
     let upstream_version: str = ""
@@ -153,6 +169,8 @@ priv fn op_decode_entry(data: [u8]) -> Option<OutboxEntry> {
             else if field == 16u64 { entry.last_error = text }
             else if field == 18u64 { entry.claim_owner = text }
             else if field == 19u64 { if text != "0001-01-01T00:00:00Z" { entry.claim_until = text } }
+            else if field == 22u64 { entry.prepared_owner = text }
+            else if field == 23u64 { if text != "0001-01-01T00:00:00Z" { entry.prepared_until = text } }
             at = next_at
         } else if wire == 0u64 {
             let val_res: Option<(u64, u64)> = op_read_varint(data, at)
@@ -161,7 +179,9 @@ priv fn op_decode_entry(data: [u8]) -> Option<OutboxEntry> {
             else if field == 12u64 { entry.prepared = raw != 0u64 }
             else if field == 14u64 { entry.attempts = raw >> 1u64 }
             else if field == 17u64 { entry.terminal = raw != 0u64 }
+            else if field == 20u64 { entry.claim_token = raw }
             else if field == 21u64 { entry.attempted = raw != 0u64 }
+            else if field == 24u64 { entry.prepared_token = raw }
             at = next_at
         } else if wire == 1u64 {
             if at + 8u64 > data.len { return Option<OutboxEntry>.None }
@@ -189,34 +209,36 @@ priv fn op_is_proto(data: [u8]) -> bool {
     true
 }
 
-priv fn op_decode_proto(data: [u8]) -> (Vec<OutboxEntry>, u64) {
+priv fn op_decode_proto(data: [u8]) -> (Vec<OutboxEntry>, u64, u64) {
     let entries: Vec<OutboxEntry> = Vec.new<OutboxEntry>()
     let magic: Vec<u8> = std.bytes.of_str("STOWOUT4")
-    if data.len < 12u64 { return (entries, 0u64) }
+    if data.len < 12u64 { return (entries, 0u64, 0u64) }
     for i in 0..8u64 {
-        if data[i] != magic[i] { return (entries, 0u64) }
+        if data[i] != magic[i] { return (entries, 0u64, 0u64) }
     }
     let payload_len: u64 = data[8u64].to_u64() | (data[9u64].to_u64() << 8u64) | (data[10u64].to_u64() << 16u64) | (data[11u64].to_u64() << 24u64)
-    if payload_len != data.len - 12u64 { return (entries, 0u64) }
+    if payload_len != data.len - 12u64 { return (entries, 0u64, 0u64) }
     let payload: [u8] = op_slice(data, 12u64, data.len)
     let seq: u64 = 0u64
+    let next_token: u64 = 0u64
     let version_ok: bool = false
     let at: u64 = 0u64
     while at < payload.len {
         let tag_res: Option<(u64, u64)> = op_read_varint(payload, at)
-        let (tag, next): (u64, u64) = match tag_res { .Some(v) => v, .None => return (Vec.new<OutboxEntry>(), 0u64) }
+        let (tag, next): (u64, u64) = match tag_res { .Some(v) => v, .None => return (Vec.new<OutboxEntry>(), 0u64, 0u64) }
         let field: u64 = tag >> 3u64
         let wire: u64 = tag & 7u64
         at = next
         if wire == 0u64 {
             let val_res: Option<(u64, u64)> = op_read_varint(payload, at)
-            let (value, next_at): (u64, u64) = match val_res { .Some(v) => v, .None => return (Vec.new<OutboxEntry>(), 0u64) }
+            let (value, next_at): (u64, u64) = match val_res { .Some(v) => v, .None => return (Vec.new<OutboxEntry>(), 0u64, 0u64) }
             if field == 1u64 { version_ok = value == 4u64 }
             else if field == 5u64 { seq = value }
+            else if field == 6u64 { next_token = value }
             at = next_at
         } else if wire == 2u64 {
             let len_res: Option<(u64, u64, u64)> = op_read_len(payload, at)
-            let (start, end, next_at): (u64, u64, u64) = match len_res { .Some(v) => v, .None => return (Vec.new<OutboxEntry>(), 0u64) }
+            let (start, end, next_at): (u64, u64, u64) = match len_res { .Some(v) => v, .None => return (Vec.new<OutboxEntry>(), 0u64, 0u64) }
             if field == 3u64 || field == 4u64 {
                 let slice: [u8] = op_slice(payload, start, end)
                 match op_decode_entry(slice) {
@@ -224,22 +246,22 @@ priv fn op_decode_proto(data: [u8]) -> (Vec<OutboxEntry>, u64) {
                         if field == 4u64 { e.prepared = true }
                         entries.push(e)
                     },
-                    .None => return (Vec.new<OutboxEntry>(), 0u64),
+                    .None => return (Vec.new<OutboxEntry>(), 0u64, 0u64),
                 }
             }
             at = next_at
         } else if wire == 1u64 {
-            if at + 8u64 > payload.len { return (Vec.new<OutboxEntry>(), 0u64) }
+            if at + 8u64 > payload.len { return (Vec.new<OutboxEntry>(), 0u64, 0u64) }
             at += 8u64
         } else if wire == 5u64 {
-            if at + 4u64 > payload.len { return (Vec.new<OutboxEntry>(), 0u64) }
+            if at + 4u64 > payload.len { return (Vec.new<OutboxEntry>(), 0u64, 0u64) }
             at += 4u64
         } else {
-            return (Vec.new<OutboxEntry>(), 0u64)
+            return (Vec.new<OutboxEntry>(), 0u64, 0u64)
         }
     }
-    if !version_ok { return (Vec.new<OutboxEntry>(), 0u64) }
-    (entries, seq)
+    if !version_ok { return (Vec.new<OutboxEntry>(), 0u64, 0u64) }
+    (entries, seq, next_token)
 }
 
 priv fn op_extras_path(outbox_path: str) -> str { "${outbox_path}.extras.json" }
@@ -301,7 +323,9 @@ priv fn op_overlay_extras(outbox_path: str, entries: Vec<OutboxEntry>) -> Vec<Ou
                     source_bucket: out_entry.source_bucket.clone(), source_key: out_entry.source_key.clone(), version: out_entry.version.clone(),
                     content_type: extra.1.clone(), metadata: clone_pairs(extra.2), data: extra.3.clone(), if_match: extra.4.clone(), if_none_match: extra.5.clone(),
                     prepared: out_entry.prepared, created_at: out_entry.created_at.clone(), attempts: out_entry.attempts, next_attempt: out_entry.next_attempt.clone(),
-                    terminal: out_entry.terminal, last_error: out_entry.last_error.clone(), claim_owner: out_entry.claim_owner.clone(), claim_until: out_entry.claim_until.clone(), attempted: out_entry.attempted, payload_missing: false,
+                    terminal: out_entry.terminal, last_error: out_entry.last_error.clone(), claim_owner: out_entry.claim_owner.clone(), claim_until: out_entry.claim_until.clone(),
+                    claim_token: out_entry.claim_token, attempted: out_entry.attempted, prepared_owner: out_entry.prepared_owner.clone(), prepared_until: out_entry.prepared_until.clone(),
+                    prepared_token: out_entry.prepared_token, payload_missing: false,
                 }
                 break
             }
@@ -312,7 +336,9 @@ priv fn op_overlay_extras(outbox_path: str, entries: Vec<OutboxEntry>) -> Vec<Ou
                 source_bucket: out_entry.source_bucket.clone(), source_key: out_entry.source_key.clone(), version: out_entry.version.clone(),
                 content_type: out_entry.content_type.clone(), metadata: clone_pairs(out_entry.metadata), data: out_entry.data.clone(), if_match: out_entry.if_match.clone(), if_none_match: out_entry.if_none_match.clone(),
                 prepared: out_entry.prepared, created_at: out_entry.created_at.clone(), attempts: out_entry.attempts, next_attempt: out_entry.next_attempt.clone(),
-                terminal: out_entry.terminal, last_error: out_entry.last_error.clone(), claim_owner: out_entry.claim_owner.clone(), claim_until: out_entry.claim_until.clone(), attempted: out_entry.attempted, payload_missing: true,
+                terminal: out_entry.terminal, last_error: out_entry.last_error.clone(), claim_owner: out_entry.claim_owner.clone(), claim_until: out_entry.claim_until.clone(),
+                claim_token: out_entry.claim_token, attempted: out_entry.attempted, prepared_owner: out_entry.prepared_owner.clone(), prepared_until: out_entry.prepared_until.clone(),
+                prepared_token: out_entry.prepared_token, payload_missing: true,
             }
         }
         out.push(out_entry)

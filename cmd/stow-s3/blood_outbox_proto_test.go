@@ -179,3 +179,61 @@ func TestBloodOutboxProtoReadAndWrite(t *testing.T) {
 	bloodOutboxGoWritesBloodReads(t)
 	bloodOutboxBloodWritesGoReads(t)
 }
+
+func TestBloodOutboxProtoPreparedAndFencingRoundTrip(t *testing.T) {
+	cacheDir := t.TempDir()
+	path := filepath.Join(cacheDir, "outbox.json")
+	out, err := runthrough.NewFileOutbox(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := out.Enqueue(runthrough.OutboxEntry{ID: "outbox-1", Operation: runthrough.OutboxPut, Bucket: "bucket", Key: "active", CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := out.PrepareOwned(runthrough.OutboxEntry{ID: "outbox-2", Operation: runthrough.OutboxPut, Bucket: "bucket", Key: "prepared"}, "owner-1", time.Hour)
+	if err != nil || prepared.PreparedToken == 0 {
+		t.Fatalf("prepare owned=%+v err=%v", prepared, err)
+	}
+	if err := out.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fields, _ := startTestBlood(t, []string{"STOW_ENDPOINT=http://127.0.0.1:1", "STOW_ACCESS_KEY_ID=AK", "STOW_SECRET_ACCESS_KEY=SK"}, "serve", "--port", "0", "--data-dir", t.TempDir(), "--mode", "run-through", "--cache-dir", cacheDir, "--offline", "--admin-token", "admin-secret")
+	endpoint := fields["endpoint"]
+	resp, err := http.Get(endpoint + "/_stow/inspect")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	var inspect struct {
+		OutboxPending  int              `json:"outbox_pending"`
+		OutboxEntries  []map[string]any `json:"outbox_entries"`
+		OutboxPrepared []map[string]any `json:"outbox_prepared"`
+	}
+	if err := json.Unmarshal(body, &inspect); err != nil {
+		t.Fatalf("inspect: %v %s", err, body)
+	}
+	if inspect.OutboxPending != 1 || len(inspect.OutboxEntries) != 1 || inspect.OutboxEntries[0]["id"] != "outbox-1" || len(inspect.OutboxPrepared) != 1 || inspect.OutboxPrepared[0]["id"] != "outbox-2" || inspect.OutboxPrepared[0]["prepared"] != true {
+		t.Fatalf("inspect=%s", body)
+	}
+	discardReq, _ := http.NewRequest(http.MethodPost, endpoint+"/_stow/outbox/discard?id=outbox-1", nil)
+	discardReq.Header.Set("X-Stow-Admin", "admin-secret")
+	discardResp, err := http.DefaultClient.Do(discardReq)
+	if err != nil || discardResp.StatusCode != 200 {
+		body, _ := io.ReadAll(discardResp.Body)
+		t.Fatalf("discard status=%v body=%q err=%v", discardResp.StatusCode, body, err)
+	}
+	_ = discardResp.Body.Close()
+	reopened, err := runthrough.NewFileOutbox(path)
+	if err != nil {
+		t.Fatalf("Go rereads Blood-written outbox: %v", err)
+	}
+	preparedEntries, err := reopened.PreparedSnapshot()
+	if err != nil || len(preparedEntries) != 1 || preparedEntries[0].ID != "outbox-2" || preparedEntries[0].PreparedToken != prepared.PreparedToken || preparedEntries[0].PreparedOwner != "owner-1" || preparedEntries[0].PreparedUntil.IsZero() {
+		t.Fatalf("prepared after Blood write=%+v err=%v", preparedEntries, err)
+	}
+	next, err := reopened.PrepareOwned(runthrough.OutboxEntry{ID: "outbox-3", Operation: runthrough.OutboxPut, Bucket: "bucket", Key: "next"}, "owner-2", time.Hour)
+	if err != nil || next.PreparedToken <= prepared.PreparedToken {
+		t.Fatalf("fencing token not preserved: prior=%d next=%+v err=%v", prepared.PreparedToken, next, err)
+	}
+}

@@ -566,11 +566,11 @@ Workspace registries, checkpoints, tar.gz archives, handoff references and delta
 documents are Go-compatible in both directions, and `workspace serve` exposes an
 authenticated loopback S3 endpoint over the workspace directory. Live-write
 outboxes use the durable journal (framed protobuf schema 4 with Go-compatible
-legacy JSON migration), per-key ordering, retry/discard routes and lost-reply
-reconciliation. Portable object checkpoints, capture deadlines, checkpoint policy
+legacy JSON migration, fencing/prepared fields and retry backoff scheduling),
+per-key ordering, retry/discard routes and lost-reply reconciliation. Portable object checkpoints, capture deadlines, checkpoint policy
 files and Go-compatible file-save barriers are also implemented. The remaining
 parity gaps are narrow: remaining policy/authorization surfaces, MCP observation
-concurrency semantics and run-through outbox prepared claims/backoff. See
+concurrency semantics and run-through prepared outbox recovery. See
 [blood/README.md](blood/README.md) for
 the architecture, wire protocol and test commands.
 
