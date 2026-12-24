@@ -6,3 +6,6 @@ export function sharedWasmHost(): () => NodeWasmHost {
   after(async () => { await host.close(); });
   return () => host;
 }
+
+export const hasWasmJspi = typeof Reflect.get(WebAssembly, "Suspending") === "function";
+export const jspiSkip = hasWasmJspi ? false : "host-backed runtime requires WebAssembly JSPI (Node 24+)";

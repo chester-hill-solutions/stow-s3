@@ -605,8 +605,13 @@ interface EmbeddedStreamPutOptions  extends EmbeddedPutOptions {
 ```ts
 interface HostObjectStoreBridge {
   call(metadata: string, data: Uint8Array<ArrayBufferLike>): Promise<EmbeddedBinaryResponse>;
+  checkConditions?: ((metadata: string) => string) | undefined;
 }
 ```
+
+| Field | Type | Optional | Description |
+| --- | --- | --- | --- |
+| `checkConditions` | `((metadata: string) => string) \| undefined` | Yes |  |
 
 ### HostObjectStoreBridge.call
 

@@ -860,7 +860,8 @@ To update the toolchain, change both version files, rebuild, and commit the outp
 
 | Folder | Contents |
 | --- | --- |
-| [cmd/](cmd) | WebAssembly bridge entry point for the Go API surface |
+| [blood/](blood/README.md) | Blood server, CLI, workspace, MCP and WASM implementations |
+| [blood/wasm/](blood/wasm) | Blood WASM runtime for Node and browser hosts |
 | [pkg/stow/](pkg/stow) | Public Go API surface |
 | [internal/](internal) | Go API internals (embedded runtime, S3 facade, storage and workspace) |
 | [packages/](packages) | TypeScript, Python and native platform packages |

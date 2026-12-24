@@ -1,0 +1,106 @@
+/// JS host bridge for the Blood WASM runtime: JSPI-backed async host calls,
+/// time and random imports, plus the JSPI-safe service layers the core uses.
+namespace stow_wasm;
+
+pub shareable extern service WasmHost {
+    fn stow_wall_ns() -> i64 = "stow_wall_ns";
+    fn stow_mono_ns() -> u64 = "stow_mono_ns";
+    fn stow_random(mut buf: [u8]) -> u64 = "stow_random";
+    fn stow_deliver(meta: [u8], data: [u8], has_data: u32) = "stow_deliver";
+    fn stow_host_call(host_id: u64, meta: [u8], data: [u8]) -> u64 = "stow_host_call";
+    fn stow_host_meta_len(token: u64) -> u64 = "stow_host_meta_len";
+    fn stow_host_data_len(token: u64) -> u64 = "stow_host_data_len";
+    fn stow_host_copy_meta(token: u64, mut out: [u8]) -> u64 = "stow_host_copy_meta";
+    fn stow_host_copy_data(token: u64, mut out: [u8]) -> u64 = "stow_host_copy_data";
+    fn stow_host_release(token: u64) = "stow_host_release";
+}
+
+pub layer WasmClock: std.sys.Clock needs { WasmHost } {
+    fn now() -> u64 { WasmHost.stow_mono_ns() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: WasmHost.stow_wall_ns() } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0i64 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+pub layer WasmRandom: std.sys.Random needs { WasmHost } {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let out: Vec<u8> = Vec.new<u8>()
+        for _ in 0..n { out.push(0u8) }
+        if n > 0u64 { let _ = WasmHost.stow_random(mut out) }
+        out
+    }
+}
+
+pub struct HostReply {
+    pub ok: bool,
+    pub code: str,
+    pub message: str,
+    pub result: str,
+    pub data: Vec<u8>,
+}
+
+priv fn host_error_code(code: str) -> str {
+    if code == "bucket_not_found" || code == "bucket_exists" || code == "bucket_not_empty"
+        || code == "object_not_found" || code == "precondition_failed" || code == "quota_exceeded"
+        || code == "closed" {
+        return code.clone()
+    }
+    "runtime_error"
+}
+
+pub fn bytes_zeroed(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new<u8>()
+    for _ in 0..n { out.push(0u8) }
+    out
+}
+
+pub fn host_call(host_id: u64, request_json: str, data: Vec<u8>) -> HostReply needs { WasmHost } {
+    let req_bytes: Vec<u8> = std.bytes.of_str(request_json)
+    let token: u64 = WasmHost.stow_host_call(host_id, req_bytes.view_of(), data.view_of())
+    let meta_len: u64 = WasmHost.stow_host_meta_len(token)
+    let data_len: u64 = WasmHost.stow_host_data_len(token)
+    let meta: Vec<u8> = bytes_zeroed(meta_len)
+    let reply_data: Vec<u8> = bytes_zeroed(data_len)
+    if meta_len > 0u64 { let _ = WasmHost.stow_host_copy_meta(token, mut meta) }
+    if data_len > 0u64 { let _ = WasmHost.stow_host_copy_data(token, mut reply_data) }
+    WasmHost.stow_host_release(token)
+    if meta_len == 0u64 || data_len > 262144u64 {
+        return HostReply { ok: false, code: "runtime_error", message: "host store returned an invalid or oversized payload", result: "", data: Vec.new<u8>() }
+    }
+    let cur: std.json.Cursor = std.json.Cursor.new(meta.view_of())
+    let version: u64 = try { cur.u64_or("version", 0u64)? } catch { std.json.Bad { .. } => 0u64 }
+    if version != 2u64 {
+        return HostReply { ok: false, code: "runtime_error", message: "host store returned an unsupported response version", result: "", data: Vec.new<u8>() }
+    }
+    let ok: bool = try { cur.bool_or("ok", false)? } catch { std.json.Bad { .. } => false }
+    if !ok {
+        let code: str = "runtime_error"
+        let message: str = "host store failed"
+        let err_field: Option<std.json.Cursor> = try { cur.opt_field("error")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+        match err_field {
+            .Some(err) => {
+                let raw_code: str = try { err.str_or("code", "runtime_error")? } catch { std.json.Bad { .. } => "runtime_error" }
+                let raw_msg: str = try { err.str_or("message", "host store failed")? } catch { std.json.Bad { .. } => "host store failed" }
+                let mapped: str = host_error_code(raw_code)
+                if mapped == "runtime_error" {
+                    message = "host store ${raw_code}: ${raw_msg}"
+                } else {
+                    message = raw_msg.clone()
+                }
+                code = mapped
+            },
+            .None => {},
+        }
+        return HostReply { ok: false, code, message, result: "", data: Vec.new<u8>() }
+    }
+    let result: str = "null"
+    let result_field: Option<std.json.Cursor> = try { cur.opt_field("result")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
+    match result_field {
+        .Some(value) => {
+            let raw: [u8] = try { value.raw()? } catch { std.json.Bad { .. } => std.bytes.of_str("null").view_of() }
+            result = std.text.from_utf8_lossy(raw)
+        },
+        .None => {},
+    }
+    HostReply { ok: true, code: "", message: "", result, data: reply_data }
+}

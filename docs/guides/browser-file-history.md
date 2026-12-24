@@ -129,7 +129,7 @@ npx playwright install chromium
 npm run test:browser
 ```
 
-The tests use real Go WASM, IndexedDB, transactions and Web Locks. They exercise
+The tests use real Blood WASM, IndexedDB, transactions and Web Locks. They exercise
 offline app reload, retained undo/redo, transaction aborts, quota rollback,
 competing tabs, lost remote responses, failed acknowledgements, and conflicting
 writers. The local suite uses a private native S3 fixture; the direct-provider

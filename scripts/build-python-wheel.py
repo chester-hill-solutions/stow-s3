@@ -119,7 +119,7 @@ def _executable_member(name: str) -> zipfile.ZipInfo:
     file non-executable even though the mode looks right in the archive. Both
     halves are set here.
 
-    Same class of bug as the committed wasm_exec.js losing its mode, and just as
+    Same class of bug as a committed build asset losing its mode, and just as
     invisible until the artifact is actually installed somewhere.
     """
     info = zipfile.ZipInfo(name)

@@ -50,13 +50,12 @@ test-blood: blood-check blood-lint blood-test blood-build blood-app-dev blood-ap
 	STOW_BLOOD_APP=$(CURDIR)/bin/stow-blood $(PINNED_GO) test ./conformance/bloodapp -run 'TestBlood(MCP|Workspace|OutboxProto|Cache)' -count=1
 	STOW_CONTRACT_BINARY=$(CURDIR)/bin/stow-blood $(PINNED_GO) test ./conformance -run TestWorkspaceContractHoldsInTheCLI -count=1
 
-# -trimpath matches the native build and is what makes the artifact reproducible
-# across directories. Without it the wasm embeds its source path, so the
-# committed artifact never matches a build from a fresh clone and check-generated
-# fails for a reason unrelated to the source.
+# The Blood wasm runtime is the browser and Node embedded backend. Release z
+# optimization keeps the committed artifact small, and the build is deterministic
+# so check-generated sees a real source change rather than a rebuilt binary.
 build-wasm:
 	mkdir -p bin
-	GOTOOLCHAIN=go$(GO_TOOLCHAIN) GOOS=js GOARCH=wasm go build -buildvcs=false -trimpath -ldflags "-s -w" -o bin/stow-runtime.wasm ./cmd/stow-wasm
+	cd blood && $(BLOOD) build stow_wasm --target wasm32-unknown-unknown --emit cdylib --release --opt z -o ../bin/stow-runtime.wasm
 
 test: blood-build
 	$(PINNED_GO) test ./...
@@ -109,9 +108,6 @@ test-python: build
 
 test-wasm: build-wasm
 	$(NPM_INSTALL) && npm run build
-	STOW_GO_WASM_ROOT="$$($(PINNED_GO) env GOROOT)" \
-	  GOTOOLCHAIN=go$(GO_TOOLCHAIN) GOOS=js GOARCH=wasm go test \
-	  -exec 'node "$(CURDIR)/scripts/run-go-wasm-test.mjs"' ./cmd/stow-wasm
 	node --test wasm/runtime.test.mjs
 
 # Both suites use the pinned MCP SDK from the browser extension.
@@ -147,7 +143,7 @@ check-generated: build-wasm
 	node scripts/check-generated.mjs
 
 format-check:
-	@test -z "$$(gofmt -l $$(find cmd internal conformance tools pkg -name '*.go' -type f))" || (gofmt -l $$(find cmd internal conformance tools pkg -name '*.go' -type f); exit 1)
+	@test -z "$$(gofmt -l $$(find internal conformance tools pkg -name '*.go' -type f))" || (gofmt -l $$(find internal conformance tools pkg -name '*.go' -type f); exit 1)
 
 check-go-quality:
 	node scripts/check-go-quality.mjs

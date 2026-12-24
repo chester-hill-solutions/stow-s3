@@ -5,5 +5,6 @@ export interface NodeWasmHost extends EmbeddedHost {
     openHost(metadata: string, store: HostObjectStoreBridge): Promise<EmbeddedBinaryResponse>;
     close(): Promise<void>;
 }
+/** Loads the packaged Blood WASM runtime for Node. */
 export declare function loadNodeWasmHost(): Promise<NodeWasmHost>;
 //# sourceMappingURL=node-wasm-host.d.ts.map

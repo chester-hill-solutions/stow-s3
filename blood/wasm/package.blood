@@ -1,0 +1,14 @@
+Package {
+    name: "stow_wasm"
+    caps: [.Clock, .Fs, .Random]
+    ffi: Ffi {
+        symbols: [
+            "stow_open", "stow_open_host", "stow_dispatch",
+            "stow_deliver", "stow_wall_ns", "stow_mono_ns", "stow_random",
+            "stow_host_call", "stow_host_meta_len", "stow_host_data_len",
+            "stow_host_copy_meta", "stow_host_copy_data", "stow_host_release",
+        ]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+    deps: [Dep { name: "stow_core", caps: [.Clock, .Fs, .Random] }]
+}

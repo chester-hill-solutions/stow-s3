@@ -30,7 +30,7 @@ test("the shared list covers tools/ and scripts/", () => {
 // The Go ratchet is what checks Go, so a Go source directory it skips is Go that
 // compiles without a reviewer noticing complexity.
 test("the go list covers every Go source root in the repository", () => {
-  for (const root of ["cmd", "internal", "conformance", "pkg", "tools"]) {
+  for (const root of ["internal", "conformance", "pkg", "tools"]) {
     assert.ok(config.go.includes(root), `go roots must include ${root}/`);
   }
 });

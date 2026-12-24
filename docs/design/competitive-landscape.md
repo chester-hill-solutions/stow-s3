@@ -105,7 +105,7 @@ configuration (`internal/s3api/cors.go:7-28`).
 - a Go in-process library at `pkg/stow` exposing `Open`, bucket/object operations, `Reset`,
   `Usage`, and `Capabilities` over an in-memory backend only (`pkg/stow/types.go:9-11`,
   `pkg/stow/runtime.go:15-128`);
-- a Go→WASM build (`cmd/stow-wasm/main.go:1-3`) shipped in the npm package `@chester-hill-solutions/stow-s3`, exposing an
+- a Blood→WASM build (`blood/wasm/wasm.blood`) shipped in the npm package `@chester-hill-solutions/stow-s3`, exposing an
   `embedded` in-process entrypoint plus `node-wasm` and `browser` hosts
   (`packages/stow-s3/package.json`).
 
@@ -586,8 +586,8 @@ Supported by Stow's code, and each item is verifiable:
   (`cmd/stow-s3/main.go:116-117`).
 - Server-side state inspectable for assertions: `/_stow/inspect`, `/_stow/status`, `/_stow/metrics`
   (`internal/s3api/admin.go:50-94`).
-- Three consumption shapes from one implementation: subprocess, Go in-process library, and WASM
-  embedded in Node or a browser (`cmd/stow-wasm/main.go:1-3`, `packages/stow-s3/package.json`).
+- Three consumption shapes from one implementation: subprocess, Go in-process API library, and WASM
+  embedded in Node or a browser (`blood/wasm/wasm.blood`, `packages/stow-s3/package.json`).
 
 Where the claim does **not** hold, and the document should not imply otherwise:
 
@@ -674,7 +674,7 @@ The ordering deserves its qualifiers, because a single ranking hides two differe
 | **API surface** | Deliberate subset; explicit `NotImplemented` | 100/116 S3 ops; 32/97 S3 Control | Broad; full S3 surface, product-documented | "some" calls; no versioning/lifecycle/tagging | Broadest mock coverage; versioning, lifecycle, tags, policy, lock | 73 S3 bucket/object ops + 36 S3 Tables + 39 IAM + 5 STS | Core + full multipart + presigned + SSE-C; no versioning/ACL/policy/lock/SSE/tagging | Subset; basic versioning; experimental S3 Vectors |
 | **Deployment** | Single binary, `stow serve`, no config file | Docker-first (`lstk`/Compose/Helm) + auth token | Binary, now **source-only build** | CLI, programmatic, or Express middleware | Python lib or `moto_server` process/Docker | `weed mini` one command; Docker/Compose/Helm | Config file + binary/Docker; 4 ports | Docker (recommended), Testcontainers, JUnit 5 |
 | **Persistence** | `filesystem` (default) or `memory` | **Hobby ❌**; paid plans ✅ | Filesystem (server runs on a data path) | Optional `directory`; `resetOnClose` | Reset-based; no durable store documented | Filesystem (`-dir`); SQLite/external filer store | Filesystem + SQLite metadata | Filesystem; **deletes data on shutdown by default** |
-| **Language / runtime** | Go binary + Go lib + Go→WASM (Node/browser) | Python in container | Go (must be compiled) | Node.js | Python | Go | Rust | Kotlin / JVM (Java 17) |
+| **Language / runtime** | Blood binary + Go API library + Blood→WASM (Node/browser) | Python in container | Go (must be compiled) | Node.js | Python | Go | Rust | Kotlin / JVM (Java 17) |
 | **SigV4 enforced** | **Yes, always on**, incl. presigned | No by default; opt-in; authz separate and paid on Base+ | Yes | No (fixed `S3RVER` creds) | Not a documented feature | Yes (unless keys dropped) | Yes (SigV4) | No — presigned not validated |
 | **Multi-tenancy / authz** | Single credential pair; single tenant | IAM + STS + multi-account; authz engine paid on Base+ | Root + IAM/LDAP/OIDC/STS; multi-tenancy documented | One fixed pair | Account-scoped backends; basic policy (stated limits) | Full IAM + STS (OIDC/LDAP/K8s SA) | Per-key-per-bucket own model; no S3 ACL/policy APIs | None |
 | **Test/agent fit** | `STOW_READY` handshake; `/_stow/*` admin + Prometheus; `--port 0`; quotas | Container lifecycle; Resource Browser; strong for multi-service AWS tests | `mc` + embedded console; heavyweight for a fixture | `silent`, `configureBuckets`, `reset()` | pytest fixture with `port=0`; `/moto-api/` dashboard + reset API | `weed mini`; admin UI; Prometheus | CLI-driven; no readiness line; no ephemeral-port mode | `/favicon.ico` readiness; Testcontainers module; initial-bucket seeding |

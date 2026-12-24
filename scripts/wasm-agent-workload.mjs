@@ -209,6 +209,10 @@ report.dominantTerm = report.memory.floorShare > 0.5 ? "fixed boot floor" : "per
 iso.exit();
 process.on("uncaughtException", () => {});
 process.on("unhandledRejection", () => {});
-await Promise.race([iso.settled(), new Promise((r) => setTimeout(r, 5000))]);
+const timeout = new Promise((resolve) => {
+  const timer = setTimeout(() => resolve({ settled: false }), 5000);
+  timer.unref?.();
+});
+await Promise.race([iso.settled(), timeout]);
 
 console.log(JSON.stringify(report, null, 2));

@@ -11,8 +11,8 @@
 //
 //   - Repeated reads settle without linear-memory growth. The first read can
 //     commit allocator scratch pages; subsequent passes must stop growing.
-//   - The fixed post-boot floor is the largest single term in total footprint, so
-//     shrinking the runtime beats optimizing the bridge for a small-file workload.
+//   - The Blood runtime's fixed post-boot floor is small, so per-object transport
+//     dominates a small-file workload.
 //   - Writes do pay a multiple of their payload, which is the one place a
 //     transport change would help, and the reason Phase 2 stays on the list rather
 //     than being dropped.
@@ -50,8 +50,8 @@ test("repeated agent working-set reads settle without growing the footprint", as
   // The harness must still be an isolate. A measurement from a realm that had
   // Node available would not be about the thing the plan is deciding.
   assert.deepEqual(result.nodeApisVisible, [], "the workload ran with Node APIs visible");
-  // The binary bridge adds syscall/js.copyBytesToGo and copyBytesToJS.
-  assert.equal(result.hostFunctionCount, 24, "the host surface changed");
+  // The Blood runtime imports only the nine env bridge functions.
+  assert.equal(result.hostFunctionCount, 9, "the host surface changed");
 
   // The workload has to be big enough for the ratio to mean something.
   assert.ok(result.workload.files >= 20, "the working set is too small to conclude anything");
@@ -61,17 +61,16 @@ test("repeated agent working-set reads settle without growing the footprint", as
   );
 });
 
-test("the fixed post-boot floor dominates a small-file workload", async () => {
+test("the transport dominates a small-file workload on the Blood runtime", async () => {
   const result = await measure();
 
-  // This is the finding that reorders Phase 2. For a working set of ordinary
-  // source files the floor is the largest single term, so shrinking the runtime
-  // buys more than optimizing the bridge does.
+  // Blood's post-boot linear-memory floor is about 1.1 MiB, so per-object bridge
+  // and storage growth is now the larger term for a working set of source files.
   assert.ok(
-    result.memory.floorShare > 0.5,
-    `floor is only ${result.memory.floorShare} of the footprint; the transport, not the runtime size, is now the dominant term`,
+    result.memory.floorShare < 0.5,
+    `floor is ${result.memory.floorShare} of the footprint; the transport should dominate, so the transport decision changed`,
   );
-  assert.equal(result.dominantTerm, "fixed boot floor");
+  assert.equal(result.dominantTerm, "per-object transport");
 });
 
 test("writes pay a multiple of their payload, which is why the transport stays on the list", async () => {

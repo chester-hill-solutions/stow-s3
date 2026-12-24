@@ -1,19 +1,13 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import vm from "node:vm";
+import { instantiateBloodWasm } from "../packages/stow-s3/dist/wasm-runtime.js";
 
-assert.equal(process.cwd(), "/src");
-assert.equal(process.env.BENCH_CLOUD_VERIFY, "1");
-vm.runInThisContext(await readFile("/usr/local/go/lib/wasm/wasm_exec.js", "utf8"));
 const start = performance.now();
 const bytes = await readFile(process.argv[2]);
-const go = new Go();
-const { instance } = await WebAssembly.instantiate(bytes, go.importObject);
-void go.run(instance);
-assert.ok(globalThis.stow);
+const bridge = await instantiateBloodWasm(bytes);
 const readyMs = performance.now() - start;
 const call = (request, data = new Uint8Array()) => {
-  const result = globalThis.stow.callBinary(JSON.stringify({ version: 2, ...request }), data);
+  const result = bridge.callBinary(JSON.stringify({ version: 2, ...request }), data);
   const metadata = JSON.parse(result.metadata);
   assert.equal(metadata.ok, true, JSON.stringify(metadata.error));
   return { ...metadata.result, data: result.data };
@@ -34,5 +28,7 @@ const steadyStart = performance.now();
 for (let index = 0; index < 40; index++) operation();
 const steadyMs = performance.now() - steadyStart;
 call({ op: "close", handle });
+bridge.exit();
+await bridge.close();
 console.log(JSON.stringify({ readyMs, firstWriteMs, putGetPairsPerSecond: 40000 / steadyMs, pairs: 40, payloadBytes: payload.length }));
 process.exit(0);

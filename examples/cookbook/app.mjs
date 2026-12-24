@@ -1,4 +1,5 @@
 import { BrowserFileHistory, IndexedDbPersistenceAdapter, openBrowserEmbeddedStow } from "/runtime/browser.js";
+import { loadBrowserWasmBridge } from "/runtime/browser-wasm-host.js";
 import { seeds } from "./seeds.mjs";
 
 const $ = (id) => document.getElementById(id);
@@ -831,14 +832,12 @@ $("export").addEventListener("click", () => {
 });
 
 try {
-  const go = new Go();
-  const { instance } = await WebAssembly.instantiateStreaming(fetch("/runtime/stow-runtime.wasm"), go.importObject);
-  go.run(instance);
+  const bridge = await loadBrowserWasmBridge();
   const host = { call: (request) => {
     const started = performance.now();
     let meta = {};
     try { meta = JSON.parse(request); } catch { /* opaque bridge request */ }
-    const response = globalThis.stow.call(request);
+    const response = bridge.call(request);
     let ok = true;
     try {
       const parsed = JSON.parse(response);

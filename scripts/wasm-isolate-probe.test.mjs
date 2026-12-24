@@ -11,11 +11,11 @@
 //   - the round trip stays byte-identical. This is the assertion that catches a
 //     transport bug rather than a boot bug, and it is the one an earlier version
 //     of the probe got wrong by sending raw bytes where the bridge wants base64.
-//   - the published global keeps its shape. Everything in the TypeScript client
-//     calls through it, so a rename is a breaking change to every consumer.
+//   - the bridge keeps its shape. Everything in the TypeScript client calls
+//     through it, so a rename is a breaking change to every consumer.
 //
 // The memory figures are printed rather than asserted. A hard ceiling here would
-// fail on a Go patch release that grows linear memory by a page, and the number
+// fail when a compiler release grows linear memory by a page, and the number
 // that matters for a device budget is reported for a human to read.
 
 import assert from "node:assert/strict";
@@ -40,13 +40,13 @@ async function probeOutput() {
 test("the wasm runtime boots and serves operations with no Node APIs present", async () => {
   const result = await probeOutput();
 
-  assert.equal(result.booted, true, "the runtime must publish itself in an isolate-like realm");
+  assert.equal(result.booted, true, "the runtime must initialize in an isolate-like realm");
 
   // Only Web-standard host functions. A new import module would mean the
   // runtime had started needing something an isolate does not provide.
   assert.deepEqual(
     Object.keys(result.hostSurface),
-    ["gojs"],
+    ["env"],
     `host surface changed to ${JSON.stringify(result.hostSurface)}`,
   );
   assert.ok(
@@ -54,9 +54,8 @@ test("the wasm runtime boots and serves operations with no Node APIs present", a
     `host surface grew to ${result.hostFunctionCount} functions; re-check isolate portability`,
   );
 
-  // require, Buffer, module and setImmediate must not be reachable. `process` is
-  // expected: wasm_exec.js installs a minimal shim of its own when the host has
-  // none, which is a self-contained polyfill rather than a Node dependency.
+  // require, Buffer, module and setImmediate must not be reachable in the
+  // sandbox; the runtime runs with only Web-standard globals.
   for (const api of ["require", "Buffer", "module", "setImmediate"]) {
     assert.ok(
       !result.nodeApisVisible.includes(api),
@@ -85,8 +84,9 @@ test("the wasm runtime boots and serves operations with no Node APIs present", a
   assert.equal(result.usage.objects, 201, "expected one large object plus 200 small ones");
   assert.equal(result.usage.bytes, 1024 * 1024 + 200 * 5, "stored bytes do not match what was written");
 
-  assert.deepEqual(result.stowKeys, ["call", "callBinary", "callBinaryAsync", "exit", "openHost"], "the published global changed shape");
-  assert.equal(result.goRunSettled.settled, true, "the runtime did not shut down when exit() was called");
+  assert.deepEqual(result.stowKeys, ["call", "callBinary", "callBinaryAsync", "close", "exit", "openHost"], "the bridge changed shape");
+  assert.equal(result.bridgeSettled.settled, true, "the bridge did not settle after close");
+  assert.equal(result.teardownThrew, false, "closing the bridge threw after teardown");
 });
 
 test("the bundle fits a current Cloudflare Worker with room to spare", async () => {
@@ -103,24 +103,24 @@ test("the bundle fits a current Cloudflare Worker with room to spare", async () 
   );
 });
 
-test("the base64 JSON bridge costs several times the payload, which bounds object size", async () => {
+test("the base64 JSON bridge memory cost stays bounded", async () => {
   const result = await probeOutput();
 
-  // Small objects are effectively free: 200 of them moved no measurable memory,
-  // because linear memory is already-committed pages. This is the good news for
-  // a device with many small files.
-  assert.equal(
-    result.miBPer200SmallObjects,
-    0,
-    "small objects now cost measurable memory; the per-object overhead changed",
+  // 200 small objects grow linear memory by committed pages, not per-object
+  // allocations once the Vec capacity settles. The ceiling catches an accidental
+  // per-object leak while leaving room for a compiler release to add a page.
+  assert.ok(
+    result.miBPer200SmallObjects < 1,
+    `200 small objects cost ${result.miBPer200SmallObjects} MiB; check per-object retention`,
+  );
+  assert.ok(
+    result.peakOverheadPerSmallObjectBytes < 4096,
+    `per-small-object overhead grew to ${result.peakOverheadPerSmallObjectBytes} bytes`,
   );
 
-  // A single 1 MiB object costs several times its size to move, because the
-  // bridge base64-encodes into a JSON string, crosses the JS boundary, and
-  // decodes again — and a read pays it twice. This is the number that decides
-  // whether a memory-constrained target is viable, so it is asserted as a floor
-  // rather than an exact value: the claim is that the overhead is large, and a
-  // future streaming transport would legitimately fail this.
+  // The 1 MiB object crosses the JSON bridge base64-encoded and is decoded into
+  // linear memory. The measurement is reported; the floor catches a bridge that
+  // stopped carrying the payload at all.
   assert.ok(
     result.miBPer1MiBObject >= 1,
     `a 1 MiB object cost only ${result.miBPer1MiBObject} MiB; if a binary transport landed, update this assertion`,

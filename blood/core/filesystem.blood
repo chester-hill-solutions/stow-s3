@@ -87,14 +87,23 @@ pub fn part_path(dir: str, upload_id: str, part_number: u64) -> str {
 }
 
 pub fn read_object_body(dir: str, bucket: str, key: str, expected_size: u64) -> Result<Vec<u8>, StoreError> needs { std.sys.Fs } {
+    if std.os.target() is .Wasm {
+        return Result<Vec<u8>, StoreError>.Err(StoreError { code: "IoError", message: "filesystem storage is unavailable on wasm" })
+    }
     read_body_file(body_path(dir, bucket, key), expected_size)
 }
 
 pub fn read_part_body(dir: str, upload_id: str, part_number: u64, expected_size: u64) -> Result<Vec<u8>, StoreError> needs { std.sys.Fs } {
+    if std.os.target() is .Wasm {
+        return Result<Vec<u8>, StoreError>.Err(StoreError { code: "IoError", message: "filesystem storage is unavailable on wasm" })
+    }
     read_body_file(part_path(dir, upload_id, part_number), expected_size)
 }
 
 priv fn read_body_file(path: str, expected_size: u64) -> Result<Vec<u8>, StoreError> needs { std.sys.Fs } {
+    if std.os.target() is .Wasm {
+        return Result<Vec<u8>, StoreError>.Err(StoreError { code: "IoError", message: "filesystem storage is unavailable on wasm" })
+    }
     if expected_size == 0u64 {
         return Result<Vec<u8>, StoreError>.Ok(Vec.new<u8>())
     }
@@ -110,6 +119,9 @@ priv fn read_body_file(path: str, expected_size: u64) -> Result<Vec<u8>, StoreEr
 }
 
 pub fn read_object_range(dir: str, bucket: str, key: str, expected_size: u64, offset: u64, length: u64) -> Result<Vec<u8>, StoreError> needs { std.sys.Fs } {
+    if std.os.target() is .Wasm {
+        return Result<Vec<u8>, StoreError>.Err(StoreError { code: "IoError", message: "filesystem storage is unavailable on wasm" })
+    }
     if expected_size == 0u64 || length == 0u64 {
         return Result<Vec<u8>, StoreError>.Ok(Vec.new<u8>())
     }
@@ -139,6 +151,10 @@ pub fn read_object_range(dir: str, bucket: str, key: str, expected_size: u64, of
 }
 
 pub fn persist_state(mut s: StoreState) -> Result<(), StoreError> needs { std.sys.Fs } {
+    if std.os.target() is .Wasm {
+        if s.kind != "filesystem" { return Result<(), StoreError>.Ok(()) }
+        return Result<(), StoreError>.Err(StoreError { code: "IoError", message: "filesystem storage is unavailable on wasm" })
+    }
     if s.kind != "filesystem" {
         return Result<(), StoreError>.Ok(())
     }
@@ -222,6 +238,7 @@ pub fn persist_state(mut s: StoreState) -> Result<(), StoreError> needs { std.sy
 }
 
 priv fn write_owner_marker(dir: str) needs { std.sys.Fs } {
+    if std.os.target() is .Wasm { return }
     let path: str = std.path.join(dir, ".stow-owner")
     let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
     if exists { return }
@@ -236,6 +253,9 @@ pub fn load_state(kind: str, dir: str) -> Result<StoreState, StoreError> needs {
     let state: StoreState = new_state(kind, dir)
     if kind != "filesystem" {
         return Result<StoreState, StoreError>.Ok(state)
+    }
+    if std.os.target() is .Wasm {
+        return Result<StoreState, StoreError>.Err(StoreError { code: "InvalidBackend", message: "filesystem storage is unavailable on wasm" })
     }
     let pending_path: str = std.path.join(dir, ".save-pending.json")
     let has_pending: bool = try { std.sys.Fs.exists(pending_path)? } catch { std.sys.IoError { .. } => false }

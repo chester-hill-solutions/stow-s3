@@ -228,12 +228,12 @@ minimum needed to expose the library to Stow's existing Go API and test harness:
   `internal/storage` and their workspace/checkpoint helpers providing its in-process
   embedded runtime and S3 facade. The npm and Python clients call the Blood binary
   directly. These are consumers and API surfaces, not the standalone server.
-- `cmd/stow-wasm` targets `js/wasm`, where cgo cannot link a native Blood
-  archive; the untagged build therefore keeps the embedded Go memory store as a
-  wasm-only fallback. Native builds (`make build`) are the Blood application;
-  native builds link Blood by default for every local backend name,
-  and even `runtime.Open` and `pkg/stow`’s embedded native API use the Blood
-  memory store.
+- `blood/wasm` is the Blood WASM runtime used by the Node and browser hosts.
+  It exports the JSON v1 and binary v2 request protocol and the host-backed
+  storage bridge through `stow_open`, `stow_dispatch` and `stow_open_host`.
+  The JavaScript loaders in `packages/stow-s3/src/wasm-runtime.ts` instantiate it
+  with Web-standard imports and JSPI for asynchronous host calls. No Go code is
+  compiled to WASM.
 
 The filesystem kind persists one versioned snapshot atomically
 (`state.json`), so a crash never exposes a partial object or save entry; the

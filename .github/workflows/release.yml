@@ -325,7 +325,7 @@ jobs:
           ' "$package_metadata" "${RELEASE_VERSION#v}"
           tar -tzf "$package_file" > "$RUNNER_TEMP/npm-package-files.txt"
           grep -Fxq package/dist/stow-runtime.wasm "$RUNNER_TEMP/npm-package-files.txt"
-          grep -Fxq package/dist/wasm_exec.js "$RUNNER_TEMP/npm-package-files.txt"
+          grep -Fxq package/dist/wasm-runtime.js "$RUNNER_TEMP/npm-package-files.txt"
 
       # Each platform package carries the native binary for exactly one os/cpu
       # pair. They are packed from the artifacts this same run built, so a

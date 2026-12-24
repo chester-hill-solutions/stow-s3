@@ -16,7 +16,7 @@ second tab reports `persistence namespace is already open` until the first close
 
 The demo serves the prebuilt browser runtime from `packages/stow-s3/dist`, so
 run `npm install && npm run build` in `packages/stow-s3` first if that folder
-is missing `browser.js`, `wasm_exec.js` or `stow-runtime.wasm`.
+is missing `browser.js`, `browser-wasm-host.js` or `stow-runtime.wasm`.
 
 ## Photographs
 

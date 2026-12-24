@@ -864,7 +864,7 @@ Returns: `Promise<Readonly<Record<string, unknown>>>`.
 
 ## loadNodeWasmHost
 
-
+Loads the packaged Blood WASM runtime for Node.
 
 ```ts
 loadNodeWasmHost(): Promise<NodeWasmHost>

@@ -6,10 +6,11 @@ Load WASM in a worker or in the current JavaScript realm. Import from `@chester-
 
 | Setting | Value |
 | --- | --- |
-| wasmUrl / runtimeUrl | Packaged assets relative to the module |
+| wasmUrl | Packaged stow-runtime.wasm relative to the module |
 | workerUrl | Packaged module worker |
 | Memory loader | loadBrowserWasmHost |
 | Persistent loader | loadBrowserPersistentWasmHost |
+| Async host support | WebAssembly JSPI |
 
 ## Behavior
 
@@ -45,9 +46,24 @@ host.close();
 
 ```ts
 interface BrowserWasmBridge  extends AsyncWasmBridge {
+  call(request: string): string;
   close(): Promise<void>;
 }
 ```
+
+### BrowserWasmBridge.call
+
+
+
+```ts
+call(request: string): string
+```
+
+| Parameter | Type | Required | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `request` | `string` | Yes | — |  |
+
+Returns: `string`.
 
 ### BrowserWasmBridge.close
 
@@ -72,8 +88,8 @@ interface BrowserWasmOptions {
 
 | Field | Type | Optional | Description |
 | --- | --- | --- | --- |
-| `wasmUrl` | `string \| URL \| undefined` | Yes | URL of the Go WASM asset; defaults to the packaged module-relative asset. |
-| `runtimeUrl` | `string \| URL \| undefined` | Yes | URL of wasm_exec.js; defaults to the packaged module-relative asset. |
+| `wasmUrl` | `string \| URL \| undefined` | Yes | URL of the Blood WASM binary; defaults to the packaged module-relative asset. |
+| `runtimeUrl` | `string \| URL \| undefined` | Yes | Ignored compatibility option; Blood WASM needs no separate runtime JS asset. |
 
 ## BrowserWorkerEmbeddedHost
 
@@ -144,7 +160,7 @@ Returns: `BrowserWorkerEmbeddedHost`.
 
 ## loadBrowserWasmBridge
 
-Loads Go in the current realm; use within a custom worker to supply host storage.
+Loads the Blood WASM runtime in the current realm; use within a custom worker to supply host storage.
 
 ```ts
 loadBrowserWasmBridge(options?: BrowserWasmOptions): Promise<BrowserWasmBridge>

@@ -8,6 +8,7 @@ import { BrowserPersistenceError } from "../src/browser-types.js";
 import { ContentObjectHost } from "../src/content-object-host.js";
 import { ContentStore } from "../src/content-store.js";
 import { MemoryContentAdapter } from "./content-fixtures.js";
+import { jspiSkip } from "./wasm-host-fixture.js";
 
 async function openHostStreams(adapter: MemoryContentAdapter) {
   const wasm = await loadNodeWasmHost();
@@ -20,7 +21,7 @@ async function openHostStreams(adapter: MemoryContentAdapter) {
   return { wasm, content, runtime };
 }
 
-test("real Go host streams preserve snapshots, avoid lifetime locks, and free reservations on cancellation", async (t) => {
+test("real Blood host streams preserve snapshots, avoid lifetime locks, and free reservations on cancellation", { skip: jspiSkip }, async (t) => {
   try { await access(new URL("../dist/stow-runtime.wasm", import.meta.url)); } catch {
     if (process.env.CI) throw new Error("packaged WASM asset is missing in CI");
     t.skip("WASM asset is built by the WASM test target");
@@ -91,7 +92,7 @@ class FailingReleaseAdapter extends MemoryContentAdapter {
   }
 }
 
-test("real Go host retains failed read releases until storage acknowledges cleanup", async () => {
+test("real Blood host retains failed read releases until storage acknowledges cleanup", { skip: jspiSkip }, async () => {
   const adapter = new FailingReleaseAdapter();
   const { wasm, runtime } = await openHostStreams(adapter);
   try {
