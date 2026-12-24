@@ -5,7 +5,7 @@ ENV GOTOOLCHAIN=local GOPATH=/go BENCH_CLOUD_VERIFY=1 GODEBUG=netdns=cgo PATH=/u
 RUN ln -s /usr/local/go/bin/go /usr/local/bin/go && ln -s /usr/local/go/bin/gofmt /usr/local/bin/gofmt
 COPY --from=go /usr/local/go /usr/local/go
 COPY --from=node /usr/local /usr/local
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential python3 make git protobuf-compiler libnss-myhostname ca-certificates curl clang lld && rm -rf /var/lib/apt/lists/*
+RUN echo 'APT::Sandbox::User "root";' > /etc/apt/apt.conf.d/99docker-sandbox-user && apt-get update && apt-get install -y --no-install-recommends build-essential python3 make git protobuf-compiler libnss-myhostname ca-certificates curl clang lld && rm -rf /var/lib/apt/lists/*
 RUN sed -i 's/^hosts:.*/hosts: files myhostname dns/' /etc/nsswitch.conf && getent ahostsv4 endpoint.localhost && getent ahostsv4 photos.endpoint.localhost
 WORKDIR /src
 ADD https://github.com/anomalyco/blood/raw/2d107f137191b2c89b36998034017627a48fbf34/tools/install/install.sh /tmp/blood-install.sh
