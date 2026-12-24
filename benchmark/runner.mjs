@@ -17,9 +17,9 @@ const server = createServer(async (request, response) => {
     if (request.method !== "POST" || request.url !== "/run") return respond(response, 404, { error: "unknown route" });
     if (job?.running) return respond(response, 409, { error: "benchmark already running" });
     const { profile = "smoke" } = await jsonBody(request);
-    if (!["smoke", "comparison", "regression", "controlled", "diagnosis", "owned-body"].includes(profile)) return respond(response, 400, { error: "unknown profile" });
+    if (!["smoke", "comparison", "regression"].includes(profile)) return respond(response, 400, { error: "unknown profile" });
     const id = randomUUID();
-    const child = spawn(process.execPath, profile === "owned-body" ? ["benchmark/owned-run.mjs", join(root,id)] : profile === "diagnosis" ? ["benchmark/diagnosis.mjs", join(root, id)] : ["benchmark/run.mjs", profile, join(root, id)], { stdio: ["ignore", "inherit", "inherit"] });
+    const child = spawn(process.execPath, ["benchmark/run.mjs", profile, join(root, id)], { stdio: ["ignore", "inherit", "inherit"] });
     job = { id, profile, running: true, exitCode: null, child };
     const current = job;
     const deadline = setTimeout(()=>child.kill("SIGTERM"), 3600000);

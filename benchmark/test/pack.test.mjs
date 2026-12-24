@@ -34,7 +34,7 @@ async function fixture(t) {
     await mkdir(dirname(join(root, path)), { recursive: true });
     await writeFile(join(root, path), text);
   };
-  for (const path of ["cmd/main.go", "internal/store.go", "pkg/store.go",
+  for (const path of ["blood/app/main.blood", "blood/package.lock", "internal/store.go", "pkg/store.go",
     "packages/stow-s3/dist/index.js", "packages/stow-s3/scripts/performance/run.mjs"]) {
     await put(path, "// fixture source\n");
   }
@@ -48,7 +48,7 @@ async function fixture(t) {
     await mkdir(dirname(join(root, name)), { recursive: true });
     await cp(join(repository, name), join(root, name));
   }
-  await put(".gitignore", ".env*\n.aws/\n.codex/\nnode_modules/\ncontext/\n");
+  await put(".gitignore", ".env*\n.aws/\n.codex/\n.stow/\n.blood/\ntarget/\nnode_modules/\ncontext/\n");
   const git = args => execFileSync("git", args, { cwd: root, stdio: "ignore" });
   git(["init", "-q"]);
   git(["add", "."]);
@@ -62,7 +62,8 @@ for (const flags of [[], ["--full"]]) {
   test(`source packaging excludes private files in ${flags.length ? "full" : "minimal"} mode`, async t => {
     const f = await fixture(t);
     const privateFiles = ["benchmark/.env.local", "benchmark/nested/.env.production",
-      "benchmark/nested/.aws/credentials", "benchmark/nested/.codex/config.toml", "cmd/private/.env.test"];
+      "benchmark/nested/.aws/credentials", "benchmark/nested/.codex/config.toml", "blood/private/.env.test",
+      "blood/.blood/cache.json", "blood/target/libstow_blood.a"];
     for (const path of privateFiles) await f.put(path, "synthetic test value\n");
     await f.put("benchmark/nested/keep.mjs", "export const keep = true;\n");
     await f.put("benchmark/source.json", '{"staleReceipt":true}\n');
@@ -73,11 +74,13 @@ for (const flags of [[], ["--full"]]) {
       assert.equal(await readFile(join(f.root, path), "utf8"), "synthetic test value\n");
     }
     await access(join(f.root, "context/benchmark/nested/keep.mjs"));
+    await access(join(f.root, "context/blood/app/main.blood"));
+    await access(join(f.root, "context/blood/package.lock"));
     await verifyReceipt(join(f.root, "context"));
   });
 }
 
-for (const flags of [["--site"], ["--controlled", "--owned-body"], ["--embedded-diagnose"], ["--wasm-network-probe"], ["--unknown-mode"]]) {
+for (const flags of [["--site"], ["--verify"], ["--controlled"], ["--embedded-diagnose"], ["--wasm-network-probe"], ["--unknown-mode"]]) {
   test(`invalid packaging options leave no partial output: ${flags.join(" ")}`, async t => {
     const f = await fixture(t);
     const result = f.run(flags);
@@ -94,14 +97,12 @@ test("full packaging respects a deletion in the current working tree", async t =
   await assert.rejects(access(join(f.root, "context/internal/store.go")), { code: "ENOENT" });
 });
 
-test("the controlled mode selects its recipe from the image folder", async t => {
-  const f = await fixture(t);
-  const result = f.run(["--controlled"]);
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(await readFile(join(f.root, "context/benchmark/Dockerfile"), "utf8"),
-    await readFile(join(f.root, "benchmark/docker/controlled.Dockerfile"), "utf8"));
-  const receipt = JSON.parse(await readFile(join(f.root, "context/benchmark/source.json"), "utf8"));
-  assert.deepEqual(receipt.dirtyFiles, []);
+test("default benchmark image builds the Blood application without the removed Go server", async () => {
+  const dockerfile = await readFile(new URL("../Dockerfile", import.meta.url), "utf8");
+  assert.match(dockerfile, /COPY blood \.\/blood/);
+  assert.match(dockerfile, /blood build stow_cabi --emit staticlib/);
+  assert.match(dockerfile, /blood build stow_blood\.main/);
+  assert.doesNotMatch(dockerfile, /cmd\/stow-s3/);
 });
 
 test("resume transfer packaging includes the SDK conformance fixture and consumer example", async t => {

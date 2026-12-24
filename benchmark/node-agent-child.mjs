@@ -1,11 +1,11 @@
 import { randomBytes, createHash } from "node:crypto";
 
 const implementation = process.argv[2], bytes = Number(process.argv[3]);
-if (!["stow-wasm-memory", "node-buffer-memory", "node-sqlite-memory"].includes(implementation) || ![4096,1048576].includes(bytes)) throw new Error("invalid Node agent case");
+if (!["stow-blood-wasm-memory", "node-buffer-memory", "node-sqlite-memory"].includes(implementation) || ![4096,1048576].includes(bytes)) throw new Error("invalid Node agent case");
 const body = randomBytes(bytes);
 let store, sqliteVersion, sqlite;
 try {
-  if (implementation === "stow-wasm-memory") {
+  if (implementation === "stow-blood-wasm-memory") {
     const { loadNodeWasmHost, EmbeddedStow } = await import("../packages/stow-s3/dist/index.js");
     const host = await loadNodeWasmHost();
     const runtime = EmbeddedStow.open(host, {maxBytes:64*1024**2,maxObjects:16});

@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-export const nodeAgentImplementations = ["stow-wasm-memory", "node-buffer-memory", "node-sqlite-memory"];
+export const nodeAgentImplementations = ["stow-blood-wasm-memory", "node-buffer-memory", "node-sqlite-memory"];
 
 export async function runNodeAgents(profile, out) {
   if (!Number.isSafeInteger(profile.samples) || profile.samples < 2 || profile.samples > 100) throw new Error("invalid Node agent sample count");

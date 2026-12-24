@@ -34,19 +34,9 @@ test("comparison configuration rejects unknown targets and unbounded retained se
   assert.equal(config.durationSeconds, 1);
 });
 
-test("paired rounds keep matching backends adjacent and balance variant order", () => {
-  const selected = ["stow-memory", "stow-memory-before", "stow-filesystem", "stow-filesystem-before"];
-  const first = { memory: 0, filesystem: 0 };
-  for (let repetition = 1; repetition <= 6; repetition++) {
-    const order = comparisonOrder(selected, repetition, true);
-    assert.equal(new Set(order).size, 4);
-    for (let index = 0; index < 4; index += 2) {
-      assert.equal(order[index].replace(/-before$/, ""), order[index + 1].replace(/-before$/, ""));
-      if (order[index].endsWith("-before")) first[order[index].includes("-memory") ? "memory" : "filesystem"]++;
-    }
-  }
-  assert.deepEqual(first, { memory: 3, filesystem: 3 });
-  assert.throws(() => comparisonOrder(selected.slice(1), 1, true));
-  assert.throws(() => comparisonConfig({ targets: selected, pairedVariants: "yes" }));
-  assert.throws(() => comparisonConfig({ targets: ["stow-memory"], pairedVariants: true }));
+test("comparison order rotates targets across repetitions", () => {
+  const selected = ["stow-memory", "stow-filesystem", "minio-filesystem"];
+  assert.deepEqual(comparisonOrder(selected, 1), selected);
+  assert.deepEqual(comparisonOrder(selected, 2), ["stow-filesystem", "minio-filesystem", "stow-memory"]);
+  assert.deepEqual(comparisonOrder(selected, 4), selected);
 });

@@ -3,13 +3,8 @@ import { resolve } from "node:path";
 const modes = {
   "--verify": { image: "verify", full: true },
   "--site": { image: "site", full: true },
-  "--controlled": { image: "controlled" },
-  "--diagnosis": { image: "diagnosis" },
-  "--memory-staging-red": { image: "memory-staging-red" },
-  "--owned-body-red": { image: "owned-body-red" },
   "--disk-performance": { image: "disk-performance" },
   "--resume-transfer": { image: "resume-transfer", extra: ["conformance", "examples/resumable-transfer"] },
-  "--owned-body": { image: "owned-body" },
 };
 const modifiers = {};
 
@@ -28,7 +23,7 @@ export function packagingOptions(args) {
   const environment = mode.environment ? [mode.environment] : [];
   for (const [flag, modifier] of Object.entries(modifiers)) {
     if (!flags.has(flag)) continue;
-    if (!flags.has(modifier.requires)) throw new Error(`${flag} requires ${modifier.requires}`);
+    if (!modifier.requires || !flags.has(modifier.requires)) throw new Error(`${flag} requires ${modifier.requires}`);
     environment.push(modifier.environment);
   }
   return { out: resolve(paths[0] ?? "benchmark/context"), full, environment,

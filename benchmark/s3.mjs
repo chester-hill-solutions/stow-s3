@@ -12,30 +12,20 @@ import { sampleRemote } from "./sample.mjs";
 import { remote } from "./http.mjs";
 
 export function comparisonConfig(profile) {
-  const { targets: selected, embedded, agent, nodeAgent, pairedVariants = false, ...settings } = profile;
+  const { targets: selected, embedded, agent, nodeAgent, ...settings } = profile;
   if (!Array.isArray(selected) || !selected.length || selected.some(t=>!targets.includes(t))) throw new Error("invalid comparison targets");
   for (const key of Object.keys(settings)) if (!(key in defaults)) throw new Error(`unknown profile field ${key}`);
   const config = validateConfig({ ...defaults, ...settings, backends: ["memory"], soakSeconds: 0 });
-  if (typeof pairedVariants !== "boolean") throw new Error("pairedVariants must be boolean");
-  if (pairedVariants) comparisonOrder(selected, 1, true);
-  return { config, selected, embedded, agent, nodeAgent, pairedVariants };
+  return { config, selected, embedded, agent, nodeAgent };
 }
 
-export function comparisonOrder(selected, repetition, pairedVariants = false) {
-  if (pairedVariants) {
-    const expected = ["stow-memory", "stow-memory-before", "stow-filesystem", "stow-filesystem-before"];
-    if (selected.length !== 4 || new Set(selected).size !== 4 || expected.some(target => !selected.includes(target))) throw new Error("paired comparison requires both Stow variants for both backends");
-    const pairs = [["stow-memory-before", "stow-memory"], ["stow-filesystem-before", "stow-filesystem"]];
-    if (repetition % 2 === 0) pairs.forEach(pair => pair.reverse());
-    if (Math.floor((repetition - 1) / 2) % 2) pairs.reverse();
-    return pairs.flat();
-  }
+export function comparisonOrder(selected, repetition) {
   const offset = (repetition - 1) % selected.length;
   return selected.slice(offset).concat(selected.slice(0, offset));
 }
 
 export async function runS3(profile, out, host) {
-  const { config, selected, pairedVariants } = comparisonConfig(profile);
+  const { config, selected } = comparisonConfig(profile);
   const base = `http://${host}:${process.env.BENCH_TARGET_CONTROL_PORT ?? 8081}`;
   await mkdir(out, { recursive: true });
   const suite = { version: 1, config, targets: selected, metadata: { generator: await systemMetadata(), target: await remote(base, "/metadata") }, results: [], complete: false };
@@ -51,7 +41,7 @@ export async function runS3(profile, out, host) {
   for (const scenario of scenarios(config)) {
     for (let repetition = 1; repetition <= config.repetitions; repetition++) {
       // Rotate order across repetitions while keeping every target on the same worker.
-      const order = comparisonOrder(selected, repetition, pairedVariants);
+      const order = comparisonOrder(selected, repetition);
       for (const implementation of order) {
         const current = { ...scenario, backend: implementation.includes("-memory") ? "memory" : "filesystem", implementation };
         const name = `${implementation}-${current.workload}-${current.bytes}-c${current.concurrency}-r${current.rate}-${repetition}`;

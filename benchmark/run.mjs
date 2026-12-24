@@ -8,7 +8,7 @@ import { runNodeAgents } from "./node-agents.mjs";
 
 const profileName = process.argv[2];
 const out = resolve(process.argv[3]);
-if (!["smoke", "comparison", "regression", "controlled"].includes(profileName)) throw new Error("choose smoke, comparison, regression or controlled");
+if (!["smoke", "comparison", "regression"].includes(profileName)) throw new Error("choose smoke, comparison or regression");
 const host = process.env.BENCH_TARGET_HOST;
 if (!host || !/^[a-z0-9.-]+$/i.test(host)) throw new Error("BENCH_TARGET_HOST is required");
 const profile = JSON.parse(await readFile(`benchmark/profiles/${profileName}.json`, "utf8"));
@@ -26,22 +26,8 @@ try {
   }
   const args = ["-test.run=^$", `-test.bench=${profile.embedded.pattern ?? "^BenchmarkComparison$"}`, "-test.benchmem",
     `-test.benchtime=${profile.embedded.benchtime}`, `-test.count=${profile.embedded.count}`, `-test.cpu=${profile.embedded.cpu}`];
-  if (profile.pairedVariants) {
-    const outputs = { before: [], after: [] };
-    for (let repetition = 1; repetition <= profile.repetitions; repetition++) {
-      for (const variant of repetition % 2 ? ["before", "after"] : ["after", "before"]) {
-        const name = `embedded-${variant}-${repetition}.txt`;
-        await runEmbedded(name, args, variant === "before" ? "bin/embedded-before.test" : "bin/embedded.test");
-        outputs[variant].push(await readFile(join(out, name), "utf8"));
-        await runEmbedded(`managed-${variant}-${repetition}.txt`, ["-test.run=^$", "-test.bench=^BenchmarkManagedSave$", "-test.benchmem", "-test.benchtime=64x", "-test.count=1", "-test.cpu=4"], variant === "before" ? "bin/embedded-before.test" : "bin/embedded.test");
-      }
-    }
-    for (const [variant, pieces] of Object.entries(outputs)) await writeFile(join(out, `embedded-${variant}.txt`), pieces.join("\n"));
-    receipt.embedded = { complete: true, args, pairedVariants: true, rounds: profile.repetitions };
-  } else {
-    await runEmbedded("embedded.txt", args);
-    receipt.embedded = { complete: true, args };
-  }
+  await runEmbedded("embedded.txt", args);
+  receipt.embedded = { complete: true, args };
   receipt.s3 = await runS3(profile, join(out, "s3"), host);
   receipt.complete = true;
   console.log(`Saved complete comparison to ${out}`);
@@ -51,10 +37,10 @@ finally {
   await writeFile(join(out, "run.json"), JSON.stringify(receipt, null, 2) + "\n");
 }
 
-async function runEmbedded(name, args, binary = "bin/embedded.test") {
+async function runEmbedded(name, args) {
   const output = createWriteStream(join(out, name), { flags: "wx" });
   await new Promise((done, reject) => {
-    const child = spawn(binary, args, { env: { ...process.env, TMPDIR: "/tmp" }, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn("bin/embedded.test", args, { env: { ...process.env, TMPDIR: "/tmp" }, stdio: ["ignore", "pipe", "pipe"] });
     child.stdout.pipe(output); child.stderr.pipe(process.stderr);
     child.once("error", reject); output.once("error", reject);
     child.once("close", code=>code === 0 ? output.writableFinished ? done() : output.once("finish", done) : reject(new Error(`embedded benchmark exited ${code}`)));
