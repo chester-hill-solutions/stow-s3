@@ -289,6 +289,239 @@ priv fn ws_result_extra(id: str, root: str, working: str, bucket: str, checkpoin
     ws_result_full(id, root, working, bucket, checkpoint_id, registry, team, 67108864u64, 10000u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, Vec.new<str>())
 }
 
+priv struct WsSeedCtx {
+    include_sensitive: bool,
+    refuse_sensitive: bool,
+    excluded: Vec<str>,
+    bytes: u64,
+    objects: u64,
+    max_bytes: u64,
+    max_objects: u64,
+}
+
+priv fn ws_lower(text: str) -> str { std.text.lower(text) }
+
+priv fn ws_valid_portable_segment(segment: str) -> bool {
+    if segment == "" || segment.ends_with(".") || segment.ends_with(" ") { return false }
+    for i in 0..segment.len() {
+        let c: u8 = segment.byte(i)
+        if c < 32u8 || c == 34u8 || c == 42u8 || c == 58u8 || c == 60u8 || c == 62u8 || c == 63u8 || c == 92u8 || c == 124u8 { return false }
+    }
+    let parts: Vec<str> = segment.split(".")
+    let base: str = if parts.len() == 0u64 { segment.clone() } else { parts[0u64].clone() }
+    let lower: str = ws_lower(base)
+    if lower == "con" || lower == "prn" || lower == "aux" || lower == "nul" { return false }
+    if lower.len() == 4u64 && (lower.starts_with("com") || lower.starts_with("lpt")) {
+        let c: u8 = lower.byte(3u64)
+        if c >= 49u8 && c <= 57u8 { return false }
+    }
+    true
+}
+
+priv fn ws_safe_destination(destination: str) -> bool {
+    let d: str = if destination == "" { "." } else { destination.clone() }
+    if d.starts_with("/") || d.contains("\\") { return false }
+    let parts: Vec<str> = d.split("/")
+    let first_real: str = ""
+    let saw_real: bool = false
+    for part in parts {
+        if part == "" || part == "." { continue }
+        if part == ".." { return false }
+        if !ws_valid_portable_segment(part.clone()) { return false }
+        if !saw_real {
+            first_real = part.clone()
+            saw_real = true
+        }
+    }
+    if saw_real && ws_lower(first_real) == ".stow" { return false }
+    true
+}
+
+priv fn ws_seed_clean_rel(rel: str) -> str {
+    let out: str = ""
+    let first: bool = true
+    for part in rel.split("/") {
+        if part == "" || part == "." { continue }
+        if !first { out.push("/") }
+        first = false
+        out.push(part.clone())
+    }
+    out
+}
+
+priv fn ws_seed_join(base: str, name: str) -> str {
+    if base == "" { return name.clone() }
+    if name == "" { return base.clone() }
+    "${base}/${name}"
+}
+
+priv fn ws_seed_full(root: str, rel: str) -> str {
+    if rel == "" { return root.clone() }
+    std.path.join(root, rel)
+}
+
+priv fn ws_seed_sensitive_action(ctx: WsSeedCtx, rel: str) -> u8 {
+    if ctx.include_sensitive || !wca_sensitive(rel) { return 0u8 }
+    if ctx.refuse_sensitive { return 2u8 }
+    1u8
+}
+
+priv fn ws_seed_record_excluded(mut ctx: WsSeedCtx, rel: str) {
+    let clean: str = ws_seed_clean_rel(rel)
+    if !ctx.excluded.contains(clean.clone()) { ctx.excluded.push(clean) }
+}
+
+priv fn ws_seed_room(ctx: WsSeedCtx, add_bytes: u64, add_objects: u64) -> bool {
+    if ctx.max_bytes > 0u64 {
+        if ctx.bytes > ctx.max_bytes || add_bytes > ctx.max_bytes - ctx.bytes { return false }
+    }
+    if ctx.max_objects > 0u64 {
+        if ctx.objects > ctx.max_objects || add_objects > ctx.max_objects - ctx.objects { return false }
+    }
+    true
+}
+
+priv fn ws_seed_copy_file(mut ctx: WsSeedCtx, source: str, full: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let st: std.sys.Stat = match try { Option<std.sys.Stat>.Some(std.sys.Fs.stat(source.clone())?) } catch { std.sys.IoError { .. } => Option<std.sys.Stat>.None } {
+        .Some(value) => value,
+        .None => { std.sys.Stdio.eprintln("seed input: failed to read source"); return false },
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        std.sys.Stdio.eprintln("only regular files and directories are supported");
+        return false
+    }
+    if !ws_seed_room(ctx, st.len, 1u64) {
+        std.sys.Stdio.eprintln("stow: seeded bytes or objects exceed workspace limits");
+        return false
+    }
+    let exists: bool = match try { Option<bool>.Some(std.sys.Fs.exists(full.clone())?) } catch { std.sys.IoError { .. } => Option<bool>.None } {
+        .Some(value) => value,
+        .None => { std.sys.Stdio.eprintln("seed input: failed to inspect destination"); return false },
+    }
+    if exists {
+        std.sys.Stdio.eprintln("seed input: destination already exists");
+        return false
+    }
+    ws_ensure_parent(full.clone())
+    let copied: u64 = match try { Option<u64>.Some(std.sys.Fs.copy_file(source.clone(), full.clone())?) } catch { std.sys.IoError { .. } => Option<u64>.None } {
+        .Some(value) => value,
+        .None => { std.sys.Stdio.eprintln("seed input: failed to write destination"); return false },
+    }
+    ctx.bytes += copied
+    ctx.objects += 1u64
+    true
+}
+
+priv fn ws_seed_copy_dir(mut ctx: WsSeedCtx, source: str, dest_rel: str, destination: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let made: bool = try { std.sys.Fs.make_dir_all(destination.clone())?; true } catch { std.sys.IoError { .. } => false }
+    if !made {
+        std.sys.Stdio.eprintln("seed input: failed to write destination");
+        return false
+    }
+    let entries: Vec<std.sys.DirEntry> = match try { Option<Vec<std.sys.DirEntry>>.Some(std.sys.Fs.list(source.clone())?) } catch { std.sys.IoError { .. } => Option<Vec<std.sys.DirEntry>>.None } {
+        .Some(value) => value,
+        .None => { std.sys.Stdio.eprintln("seed input: failed to read source"); return false },
+    }
+    for entry in entries {
+        let name: str = entry.name.clone()
+        if name == "." || name == ".." { continue }
+        if !ws_safe_destination(name.clone()) {
+            std.sys.Stdio.eprintln("input path is not portable: ${name}")
+            return false
+        }
+        let child_rel: str = ws_seed_join(dest_rel, name)
+        let source_child: str = std.path.join(source, name)
+        let dest_child: str = std.path.join(destination, name)
+        if entry.kind is std.sys.FileKind.Dir {
+            if !ws_seed_copy_dir(mut ctx, source_child, child_rel, dest_child) { return false }
+        } else if entry.kind is std.sys.FileKind.File {
+            let action: u8 = ws_seed_sensitive_action(ctx, child_rel)
+            if action == 2u8 {
+                std.sys.Stdio.eprintln("stow: sensitive-looking input ${child_rel} is excluded by default; set sensitive_paths=skip to omit it or include_sensitive_inputs to copy it")
+                return false
+            }
+            if action == 1u8 {
+                ws_seed_record_excluded(mut ctx, child_rel)
+                continue
+            }
+            if !ws_seed_copy_file(mut ctx, source_child, dest_child) { return false }
+        } else if entry.kind is std.sys.FileKind.Symlink {
+            std.sys.Stdio.eprintln("symbolic link input ${source_child} is not supported")
+            return false
+        } else {
+            std.sys.Stdio.eprintln("only regular files and directories are supported")
+            return false
+        }
+    }
+    true
+}
+
+priv fn ws_seed_one(mut ctx: WsSeedCtx, source: str, destination: str, root: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let st: std.sys.Stat = match try { Option<std.sys.Stat>.Some(std.sys.Fs.stat(source.clone())?) } catch { std.sys.IoError { .. } => Option<std.sys.Stat>.None } {
+        .Some(value) => value,
+        .None => { std.sys.Stdio.eprintln("seed input: failed to read source"); return false },
+    }
+    let dest_rel: str = ws_seed_clean_rel(destination)
+    if st.kind is std.sys.FileKind.Symlink {
+        std.sys.Stdio.eprintln("symbolic link inputs are not supported")
+        return false
+    }
+    if st.kind is std.sys.FileKind.Dir {
+        let full: str = ws_seed_full(root, dest_rel.clone())
+        return ws_seed_copy_dir(mut ctx, source, dest_rel, full)
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        std.sys.Stdio.eprintln("only regular files and directories are supported")
+        return false
+    }
+    let action: u8 = ws_seed_sensitive_action(ctx, dest_rel.clone())
+    if action == 2u8 {
+        std.sys.Stdio.eprintln("stow: sensitive-looking input ${dest_rel} is excluded by default; set sensitive_paths=skip to omit it or include_sensitive_inputs to copy it")
+        return false
+    }
+    if action == 1u8 {
+        ws_seed_record_excluded(mut ctx, dest_rel)
+        return true
+    }
+    let full: str = ws_seed_full(root, dest_rel)
+    ws_seed_copy_file(mut ctx, source, full)
+}
+
+priv fn ws_input_contains_root(source: str, root: str) -> bool needs { std.sys.Fs } {
+    let src_st: std.sys.Stat = match try { Option<std.sys.Stat>.Some(std.sys.Fs.stat(source)?) } catch { std.sys.IoError { .. } => Option<std.sys.Stat>.None } {
+        .Some(value) => value,
+        .None => return false,
+    }
+    let src_id: Option<std.sys.FileId> = std.sys.Stat.file_id(src_st)
+    match src_id {
+        .None => return false,
+        .Some(want) => {
+            let parent: str = ws_parent(root)
+            let ancestor: str = if parent == "" { "." } else { parent }
+            let guard: u64 = 0u64
+            while ancestor != "" && guard < 1024u64 {
+                match try { Option<std.sys.Stat>.Some(std.sys.Fs.stat(ancestor.clone())?) } catch { std.sys.IoError { .. } => Option<std.sys.Stat>.None } {
+                    .Some(st) => match std.sys.Stat.file_id(st) {
+                        .Some(id) => if id == want { return true },
+                        .None => {},
+                    },
+                    .None => {},
+                }
+                if ancestor == "/" || ancestor == "." { break }
+                let next: str = ws_parent(ancestor.clone())
+                if next == ancestor { break }
+                ancestor = next
+                guard += 1u64
+            }
+            false
+        },
+    }
+}
+
+priv fn ws_cleanup_prepare_root(root: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+}
+
 pub fn ws_prepare(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio } {
     let manifest_path: str = ws_flag(args, start, "manifest")
     if manifest_path == "" { std.sys.Stdio.eprintln("workspace prepare requires --manifest"); return false }
@@ -341,45 +574,81 @@ pub fn ws_prepare(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sy
     let max_ckpt_count: u64 = ws_u64(text, "max_checkpoints")
     let max_bytes: u64 = if max_bytes_raw == 0u64 { 67108864u64 } else { max_bytes_raw }
     let max_objects: u64 = if max_objects_raw == 0u64 { 10000u64 } else { max_objects_raw }
-    wc_make_dir(working.clone())
-    let include_sensitive: bool = ws_bool_field(text, "include_sensitive_inputs")
-    let excluded: Vec<str> = Vec.new<str>()
-    let seeded_bytes: u64 = 0u64
-    let seeded_objects: u64 = 0u64
-    for pair in ws_parse_inputs(text) {
-        let destination: str = pair.1
-        if destination.starts_with("/") || destination.contains("..") {
-            std.sys.Stdio.eprintln("workspace: invalid input destination")
+    let include_flag: bool = ws_bool_field(text, "include_sensitive_inputs")
+    let sensitive_policy: str = ws_lower(std.text.trim(ws_field(text, "sensitive_paths")))
+    let include_sensitive: bool = include_flag
+    let refuse_sensitive: bool = false
+    if sensitive_policy == "" || sensitive_policy == "skip" {
+    } else if sensitive_policy == "include" {
+        include_sensitive = true
+    } else if sensitive_policy == "refuse" {
+        if include_flag {
+            std.sys.Stdio.eprintln("stow: include_sensitive_inputs and sensitive_paths=refuse conflict")
             return false
         }
-        if !include_sensitive && wca_sensitive(destination) {
-            excluded.push(destination.clone())
-            continue
+        refuse_sensitive = true
+    } else {
+        std.sys.Stdio.eprintln("stow: unknown sensitive_paths \"${sensitive_policy}\"; use skip, include or refuse")
+        return false
+    }
+    let inputs: Vec<(str, str)> = ws_parse_inputs(text)
+    for i in 0..inputs.len() {
+        let destination: str = inputs[i].1.clone()
+        if !ws_safe_destination(destination) {
+            std.sys.Stdio.eprintln("workspace: invalid input destination: ${destination}")
+            return false
         }
-        let source: str = ws_resolve_path(base, pair.0)
-        match ws_read_bytes(source) {
-            .Some(data) => {
-                let full: str = ws_join(root, destination)
-                if !ws_write(full, data.clone()) {
-                    std.sys.Stdio.eprintln("seed input: failed to write destination")
-                    return false
-                }
-                seeded_bytes += data.len()
-                seeded_objects += 1u64
-            },
+        let source: str = ws_resolve_path(base, inputs[i].0)
+        let st: std.sys.Stat = match try { Option<std.sys.Stat>.Some(std.sys.Fs.stat(source)?) } catch { std.sys.IoError { .. } => Option<std.sys.Stat>.None } {
+            .Some(value) => value,
             .None => { std.sys.Stdio.eprintln("seed input: failed to read source"); return false },
         }
+        if st.kind is std.sys.FileKind.Symlink {
+            std.sys.Stdio.eprintln("symbolic link inputs are not supported")
+            return false
+        }
+        if st.kind is std.sys.FileKind.Dir && ws_input_contains_root(source, root) {
+            std.sys.Stdio.eprintln("stow: directory input \"${source}\" contains prepare destination ${root}")
+            return false
+        }
+        if !(st.kind is std.sys.FileKind.Dir) && !(st.kind is std.sys.FileKind.File) {
+            std.sys.Stdio.eprintln("only regular files and directories are supported")
+            return false
+        }
     }
+    let made_working: bool = try { std.sys.Fs.make_dir_all(working.clone())?; true } catch { std.sys.IoError { .. } => false }
+    if !made_working {
+        ws_cleanup_prepare_root(root)
+        return false
+    }
+    let ctx: WsSeedCtx = WsSeedCtx {
+        include_sensitive, refuse_sensitive, excluded: Vec.new<str>(), bytes: 0u64, objects: 0u64,
+        max_bytes, max_objects,
+    }
+    for i in 0..inputs.len() {
+        let source: str = ws_resolve_path(base, inputs[i].0)
+        let destination: str = inputs[i].1.clone()
+        if !ws_seed_one(mut ctx, source, destination, root) {
+            ws_cleanup_prepare_root(root)
+            return false
+        }
+    }
+    ctx.excluded.sort_by(|a: str, b: str| -> std.Ordering { a.cmp(b) })
+    let excluded: Vec<str> = ctx.excluded.clone()
+    let seeded_bytes: u64 = ctx.bytes
+    let seeded_objects: u64 = ctx.objects
     let id: str = "ws_${random_hex_32()}"
     let created: str = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
-    if !ws_write_stow_identity(root.clone(), id.clone(), bucket.clone(), created.clone(), ttl_seconds, true) {
+    if !ws_write_stow_identity(root, id, bucket, created, ttl_seconds, true) {
         std.sys.Stdio.eprintln("write workspace identity: failed")
+        ws_cleanup_prepare_root(root)
         return false
     }
     let record: str = ws_record_json_full(id.clone(), root.clone(), working.clone(), bucket.clone(), registry.clone(), created.clone(), created.clone(), ttl_seconds, max_bytes, max_objects, max_ckpt_bytes, max_ckpt_count, true, 1279u64)
     wc_make_dir(registry.clone())
-    if !ws_write(ws_record_path(registry.clone(), id.clone()), std.bytes.of_str(record)) {
+    if !ws_write(ws_record_path(registry, id), std.bytes.of_str(record)) {
         std.sys.Stdio.eprintln("register workspace: failed")
+        ws_cleanup_prepare_root(root)
         return false
     }
     let no_checkpoint: str = ""
