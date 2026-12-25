@@ -6,9 +6,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -169,6 +173,48 @@ func TestBloodUpstreamWatchPrefixScopeAndValidation(t *testing.T) {
 	cmd.Env = envWithout("STOW_")
 	output, err := cmd.CombinedOutput()
 	bloodCheck(t, err != nil && strings.Contains(string(output), "--upstream-watch requires --mode run-through"), "validation output=%q err=%v", output, err)
+	cmd = exec.Command(binary, "serve", "--upstream-watch-trust", "1s", "--data-dir", t.TempDir(), "--cache-dir", t.TempDir())
+	cmd.Env = envWithout("STOW_")
+	output, err = cmd.CombinedOutput()
+	bloodCheck(t, err != nil && strings.Contains(string(output), "--upstream-watch-trust requires --upstream-watch"), "trust validation output=%q err=%v", output, err)
+}
+
+func TestBloodUpstreamWatchTrustSkipsUpstreamHead(t *testing.T) {
+	upstreamURL, upstreamCreds := startTestUpstream(t)
+	up := s3TestClient(upstreamURL, upstreamCreds.AccessKeyID, upstreamCreds.SecretAccessKey)
+	ctx := context.Background()
+	bloodClientCreateBucket(t, ctx, up, "bucket")
+	bloodClientPut(t, ctx, up, "a.txt", "alpha")
+	target, err := url.Parse(upstreamURL)
+	bloodMust(t, err, "parse upstream")
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	var headCount atomic.Int64
+	upstreamProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead && strings.HasSuffix(r.URL.Path, "/a.txt") {
+			headCount.Add(1)
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	t.Cleanup(upstreamProxy.Close)
+	env := []string{
+		"STOW_ENDPOINT=" + upstreamProxy.URL, "STOW_ACCESS_KEY_ID=" + upstreamCreds.AccessKeyID,
+		"STOW_SECRET_ACCESS_KEY=" + upstreamCreds.SecretAccessKey,
+	}
+	fields, _ := startTestBlood(t, env, "serve", "--port", "0", "--data-dir", t.TempDir(), "--cache-dir", t.TempDir(), "--mode", "run-through", "--admin-token", "admin-secret", "--upstream-watch", "--upstream-watch-interval", "50ms", "--upstream-watch-prefetch", "--upstream-watch-trust", "10s")
+	client := s3TestClient(fields["endpoint"], fields["access_key"], fields["secret_key"])
+	endpoint := fields["endpoint"]
+	bloodClientCreateBucket(t, ctx, client, "bucket")
+	bloodWaitUntil(t, 5*time.Second, func() bool {
+		view := bloodWatchInspect(t, endpoint)
+		return view.WatchScans >= 1 && view.WatchEntries == 1 && view.CachedKeyCount == 1 && view.WatchPrefetch >= 1
+	})
+	before := headCount.Load()
+	for i := 0; i < 5; i++ {
+		body := bloodClientBody(t, ctx, client, "bucket", "a.txt")
+		bloodCheck(t, body == "alpha", "trusted cached body=%q", body)
+	}
+	after := headCount.Load()
+	bloodCheck(t, after == before, "trusted cached GET issued %d upstream HEAD requests", after-before)
 }
 
 func TestBloodUpstreamWatchPaginatesLargeListing(t *testing.T) {

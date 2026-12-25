@@ -66,6 +66,7 @@ pub struct RunthroughRuntime {
     pub provenance: Vec<(str, str, bool, bool)>,
     pub watch_enabled: bool,
     pub watch_interval_ns: i64,
+    pub watch_trust_ns: i64,
     pub watch_prefixes: Vec<str>,
     pub watch_prefetch: bool,
     pub watch_scopes: Vec<WatchScope>,
@@ -107,7 +108,7 @@ pub fn RunthroughRuntime.disabled() -> RunthroughRuntime needs { std.sys.Random 
         evictions: 0u64,
         evictions_held: 0u64,
         provenance: Vec.new<(str, str, bool, bool)>(),
-        watch_enabled: false, watch_interval_ns: 0i64, watch_prefixes: Vec.new<str>(), watch_prefetch: false,
+        watch_enabled: false, watch_interval_ns: 0i64, watch_trust_ns: 0i64, watch_prefixes: Vec.new<str>(), watch_prefetch: false,
         watch_scopes: Vec.new<WatchScope>(), watch_cursor: 0u64, watch_prefetch_queue: Vec.new<(str, str)>(),
         watch_scans: 0u64, watch_scanned: 0u64, watch_changed: 0u64, watch_deleted: 0u64,
         watch_prefetch_ok: 0u64, watch_prefetch_failed: 0u64, watch_last_ok_ns: 0i64, watch_last_error: "",
@@ -322,7 +323,7 @@ pub fn RunthroughRuntime.open(config: UpstreamConfig, cache_dir: str, max_bytes:
         upstream: upstream_copy, cache, cache_dir: cache_dir.clone(), max_bytes, max_objects, ttl_ns,
         entries: Vec.new<CacheEntry>(), hits: 0u64, misses: 0u64, evictions: 0u64, evictions_held: 0u64,
         provenance: loaded.3,
-        watch_enabled: false, watch_interval_ns: 0i64, watch_prefixes: Vec.new<str>(), watch_prefetch: false,
+        watch_enabled: false, watch_interval_ns: 0i64, watch_trust_ns: 0i64, watch_prefixes: Vec.new<str>(), watch_prefetch: false,
         watch_scopes: Vec.new<WatchScope>(), watch_cursor: 0u64, watch_prefetch_queue: Vec.new<(str, str)>(),
         watch_scans: 0u64, watch_scanned: 0u64, watch_changed: 0u64, watch_deleted: 0u64,
         watch_prefetch_ok: 0u64, watch_prefetch_failed: 0u64, watch_last_ok_ns: 0i64, watch_last_error: "",
@@ -594,6 +595,13 @@ pub fn runthrough_resolve(mut rt: RunthroughRuntime, bucket: str, key: str, need
             rt.evictions += 1u64
         } else {
             if rt.offline || !rt.revalidate || !rt_bucket_allowed(rt, bucket) {
+                rt.hits += 1u64
+                match rt_load_cached(mut rt, index, need_body) {
+                    .Ok(value) => return Result<ObjectEntry, StoreError>.Ok(value),
+                    .Err(e) => return Result<ObjectEntry, StoreError>.Err(e),
+                }
+            }
+            if rt_watch_cached_trusted(rt, bucket, key, clone_meta(rt.entries[index].meta), now_ns) {
                 rt.hits += 1u64
                 match rt_load_cached(mut rt, index, need_body) {
                     .Ok(value) => return Result<ObjectEntry, StoreError>.Ok(value),

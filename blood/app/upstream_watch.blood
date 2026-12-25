@@ -69,13 +69,32 @@ priv fn rt_watch_add_scope(mut rt: RunthroughRuntime, bucket: str, prefix: str) 
     true
 }
 
-priv fn rt_watch_ensure_scopes(mut rt: RunthroughRuntime, buckets: Vec<str>) {
+priv fn rt_watch_ensure_scopes(mut rt: RunthroughRuntime, buckets: Vec<str>) needs { std.sys.Fs } {
     let prefixes: Vec<str> = Vec.new<str>()
     if rt.watch_prefixes.len() == 0u64 {
         prefixes.push("")
     } else {
         for prefix in rt.watch_prefixes {
             prefixes.push(prefix.clone())
+        }
+    }
+    let removed: bool = false
+    let count: u64 = rt.watch_scopes.len()
+    for rev in 0..count {
+        let idx: u64 = count - 1u64 - rev
+        let bucket: str = rt.watch_scopes[idx].bucket.clone()
+        let prefix: str = rt.watch_scopes[idx].prefix.clone()
+        let bucket_ok: bool = false
+        for bi in 0..buckets.len() {
+            if buckets[bi] == bucket { bucket_ok = true; break }
+        }
+        let prefix_ok: bool = false
+        for pi in 0..prefixes.len() {
+            if prefixes[pi] == prefix { prefix_ok = true; break }
+        }
+        if !bucket_ok || !prefix_ok || !rt_bucket_allowed(rt, bucket) {
+            let _ = try { rt.watch_scopes.swap_remove(idx)?; true } catch { std.NotFound { .. } => false }
+            removed = true
         }
     }
     for bucket in buckets {
@@ -85,6 +104,9 @@ priv fn rt_watch_ensure_scopes(mut rt: RunthroughRuntime, buckets: Vec<str>) {
         for pi in 0..prefixes.len() {
             let _ = rt_watch_add_scope(mut rt, bucket, prefixes[pi])
         }
+    }
+    if removed {
+        runthrough_watch_persist(rt)
     }
 }
 
@@ -121,6 +143,28 @@ pub fn runthrough_watch_entry_count(rt: RunthroughRuntime) -> u64 {
 pub fn runthrough_watch_scanning(rt: RunthroughRuntime) -> bool {
     for scope in rt.watch_scopes {
         if scope.scan_active { return true }
+    }
+    false
+}
+
+pub fn rt_watch_cached_trusted(rt: RunthroughRuntime, bucket: str, key: str, meta: ObjectMeta, now_ns: i64) -> bool {
+    if !rt.watch_enabled || rt.watch_trust_ns <= 0i64 || rt.offline {
+        return false
+    }
+    for scope in rt.watch_scopes {
+        if scope.bucket != bucket || !scope.complete || scope.last_complete_ns <= 0i64 {
+            continue
+        }
+        if now_ns < scope.last_complete_ns || now_ns - scope.last_complete_ns > rt.watch_trust_ns {
+            continue
+        }
+        if !key.starts_with(scope.prefix) {
+            continue
+        }
+        match rt_watch_meta_index(scope.entries, key) {
+            .Some(index) => if rt_watch_meta_equal(scope.entries[index], meta) { return true },
+            .None => {},
+        }
     }
     false
 }
@@ -273,7 +317,7 @@ priv fn rt_watch_find_prefetch(mut rt: RunthroughRuntime) -> Option<WatchJob> {
     Option<WatchJob>.None
 }
 
-pub fn runthrough_watch_next(mut rt: RunthroughRuntime, buckets: Vec<str>, now_ns: i64) -> Option<WatchJob> {
+pub fn runthrough_watch_next(mut rt: RunthroughRuntime, buckets: Vec<str>, now_ns: i64) -> Option<WatchJob> needs { std.sys.Fs } {
     if !rt.enabled || !rt.watch_enabled || rt.offline {
         return Option<WatchJob>.None
     }

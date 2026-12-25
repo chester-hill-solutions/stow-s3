@@ -23,6 +23,7 @@ priv struct CliOptions {
     cache_ttl_ns: i64,
     upstream_watch: bool,
     upstream_watch_interval_ns: i64,
+    upstream_watch_trust_ns: i64,
     upstream_watch_prefixes: Vec<str>,
     upstream_watch_prefetch: bool,
     allow_insecure_upstream: bool,
@@ -197,6 +198,7 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env, std.sys.Random } {
         cache_ttl_ns: 0i64,
         upstream_watch: false,
         upstream_watch_interval_ns: 30_000_000_000i64,
+        upstream_watch_trust_ns: 0i64,
         upstream_watch_prefixes: Vec.new<str>(),
         upstream_watch_prefetch: false,
         allow_insecure_upstream: false,
@@ -264,6 +266,13 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env, std.sys.Random } {
         .Some(raw) => {
             let parsed: i64 = parse_duration_ns(std.text.trim(raw), -1i64)
             if parsed > 0i64 { cli.upstream_watch_interval_ns = parsed }
+        },
+        .None => {},
+    }
+    match std.sys.Env.var("STOW_UPSTREAM_WATCH_TRUST") {
+        .Some(raw) => {
+            let parsed: i64 = parse_duration_ns(std.text.trim(raw), -1i64)
+            if parsed >= 0i64 { cli.upstream_watch_trust_ns = parsed }
         },
         .None => {},
     }
@@ -445,6 +454,15 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env, std.sys.Random } {
             }
         } else if arg.starts_with("--upstream-watch-interval=") {
             cli.upstream_watch_interval_ns = parse_duration_ns(arg[26u64..arg.len()], -1i64)
+        } else if arg == "--upstream-watch-trust" {
+            if i + 1u64 >= args.len() {
+                cli.parse_error = "--upstream-watch-trust requires a value"
+            } else {
+                i += 1u64
+                cli.upstream_watch_trust_ns = parse_duration_ns(args[i], -1i64)
+            }
+        } else if arg.starts_with("--upstream-watch-trust=") {
+            cli.upstream_watch_trust_ns = parse_duration_ns(arg[23u64..arg.len()], -1i64)
         } else if arg == "--upstream-watch-prefix" {
             if i + 1u64 >= args.len() {
                 cli.parse_error = "--upstream-watch-prefix requires a value"
@@ -502,6 +520,12 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env, std.sys.Random } {
     }
     if cli.upstream_watch_interval_ns <= 0i64 && cli.parse_error == "" {
         cli.parse_error = "--upstream-watch-interval must be a positive duration"
+    }
+    if cli.upstream_watch_trust_ns < 0i64 && cli.parse_error == "" {
+        cli.parse_error = "--upstream-watch-trust must be a non-negative duration"
+    }
+    if cli.upstream_watch_trust_ns > 0i64 && !cli.upstream_watch && cli.parse_error == "" {
+        cli.parse_error = "--upstream-watch-trust requires --upstream-watch"
     }
     if !cli.access_key_set {
         match std.sys.Env.var("STOW_LOCAL_ACCESS_KEY_ID") {
@@ -623,6 +647,7 @@ priv fn make_runtime(cli: CliOptions) -> Result<std.sync.Shared<std.sync.Mutex<R
             rt.policy = policy_from_env()
             rt.watch_enabled = cli.upstream_watch
             rt.watch_interval_ns = cli.upstream_watch_interval_ns
+            rt.watch_trust_ns = cli.upstream_watch_trust_ns
             rt.watch_prefixes = cli.upstream_watch_prefixes.clone()
             rt.watch_prefetch = cli.upstream_watch_prefetch
             if cli.backend != "memory" { runthrough_recover_prepared(mut rt) }
@@ -790,7 +815,8 @@ priv fn print_help() needs { std.sys.Stdio } {
     print_out("       [--mode local|run-through] [--offline] [--allow-insecure-upstream] [--cache-dir DIR]\n")
     print_out("       [--host HOST] [--base-host HOST] [--allow-insecure-remote] [--parent-pid PID]\n")
     print_out("       [--allow-live-writes] [--cache-max-bytes N] [--cache-max-objects N] [--cache-ttl DURATION]\n")
-    print_out("       [--upstream-watch] [--upstream-watch-interval DURATION] [--upstream-watch-prefix PREFIX]... [--upstream-watch-prefetch]\n")
+    print_out("       [--upstream-watch] [--upstream-watch-interval DURATION] [--upstream-watch-trust DURATION]\n")
+    print_out("       [--upstream-watch-prefix PREFIX]... [--upstream-watch-prefetch]\n")
     print_out("       [--read-only] [--allow-public-admin] [--max-bytes N] [--max-objects N]\n")
     print_out("       [--max-request-bytes N] [--max-concurrent-requests N] [--help] [--version]\n")
     print_out("  S3-compatible storage server on 127.0.0.1 (default --port 9000, --data-dir .stow, --backend filesystem, --region us-east-1).\n")
