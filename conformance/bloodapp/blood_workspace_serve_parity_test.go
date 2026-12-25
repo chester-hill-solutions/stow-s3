@@ -63,8 +63,13 @@ func TestBloodWorkspaceServeCopyConditionalsChecksumsAndBatchDelete(t *testing.T
 	defer cancel()
 	ready, _ := startBloodWorkspaceServe(t, binary, fixture)
 	_, client := bloodWorkspaceClientFromReady(t, ready)
+	bloodWorkspaceCheckCopy(t, ctx, client, fixture)
+	bloodWorkspaceCheckConditionalsAndChecksums(t, ctx, client, fixture)
+	bloodWorkspaceCheckBatchDelete(t, ctx, client, fixture)
+}
 
-	// Copy preserves metadata and content type.
+func bloodWorkspaceCheckCopy(t *testing.T, ctx context.Context, client *s3.Client, fixture bloodWorkspaceServeFixture) {
+	t.Helper()
 	sourcePut, err := client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket: aws.String(fixture.bucket), Key: aws.String("source.txt"), Body: strings.NewReader("copy me"),
 		ContentType: aws.String("text/plain"), Metadata: map[string]string{"owner": "blood"},
@@ -88,8 +93,6 @@ func TestBloodWorkspaceServeCopyConditionalsChecksumsAndBatchDelete(t *testing.T
 	if copiedHead.Metadata["owner"] != "blood" || aws.ToString(copiedHead.ContentType) != "text/plain" || aws.ToString(copiedHead.ETag) != aws.ToString(sourcePut.ETag) {
 		t.Fatalf("copied metadata=%v ct=%q etag=%q want %q", copiedHead.Metadata, aws.ToString(copiedHead.ContentType), aws.ToString(copiedHead.ETag), aws.ToString(sourcePut.ETag))
 	}
-
-	// Copy with metadata replacement overwrites metadata and content type.
 	_, err = client.CopyObject(ctx, &s3.CopyObjectInput{
 		Bucket: aws.String(fixture.bucket), Key: aws.String("copied-replace.txt"),
 		CopySource:        aws.String(fixture.bucket + "/source.txt"),
@@ -102,8 +105,6 @@ func TestBloodWorkspaceServeCopyConditionalsChecksumsAndBatchDelete(t *testing.T
 	if replacedHead.Metadata["replaced"] != "yes" || replacedHead.Metadata["owner"] != "" || aws.ToString(replacedHead.ContentType) != "application/json" {
 		t.Fatalf("replaced metadata=%v ct=%q", replacedHead.Metadata, aws.ToString(replacedHead.ContentType))
 	}
-
-	// Copy source preconditions.
 	_, err = client.CopyObject(ctx, &s3.CopyObjectInput{
 		Bucket: aws.String(fixture.bucket), Key: aws.String("denied-copy.txt"),
 		CopySource: aws.String(fixture.bucket + "/source.txt"), CopySourceIfNoneMatch: sourcePut.ETag,
@@ -111,8 +112,12 @@ func TestBloodWorkspaceServeCopyConditionalsChecksumsAndBatchDelete(t *testing.T
 	if code := bloodAPIErrorCode(t, err); code != "PreconditionFailed" {
 		t.Fatalf("copy precondition code=%q", code)
 	}
+}
 
-	// Write and read preconditions.
+func bloodWorkspaceCheckConditionalsAndChecksums(t *testing.T, ctx context.Context, client *s3.Client, fixture bloodWorkspaceServeFixture) {
+	t.Helper()
+	sourceHead, err := client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String(fixture.bucket), Key: aws.String("source.txt")})
+	bloodMust(t, err, "head source for preconditions")
 	_, err = client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket: aws.String(fixture.bucket), Key: aws.String("source.txt"), Body: strings.NewReader("denied"), IfNoneMatch: aws.String("*"),
 	})
@@ -126,20 +131,23 @@ func TestBloodWorkspaceServeCopyConditionalsChecksumsAndBatchDelete(t *testing.T
 		t.Fatalf("put if-match code=%q", code)
 	}
 	_, err = client.PutObject(ctx, &s3.PutObjectInput{
-		Bucket: aws.String(fixture.bucket), Key: aws.String("source.txt"), Body: strings.NewReader("replaced"), IfMatch: sourcePut.ETag,
+		Bucket: aws.String(fixture.bucket), Key: aws.String("source.txt"), Body: strings.NewReader("replaced"), IfMatch: sourceHead.ETag,
 	})
 	bloodMust(t, err, "put if-match")
 	_, err = client.GetObject(ctx, &s3.GetObjectInput{
-		Bucket: aws.String(fixture.bucket), Key: aws.String("source.txt"), IfMatch: sourcePut.ETag,
+		Bucket: aws.String(fixture.bucket), Key: aws.String("source.txt"), IfMatch: sourceHead.ETag,
 	})
 	if code := bloodAPIErrorCode(t, err); code != "PreconditionFailed" {
 		t.Fatalf("get if-match code=%q", code)
 	}
+	bloodWorkspaceCheckChecksums(t, ctx, client, fixture)
+}
 
-	// Checksums validate on write and persist on read.
+func bloodWorkspaceCheckChecksums(t *testing.T, ctx context.Context, client *s3.Client, fixture bloodWorkspaceServeFixture) {
+	t.Helper()
 	sum := sha256.Sum256([]byte("checksum body"))
 	encoded := base64.StdEncoding.EncodeToString(sum[:])
-	_, err = client.PutObject(ctx, &s3.PutObjectInput{
+	_, err := client.PutObject(ctx, &s3.PutObjectInput{
 		Bucket: aws.String(fixture.bucket), Key: aws.String("bad-checksum.txt"), Body: strings.NewReader("checksum body"),
 		ChecksumSHA256: aws.String("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
 	})
@@ -160,8 +168,10 @@ func TestBloodWorkspaceServeCopyConditionalsChecksumsAndBatchDelete(t *testing.T
 		t.Fatalf("get checksum=%q want %q", aws.ToString(gotChecksum.ChecksumSHA256), encoded)
 	}
 	_ = gotChecksum.Body.Close()
+}
 
-	// Batch delete removes files and reports each key.
+func bloodWorkspaceCheckBatchDelete(t *testing.T, ctx context.Context, client *s3.Client, fixture bloodWorkspaceServeFixture) {
+	t.Helper()
 	delOut, err := client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
 		Bucket: aws.String(fixture.bucket),
 		Delete: &types.Delete{Objects: []types.ObjectIdentifier{
@@ -192,7 +202,12 @@ func TestBloodWorkspaceServeMultipartAndChecksum(t *testing.T) {
 	if ready["max_multipart_uploads"] == nil {
 		t.Fatalf("ready missing max_multipart_uploads: %+v", ready)
 	}
+	bloodWorkspaceCheckMultipartLifecycle(t, ctx, client, fixture)
+	bloodWorkspaceCheckMultipartChecksum(t, ctx, client, fixture)
+}
 
+func bloodWorkspaceCheckMultipartLifecycle(t *testing.T, ctx context.Context, client *s3.Client, fixture bloodWorkspaceServeFixture) {
+	t.Helper()
 	created, err := client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
 		Bucket: aws.String(fixture.bucket), Key: aws.String("multi/data.bin"),
 		ContentType: aws.String("application/octet-stream"), Metadata: map[string]string{"part": "one"},
@@ -238,8 +253,11 @@ func TestBloodWorkspaceServeMultipartAndChecksum(t *testing.T) {
 	if got.Metadata["part"] != "one" || aws.ToString(got.ETag) != aws.ToString(completed.ETag) {
 		t.Fatalf("multipart meta=%v etag=%q want %q", got.Metadata, aws.ToString(got.ETag), aws.ToString(completed.ETag))
 	}
+	bloodWorkspaceCheckMultipartAbort(t, ctx, client, fixture)
+}
 
-	// Abort removes staged upload state.
+func bloodWorkspaceCheckMultipartAbort(t *testing.T, ctx context.Context, client *s3.Client, fixture bloodWorkspaceServeFixture) {
+	t.Helper()
 	aborted, err := client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
 		Bucket: aws.String(fixture.bucket), Key: aws.String("multi/aborted.bin"),
 	})
@@ -265,8 +283,10 @@ func TestBloodWorkspaceServeMultipartAndChecksum(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(fixture.root, ".stow", "serve-uploads.json")); err != nil {
 		t.Fatalf("upload registry missing: %v", err)
 	}
+}
 
-	// Multipart checksum on a single-part upload.
+func bloodWorkspaceCheckMultipartChecksum(t *testing.T, ctx context.Context, client *s3.Client, fixture bloodWorkspaceServeFixture) {
+	t.Helper()
 	sum := sha256.Sum256([]byte("multipart checksum"))
 	encoded := base64.StdEncoding.EncodeToString(sum[:])
 	sumCreate, err := client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
@@ -377,7 +397,12 @@ func TestBloodWorkspaceServeAdminAndHostReconciliation(t *testing.T) {
 	endpoint, client := bloodWorkspaceClientFromReady(t, ready)
 	_, err := client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(fixture.bucket), Key: aws.String("api.txt"), Body: strings.NewReader("api")})
 	bloodMust(t, err, "put admin key")
+	bloodWorkspaceCheckAdminRoutes(t, endpoint, ready)
+	bloodWorkspaceCheckHostReconciliation(t, ctx, client, fixture)
+}
 
+func bloodWorkspaceCheckAdminRoutes(t *testing.T, endpoint string, ready map[string]any) {
+	t.Helper()
 	healthResp, err := http.Get(endpoint + "/_stow/health")
 	bloodMust(t, err, "health")
 	healthBody, _ := io.ReadAll(healthResp.Body)
@@ -418,6 +443,11 @@ func TestBloodWorkspaceServeAdminAndHostReconciliation(t *testing.T) {
 	if metricsResp.StatusCode != 200 || !bytes.Contains(metricsBody, []byte("stow_multipart_uploads")) {
 		t.Fatalf("metrics=%d %s", metricsResp.StatusCode, metricsBody)
 	}
+	bloodWorkspaceCheckAdminOutbox(t, endpoint, ready)
+}
+
+func bloodWorkspaceCheckAdminOutbox(t *testing.T, endpoint string, ready map[string]any) {
+	t.Helper()
 	unauthRetry, err := http.Post(endpoint+"/_stow/outbox/retry", "application/json", nil)
 	bloodMust(t, err, "unauthenticated retry")
 	_ = unauthRetry.Body.Close()
@@ -432,8 +462,10 @@ func TestBloodWorkspaceServeAdminAndHostReconciliation(t *testing.T) {
 	if authRetry.StatusCode != 501 {
 		t.Fatalf("authenticated retry status=%d", authRetry.StatusCode)
 	}
+}
 
-	// External host writes become visible through the facade.
+func bloodWorkspaceCheckHostReconciliation(t *testing.T, ctx context.Context, client *s3.Client, fixture bloodWorkspaceServeFixture) {
+	t.Helper()
 	hostPath := filepath.Join(fixture.root, "host.txt")
 	if err := os.WriteFile(hostPath, []byte("from host"), 0o600); err != nil {
 		t.Fatal(err)
@@ -470,6 +502,16 @@ func TestBloodWorkspaceServeLegacyFlagsAndSignalShutdown(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start workspace serve: %v", err)
 	}
+	ready := bloodReadWorkspaceReady(t, stdout)
+	caps, _ := ready["capabilities"].(map[string]any)
+	if caps["max_bytes"] != float64(6) {
+		t.Fatalf("ready capabilities=%v", caps)
+	}
+	bloodSignalWorkspaceShutdown(t, cmd)
+}
+
+func bloodReadWorkspaceReady(t *testing.T, stdout io.Reader) map[string]any {
+	t.Helper()
 	readyCh := make(chan map[string]any, 1)
 	go func() {
 		line, readErr := bufio.NewReader(stdout).ReadString('\n')
@@ -485,18 +527,19 @@ func TestBloodWorkspaceServeLegacyFlagsAndSignalShutdown(t *testing.T) {
 	select {
 	case ready := <-readyCh:
 		if ready == nil {
-			_ = cmd.Wait()
 			t.Fatal("workspace serve exited before readiness")
 		}
-		caps, _ := ready["capabilities"].(map[string]any)
-		if caps["max_bytes"] != float64(6) {
-			t.Fatalf("ready capabilities=%v", caps)
-		}
+		return ready
 	case <-time.After(10 * time.Second):
-		_ = cmd.Process.Kill()
 		t.Fatal("workspace serve did not report readiness")
+		return nil
 	}
+}
+
+func bloodSignalWorkspaceShutdown(t *testing.T, cmd *exec.Cmd) {
+	t.Helper()
 	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		_ = cmd.Process.Kill()
 		t.Fatalf("signal: %v", err)
 	}
 	done := make(chan error, 1)
