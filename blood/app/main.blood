@@ -15,6 +15,7 @@ priv struct CliOptions {
     max_objects: i64,
     max_request_bytes: i64,
     max_concurrent_requests: i64,
+    http_shards: i64,
     mode: str,
     offline: bool,
     cache_dir: str,
@@ -190,6 +191,7 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env, std.sys.Random } {
         max_objects: 0i64,
         max_request_bytes: 8388608i64,
         max_concurrent_requests: 16i64,
+        http_shards: 0i64,
         mode: "local",
         offline: false,
         cache_dir: "",
@@ -245,6 +247,13 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env, std.sys.Random } {
         .Some(raw) => {
             let parsed: i64 = parse_i64_arg(std.text.trim(raw), -1i64)
             if parsed >= 0i64 { cli.cache_max_objects = parsed }
+        },
+        .None => {},
+    }
+    match std.sys.Env.var("STOW_HTTP_SHARDS") {
+        .Some(raw) => {
+            let parsed: i64 = parse_i64_arg(std.text.trim(raw), -1i64)
+            if parsed > 0i64 { cli.http_shards = parsed }
         },
         .None => {},
     }
@@ -512,6 +521,13 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env, std.sys.Random } {
         } else if arg.starts_with("--max-concurrent-requests=") {
             cli.max_concurrent_requests = parse_i64_arg(arg[25u64..arg.len()], -1i64)
             if cli.max_concurrent_requests <= 0i64 { cli.parse_error = "--max-concurrent-requests must be positive" }
+        } else if arg == "--http-shards" && i + 1u64 < args.len() {
+            cli.http_shards = parse_i64_arg(args[i + 1u64], -1i64)
+            if cli.http_shards <= 0i64 { cli.parse_error = "--http-shards must be positive" }
+            i += 1u64
+        } else if arg.starts_with("--http-shards=") {
+            cli.http_shards = parse_i64_arg(arg[14u64..arg.len()], -1i64)
+            if cli.http_shards <= 0i64 { cli.parse_error = "--http-shards must be positive" }
         }
         i += 1u64
     }
@@ -666,6 +682,19 @@ priv fn watch_tick_interval_ms(cli: CliOptions) -> u64 {
     if raw_ms < 10u64 { 10u64 } else if raw_ms > 1000u64 { 1000u64 } else { raw_ms }
 }
 
+priv fn resolve_http_shards(cli: CliOptions) -> u64 needs { std.tasks.Tasks } {
+    if cli.http_shards > 0i64 {
+        return cli.http_shards.to_u64()
+    }
+    if std.os.target_os() >= 2u8 {
+        return 1u64
+    }
+    let width: u64 = std.tasks.Tasks.width()
+    if width <= 3u64 { return 1u64 }
+    let auto: u64 = width - 2u64
+    if auto > 4u64 { 4u64 } else { auto }
+}
+
 priv fn serve_tick_ms(cli: CliOptions) -> Option<u64> {
     let base: Option<u64> = if cli.parent_pid > 0i32 { Option<u64>.Some(500u64) } else { Option<u64>.None }
     if !watch_tick_enabled(cli) {
@@ -678,25 +707,28 @@ priv fn serve_tick_ms(cli: CliOptions) -> Option<u64> {
     }
 }
 
-priv fn worker_pool_config(cli: CliOptions) -> http.WorkerConfig {
+priv fn worker_pool_config(cli: CliOptions, workers: u64) -> http.WorkerConfig {
     let max_in_flight: u64 = if cli.max_concurrent_requests > 0i64 { cli.max_concurrent_requests.to_u64() } else { 16u64 }
     let requested_cap: u64 = if cli.max_request_bytes > 0i64 { cli.max_request_bytes.to_u64() + 1_048_576u64 } else { 16_777_216u64 }
     let max_response_bytes: u64 = if requested_cap > 16_777_216u64 { requested_cap } else { 16_777_216u64 }
     http.WorkerConfig {
         offload: http.OffloadOptions { max_in_flight },
-        workers: 0u64,
+        workers,
         max_response_bytes,
     }
 }
 
-priv fn open_worker_pool(cli: CliOptions) -> Option<http.WorkerPool> needs { std.tasks.Tasks, std.sys.Stdio } {
+priv fn open_worker_pool(cli: CliOptions, shards: u64) -> Option<http.WorkerPool> needs { std.tasks.Tasks } {
+    let workers: u64 = if shards > 1u64 {
+        let limit: u64 = http.WorkerPool.max_workers()
+        if limit >= 2u64 { 2u64 } else { 1u64 }
+    } else {
+        0u64
+    }
     try {
-        Option<http.WorkerPool>.Some(http.WorkerPool.new(worker_pool_config(cli))?)
+        Option<http.WorkerPool>.Some(http.WorkerPool.new(worker_pool_config(cli, workers))?)
     } catch {
-        http.WorkerLimitExceeded { requested, limit } => {
-            std.sys.Stdio.eprintln("stow_blood: could not start HTTP worker pool (requested ${requested} workers, limit ${limit})")
-            Option<http.WorkerPool>.None
-        },
+        http.WorkerLimitExceeded { .. } => Option<http.WorkerPool>.None,
     }
 }
 
@@ -713,37 +745,32 @@ priv fn watch_tick(shared: std.sync.Shared<std.sync.Mutex<StoreState>>, runtime:
     runthrough_watch_tick(runtime, buckets)
 }
 
-priv layer ParentTicker(pid: i32, watch: bool, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>): http.Ticker needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+priv layer ParentTicker(pid: i32, watch: bool, shard_id: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>): http.Ticker needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
     fn on_tick(_now_ms: u64) -> http.TickAction {
+        let stopped: bool = std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop, |flag: std.sync.Atomic<bool>| -> bool {
+            std.sync.Atomic.load(flag, std.sync.Ordering.Acquire)
+        })
+        if stopped { return http.TickAction.Stop }
         if pid > 0i32 {
             let alive: bool = try { std.sys.Process.kill(pid.to_u64(), 0)?; true }
                 catch { std.os.Errno { .. } => false }
-            if !alive { return http.TickAction.Stop }
+            if !alive {
+                std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, |flag: std.sync.Atomic<bool>| -> () {
+                    std.sync.Atomic.store(flag, true, std.sync.Ordering.Release)
+                })
+                return http.TickAction.Stop
+            }
         }
-        if watch { watch_tick(shared, runtime) }
+        if watch && shard_id == 0u64 { watch_tick(shared, runtime) }
         http.TickAction.Continue
     }
 }
 
-priv fn run_tls(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, http.Client, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
-    if cli.tls_cert == "" || cli.tls_key == "" {
-        std.sys.Stdio.eprintln("stow_blood: both --tls-cert and --tls-key are required")
-        return 1u8
-    }
+priv fn load_tls_server(cli: CliOptions) -> Result<tls.TlsServer, str> needs { std.sys.Fs } {
     let chain: Vec<u8> = try { std.sys.Fs.read(cli.tls_cert)? }
-    catch { std.sys.IoError { .. } => {
-        std.sys.Stdio.eprintln("stow_blood: failed to read TLS certificate ${cli.tls_cert}")
-        return 1u8
-    } }
+    catch { std.sys.IoError { .. } => return Result<tls.TlsServer, str>.Err("failed to read TLS certificate") }
     let key_pem: Vec<u8> = try { std.sys.Fs.read(cli.tls_key)? }
-    catch { std.sys.IoError { .. } => {
-        std.sys.Stdio.eprintln("stow_blood: failed to read TLS key ${cli.tls_key}")
-        return 1u8
-    } }
-    let tls_bind_addr: u32 = parse_ipv4_bits(cli.host) ?? http.LOOPBACK
-    let tls_tick: Option<u64> = serve_tick_ms(cli)
-    let (server, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { addr: tls_bind_addr, port: cli.port, config: http.Config { max_body: cli.max_request_bytes.to_u64() + 1u64 }, max_conns: cli.max_concurrent_requests.to_u64(), tick_ms: tls_tick })?
-    defer handle.release()
+    catch { std.sys.IoError { .. } => return Result<tls.TlsServer, str>.Err("failed to read TLS key") }
     let names: Vec<str> = ["localhost"]
     let identity: tls.ServerIdentity = try { tls.ServerIdentity.from_pem(chain, key_pem, names)? }
     catch {
@@ -755,13 +782,9 @@ priv fn run_tls(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreSta
         | tls.ServerConfigError.KeyMismatch
         | tls.ServerConfigError.BadChain { .. }
         | tls.ServerConfigError.BadFallback
-        | tls.ServerConfigError.BadName => {
-            std.sys.Stdio.eprintln("stow_blood: invalid TLS certificate or key")
-            server.close()
-            return 1u8
-        },
+        | tls.ServerConfigError.BadName => return Result<tls.TlsServer, str>.Err("invalid TLS certificate or key"),
     }
-    let tls_server: tls.TlsServer = try { tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], alpn: ["http/1.1"] })? }
+    let server: tls.TlsServer = try { tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], alpn: ["http/1.1"] })? }
     catch {
         tls.ServerConfigError.EmptyChain
         | tls.ServerConfigError.ChainTooLarge
@@ -771,35 +794,39 @@ priv fn run_tls(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreSta
         | tls.ServerConfigError.KeyMismatch
         | tls.ServerConfigError.BadChain { .. }
         | tls.ServerConfigError.BadFallback
-        | tls.ServerConfigError.BadName => {
-            std.sys.Stdio.eprintln("stow_blood: invalid TLS server configuration")
+        | tls.ServerConfigError.BadName => return Result<tls.TlsServer, str>.Err("invalid TLS server configuration"),
+    }
+    Result<tls.TlsServer, str>.Ok(server)
+}
+
+priv fn run_tls_shard(move server: http.BoundServer, cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, config: StowAppConfig, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, shard_id: u64, shards: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.Client, std.sys.Process, std.tasks.Tasks } {
+    let tls_server: tls.TlsServer = match load_tls_server(cli) {
+        .Ok(value) => value,
+        .Err(_) => {
             server.close()
-            return 1u8
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, |flag: std.sync.Atomic<bool>| -> () {
+                std.sync.Atomic.store(flag, true, std.sync.Ordering.Release)
+            })
+            return Result<(), str>.Err("TLS configuration")
         },
     }
-    let tls_port: u16 = server.port()
-    let pool: http.WorkerPool = match open_worker_pool(cli) {
+    let pool: http.WorkerPool = match open_worker_pool(cli, shards) {
         .Some(value) => value,
         .None => {
-            server.close()
             tls_server.close()
-            return 1u8
+            server.close()
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, |flag: std.sync.Atomic<bool>| -> () {
+                std.sync.Atomic.store(flag, true, std.sync.Ordering.Release)
+            })
+            return Result<(), str>.Err("worker pool")
         },
     }
     defer pool.release()
-    let kind: str = if cli.backend == "memory" { "memory" } else { "filesystem" }
-    if !announce_ready(cli, kind, tls_port, "https") {
-        std.sys.Stdio.eprintln("stow_blood: failed to write ready message")
-        server.close()
-        tls_server.close()
-        return 1u8
-    }
-    let tls_config: StowAppConfig = app_config(cli, "127.0.0.1:${tls_port}")
-    let tls_outcome: Result<(), str> = provide {
-        StowAppConfigured(shared, creds, tls_config, runtime),
-        StowWorkerConfigured(shared, creds, tls_config, runtime),
+    let outcome: Result<(), str> = provide {
+        StowAppConfigured(shared, creds, config, runtime),
+        StowWorkerConfigured(shared, creds, config, runtime),
         http.Exchange.FromApp,
-        ParentTicker(cli.parent_pid, watch_tick_enabled(cli), shared, runtime),
+        ParentTicker(cli.parent_pid, watch_tick_enabled(cli) && shard_id == 0u64, shard_id, stop, shared, runtime),
         http.SseHub.None,
     } {
         scope {
@@ -824,6 +851,97 @@ priv fn run_tls(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreSta
             ended
         }
     }
+    match outcome {
+        .Err(_) => {
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, |flag: std.sync.Atomic<bool>| -> () {
+                std.sync.Atomic.store(flag, true, std.sync.Ordering.Release)
+            })
+            outcome
+        },
+        .Ok(_) => outcome,
+    }
+}
+
+priv fn run_tls(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, http.Client, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+    if cli.tls_cert == "" || cli.tls_key == "" {
+        std.sys.Stdio.eprintln("stow_blood: both --tls-cert and --tls-key are required")
+        return 1u8
+    }
+    let validated: tls.TlsServer = match load_tls_server(cli) {
+        .Ok(value) => value,
+        .Err(message) => {
+            std.sys.Stdio.eprintln("stow_blood: ${message}")
+            return 1u8
+        },
+    }
+    validated.close()
+    let tls_bind_addr: u32 = parse_ipv4_bits(cli.host) ?? http.LOOPBACK
+    let wanted_shards: u64 = resolve_http_shards(cli)
+    let tick_setting: Option<u64> = match serve_tick_ms(cli) {
+        .Some(ms) => Option<u64>.Some(ms),
+        .None => if wanted_shards > 1u64 { Option<u64>.Some(500u64) } else { Option<u64>.None },
+    }
+    let bound = bind_shards_with_fallback(cli, tls_bind_addr, wanted_shards, tick_setting)
+    let packed: (Vec<http.BoundServer>, u16, u64) = match move bound {
+        .Some(value) => value,
+        .None => {
+            std.sys.Stdio.eprintln("stow_blood: failed to listen on 127.0.0.1:${cli.port}")
+            return 1u8
+        },
+    }
+    let (servers, tls_port, shards) = packed
+    let kind: str = if cli.backend == "memory" { "memory" } else { "filesystem" }
+    if !announce_ready(cli, kind, tls_port, "https") {
+        std.sys.Stdio.eprintln("stow_blood: failed to write ready message")
+        std.Vec.drain_with<http.BoundServer>(move servers, |move server: http.BoundServer| -> () { server.close() })
+        return 1u8
+    }
+    let tls_config: StowAppConfig = app_config(cli, "127.0.0.1:${tls_port}")
+    let tls_stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+    let shard_servers: std.sync.Channel<http.BoundServer> = std.sync.Channel.new<http.BoundServer>(shards)
+    for server in move servers {
+        match shard_servers.send(move server) {
+            .Ok(_) => {},
+            .Err(err) => match err {
+                .Closed { item } => item.close(),
+                .Full { item } => item.close(),
+            },
+        }
+    }
+    let tls_outcome: Result<(), str> = shard_servers.with_receiver(|rx: std.sync.Receiver<http.BoundServer>| -> Result<(), str> {
+        scope {
+            let tasks: Vec<std.tasks.Task<Result<(), str>, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<Result<(), str>, std.tasks.NoError>>()
+            for shard_id in 0..shards {
+                let task: std.tasks.Task<Result<(), str>, std.tasks.NoError> = fork {
+                    let rx2: std.sync.Receiver<http.BoundServer> = rx.share()
+                    defer std.sync.Receiver.release<http.BoundServer>(move rx2)
+                    let received: Result<http.BoundServer, std.sync.ChannelClosed> = try {
+                        Result<http.BoundServer, std.sync.ChannelClosed>.Ok(rx2.recv()?)
+                    } catch {
+                        std.sync.ChannelClosed { .. } => Result<http.BoundServer, std.sync.ChannelClosed>.Err(std.sync.ChannelClosed {})
+                    }
+                    match move received {
+                        .Ok(server) => run_tls_shard(move server, cli, shared, creds, tls_config, runtime, shard_id, shards, tls_stop),
+                        .Err(_) => Result<(), str>.Err("worker pool"),
+                    }
+                }
+                tasks.push_linear(move task)
+            }
+            let first_failure: Option<str> = Option.None
+            for task in move tasks {
+                let result: Result<(), str> = std.tasks.Task.join_ok<Result<(), str>>(move task)
+                if result is .Err(message) && first_failure is .None {
+                    first_failure = Option.Some(message)
+                }
+            }
+            match first_failure {
+                .Some(message) => Result<(), str>.Err(message),
+                .None => Result<(), str>.Ok(()),
+            }
+        }
+    })
+    shard_servers.close_drain<http.BoundServer>(|move server: http.BoundServer| -> () { server.close() })
+    std.sync.Shared.release_atomic<bool>(move tls_stop)
     match tls_outcome {
         .Ok(_) => 0u8,
         .Err(message) => {
@@ -854,7 +972,7 @@ priv fn print_help() needs { std.sys.Stdio } {
     print_out("       [--upstream-watch] [--upstream-watch-interval DURATION] [--upstream-watch-trust DURATION]\n")
     print_out("       [--upstream-watch-prefix PREFIX]... [--upstream-watch-prefetch]\n")
     print_out("       [--read-only] [--allow-public-admin] [--max-bytes N] [--max-objects N]\n")
-    print_out("       [--max-request-bytes N] [--max-concurrent-requests N] [--help] [--version]\n")
+    print_out("       [--max-request-bytes N] [--max-concurrent-requests N] [--http-shards N] [--help] [--version]\n")
     print_out("  S3-compatible storage server on 127.0.0.1 (default --port 9000, --data-dir .stow, --backend filesystem, --region us-east-1).\n")
 }
 
@@ -881,45 +999,119 @@ priv fn open_cli_store(cli: CliOptions) -> Option<(StoreState, i32)> needs { std
     }
 }
 
-priv fn serve_plain(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, kind: str, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, http.Client, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
-    let bind_addr: u32 = parse_ipv4_bits(cli.host) ?? http.LOOPBACK
-    let tick_setting: Option<u64> = serve_tick_ms(cli)
-    let server_config: http.ServerConfig = http.ServerConfig {
-        addr: bind_addr,
-        port: cli.port,
-        config: http.Config { max_body: cli.max_request_bytes.to_u64() + 1u64 },
-        max_conns: cli.max_concurrent_requests.to_u64(),
-        tick_ms: tick_setting,
+priv fn dup_listener_fd(raw: i32) -> Option<i32> needs { std.os.Libc } {
+    if std.os.target_os() >= 2u8 { return Option<i32>.None }
+    let cmd: i32 = if std.os.linux() { 1030i32 } else { 67i32 }
+    let result: Result<i32, std.os.Errno> = loop {
+        let attempt: Result<i32, std.os.Errno> = try {
+            Result<i32, std.os.Errno>.Ok(std.os.Libc.fcntl(raw, cmd, 3i32)?)
+        } catch {
+            std.os.Errno { code } => Result<i32, std.os.Errno>.Err(std.os.Errno { code }),
+        }
+        match attempt {
+            .Ok(value) => break Result<i32, std.os.Errno>.Ok(value),
+            .Err(err) => if err.code == std.os.EINTR { continue } else { break Result<i32, std.os.Errno>.Err(err) },
+        }
     }
-    let (server, handle): (http.BoundServer, http.ServerHandle) = try {
-        http.BoundServer.bind(server_config)?
+    match result {
+        .Ok(value) => if value >= 0i32 { Option<i32>.Some(value) } else { Option<i32>.None },
+        .Err(_) => Option<i32>.None,
+    }
+}
+
+priv fn bind_shard_servers(cli: CliOptions, addr: u32, shards: u64, tick_setting: Option<u64>) -> Option<(Vec<http.BoundServer>, u16)> needs { std.sys.Net, std.os.Libc } {
+    let servers: Vec<http.BoundServer> = Vec.new_linear<http.BoundServer>()
+    if shards <= 1u64 {
+        let only_config: http.ServerConfig = http.ServerConfig {
+            addr,
+            port: cli.port,
+            reuseport: false,
+            config: http.Config { max_body: cli.max_request_bytes.to_u64() + 1u64 },
+            max_conns: cli.max_concurrent_requests.to_u64(),
+            tick_ms: tick_setting,
+        }
+        let (only_server, only_handle): (http.BoundServer, http.ServerHandle) = try {
+            http.BoundServer.bind(only_config)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.Vec.drain_with<http.BoundServer>(move servers, |move server: http.BoundServer| -> () { server.close() })
+                return Option<(Vec<http.BoundServer>, u16)>.None
+            },
+        }
+        only_handle.release()
+        let port: u16 = only_server.port()
+        servers.push_linear(move only_server)
+        return Option<(Vec<http.BoundServer>, u16)>.Some((move servers, port))
+    }
+    let base_listener: std.os.Fd = try {
+        http.listen_on(addr, cli.port)?
     } catch {
         std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("stow_blood: failed to listen on 127.0.0.1:${cli.port}")
-            return 1u8
+            std.Vec.drain_with<http.BoundServer>(move servers, |move server: http.BoundServer| -> () { server.close() })
+            return Option<(Vec<http.BoundServer>, u16)>.None
         },
     }
-    defer handle.release()
-    let actual_port: u16 = server.port()
-    let pool: http.WorkerPool = match open_worker_pool(cli) {
+    let prepared: bool = try {
+        std.sys.Net.set_nonblocking(base_listener, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !prepared {
+        std.sys.Net.close_quiet(move base_listener)
+        std.Vec.drain_with<http.BoundServer>(move servers, |move server: http.BoundServer| -> () { server.close() })
+        return Option<(Vec<http.BoundServer>, u16)>.None
+    }
+    let actual_port: u16 = try {
+        std.sys.Net.local_port(base_listener)?
+    } catch {
+        std.sys.IoError { .. } => cli.port,
+    }
+    let base_raw: i32 = base_listener.borrow().raw_fd()
+    for _ in 0..shards {
+        let duped: Option<i32> = dup_listener_fd(base_raw)
+        let raw: i32 = match duped {
+            .Some(value) => value,
+            .None => {
+                std.sys.Net.close_quiet(move base_listener)
+                std.Vec.drain_with<http.BoundServer>(move servers, |move server: http.BoundServer| -> () { server.close() })
+                return Option<(Vec<http.BoundServer>, u16)>.None
+            },
+        }
+        let fd: std.os.Fd = std.os.from_raw(raw)
+        let shard_config: http.ServerConfig = http.ServerConfig {
+            addr,
+            port: actual_port,
+            reuseport: false,
+            config: http.Config { max_body: cli.max_request_bytes.to_u64() + 1u64 },
+            max_conns: cli.max_concurrent_requests.to_u64(),
+            tick_ms: tick_setting,
+        }
+        let (shard_server, shard_handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.from_listener(move fd, http.BoundAddr.Tcp { addr, port: actual_port }, shard_config)
+        shard_handle.release()
+        servers.push_linear(move shard_server)
+    }
+    std.sys.Net.close_quiet(move base_listener)
+    Option<(Vec<http.BoundServer>, u16)>.Some((move servers, actual_port))
+}
+
+priv fn run_plain_shard(move server: http.BoundServer, cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, config: StowAppConfig, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, shard_id: u64, shards: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.Client, std.sys.Process, std.tasks.Tasks } {
+    let pool: http.WorkerPool = match open_worker_pool(cli, shards) {
         .Some(value) => value,
         .None => {
             server.close()
-            return 1u8
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, |flag: std.sync.Atomic<bool>| -> () {
+                std.sync.Atomic.store(flag, true, std.sync.Ordering.Release)
+            })
+            return Result<(), str>.Err("worker pool")
         },
     }
     defer pool.release()
-    if !announce_ready(cli, kind, actual_port, "http") {
-        std.sys.Stdio.eprintln("stow_blood: failed to write ready message")
-        server.close()
-        return 1u8
-    }
-    let plain_config: StowAppConfig = app_config(cli, "127.0.0.1:${actual_port}")
     let outcome: Result<(), str> = provide {
-        StowAppConfigured(shared, creds, plain_config, runtime),
-        StowWorkerConfigured(shared, creds, plain_config, runtime),
+        StowAppConfigured(shared, creds, config, runtime),
+        StowWorkerConfigured(shared, creds, config, runtime),
         http.Exchange.FromApp,
-        ParentTicker(cli.parent_pid, watch_tick_enabled(cli), shared, runtime),
+        ParentTicker(cli.parent_pid, watch_tick_enabled(cli) && shard_id == 0u64, shard_id, stop, shared, runtime),
         http.SseHub.None,
     } {
         scope {
@@ -944,6 +1136,104 @@ priv fn serve_plain(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<Stor
             ended
         }
     }
+    match outcome {
+        .Err(_) => {
+            std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, |flag: std.sync.Atomic<bool>| -> () {
+                std.sync.Atomic.store(flag, true, std.sync.Ordering.Release)
+            })
+            outcome
+        },
+        .Ok(_) => outcome,
+    }
+}
+
+priv fn bind_shards_with_fallback(cli: CliOptions, addr: u32, shards: u64, tick_setting: Option<u64>) -> Option<(Vec<http.BoundServer>, u16, u64)> needs { std.sys.Net, std.os.Libc } {
+    match bind_shard_servers(cli, addr, shards, tick_setting) {
+        .Some(pair) => {
+            let (servers, port) = pair
+            Option<(Vec<http.BoundServer>, u16, u64)>.Some((move servers, port, shards))
+        },
+        .None => if shards > 1u64 {
+            match bind_shard_servers(cli, addr, 1u64, serve_tick_ms(cli)) {
+                .Some(one) => {
+                    let (servers, port) = one
+                    Option<(Vec<http.BoundServer>, u16, u64)>.Some((move servers, port, 1u64))
+                },
+                .None => Option<(Vec<http.BoundServer>, u16, u64)>.None,
+            }
+        } else {
+            Option<(Vec<http.BoundServer>, u16, u64)>.None
+        },
+    }
+}
+
+priv fn serve_plain(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, kind: str, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, http.Client, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+    let bind_addr: u32 = parse_ipv4_bits(cli.host) ?? http.LOOPBACK
+    let wanted_shards: u64 = resolve_http_shards(cli)
+    let tick_setting: Option<u64> = match serve_tick_ms(cli) {
+        .Some(ms) => Option<u64>.Some(ms),
+        .None => if wanted_shards > 1u64 { Option<u64>.Some(500u64) } else { Option<u64>.None },
+    }
+    let bound = bind_shards_with_fallback(cli, bind_addr, wanted_shards, tick_setting)
+    let packed: (Vec<http.BoundServer>, u16, u64) = match move bound {
+        .Some(value) => value,
+        .None => {
+            std.sys.Stdio.eprintln("stow_blood: failed to listen on 127.0.0.1:${cli.port}")
+            return 1u8
+        },
+    }
+    let (servers, actual_port, shards) = packed
+    if !announce_ready(cli, kind, actual_port, "http") {
+        std.sys.Stdio.eprintln("stow_blood: failed to write ready message")
+        std.Vec.drain_with<http.BoundServer>(move servers, |move server: http.BoundServer| -> () { server.close() })
+        return 1u8
+    }
+    let plain_config: StowAppConfig = app_config(cli, "127.0.0.1:${actual_port}")
+    let stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+    let shard_servers: std.sync.Channel<http.BoundServer> = std.sync.Channel.new<http.BoundServer>(shards)
+    for server in move servers {
+        match shard_servers.send(move server) {
+            .Ok(_) => {},
+            .Err(err) => match err {
+                .Closed { item } => item.close(),
+                .Full { item } => item.close(),
+            },
+        }
+    }
+    let outcome: Result<(), str> = shard_servers.with_receiver(|rx: std.sync.Receiver<http.BoundServer>| -> Result<(), str> {
+        scope {
+            let tasks: Vec<std.tasks.Task<Result<(), str>, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<Result<(), str>, std.tasks.NoError>>()
+            for shard_id in 0..shards {
+                let task: std.tasks.Task<Result<(), str>, std.tasks.NoError> = fork {
+                    let rx2: std.sync.Receiver<http.BoundServer> = rx.share()
+                    defer std.sync.Receiver.release<http.BoundServer>(move rx2)
+                    let received: Result<http.BoundServer, std.sync.ChannelClosed> = try {
+                        Result<http.BoundServer, std.sync.ChannelClosed>.Ok(rx2.recv()?)
+                    } catch {
+                        std.sync.ChannelClosed { .. } => Result<http.BoundServer, std.sync.ChannelClosed>.Err(std.sync.ChannelClosed {})
+                    }
+                    match move received {
+                        .Ok(server) => run_plain_shard(move server, cli, shared, creds, plain_config, runtime, shard_id, shards, stop),
+                        .Err(_) => Result<(), str>.Err("worker pool"),
+                    }
+                }
+                tasks.push_linear(move task)
+            }
+            let first_failure: Option<str> = Option.None
+            for task in move tasks {
+                let result: Result<(), str> = std.tasks.Task.join_ok<Result<(), str>>(move task)
+                if result is .Err(message) && first_failure is .None {
+                    first_failure = Option.Some(message)
+                }
+            }
+            match first_failure {
+                .Some(message) => Result<(), str>.Err(message),
+                .None => Result<(), str>.Ok(()),
+            }
+        }
+    })
+    shard_servers.close_drain<http.BoundServer>(|move server: http.BoundServer| -> () { server.close() })
+    std.sync.Shared.release_atomic<bool>(move stop)
     match outcome {
         .Ok(_) => 0u8,
         .Err(message) => {
@@ -1042,12 +1332,7 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
     }
     let kind: str = if cli.backend == "memory" { "memory" } else { "filesystem" }
     if cli.tls_cert != "" || cli.tls_key != "" {
-        let tls_code: u8 = try { run_tls(cli, shared, creds, runtime)? }
-        catch { std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("stow_blood: failed to listen on 127.0.0.1:${cli.port}")
-            1u8
-        } }
-        return tls_code
+        return run_tls(cli, shared, creds, runtime)
     }
     serve_plain(cli, shared, creds, kind, runtime)
 }

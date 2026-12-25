@@ -49,7 +49,7 @@ Everything below is implemented in Blood, under `namespace stow_blood`:
 | `app/mcp_http.blood` | Streamable HTTP MCP transport for object and workspace profiles: loopback/consent/token exposure checks, bearer auth, JSON responses and signal shutdown. |
 | `app/upstream_watch.blood` | Optional run-through upstream metadata watcher: bounded paged scans per bucket/prefix, persisted listing index with stale-scope pruning, upstream change/delete tracking, bounded async body prefetch, opt-in trust window for skipping per-object HEAD revalidation, and watch counters in admin inspect/metrics. |
 | `app/site_serve.blood` | `stow-s3 site serve`: Blood-native static file server for the built marketing site with markdown content negotiation, cache/security headers, directory redirects and path traversal refusal. |
-| `app/main.blood` | `stow_blood.main`: CLI dispatch (`serve`, `doctor`, `mcp`, `prewarm`, `workspace`, `site`), flags (`--port`, `--data-dir`, `--backend`, `--memory`, `--tls-cert`, `--tls-key`, `--admin-token`, `--cors-origin`, `--read-only`, `--max-bytes`, `--max-objects`, `--max-request-bytes`, `--max-concurrent-requests`, `--ready-fd`, `--help`, `--version`), opens the Blood store, prints the readiness line and serves the HTTP API. |
+| `app/main.blood` | `stow_blood.main`: CLI dispatch (`serve`, `doctor`, `mcp`, `prewarm`, `workspace`, `site`), flags (`--port`, `--data-dir`, `--backend`, `--memory`, `--tls-cert`, `--tls-key`, `--admin-token`, `--cors-origin`, `--read-only`, `--max-bytes`, `--max-objects`, `--max-request-bytes`, `--max-concurrent-requests`, `--http-shards`, `--ready-fd`, `--help`, `--version`), opens the Blood store, prints the readiness line and serves the HTTP API. |
 | `plain/main.blood` | `stow_plain.main`: entry point for the TLS-less build; same flags and storage, plain HTTP only. |
 
 The Go side (`internal/storage/blood`) only translates between Go's
@@ -102,9 +102,13 @@ make blood-app-plain    # builds bin/stow-blood-plain without TLS (smaller binar
 ./bin/stow-s3 --port 9443 --memory --tls-cert cert.pem --tls-key key.pem
 ```
 
-The server uses Blood's `pkg/http` `BoundServer` + `Exchange` seam and a
-`WorkerPool` with `BodyPlan.Worker` routes, offloading S3 request handling off
-the single reactor while keeping `GET /_stow/health` and `OPTIONS` on it.
+The server uses Blood's `pkg/http` `BoundServer` + `Exchange` seam with a
+`WorkerPool` per reactor and `BodyPlan.Worker` routes, offloading S3 request
+handling from the reactor while keeping `GET /_stow/health` and `OPTIONS` on
+it. On POSIX, multiple reactor shards share one listening socket (descriptor
+duplicated per shard; `SO_REUSEPORT` on macOS does not distribute loopback
+connections); the default chooses up to four shards from the task width and
+`--http-shards N` overrides it.
 
 The application implements path-style S3: `ListBuckets`, `CreateBucket`,
 `HeadBucket`, `DeleteBucket`, `PutObject`, `GetObject` (including byte ranges),
@@ -202,7 +206,7 @@ with a durable JSON outbox, `/_stow/outbox/retry` and `/_stow/outbox/discard`,
 stale-if-error fallback, `--offline`, cache limits/TTL, local-mutation
 invalidation and cache counters/cached-key listing in admin status/inspect/metrics, the upstream S3 client and read-through cache runtime,
 `--read-only`, `--host`, `--base-host` virtual-hosted routing, `--allow-insecure-remote` (requires explicit credentials and admin token), `STOW_LOCAL_ACCESS_KEY_ID`/`STOW_LOCAL_SECRET_ACCESS_KEY`, `--parent-pid` (plain and TLS server watch), TLS host binding, storage quotas (`--max-bytes`, `--max-objects`),
-request limits (`--max-request-bytes`, `--max-concurrent-requests`), the local
+request limits (`--max-request-bytes`, `--max-concurrent-requests`), multi-reactor HTTP sharding (`--http-shards`), the local
 `/_stow/*` admin routes (`health`, `status`, `inspect`, `metrics`), the MCP
 object and workspace profiles over stdio and streamable HTTP (`--object-dir`,
 `--bucket`, `--registry-dir`, `--workspace-id`, `--workspace-files`,
