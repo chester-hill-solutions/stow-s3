@@ -1,13 +1,38 @@
 /// Checksum computation and verification matching the S3 object model.
 namespace stow_blood;
 
+priv const CRC64_NVME_POLY: u64 = 0x9a6c_9329_ac4b_c9b5u64
+priv const CRC64_NVME_TABLE: [u64; 256] = crc64_nvme_table()
+
+priv fn crc64_nvme_table() -> [u64; 256] {
+    let table: [u64; 256] = [0u64; 256]
+    for n in 0u64..256u64 {
+        let c: u64 = n
+        for _ in 0u64..8u64 {
+            c = if (c & 1u64) != 0u64 { (c >> 1u64) ^ CRC64_NVME_POLY } else { c >> 1u64 }
+        }
+        table[n] = c
+    }
+    table
+}
+
+/// CRC-64/NVME (reflected polynomial 0x9a6c_9329_ac4b_c9b5, initial and final
+/// XOR 0xffff_ffff_ffff_ffff): table-driven one lookup per byte.
 pub fn crc64_nvme(data: [u8]) -> u64 {
+    let crc: u64 = 0xffff_ffff_ffff_ffffu64
+    for i in 0..data.len() {
+        crc = (crc >> 8u64) ^ CRC64_NVME_TABLE[(crc ^ data[i].to_u64()) & 0xffu64]
+    }
+    crc ^ 0xffff_ffff_ffff_ffffu64
+}
+
+priv fn crc64_nvme_bitwise(data: [u8]) -> u64 {
     let crc: u64 = 0xffff_ffff_ffff_ffffu64
     for i in 0..data.len() {
         crc = crc ^ data[i].to_u64()
         for _ in 0..8u64 {
             if (crc & 1u64) == 1u64 {
-                crc = (crc >> 1u64) ^ 0x9a6c9329ac4bc9b5u64
+                crc = (crc >> 1u64) ^ CRC64_NVME_POLY
             } else {
                 crc = crc >> 1u64
             }
@@ -131,6 +156,18 @@ test "checksum values match the reference" {
     assert compute_checksum("SHA1", body) == Result<str, str>.Ok("qvTGHdzF6KLavt4PO0gs2a6pQ00=")
     assert compute_checksum("SHA256", body) == Result<str, str>.Ok("LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=")
     assert compute_checksum("CRC64NVME", body) == Result<str, str>.Ok("M3eFcAZSQlc=")
+    assert compute_checksum("CRC64NVME", std.bytes.of_str("123456789")) == Result<str, str>.Ok("rosUhgp5mIg=")
+    assert compute_checksum("CRC64NVME", b"") == Result<str, str>.Ok("AAAAAAAAAAA=")
+}
+
+test "crc64nvme table matches bitwise oracle across lengths" {
+    assert crc64_nvme(b"") == 0u64
+    assert crc64_nvme(std.bytes.of_str("123456789")) == 0xae8b_1486_0a79_9888u64
+    let buf: Vec<u8> = Vec.new<u8>()
+    for i in 0..520u64 { buf.push(((i * 37u64 + 11u64) & 0xffu64).to_u8()) }
+    for length in 0..=buf.len() {
+        assert crc64_nvme(buf[0..length]) == crc64_nvme_bitwise(buf[0..length])
+    }
 }
 
 test "put checksum resolution" {
