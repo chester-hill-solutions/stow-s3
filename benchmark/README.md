@@ -26,7 +26,7 @@ They have no public domains.
 - Embedded: Stow memory/filesystem, Afero memory/filesystem, SQLite memory/filesystem, owned Go byte buffers,
   temporary files, and files published with rename and file/directory sync.
 - S3: Stow memory/filesystem, S3Proxy memory/filesystem, MinIO and RustFS single-directory storage.
-  The benchmark image builds the Stow server from `blood/` with the pinned Blood 0.0.19 compiler.
+  The benchmark image builds the Stow server from `blood/` with the pinned Blood 0.0.22 compiler.
 
 These compare local storage workflows. They do not establish parity in distributed
 durability or object-management features.

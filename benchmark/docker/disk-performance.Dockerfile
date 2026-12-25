@@ -7,8 +7,8 @@ ENV GOTOOLCHAIN=local CGO_ENABLED=1 GOPATH=/go BENCH_CLOUD_VERIFY=1 BLOOD_CC=/us
 RUN ln -s /usr/local/go/bin/go /usr/local/bin/go && ln -s /usr/local/go/bin/gofmt /usr/local/bin/gofmt
 WORKDIR /src
 RUN echo 'APT::Sandbox::User "root";' > /etc/apt/apt.conf.d/99docker-sandbox-user && apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates curl git clang-20 lld-20 && rm -rf /var/lib/apt/lists/*
-RUN curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "https://github.com/anomalyco/blood/raw/2d107f137191b2c89b36998034017627a48fbf34/tools/install/install.sh" -o /tmp/blood-install.sh \
-    && sh /tmp/blood-install.sh --version 0.0.19
+RUN curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "https://github.com/anomalyco/blood/raw/0d07ddcf89721ce27cff19f8a346029fc0f28937/tools/install/install.sh" -o /tmp/blood-install.sh \
+    && sh /tmp/blood-install.sh --version 0.0.22
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .

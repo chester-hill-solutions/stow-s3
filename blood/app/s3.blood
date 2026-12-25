@@ -287,10 +287,7 @@ priv fn with_checksum_header(move resp: http.Response, meta: ObjectMeta) -> http
 
 priv fn meta_headers(status: u16, move body: Vec<u8>, meta: ObjectMeta, is_head: bool, include_checksum: bool) -> http.Response {
     let resp: http.Response = if is_head {
-        // The app HTTP layer drops HEAD bodies but derives Content-Length from the
-        // body length, so a placeholder of the object's size keeps HEAD honest.
-        let placeholder: Vec<u8> = Vec.filled<u8>(meta.size, 0u8)
-        http.Response.bytes(status, move placeholder)
+        http.Response { status, content_type: "", headers: "", body: .SizedEmpty(meta.size) }
     } else {
         http.Response.bytes(status, move body)
     }

@@ -4,7 +4,7 @@ inputs:
   version:
     description: Blood compiler version
     required: false
-    default: "0.0.19"
+    default: "0.0.22"
 runs:
   using: composite
   steps:
@@ -13,7 +13,7 @@ runs:
       run: |
         set -euo pipefail
         installer="$RUNNER_TEMP/blood-install.sh"
-        curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "https://github.com/anomalyco/blood/raw/2d107f137191b2c89b36998034017627a48fbf34/tools/install/install.sh" -o "$installer"
+        curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "https://github.com/anomalyco/blood/raw/0d07ddcf89721ce27cff19f8a346029fc0f28937/tools/install/install.sh" -o "$installer"
         sh "$installer" --version "${{ inputs.version }}"
         echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
