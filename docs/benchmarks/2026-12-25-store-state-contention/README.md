@@ -1,8 +1,9 @@
 # StoreState lock contention — 2026-12-25
 
 This report measures whether the Blood server's `Shared<Mutex<StoreState>>`
-serialization is a bottleneck for concurrent read requests. It does not change
-product code.
+serialization is a bottleneck for concurrent read requests. It also records a
+follow-up A/B test of a local `RwLock<T>` read path that corrects the original
+interpretation.
 
 ## Method
 
@@ -16,7 +17,7 @@ product code.
   lock), a cached local GET of a 1 KiB object, and a local GET of a 1 MiB object.
 - Three fresh-server rounds per phase; values below are medians.
 
-## Results
+## Original results
 
 | Workload | Workers | Requests/sec | p50 | p95 |
 | --- | ---: | ---: | ---: | ---: |
@@ -33,20 +34,45 @@ product code.
 | GET 1 MiB | 4 | 3,900 | 0.882 ms | 1.753 ms |
 | GET 1 MiB | 8 | 3,930 | 1.747 ms | 3.742 ms |
 
+## Follow-up: local RwLock read path A/B
+
+A local `RwLock<T>` read path was built from public `std.sync` primitives
+(`Mutex`, `Semaphore` and a `Shared<T>` snapshot): readers share an immutable
+snapshot concurrently and a writer takes exclusive ownership and restores it.
+
+The comparison used two development binaries that differed only in the
+`StoreState` lock. Both included the same request-dispatch path. Runs alternated
+between the two builds in three rounds per build, with the same presigned GET
+harness. The table reports medians for workers 1 and 8; `bad_auth` is a control
+that fails before taking the state lock.
+
+| Workload | Workers | Mutex req/s | RwLock req/s | Mutex p50 | RwLock p50 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `/_stow/health` | 1 | 15,153 | 14,534 | 0.063 ms | 0.062 ms |
+| `/_stow/health` | 8 | 47,987 | 44,927 | 0.153 ms | 0.168 ms |
+| inspect | 1 | 13,413 | 13,821 | 0.072 ms | 0.069 ms |
+| inspect | 8 | 35,962 | 33,691 | 0.181 ms | 0.198 ms |
+| bad_auth | 1 | 10,626 | 11,643 | 0.089 ms | 0.080 ms |
+| bad_auth | 8 | 22,019 | 20,740 | 0.303 ms | 0.311 ms |
+| GET 0 B | 1 | 7,019 | 7,438 | 0.137 ms | 0.129 ms |
+| GET 0 B | 8 | 11,523 | 10,870 | 0.595 ms | 0.619 ms |
+| GET 1 KiB | 1 | 7,206 | 6,798 | 0.137 ms | 0.135 ms |
+| GET 1 KiB | 8 | 11,406 | 10,994 | 0.600 ms | 0.618 ms |
+| GET 1 MiB | 1 | 2,562 | 2,383 | 0.369 ms | 0.373 ms |
+| GET 1 MiB | 8 | 2,999 | 2,903 | 2.411 ms | 2.413 ms |
+
 ## Interpretation
 
-The HTTP/health path scales from 9.4k to 58.9k requests/s (6.2x) as workers rise
-from 1 to 8, so the server's HTTP layer is not already saturated at these levels.
+The original object GET plateau does **not** identify
+`Shared<Mutex<StoreState>>` as the bottleneck. The Blood application server
+serves through `http.serve_on`, which runs a single reactor loop in one thread:
+handlers execute sequentially, so an internal read lock cannot add request-level
+parallelism. The health path scaling reflects one connection idling through
+client round-trip latency versus several keep-alive connections keeping the
+reactor busy; it does not demonstrate concurrent critical sections.
 
-Object GETs stop scaling much earlier:
-
-- 1 KiB GET reaches 28.1k requests/s at 4 workers and stays at 28.4k at 8
-  (2.3x over single-worker), while p50 latency rises from 0.077 ms to 0.217 ms.
-- 1 MiB GET scales only from 3.1k to 3.9k requests/s (1.3x); p50 latency rises
-  from 0.312 ms to 1.747 ms and p95 from 0.428 ms to 3.742 ms.
-
-That plateau and latency growth is consistent with `Shared<Mutex<StoreState>>`
-serializing read handlers while object bytes/metadata are read and copied under
-the lock. It justifies pursuing an `RwLock<T>` read path (upstream Blood #2282,
-or a local implementation if the upstream API remains unavailable), while keeping
-mutating S3 operations exclusive.
+The A/B confirms that attribution: the RwLock read path gives no throughput
+improvement on any workload, and the medians are mixed but generally slightly
+lower for GET requests. The prototype was therefore not retained. Object GET
+throughput is limited by per-request handling and body copying/response work on
+the single reactor thread, not by mutex serialization of `StoreState`.
