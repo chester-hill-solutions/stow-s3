@@ -1,11 +1,11 @@
 FROM golang:1.25.6-bookworm@sha256:f4490d7b261d73af4543c46ac6597d7d101b6e1755bcdd8c5159fda7046b6b3e AS go
 FROM ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 AS native
 COPY --from=go /usr/local/go /usr/local/go
-ENV GOTOOLCHAIN=local CGO_ENABLED=0 GOPATH=/go BLOOD_VERSION=0.0.19 BLOOD_CC=/usr/bin/clang-20 PATH=/usr/local/go/bin:/root/.blood/bin:$PATH
+ENV GOTOOLCHAIN=local CGO_ENABLED=0 GOPATH=/go BLOOD_VERSION=0.0.22 BLOOD_CC=/usr/bin/clang-20 PATH=/usr/local/go/bin:/root/.blood/bin:$PATH
 RUN ln -s /usr/local/go/bin/go /usr/local/bin/go && ln -s /usr/local/go/bin/gofmt /usr/local/bin/gofmt
 WORKDIR /src
 RUN echo 'APT::Sandbox::User "root";' > /etc/apt/apt.conf.d/99docker-sandbox-user && apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates curl git clang-20 lld-20 && rm -rf /var/lib/apt/lists/*
-RUN curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "https://github.com/anomalyco/blood/raw/2d107f137191b2c89b36998034017627a48fbf34/tools/install/install.sh" -o /tmp/blood-install.sh \
+RUN curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors "https://github.com/anomalyco/blood/raw/0d07ddcf89721ce27cff19f8a346029fc0f28937/tools/install/install.sh" -o /tmp/blood-install.sh \
     && sh /tmp/blood-install.sh --version "${BLOOD_VERSION}"
 COPY go.mod go.sum ./
 RUN go mod download && chown -R nobody:nogroup /go

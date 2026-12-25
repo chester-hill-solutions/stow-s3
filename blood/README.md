@@ -214,19 +214,18 @@ directions with the Go API surface.
 
 ## Upstream Blood compiler limits and local workarounds
 
-Three requests remain open upstream in `anomalyco/blood` and are worked around in
+Two requests remain open upstream in `anomalyco/blood` and are worked around in
 Stow until a toolchain release includes them:
 
-- #2280 (`http` HEAD `Content-Length`): `app/s3.blood` keeps the placeholder
-  response body for HEAD metadata until the HTTP layer accepts an explicit
-  representation length.
 - #2281 (`std.hash.crc64nvme`): `core/checksum.blood` carries the local CRC-64/NVME
   implementation used by S3 checksum headers and validation.
 - #2282 (`std.sync.RwLock<T>`): the HTTP store state uses the existing
   `Shared<Mutex<StoreState>>` serialization until reader/writer locking lands.
 
-The pinned Blood toolchain remains 0.0.19 until those upstream changes are
-available.
+#2280 (`http` HEAD `Content-Length`) is addressed in Blood 0.0.22 by
+`Body.SizedEmpty(u64)`, which lets `app/s3.blood` declare a HEAD representation
+length without allocating a placeholder body. The pinned Blood toolchain is
+0.0.22.
 
 ## Why any code is not Blood
 

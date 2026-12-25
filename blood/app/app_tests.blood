@@ -46,6 +46,7 @@ priv fn response_text(resp: http.Response) -> str {
         .Text(text) => text.clone(),
         .Bytes(bytes) => std.text.from_utf8_lossy(bytes),
         .Empty => "",
+        .SizedEmpty(_) => "",
     }
 }
 
