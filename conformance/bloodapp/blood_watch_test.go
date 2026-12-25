@@ -28,6 +28,7 @@ type bloodWatchView struct {
 	WatchChanged   int  `json:"watch_changed"`
 	WatchDeleted   int  `json:"watch_deleted"`
 	WatchPrefetch  int  `json:"watch_prefetch_ok"`
+	WatchTrustHits int  `json:"watch_trust_hits"`
 }
 
 func bloodWaitUntil(t *testing.T, timeout time.Duration, condition func() bool) {
@@ -209,12 +210,15 @@ func TestBloodUpstreamWatchTrustSkipsUpstreamHead(t *testing.T) {
 		return view.WatchScans >= 1 && view.WatchEntries == 1 && view.CachedKeyCount == 1 && view.WatchPrefetch >= 1
 	})
 	before := headCount.Load()
+	trustBefore := bloodWatchInspect(t, endpoint).WatchTrustHits
 	for i := 0; i < 5; i++ {
 		body := bloodClientBody(t, ctx, client, "bucket", "a.txt")
 		bloodCheck(t, body == "alpha", "trusted cached body=%q", body)
 	}
 	after := headCount.Load()
 	bloodCheck(t, after == before, "trusted cached GET issued %d upstream HEAD requests", after-before)
+	trustAfter := bloodWatchInspect(t, endpoint).WatchTrustHits
+	bloodCheck(t, trustAfter-trustBefore == 5, "trust hits delta=%d want 5", trustAfter-trustBefore)
 }
 
 func TestBloodUpstreamWatchPaginatesLargeListing(t *testing.T) {

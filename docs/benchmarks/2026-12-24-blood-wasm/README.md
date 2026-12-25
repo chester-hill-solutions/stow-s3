@@ -47,3 +47,34 @@ the 24-file agent working set reports stable repeated reads with no page growth.
 The 1 MiB object still costs a multiple of its payload across the JSON/base64
 v1 bridge, while the binary v2 bridge used by `EmbeddedStow` avoids base64 in
 the measured workload above.
+
+## Blood 0.0.22 refresh — 2026-12-25
+
+Rebuilt `packages/stow-s3/dist/stow-runtime.wasm` with the pinned Blood 0.0.22
+toolchain:
+
+```sh
+cd blood
+blood build stow_wasm --target wasm32-unknown-unknown --emit cdylib --release --opt z -o ../bin/stow-runtime.wasm
+```
+
+The table compares the committed 0.0.19 artifact with the 0.0.22 rebuild on the
+same Darwin arm64 host (Node 26.3.1):
+
+| Size | Blood 0.0.19 | Blood 0.0.22 | Change |
+| --- | ---: | ---: | ---: |
+| Raw WASM | 508,026 bytes | 520,568 bytes | +2.47% |
+| gzip, level 9 | 210,915 bytes | 209,029 bytes | -0.89% |
+| Brotli, quality 11 | 171,981 bytes | 170,882 bytes | -0.64% |
+
+Six alternating fresh-process runs of `benchmark/embedded-startup.mjs` per
+artifact report medians:
+
+| Median observation | Blood 0.0.19 | Blood 0.0.22 | Change |
+| --- | ---: | ---: | ---: |
+| Read, compile, instantiate and initialize bridge | 2.25 ms | 2.14 ms | 4.9% faster |
+| Above, then open bucket and first 4 KiB write | 12.27 ms | 11.37 ms | 7.3% faster |
+| Verified 1 MiB PUT/GET pairs per second | 342.50 | 345.62 | 0.9% faster |
+
+The uncompressed artifact is modestly larger, while both compressed forms are
+smaller and the measured startup and steady workload show no regression.
