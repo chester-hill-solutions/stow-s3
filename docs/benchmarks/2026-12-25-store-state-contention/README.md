@@ -99,6 +99,36 @@ The local `RwLock<T>` was also A/B-tested on the worker-pool build. It made no
 meaningful difference at 8 workers (for example GET 1 KiB 24,573 vs 24,929 req/s,
 GET 1 MiB 3,302 vs 3,285 req/s), so it was not retained.
 
+## Follow-up: multi-reactor sharding
+
+To address the remaining single-reactor response copy/write limit, the plain and
+TLS servers now run multiple reactor shards over one listening socket. On POSIX,
+the socket descriptor is duplicated for each shard because macOS
+`SO_REUSEPORT` does not distribute loopback connections across sockets; each
+shard owns its own `WorkerPool` (two workers per shard when sharded),
+`Exchange`, `SseHub`, and `Ticker`. The default selects up to four shards
+from `Tasks.width()`; `--http-shards N` overrides it. Only shard 0 runs the
+upstream-watch tick, and a shared stop flag makes all shards drain together.
+
+The table compares `--http-shards 1` with the auto-sharded default (four shards
+on this host). The two configurations used the same binary and harness;
+alternating rounds were run three times per configuration and values are
+medians. The default connection limit is 16, so the 1 MiB rows use 8 workers.
+
+| Workload | Workers | 1 shard req/s | Auto shards req/s | 1 shard p50 | Auto p50 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `/_stow/health` | 1 | 7,212 | 6,953 | 0.139 ms | 0.131 ms |
+| `/_stow/health` | 8 | 40,065 | 50,596 | 0.180 ms | 0.140 ms |
+| GET 0 B | 1 | 5,305 | 5,387 | 0.183 ms | 0.182 ms |
+| GET 0 B | 8 | 23,983 | 25,105 | 0.307 ms | 0.293 ms |
+| GET 1 KiB | 1 | 5,337 | 5,392 | 0.182 ms | 0.183 ms |
+| GET 1 KiB | 8 | 24,480 | 24,987 | 0.311 ms | 0.295 ms |
+| GET 1 MiB | 8 | 3,042 | 4,200 | 2.605 ms | 1.749 ms |
+
+The RwLock prototype was also re-tested against the four-shard build and still
+made no meaningful difference (for example GET 1 KiB 25,301 vs 25,614 req/s,
+GET 1 MiB 4,325 vs 4,454 req/s), so `StoreState` stays under a mutex.
+
 ## Interpretation
 
 The original object GET plateau did **not** identify
@@ -111,8 +141,9 @@ keeping the reactor busy; it did not demonstrate concurrent critical sections.
 
 Worker offload changes the result for small objects: GET 0 B and 1 KiB scale
 from about 11.3k to 24.6k req/s at 8 workers (2.1x), with 25% lower single-worker
-throughput from worker/queue overhead. GET 1 MiB remains near 3.0k to 3.2k req/s;
-body copying, worker-result ownership transfer and response writing still
-serialize on the reactor/response path. `StoreState` mutex contention is not
-the limiting factor in either server shape, and the RwLock prototype gave no
-gain in either A/B test, so the store keeps `Shared<Mutex<StoreState>>`.
+throughput from worker/queue overhead. Multi-reactor sharding then lifts GET
+1 MiB from about 3.0k to 4.2k req/s at 8 workers and health from 40k to 51k
+req/s; small GET throughput is already client/loopback bound near 25k req/s.
+`StoreState` mutex contention is not the limiting factor in any server shape,
+and the RwLock prototype gave no gain in every A/B test, so the store keeps
+`Shared<Mutex<StoreState>>`.
