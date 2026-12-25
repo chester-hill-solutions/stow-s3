@@ -44,12 +44,13 @@ Everything below is implemented in Blood, under `namespace stow_blood`:
 | `app/mcp_browser.blood`, `app/browser_asset.blood` | Shared embedded read-only browser UI for the object and workspace MCP profiles: gzip/base64 asset decoding, Go-compatible `_meta.ui` response, workspace overview bootstrap injection, and resource serving for `ui://stow/browser-v1` / `ui://stow/workspace-browser-v1`. `extensions/stow/build.mjs` regenerates the asset files and checks them with `--check`. |
 | `app/workspace_backend.blood` | Workspace registry (Go-compatible `<registry>/<id>.json` entries, `.stow` identity manifest/index, team partitions), `prepare`/`list`/`resume`/`destroy` with task manifests, limits, TTL and handoff resume. |
 | `app/workspace_checkpoints.blood` | `workspace checkpoint`, `preview`, `restore`, `diff`, `export`, `import`, `handoff`, `adopt`, `prune`/`collect` and `serve` over Go-compatible manifests and archives. |
+| `app/workspace_serve.blood`, `app/workspace_serve_s3.blood` | `workspace serve` over `BoundServer` + `Exchange` with signal drain, parent watch and loopback admin routes. Serves the full workspace S3 surface: object CRUD, ranges, copy with metadata replacement, batch delete, conditionals, checksums, multipart staging under `.stow` with completion/abort/listing, quota enforcement with `--max-bytes`/`--max-objects` overrides, authority masks and host-file reconciliation. |
 | `app/workspace_archive.blood` | Go-compatible checkpoint manifests (path/size/mode/sha256), sensitive-path exclusions, gzip+tar checkpoint archives, verified preview/import and payload integrity checks. |
 | `app/workspace_delta.blood` | Go-compatible delta documents (`base_id`, `target_id`, changes, base64 content) with digest verification, precondition/conflict refusals and checkpoint-producing apply. |
 | `app/mcp_http.blood` | Streamable HTTP MCP transport for object and workspace profiles: loopback/consent/token exposure checks, bearer auth, JSON responses and signal shutdown. |
 | `app/upstream_watch.blood` | Optional run-through upstream metadata watcher: bounded paged scans per bucket/prefix, persisted listing index with stale-scope pruning, upstream change/delete tracking, bounded async body prefetch, opt-in trust window for skipping per-object HEAD revalidation, and watch counters in admin inspect/metrics. |
 | `app/site_serve.blood` | `stow-s3 site serve`: Blood-native static file server for the built marketing site with markdown content negotiation, cache/security headers, directory redirects and path traversal refusal. |
-| `app/main.blood` | `stow_blood.main`: CLI dispatch (`serve`, `doctor`, `mcp`, `prewarm`, `workspace`, `site`), flags (`--port`, `--data-dir`, `--backend`, `--memory`, `--tls-cert`, `--tls-key`, `--admin-token`, `--cors-origin`, `--read-only`, `--max-bytes`, `--max-objects`, `--max-request-bytes`, `--max-concurrent-requests`, `--http-shards`, `--ready-fd`, `--help`, `--version`), opens the Blood store, prints the readiness line and serves the HTTP API. |
+| `app/main.blood` | `stow_blood.main`: CLI dispatch (`serve`, `doctor`, `mcp`, `prewarm`, `workspace`, `site`), flags (`--port`, `--data-dir`, `--backend`, `--memory`, `--tls-cert`, `--tls-key`, `--admin-token`, `--cors-origin`, `--read-only`, `--max-bytes`, `--max-objects`, `--max-request-bytes`, `--max-concurrent-requests`, `--http-shards`, `--upstream-watch*`, `--ready-fd`, `--help`, `--version`), legacy single-dash flag normalization, graceful SIGINT/SIGTERM drain, background outbox retry in run-through mode, opens the Blood store, prints the readiness line and serves the HTTP API. |
 | `plain/main.blood` | `stow_plain.main`: entry point for the TLS-less build; same flags and storage, plain HTTP only. |
 
 The Go side (`internal/storage/blood`) only translates between Go's
@@ -108,7 +109,10 @@ handling from the reactor while keeping `GET /_stow/health` and `OPTIONS` on
 it. On POSIX, multiple reactor shards share one listening socket (descriptor
 duplicated per shard; `SO_REUSEPORT` on macOS does not distribute loopback
 connections); the default chooses up to four shards from the task width and
-`--http-shards N` overrides it.
+`--http-shards N` overrides it. Each shard owns its own connection admission and
+worker pool, so `--max-concurrent-requests` bounds one shard, not the whole
+process. `SIGINT`/`SIGTERM` drain all shards; run-through mode retries pending
+outbox entries in the background every second, matching the removed Go worker.
 
 The application implements path-style S3: `ListBuckets`, `CreateBucket`,
 `HeadBucket`, `DeleteBucket`, `PutObject`, `GetObject` (including byte ranges),
@@ -211,7 +215,7 @@ request limits (`--max-request-bytes`, `--max-concurrent-requests`), multi-react
 object and workspace profiles over stdio and streamable HTTP (`--object-dir`,
 `--bucket`, `--registry-dir`, `--workspace-id`, `--workspace-files`,
 `--workspace-edit`, `--browser`, `--export-root`, `--adopt-root`), and all 17
-`workspace` verbs. The workspace registry, `.stow` identity, checkpoint manifests, tar.gz archives, handoff references/bundles and delta documents are Go-compatible in both directions, and the CLI contract in `conformance/workspace/cases.json` passes against the Blood binary. MCP object and workspace profiles enforce the concurrent-call admission limits and busy responses, including parallel HTTP transport calls and workspace resource/file-tool/page bounds.
+`workspace` verbs. `workspace serve` accepts `--max-bytes`/`--max-objects` overrides (narrowing the persisted quota) and exposes the same workspace S3 surface as the old Go facade, including copy, multipart, batch delete, conditionals, checksums, authority masks and `/_stow/*` diagnostics. The workspace registry, `.stow` identity, checkpoint manifests, tar.gz archives, handoff references/bundles and delta documents are Go-compatible in both directions, and the CLI contract in `conformance/workspace/cases.json` passes against the Blood binary. MCP object and workspace profiles enforce the concurrent-call admission limits and busy responses, including parallel HTTP transport calls and workspace resource/file-tool/page bounds.
 
 Persisted workspace authority masks and policy versions survive resume and gate workspace serving; direct CLI capture policy records are enforced. Go `WorkspaceOptions.Policy` and authority callback sources remain part of the Go embedding API surface.
 

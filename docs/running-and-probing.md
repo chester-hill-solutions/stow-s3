@@ -17,6 +17,15 @@ Choose how to manage the server:
 
 `--port 0` asks the OS for an ephemeral port.
 Read the bound endpoint from readiness output. A requested fixed port can be unavailable.
+Legacy single-dash spellings from the old Go CLI (`-port`, `-data-dir`, `-json`, `-id`, ...)
+are normalized to their `--flag` forms; unknown flags are rejected.
+
+On POSIX, `--http-shards N` (or `STOW_HTTP_SHARDS`) runs N HTTP reactor shards over one
+duplicated listening socket and each shard owns its worker pool and connection admission.
+`--max-concurrent-requests` therefore bounds each shard, not the process as a whole; the
+default picks up to four shards from the available task width.
+`SIGINT` and `SIGTERM` trigger a graceful drain of in-flight requests. In run-through
+mode the server also retries pending outbox entries in the background every second.
 
 Credentials are generated unless you supply `--access-key` and `--secret-key`,
 or `STOW_LOCAL_ACCESS_KEY_ID` and `STOW_LOCAL_SECRET_ACCESS_KEY`.
@@ -100,8 +109,15 @@ Set `--mode local` explicitly in launchers that require local-only storage.
 
 ## Serving beyond loopback
 
-This process does not terminate TLS.
-Terminate TLS in front of it, then pass the consent flag, which says the cleartext socket behind the proxy is deliberate:
+The server can terminate TLS 1.3 itself with `--tls-cert FILE --tls-key FILE`:
+
+```bash
+stow-s3 serve --host 0.0.0.0 --allow-insecure-remote \
+  --tls-cert cert.pem --tls-key key.pem \
+  --access-key "$ACCESS_KEY" --secret-key "$SECRET_KEY" --admin-token "$ADMIN_TOKEN"
+```
+
+Alternatively, terminate TLS in front of it and pass the consent flag, which says the cleartext socket behind the proxy is deliberate:
 
 ```bash
 stow-s3 serve --host 0.0.0.0 --allow-insecure-remote \

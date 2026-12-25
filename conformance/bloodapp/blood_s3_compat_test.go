@@ -55,6 +55,7 @@ func TestBloodS3CompatibilityRefusals(t *testing.T) {
 		{"put versioning", bloodS3Request{method: http.MethodPut, path: "/bucket?versioning", body: "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>"}, "NotImplemented", http.StatusNotImplemented},
 		{"list versions", bloodS3Request{method: http.MethodGet, path: "/bucket?versions"}, "NotImplemented", http.StatusNotImplemented},
 		{"versionId", bloodS3Request{method: http.MethodGet, path: "/bucket/target?versionId=abc"}, "InvalidArgument", http.StatusBadRequest},
+		{"delete bucket ?delete", bloodS3Request{method: http.MethodDelete, path: "/bucket?delete"}, "NotImplemented", http.StatusNotImplemented},
 		{"list-type", bloodS3Request{method: http.MethodGet, path: "/bucket?list-type=1"}, "InvalidArgument", http.StatusBadRequest},
 		{"kms", bloodS3Request{method: http.MethodPut, path: "/bucket/new", body: "data", headers: map[string]string{"X-Amz-Server-Side-Encryption": "aws:kms"}}, "InvalidArgument", http.StatusBadRequest},
 	}

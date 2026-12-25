@@ -56,9 +56,11 @@ func prepareBloodWorkspaceServe(t *testing.T, binary string) bloodWorkspaceServe
 	return bloodWorkspaceServeFixture{root: root, registry: registry, workspace: prep.WorkspaceID, bucket: prep.Bucket}
 }
 
-func startBloodWorkspaceServe(t *testing.T, binary string, fixture bloodWorkspaceServeFixture) (map[string]any, *exec.Cmd) {
+func startBloodWorkspaceServe(t *testing.T, binary string, fixture bloodWorkspaceServeFixture, extra ...string) (map[string]any, *exec.Cmd) {
 	t.Helper()
-	cmd := exec.Command(binary, "workspace", "serve", "--id", fixture.workspace, "--registry-dir", fixture.registry)
+	args := []string{"workspace", "serve", "--id", fixture.workspace, "--registry-dir", fixture.registry}
+	args = append(args, extra...)
+	cmd := exec.Command(binary, args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)

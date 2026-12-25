@@ -1048,6 +1048,9 @@ priv fn handle_s3(mut s: StoreState, move info: S3Request) -> http.Response need
             return op_create_bucket(mut s, info.bucket)
         }
         if info.method == METHOD_DELETE {
+            if query_present(info.query, "delete") {
+                return error_response(501u16, "NotImplemented", "The requested operation is not implemented", resource_of(info.bucket, ""))
+            }
             return op_delete_bucket(mut s, info.bucket)
         }
         if info.method == METHOD_POST && query_present(info.query, "delete") {

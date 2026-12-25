@@ -41,7 +41,7 @@ priv fn workspace_verb_help(verb: str) needs { std.sys.Stdio } {
     } else if verb == "list" || verb == "collect" || verb == "prune" {
         std.sys.Stdio.eprintln("usage: stow-s3 workspace ${verb} [--registry-dir DIR] [--team TEAM] [--include-adopted]\n")
     } else if verb == "checkpoint" {
-        std.sys.Stdio.eprintln("usage: stow-s3 workspace checkpoint --id ID [--parent CP] [--max-bytes N] [--max-files N] [--include-sensitive] [--policy FILE] [--request-key KEY] [--resolve] [--registry-dir DIR] [--team TEAM]\n")
+        std.sys.Stdio.eprintln("usage: stow-s3 workspace checkpoint --id ID [--parent CP] [--max-bytes N] [--max-files N] [--include-sensitive] [--policy FILE] [--request-key KEY] [--resolve] [--portable] [--timeout DURATION] [--registry-dir DIR] [--team TEAM]\n")
     } else if verb == "preview" {
         std.sys.Stdio.eprintln("usage: stow-s3 workspace preview --archive FILE [--max-bytes N] [--max-files N]\n")
     } else if verb == "restore" {
@@ -63,7 +63,7 @@ priv fn workspace_verb_help(verb: str) needs { std.sys.Stdio } {
     } else if verb == "destroy" {
         std.sys.Stdio.eprintln("usage: stow-s3 workspace destroy --id ID [--registry-dir DIR] [--team TEAM]\n")
     } else if verb == "serve" {
-        std.sys.Stdio.eprintln("usage: stow-s3 workspace serve --id ID [--registry-dir DIR] [--team TEAM] [--ready-fd N] [--parent-pid PID] [--max-request-bytes N] [--max-concurrent-requests N]\n")
+        std.sys.Stdio.eprintln("usage: stow-s3 workspace serve --id ID [--registry-dir DIR] [--team TEAM] [--ready-fd N] [--parent-pid PID] [--max-request-bytes N] [--max-concurrent-requests N] [--max-bytes N] [--max-objects N]\n")
     } else {
         std.sys.Stdio.eprintln("usage: stow-s3 workspace ${verb} [--registry-dir DIR] [--team TEAM] [--include-adopted] [--id ID] [--help] [--version]\n")
     }

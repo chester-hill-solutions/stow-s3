@@ -1,7 +1,47 @@
 /// `workspace serve`: announce the workspace readiness record and wait for signals.
 namespace stow_blood;
 
+priv layer WorkspaceParentTicker(pid: i32): http.Ticker needs { std.sys.Process } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        if pid > 0i32 {
+            let alive: bool = try { std.sys.Process.kill(pid.to_u64(), 0)?; true }
+                catch { std.os.Errno { .. } => false }
+            if !alive { return http.TickAction.Stop }
+        }
+        http.TickAction.Continue
+    }
+}
+
+priv fn ws_serve_flag_known(name: str) -> bool {
+    name == "id" || name == "team" || name == "registry-dir" || name == "max-request-bytes"
+        || name == "max-concurrent-requests" || name == "ready-fd" || name == "parent-pid"
+        || name == "max-bytes" || name == "max-objects" || name == "help" || name == "version"
+}
+
+priv fn ws_serve_unknown_flag(args: Vec<str>, start: u64) -> str {
+    let i: u64 = start
+    while i < args.len() {
+        let arg: str = args[i]
+        if !arg.starts_with("-") { return arg.clone() }
+        let rest: str = if arg.starts_with("--") { arg[2u64..arg.len()].clone() } else { arg[1u64..arg.len()].clone() }
+        let eq: Option<u64> = try { Option<u64>.Some(rest.find("=")?) } catch { std.NotFound { .. } => Option<u64>.None }
+        let name: str = match eq { .Some(p) => rest[0u64..p].clone(), .None => rest.clone() }
+        if !ws_serve_flag_known(name.clone()) { return arg.clone() }
+        if eq is .None && name != "help" && name != "version" {
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    ""
+}
+
 pub fn ws_serve_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Signals, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let unknown: str = ws_serve_unknown_flag(args.clone(), start)
+    if unknown != "" {
+        std.sys.Stdio.eprintln("workspace serve: flag provided but not defined: ${unknown}")
+        return false
+    }
     let id: str = ws_flag(args, start, "id")
     if id == "" { std.sys.Stdio.eprintln("workspace serve requires --id"); return false }
     let team: str = ws_flag(args, start, "team")
@@ -21,26 +61,66 @@ pub fn ws_serve_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Stdio, s
         std.sys.Stdio.eprintln("max-request-bytes and max-concurrent-requests must be positive")
         return false
     }
+    let ready_fd: i32 = parse_i32(ws_flag(args, start, "ready-fd"), -1i32)
+    let parent_pid: i32 = parse_i32(ws_flag(args, start, "parent-pid"), 0i32)
+    let max_bytes_flag: i64 = ws_flag_i64(args, start, "max-bytes", 0i64)
+    let max_objects_flag: i64 = ws_flag_i64(args, start, "max-objects", 0i64)
+    if max_bytes_flag < 0i64 || max_objects_flag < 0i64 || ready_fd < -1i32 || parent_pid < 0i32 {
+        std.sys.Stdio.eprintln("workspace serve flags must not be negative")
+        return false
+    }
     let root: str = ws_field(record, "root")
     let session_lock: i32 = ws_lock_session(root.clone())
     if session_lock < 0i32 {
         std.sys.Stdio.eprintln("workspace is in use by a live session: ${root}")
         return false
     }
-    let listener: std.os.Fd = try { http.listen_on(http.LOOPBACK, 0u16)? }
-        catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("workspace serve: failed to bind loopback endpoint"); return false } }
-    let port: u16 = try { std.sys.Net.local_port(listener)? }
-        catch { std.sys.IoError { .. } => 0u16 }
     let working: str = ws_field(record, "working_directory")
     if working == "" { working = root.clone() }
     let bucket: str = ws_field(record, "bucket")
-    let max_bytes: u64 = ws_u64(record, "max_bytes")
-    let max_objects: u64 = ws_u64(record, "max_objects")
-    let max_ckpt_bytes: u64 = ws_u64(record, "max_checkpoint_bytes")
-    let max_ckpt_count: u64 = ws_u64(record, "max_checkpoints")
+    let recorded_max_bytes: u64 = ws_u64(record.clone(), "max_bytes")
+    let recorded_max_objects: u64 = ws_u64(record.clone(), "max_objects")
+    let max_bytes: u64 = if max_bytes_flag > 0i64 {
+        let requested: u64 = max_bytes_flag.to_u64()
+        if recorded_max_bytes != 0u64 && requested > recorded_max_bytes {
+            std.sys.Stdio.eprintln("workspace serve: --max-bytes would widen the workspace limit")
+            return false
+        }
+        requested
+    } else { recorded_max_bytes }
+    let max_objects: u64 = if max_objects_flag > 0i64 {
+        let requested: u64 = max_objects_flag.to_u64()
+        if recorded_max_objects != 0u64 && requested > recorded_max_objects {
+            std.sys.Stdio.eprintln("workspace serve: --max-objects would widen the workspace limit")
+            return false
+        }
+        requested
+    } else { recorded_max_objects }
+    let max_ckpt_bytes: u64 = ws_u64(record.clone(), "max_checkpoint_bytes")
+    let max_ckpt_count: u64 = ws_u64(record.clone(), "max_checkpoints")
     let key_hex: str = random_hex_32()
     let access_key: str = "STOW${key_hex[0u64..16u64].clone()}"
     let secret_key: str = random_hex_32()
+    let tick_setting: Option<u64> = if parent_pid > 0i32 { Option<u64>.Some(500u64) } else { Option<u64>.None }
+    let server_config: http.ServerConfig = http.ServerConfig {
+        addr: http.LOOPBACK,
+        port: 0u16,
+        reuseport: false,
+        config: http.Config { max_body: max_request_bytes.to_u64() + 1u64 },
+        max_conns: max_concurrent.to_u64(),
+        tick_ms: tick_setting,
+        drain_ms: 5000u64,
+        handshake_timeout_ms: 10000u64,
+    }
+    let (server, server_handle): (http.BoundServer, http.ServerHandle) = try {
+        http.BoundServer.bind(server_config)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("workspace serve: failed to bind loopback endpoint")
+            return false
+        },
+    }
+    let port: u16 = server.port()
     let base: str = ws_result_full_mask(id.clone(), root.clone(), working.clone(), bucket.clone(), "", registry.clone(), team.clone(), max_bytes, max_objects, max_ckpt_bytes, max_ckpt_count, 0u64, 0u64, 0u64, 0u64, Vec.new<str>(), authority_mask)
     let result: str = base[0u64..base.len - 1u64].clone()
     result.push(",\"max_multipart_uploads\":1,\"max_concurrent_requests\":${max_concurrent},\"max_request_bytes\":${max_request_bytes},\"endpoint\":")
@@ -51,13 +131,13 @@ pub fn ws_serve_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Stdio, s
     result.push(json_string(secret_key))
     result.push("}\n")
     let watcher: std.sys.SignalWatcher = try { std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])? }
-        catch { std.sys.IoError { .. } => { std.sys.Net.close_quiet(move listener); return false } }
-    let ready_fd: i32 = parse_i32(ws_flag(args, start, "ready-fd"), -1i32)
+        catch { std.sys.IoError { .. } => { server_handle.release(); server.close(); return false } }
     if ready_fd >= 0i32 {
         if !write_ready_fd(ready_fd, result) {
             std.sys.Stdio.eprintln("workspace serve: failed to write readiness")
             std.sys.SignalWatcher.close(move watcher) ?? ()
-            std.sys.Net.close_quiet(move listener)
+            server_handle.release()
+            server.close()
             return false
         }
     } else {
@@ -65,25 +145,35 @@ pub fn ws_serve_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Stdio, s
     }
     let created: str = if ws_field(record, "created") != "" { ws_field(record, "created") } else { std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() }) }
     let serve_creds: Credentials = Credentials { access_key: access_key.clone(), secret_key: secret_key.clone(), signing_region: "us-east-1" }
-    let parent_pid: i32 = parse_i32(ws_flag(args, start, "parent-pid"), 0i32)
-    let tick_setting: Option<u64> = if parent_pid > 0i32 { Option<u64>.Some(500u64) } else { Option<u64>.None }
-    let options: http.ServeOptions = http.ServeOptions {
-        addr: http.LOOPBACK,
-        config: http.Config { max_body: max_request_bytes.to_u64() },
-        max_conns: max_concurrent.to_u64(),
-        tick_ms: tick_setting,
-        drain_ms: 5000u64,
+    let config: StowAppConfig = StowAppConfig {
+        cors_origins: Vec.new<str>(),
+        admin_token: secret_key.clone(),
+        trust_loopback_admin: true,
+        listen: "127.0.0.1:${port}",
+        mode: "local",
+        signing_region: "us-east-1",
+        cache_policy: "none",
+        write_policy: "local-only",
+        upstream_host: "",
+        version: STOW_VERSION,
+        started_ns: std.time.wall_ns(),
+        read_only: false,
+        max_bytes: max_bytes,
+        max_objects: max_objects,
+        max_request_bytes: max_request_bytes.to_u64(),
+        max_concurrent_requests: max_concurrent.to_u64(),
+        base_host: "",
     }
-    let outcome: Result<(), str> = provide { WorkspaceServeApp(root.clone(), bucket.clone(), serve_creds, created, authority_mask) } {
+    let outcome: Result<(), str> = provide {
+        WorkspaceServeApp(root.clone(), bucket.clone(), serve_creds, created.clone(), authority_mask, max_bytes, max_objects, config),
+        http.Exchange.FromApp,
+        WorkspaceParentTicker(parent_pid),
+        http.SseHub.None,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+    } {
         try {
-            http.serve_on_signals(listener, watcher, options, |_ms: u64| -> http.TickAction {
-                if parent_pid > 0i32 {
-                    let alive: bool = try { std.sys.Process.kill(parent_pid.to_u64(), 0)?; true }
-                        catch { std.os.Errno { .. } => false }
-                    if !alive { return http.TickAction.Stop }
-                }
-                http.TickAction.Continue
-            })?
+            http.BoundServer.run_on_signals(move server, watcher)?
             Result<(), str>.Ok(())
         } catch {
             std.sys.IoError { .. } => Result<(), str>.Err("workspace serve: server i/o error"),
@@ -91,7 +181,7 @@ pub fn ws_serve_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Stdio, s
         }
     }
     std.sys.SignalWatcher.close(move watcher) ?? ()
-    std.sys.Net.close_quiet(move listener)
+    server_handle.release()
     match outcome {
         .Ok(_) => true,
         .Err(message) => { std.sys.Stdio.eprintln(message); false },
