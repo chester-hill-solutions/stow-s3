@@ -44,6 +44,8 @@ capture recovery, registry policy and MCP tools. Existing v1 file checkpoints re
 ## Paths and inputs
 
 Relative `root`, `registry_dir` and source paths resolve from the manifest's directory.
+The returned `root` and `working_directory` use that same relative form when the manifest used a relative root; run later commands from the manifest directory or use absolute paths.
+When the manifest sets `registry_dir`, pass the same `--registry-dir` value (and `--team` when set) to later workspace commands. `--team` alone uses the platform default registry and will not find a workspace prepared into a custom registry.
 Destinations are relative to the new workspace. Directory inputs copy their contents beneath the destination.
 The root's parent must exist; the root itself must not exist.
 Sources are copied without modification.
@@ -148,7 +150,7 @@ Prepared tasks default to local `ReadWrite` authority, with no upstream access o
 `team` selects `<registry_dir>/teams/<team>`. Commands list, resume and collect within that partition.
 It is a directory partition, not an authorization identity.
 Without `team`, records use the registry root.
-Use the same team value on later commands.
+Use the same team and `--registry-dir` values on later commands when the manifest set them.
 
 Create and resume a same-machine handoff:
 
