@@ -678,6 +678,28 @@ priv fn serve_tick_ms(cli: CliOptions) -> Option<u64> {
     }
 }
 
+priv fn worker_pool_config(cli: CliOptions) -> http.WorkerConfig {
+    let max_in_flight: u64 = if cli.max_concurrent_requests > 0i64 { cli.max_concurrent_requests.to_u64() } else { 16u64 }
+    let requested_cap: u64 = if cli.max_request_bytes > 0i64 { cli.max_request_bytes.to_u64() + 1_048_576u64 } else { 16_777_216u64 }
+    let max_response_bytes: u64 = if requested_cap > 16_777_216u64 { requested_cap } else { 16_777_216u64 }
+    http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight },
+        workers: 0u64,
+        max_response_bytes,
+    }
+}
+
+priv fn open_worker_pool(cli: CliOptions) -> Option<http.WorkerPool> needs { std.tasks.Tasks, std.sys.Stdio } {
+    try {
+        Option<http.WorkerPool>.Some(http.WorkerPool.new(worker_pool_config(cli))?)
+    } catch {
+        http.WorkerLimitExceeded { requested, limit } => {
+            std.sys.Stdio.eprintln("stow_blood: could not start HTTP worker pool (requested ${requested} workers, limit ${limit})")
+            Option<http.WorkerPool>.None
+        },
+    }
+}
+
 priv fn watch_bucket_names(shared: std.sync.Shared<std.sync.Mutex<StoreState>>) -> Vec<str> {
     std.sync.Shared.with_mutex<StoreState, Vec<str>>(shared, |mut state: StoreState| -> Vec<str> {
         let names: Vec<str> = Vec.new<str>()
@@ -703,7 +725,7 @@ priv layer ParentTicker(pid: i32, watch: bool, shared: std.sync.Shared<std.sync.
     }
 }
 
-priv fn run_tls(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, http.Client, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+priv fn run_tls(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, http.Client, std.sys.Env, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
     if cli.tls_cert == "" || cli.tls_key == "" {
         std.sys.Stdio.eprintln("stow_blood: both --tls-cert and --tls-key are required")
         return 1u8
@@ -721,6 +743,7 @@ priv fn run_tls(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreSta
     let tls_bind_addr: u32 = parse_ipv4_bits(cli.host) ?? http.LOOPBACK
     let tls_tick: Option<u64> = serve_tick_ms(cli)
     let (server, handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.bind(http.ServerConfig { addr: tls_bind_addr, port: cli.port, config: http.Config { max_body: cli.max_request_bytes.to_u64() + 1u64 }, max_conns: cli.max_concurrent_requests.to_u64(), tick_ms: tls_tick })?
+    defer handle.release()
     let names: Vec<str> = ["localhost"]
     let identity: tls.ServerIdentity = try { tls.ServerIdentity.from_pem(chain, key_pem, names)? }
     catch {
@@ -735,7 +758,6 @@ priv fn run_tls(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreSta
         | tls.ServerConfigError.BadName => {
             std.sys.Stdio.eprintln("stow_blood: invalid TLS certificate or key")
             server.close()
-            handle.release()
             return 1u8
         },
     }
@@ -752,42 +774,56 @@ priv fn run_tls(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreSta
         | tls.ServerConfigError.BadName => {
             std.sys.Stdio.eprintln("stow_blood: invalid TLS server configuration")
             server.close()
-            handle.release()
             return 1u8
         },
     }
     let tls_port: u16 = server.port()
+    let pool: http.WorkerPool = match open_worker_pool(cli) {
+        .Some(value) => value,
+        .None => {
+            server.close()
+            tls_server.close()
+            return 1u8
+        },
+    }
+    defer pool.release()
     let kind: str = if cli.backend == "memory" { "memory" } else { "filesystem" }
     if !announce_ready(cli, kind, tls_port, "https") {
         std.sys.Stdio.eprintln("stow_blood: failed to write ready message")
         server.close()
-        handle.release()
         tls_server.close()
         return 1u8
     }
     let tls_config: StowAppConfig = app_config(cli, "127.0.0.1:${tls_port}")
     let tls_outcome: Result<(), str> = provide {
         StowAppConfigured(shared, creds, tls_config, runtime),
+        StowWorkerConfigured(shared, creds, tls_config, runtime),
         http.Exchange.FromApp,
         ParentTicker(cli.parent_pid, watch_tick_enabled(cli), shared, runtime),
         http.SseHub.None,
-        http.WorkerLane.None,
-        http.PipeLane.None,
     } {
-        try {
-            server.run_tls(move tls_server)?
-            Result<(), str>.Ok(())
-        } catch {
-            std.sys.IoError { .. } => Result<(), str>.Err("server i/o error"),
-            http.RouteConflict.Duplicate { .. }
-            | http.RouteConflict.AmbiguousParam { .. }
-            | http.RouteConflict.AmbiguousAffix { .. }
-            | http.RouteConflict.DuplicateRouteId { .. }
-            | http.RouteConflict.InvalidPattern { .. }
-            | http.RouteConflict.BacktrackLimitExceeded { .. } => Result<(), str>.Err("route conflict"),
+        scope {
+            let pool_task: std.tasks.Task<(), std.tasks.NoError> = fork { pool.run() }
+            defer pool.close()
+            let ended: Result<(), str> = provide { http.WorkerLane.FromPool(pool), http.PipeLane.None } {
+                try {
+                    server.run_tls(move tls_server)?
+                    Result<(), str>.Ok(())
+                } catch {
+                    std.sys.IoError { .. } => Result<(), str>.Err("server i/o error"),
+                    http.RouteConflict.Duplicate { .. }
+                    | http.RouteConflict.AmbiguousParam { .. }
+                    | http.RouteConflict.AmbiguousAffix { .. }
+                    | http.RouteConflict.DuplicateRouteId { .. }
+                    | http.RouteConflict.InvalidPattern { .. }
+                    | http.RouteConflict.BacktrackLimitExceeded { .. } => Result<(), str>.Err("route conflict"),
+                }
+            }
+            pool.close()
+            let _ = std.tasks.Task.join_ok<()>(move pool_task)
+            ended
         }
     }
-    handle.release()
     match tls_outcome {
         .Ok(_) => 0u8,
         .Err(message) => {
@@ -845,53 +881,69 @@ priv fn open_cli_store(cli: CliOptions) -> Option<(StoreState, i32)> needs { std
     }
 }
 
-priv fn serve_plain(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, kind: str, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, http.Client, std.sys.Env, std.sys.Process } {
+priv fn serve_plain(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, kind: str, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, http.Client, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
     let bind_addr: u32 = parse_ipv4_bits(cli.host) ?? http.LOOPBACK
-    let listener: std.os.Fd = try { http.listen_on(bind_addr, cli.port)? }
-    catch { std.sys.IoError { .. } => {
-        std.sys.Stdio.eprintln("stow_blood: failed to listen on 127.0.0.1:${cli.port}")
-        return 1u8
-    } }
-    let actual_port: u16 = try { std.sys.Net.local_port(listener)? }
-    catch { std.sys.IoError { .. } => cli.port }
-    if !announce_ready(cli, kind, actual_port, "http") {
-        std.sys.Stdio.eprintln("stow_blood: failed to write ready message")
-        std.sys.Net.close_quiet(move listener)
-        return 1u8
-    }
     let tick_setting: Option<u64> = serve_tick_ms(cli)
-    let options: http.ServeOptions = http.ServeOptions {
+    let server_config: http.ServerConfig = http.ServerConfig {
         addr: bind_addr,
+        port: cli.port,
         config: http.Config { max_body: cli.max_request_bytes.to_u64() + 1u64 },
         max_conns: cli.max_concurrent_requests.to_u64(),
         tick_ms: tick_setting,
     }
+    let (server, handle): (http.BoundServer, http.ServerHandle) = try {
+        http.BoundServer.bind(server_config)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("stow_blood: failed to listen on 127.0.0.1:${cli.port}")
+            return 1u8
+        },
+    }
+    defer handle.release()
+    let actual_port: u16 = server.port()
+    let pool: http.WorkerPool = match open_worker_pool(cli) {
+        .Some(value) => value,
+        .None => {
+            server.close()
+            return 1u8
+        },
+    }
+    defer pool.release()
+    if !announce_ready(cli, kind, actual_port, "http") {
+        std.sys.Stdio.eprintln("stow_blood: failed to write ready message")
+        server.close()
+        return 1u8
+    }
     let plain_config: StowAppConfig = app_config(cli, "127.0.0.1:${actual_port}")
-    let outcome: Result<(), str> = provide { StowAppConfigured(shared, creds, plain_config, runtime) } {
-        try {
-            http.serve_on(listener, options, |_ms: u64| -> http.TickAction {
-                if cli.parent_pid > 0i32 {
-                    let alive: bool = try { std.sys.Process.kill(cli.parent_pid.to_u64(), 0)?; true }
-                        catch { std.os.Errno { .. } => false }
-                    if !alive { return http.TickAction.Stop }
+    let outcome: Result<(), str> = provide {
+        StowAppConfigured(shared, creds, plain_config, runtime),
+        StowWorkerConfigured(shared, creds, plain_config, runtime),
+        http.Exchange.FromApp,
+        ParentTicker(cli.parent_pid, watch_tick_enabled(cli), shared, runtime),
+        http.SseHub.None,
+    } {
+        scope {
+            let pool_task: std.tasks.Task<(), std.tasks.NoError> = fork { pool.run() }
+            defer pool.close()
+            let ended: Result<(), str> = provide { http.WorkerLane.FromPool(pool), http.PipeLane.None } {
+                try {
+                    server.run()?
+                    Result<(), str>.Ok(())
+                } catch {
+                    std.sys.IoError { .. } => Result<(), str>.Err("server i/o error"),
+                    http.RouteConflict.Duplicate { .. }
+                    | http.RouteConflict.AmbiguousParam { .. }
+                    | http.RouteConflict.AmbiguousAffix { .. }
+                    | http.RouteConflict.DuplicateRouteId { .. }
+                    | http.RouteConflict.InvalidPattern { .. }
+                    | http.RouteConflict.BacktrackLimitExceeded { .. } => Result<(), str>.Err("route conflict"),
                 }
-                if watch_tick_enabled(cli) {
-                    watch_tick(shared, runtime)
-                }
-                http.TickAction.Continue
-            })?
-            Result<(), str>.Ok(())
-        } catch {
-            std.sys.IoError { .. } => Result<(), str>.Err("server i/o error"),
-            http.RouteConflict.Duplicate { .. }
-            | http.RouteConflict.AmbiguousParam { .. }
-            | http.RouteConflict.AmbiguousAffix { .. }
-            | http.RouteConflict.DuplicateRouteId { .. }
-            | http.RouteConflict.InvalidPattern { .. }
-            | http.RouteConflict.BacktrackLimitExceeded { .. } => Result<(), str>.Err("route conflict"),
+            }
+            pool.close()
+            let _ = std.tasks.Task.join_ok<()>(move pool_task)
+            ended
         }
     }
-    std.sys.Net.close_quiet(move listener)
     match outcome {
         .Ok(_) => 0u8,
         .Err(message) => {
@@ -935,7 +987,7 @@ priv fn dispatch_before_serve() -> Option<u8> needs { std.sys.Stdio, std.sys.Env
     Option<u8>.None
 }
 
-priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.os.Libc, http.Client, std.sys.Signals } {
+priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.os.Libc, http.Client, std.sys.Signals, std.tasks.Tasks } {
     match dispatch_before_serve() {
         .Some(code) => return code,
         .None => {},
@@ -1001,7 +1053,7 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
 }
 
 /// Entry for a build without TLS code linked in: same flags and storage, plain HTTP only.
-pub fn run_plain() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.os.Libc, http.Client, std.sys.Signals } {
+pub fn run_plain() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.os.Libc, http.Client, std.sys.Signals, std.tasks.Tasks } {
     match dispatch_before_serve() {
         .Some(code) => return code,
         .None => {},
@@ -1063,7 +1115,7 @@ pub fn run_plain() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+    provide { std.sys.Host, std.os.Libc, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), std.tasks.PoolTasks } {
         run()
     }
 }

@@ -102,6 +102,10 @@ make blood-app-plain    # builds bin/stow-blood-plain without TLS (smaller binar
 ./bin/stow-s3 --port 9443 --memory --tls-cert cert.pem --tls-key key.pem
 ```
 
+The server uses Blood's `pkg/http` `BoundServer` + `Exchange` seam and a
+`WorkerPool` with `BodyPlan.Worker` routes, offloading S3 request handling off
+the single reactor while keeping `GET /_stow/health` and `OPTIONS` on it.
+
 The application implements path-style S3: `ListBuckets`, `CreateBucket`,
 `HeadBucket`, `DeleteBucket`, `PutObject`, `GetObject` (including byte ranges),
 `HeadObject`, `DeleteObject`, `DeleteObjects`, `CopyObject`, `ListObjectsV2`
@@ -214,13 +218,17 @@ directions with the Go API surface.
 
 ## Upstream Blood compiler limits and local workarounds
 
-Two requests remain open upstream in `anomalyco/blood` and are worked around in
-Stow until a toolchain release includes them:
+One request remains open upstream in `anomalyco/blood` and is worked around in
+Stow until a toolchain release includes it:
 
 - #2281 (`std.hash.crc64nvme`): `core/checksum.blood` carries the local CRC-64/NVME
   implementation used by S3 checksum headers and validation.
-- #2282 (`std.sync.RwLock<T>`): the HTTP store state uses the existing
-  `Shared<Mutex<StoreState>>` serialization until reader/writer locking lands.
+
+#2282 (`std.sync.RwLock<T>`) is open upstream, but Stow does not block on it:
+the S3 server uses a `WorkerPool` for request offload and keeps
+`Shared<Mutex<StoreState>>`. A local RwLock read-path prototype was A/B-tested
+with the single reactor and with the worker pool and gave no throughput gain
+(see `docs/benchmarks/2026-12-25-store-state-contention/README.md`).
 
 #2280 (`http` HEAD `Content-Length`) is addressed in Blood 0.0.22 by
 `Body.SizedEmpty(u64)`, which lets `app/s3.blood` declare a HEAD representation
