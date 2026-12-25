@@ -23,6 +23,7 @@ the [evidence archive](../evidence-archive.md); they are not current performance
 
 | Date | Report |
 | --- | --- |
+| 2026-12-25 | [StoreState lock contention — concurrent read scaling](2026-12-25-store-state-contention/README.md) |
 | 2026-12-25 | [Upstream watcher trust window — cached GET/HEAD latency and upstream HEAD requests](2026-12-25-upstream-watch-trust/README.md) |
 | 2026-12-24 | [Blood WASM runtime — size, startup and steady workload](2026-12-24-blood-wasm/README.md) |
 | 2026-11-14 | [Bounded same-store transfer continuation — failure qualification and Railway costs](2026-11-14-resumable-transfers/README.md) |
