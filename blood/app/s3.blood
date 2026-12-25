@@ -175,6 +175,10 @@ priv fn header(req: http.Request, name: str) -> str {
     http.Request.header(req, name) ?? ""
 }
 
+priv fn header_present(req: http.Request, name: str) -> bool {
+    http.Request.header(req, name) is .Some(_)
+}
+
 pub fn parse_copy_source(raw: str) -> (str, str) {
     let decoded: str = decode_path_text(raw)
     let start: u64 = if decoded.len > 0u64 && decoded.byte(0u64) == 47u8 { 1u64 } else { 0u64 }
@@ -606,6 +610,59 @@ priv fn op_head_bucket(s: StoreState, bucket: str) -> http.Response {
         .Ok(_) => http.Response.empty(200u16),
         .Err(e) => http.Response.empty(error_status(e.code)),
     }
+}
+
+priv fn op_get_bucket_location(s: StoreState, bucket: str) -> http.Response {
+    match head_bucket(s, bucket) {
+        .Ok(_) => {
+            let body: str = XML_DECL
+            body.push("\n<LocationConstraint xmlns=\"${S3_XMLNS}\"></LocationConstraint>")
+            http.Response.text(200u16, body).with_content_type("application/xml")
+        },
+        .Err(e) => store_error_response(e, resource_of(bucket, "")),
+    }
+}
+
+priv fn unsupported_marker_present(query: str) -> bool {
+    if query == "" {
+        return false
+    }
+    let parts: Vec<str> = query.split("&")
+    for part in parts {
+        let eq: u64 = try { part.find("=")? } catch { std.NotFound {} => part.len() }
+        let key: str = decode_form(part[0u64..eq])
+        for marker in ["versioning", "versions", "acl", "policy", "policyStatus", "lifecycle", "replication", "notification", "cors", "publicAccessBlock", "ownershipControls", "tagging", "website", "logging", "accelerate", "requestPayment", "encryption", "object-lock", "inventory", "metrics", "analytics", "intelligent-tiering", "select"] {
+            if key == marker {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn unsupported_semantic_response(req: http.Request, query: str, method_id: u32, bucket: str, key: str) -> Option<http.Response> {
+    if unsupported_marker_present(query) {
+        return Option<http.Response>.Some(error_response(501u16, "NotImplemented", "operation is not implemented", resource_of(bucket, key)))
+    }
+    if query_present(query, "list-type") && query_str(query, "list-type") != "2" {
+        return Option<http.Response>.Some(error_response(400u16, "InvalidArgument", "list-type must be 2 when supplied", resource_of(bucket, key)))
+    }
+    if query_present(query, "versionId") {
+        return Option<http.Response>.Some(error_response(400u16, "InvalidArgument", "versionId is not supported", resource_of(bucket, key)))
+    }
+    let kms: str = header(req, "X-Amz-Server-Side-Encryption")
+    if std.text.eq_ignore_ascii_case(kms, "aws:kms") || std.text.eq_ignore_ascii_case(kms, "aws:kms:dsse") {
+        return Option<http.Response>.Some(error_response(400u16, "InvalidArgument", "KMS encryption is not supported", resource_of(bucket, key)))
+    }
+    if method_id == METHOD_PUT || (method_id == METHOD_POST && query_present(query, "uploads")) {
+        for name in ["Cache-Control", "Content-Disposition", "Content-Encoding", "Content-Language", "Expires"] {
+            if header_present(req, name) {
+                let message: str = "${name.clone()} object metadata is not supported"
+                return Option<http.Response>.Some(error_response(501u16, "NotImplemented", message, resource_of(bucket, key)))
+            }
+        }
+    }
+    Option<http.Response>.None
 }
 
 priv fn op_create_bucket(mut s: StoreState, bucket: str) -> http.Response needs { std.sys.Clock, std.sys.Fs } {
@@ -1130,7 +1187,17 @@ pub fn handle_stow_http(state: std.sync.Shared<std.sync.Mutex<StoreState>>, cred
         let message: str = "Your proposed upload exceeds the maximum allowed object size of ${config.max_request_bytes} bytes"
         return with_cors(error_response(400u16, "EntityTooLarge", message, resource_of(bucket, key)), config, origin)
     }
+    match unsupported_semantic_response(req, query_text, method_id, bucket, key) {
+        .Some(resp) => return with_cors(resp, config, origin),
+        .None => {},
+    }
     let upload_id_query: str = query_str(query_text, "uploadId")
+    if method_id == METHOD_GET && key == "" && query_present(query_text, "location") {
+        let location_response: http.Response = std.sync.Shared.with_mutex<StoreState, http.Response>(state, |mut state_view: StoreState| -> http.Response {
+            op_get_bucket_location(state_view, bucket)
+        })
+        return with_cors(location_response, config, origin)
+    }
     // Run-through listing merges local objects with upstream (or cache) objects.
     if config.mode == "run-through" && method_id == METHOD_GET && key == "" && !query_present(query_text, "uploads") {
         let list_prefix: str = query_str(query_text, "prefix")
