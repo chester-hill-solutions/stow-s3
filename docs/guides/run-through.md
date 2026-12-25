@@ -231,8 +231,9 @@ Behavior and limits:
   upstream watcher metadata.
 - `/_stow/inspect` reports `watch_enabled`, `watch_scanning`, `watch_scans`,
   `watch_entries`, `watch_changed`, `watch_deleted`, prefetch counters,
-  `watch_last_ok` and `watch_last_error`. `/_stow/metrics` exports matching
-  `stow_upstream_watch_*` counters and gauges.
+  `watch_trust_hits`, `watch_last_ok` and `watch_last_error`. `/_stow/metrics`
+  exports matching `stow_upstream_watch_*` counters and gauges, including
+  `stow_upstream_watch_trust_hits_total`.
 
 ## Live writes
 

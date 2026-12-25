@@ -78,6 +78,7 @@ pub struct RunthroughRuntime {
     pub watch_deleted: u64,
     pub watch_prefetch_ok: u64,
     pub watch_prefetch_failed: u64,
+    pub watch_trust_hits: u64,
     pub watch_last_ok_ns: i64,
     pub watch_last_error: str,
 }
@@ -111,7 +112,7 @@ pub fn RunthroughRuntime.disabled() -> RunthroughRuntime needs { std.sys.Random 
         watch_enabled: false, watch_interval_ns: 0i64, watch_trust_ns: 0i64, watch_prefixes: Vec.new<str>(), watch_prefetch: false,
         watch_scopes: Vec.new<WatchScope>(), watch_cursor: 0u64, watch_prefetch_queue: Vec.new<(str, str)>(),
         watch_scans: 0u64, watch_scanned: 0u64, watch_changed: 0u64, watch_deleted: 0u64,
-        watch_prefetch_ok: 0u64, watch_prefetch_failed: 0u64, watch_last_ok_ns: 0i64, watch_last_error: "",
+        watch_prefetch_ok: 0u64, watch_prefetch_failed: 0u64, watch_trust_hits: 0u64, watch_last_ok_ns: 0i64, watch_last_error: "",
     }
 }
 
@@ -326,7 +327,7 @@ pub fn RunthroughRuntime.open(config: UpstreamConfig, cache_dir: str, max_bytes:
         watch_enabled: false, watch_interval_ns: 0i64, watch_trust_ns: 0i64, watch_prefixes: Vec.new<str>(), watch_prefetch: false,
         watch_scopes: Vec.new<WatchScope>(), watch_cursor: 0u64, watch_prefetch_queue: Vec.new<(str, str)>(),
         watch_scans: 0u64, watch_scanned: 0u64, watch_changed: 0u64, watch_deleted: 0u64,
-        watch_prefetch_ok: 0u64, watch_prefetch_failed: 0u64, watch_last_ok_ns: 0i64, watch_last_error: "",
+        watch_prefetch_ok: 0u64, watch_prefetch_failed: 0u64, watch_trust_hits: 0u64, watch_last_ok_ns: 0i64, watch_last_error: "",
     }
     runthrough_reconcile_cache(mut mut_rt)
     runthrough_watch_load(mut mut_rt)
@@ -603,6 +604,7 @@ pub fn runthrough_resolve(mut rt: RunthroughRuntime, bucket: str, key: str, need
             }
             if rt_watch_cached_trusted(rt, bucket, key, clone_meta(rt.entries[index].meta), now_ns) {
                 rt.hits += 1u64
+                rt.watch_trust_hits += 1u64
                 match rt_load_cached(mut rt, index, need_body) {
                     .Ok(value) => return Result<ObjectEntry, StoreError>.Ok(value),
                     .Err(e) => return Result<ObjectEntry, StoreError>.Err(e),
@@ -688,12 +690,13 @@ pub struct CacheSnapshot {
     pub watch_prefetch_ok: u64,
     pub watch_prefetch_failed: u64,
     pub watch_prefetch_pending: u64,
+    pub watch_trust_hits: u64,
     pub watch_last_ok_ns: i64,
     pub watch_last_error: str,
 }
 
 pub fn CacheSnapshot.empty() -> CacheSnapshot {
-    CacheSnapshot { hits: 0u64, misses: 0u64, evictions: 0u64, entries: Vec.new<CacheSnapshotEntry>(), outbox_pending: 0u64, outbox_terminal: 0u64, outbox_prepared: 0u64, outbox_attempts: 0u64, outbox_last_error: "", outbox_entries: Vec.new<OutboxEntry>(), watch_enabled: false, watch_scanning: false, watch_scans: 0u64, watch_entries: 0u64, watch_scanned: 0u64, watch_changed: 0u64, watch_deleted: 0u64, watch_prefetch_ok: 0u64, watch_prefetch_failed: 0u64, watch_prefetch_pending: 0u64, watch_last_ok_ns: 0i64, watch_last_error: "" }
+    CacheSnapshot { hits: 0u64, misses: 0u64, evictions: 0u64, entries: Vec.new<CacheSnapshotEntry>(), outbox_pending: 0u64, outbox_terminal: 0u64, outbox_prepared: 0u64, outbox_attempts: 0u64, outbox_last_error: "", outbox_entries: Vec.new<OutboxEntry>(), watch_enabled: false, watch_scanning: false, watch_scans: 0u64, watch_entries: 0u64, watch_scanned: 0u64, watch_changed: 0u64, watch_deleted: 0u64, watch_prefetch_ok: 0u64, watch_prefetch_failed: 0u64, watch_prefetch_pending: 0u64, watch_trust_hits: 0u64, watch_last_ok_ns: 0i64, watch_last_error: "" }
 }
 
 pub fn runthrough_snapshot(rt: RunthroughRuntime) -> CacheSnapshot needs { std.sys.Clock } {
@@ -721,7 +724,7 @@ pub fn runthrough_snapshot(rt: RunthroughRuntime) -> CacheSnapshot needs { std.s
     for e in rt.outbox { out_entries.push(rt_outbox_copy(e)) }
     let watch_entries: u64 = runthrough_watch_entry_count(rt)
     let watch_scanning: bool = runthrough_watch_scanning(rt)
-    CacheSnapshot { hits: rt.hits, misses: rt.misses, evictions: rt.evictions, entries, outbox_pending: pending, outbox_terminal: terminal, outbox_prepared: prepared_count, outbox_attempts: rt.outbox_attempts, outbox_last_error: rt.outbox_last_error.clone(), outbox_entries: out_entries, watch_enabled: rt.watch_enabled, watch_scanning, watch_scans: rt.watch_scans, watch_entries, watch_scanned: rt.watch_scanned, watch_changed: rt.watch_changed, watch_deleted: rt.watch_deleted, watch_prefetch_ok: rt.watch_prefetch_ok, watch_prefetch_failed: rt.watch_prefetch_failed, watch_prefetch_pending: rt.watch_prefetch_queue.len(), watch_last_ok_ns: rt.watch_last_ok_ns, watch_last_error: rt.watch_last_error.clone() }
+    CacheSnapshot { hits: rt.hits, misses: rt.misses, evictions: rt.evictions, entries, outbox_pending: pending, outbox_terminal: terminal, outbox_prepared: prepared_count, outbox_attempts: rt.outbox_attempts, outbox_last_error: rt.outbox_last_error.clone(), outbox_entries: out_entries, watch_enabled: rt.watch_enabled, watch_scanning, watch_scans: rt.watch_scans, watch_entries, watch_scanned: rt.watch_scanned, watch_changed: rt.watch_changed, watch_deleted: rt.watch_deleted, watch_prefetch_ok: rt.watch_prefetch_ok, watch_prefetch_failed: rt.watch_prefetch_failed, watch_prefetch_pending: rt.watch_prefetch_queue.len(), watch_trust_hits: rt.watch_trust_hits, watch_last_ok_ns: rt.watch_last_ok_ns, watch_last_error: rt.watch_last_error.clone() }
 }
 
 
