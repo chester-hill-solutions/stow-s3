@@ -263,3 +263,133 @@ func TestBloodWorkspaceServeEnforcesPersistedAuthorityMask(t *testing.T) {
 		t.Fatalf("read-only serve list: %v", err)
 	}
 }
+
+func runBloodWorkspacePrepare(t *testing.T, binary, base string, document map[string]any) (string, error) {
+	t.Helper()
+	encoded, err := json.Marshal(document)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := filepath.Join(base, "task.json")
+	if err := os.WriteFile(manifest, encoded, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command(binary, "workspace", "prepare", "--manifest", manifest).CombinedOutput()
+	return string(out), err
+}
+
+func writeBloodPrepareFixture(t *testing.T) (string, string) {
+	t.Helper()
+	base := t.TempDir()
+	fixtures := filepath.Join(base, "fixtures")
+	if err := os.MkdirAll(filepath.Join(fixtures, "nested"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for rel, body := range map[string]string{"a.txt": "alpha\n", "nested/b.txt": "beta\n", ".env": "SECRET=1\n"} {
+		if err := os.WriteFile(filepath.Join(fixtures, rel), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return base, fixtures
+}
+
+type bloodPreparePaths struct {
+	base     string
+	fixtures string
+	root     string
+	registry string
+}
+
+func assertBloodPrepareDirectorySuccess(t *testing.T, binary string, paths bloodPreparePaths) {
+	t.Helper()
+	document := map[string]any{
+		"version": 1, "root": paths.root, "registry_dir": paths.registry, "working_directory": ".",
+		"inputs": []map[string]any{{"source": paths.fixtures, "destination": "fixtures"}},
+	}
+	out, err := runBloodWorkspacePrepare(t, binary, paths.base, document)
+	if err != nil {
+		t.Fatalf("directory prepare failed: %v\n%s", err, out)
+	}
+	var prep struct {
+		SeededBytes   int      `json:"seeded_bytes"`
+		SeededObjects int      `json:"seeded_objects"`
+		Excluded      []string `json:"excluded_sensitive_paths"`
+	}
+	if err := json.Unmarshal([]byte(out), &prep); err != nil {
+		t.Fatalf("prepare json: %v\n%s", err, out)
+	}
+	if prep.SeededObjects != 2 || prep.SeededBytes != 11 || len(prep.Excluded) != 1 || prep.Excluded[0] != "fixtures/.env" {
+		t.Fatalf("prepare result = %+v; output=%s", prep, out)
+	}
+	for rel, want := range map[string]string{"fixtures/a.txt": "alpha\n", "fixtures/nested/b.txt": "beta\n"} {
+		got, err := os.ReadFile(filepath.Join(paths.root, rel))
+		if err != nil || string(got) != want {
+			t.Fatalf("%s = %q, %v", rel, got, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(paths.root, "fixtures", ".env")); !os.IsNotExist(err) {
+		t.Fatalf("sensitive file copied: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(paths.fixtures, "a.txt")); err != nil {
+		t.Fatalf("source removed or modified: %v", err)
+	}
+}
+
+func assertBloodPrepareRefused(t *testing.T, binary, root string, document map[string]any) {
+	t.Helper()
+	out, err := runBloodWorkspacePrepare(t, binary, t.TempDir(), document)
+	if err == nil {
+		t.Fatalf("prepare succeeded unexpectedly: %s", out)
+	}
+	if _, err := os.Stat(root); !os.IsNotExist(err) {
+		t.Fatalf("refused prepare left root: %v", err)
+	}
+}
+
+func TestBloodWorkspacePrepareDirectoryInputs(t *testing.T) {
+	binary := os.Getenv("STOW_BLOOD_APP")
+	if binary == "" {
+		t.Skip("STOW_BLOOD_APP not set")
+	}
+	base, fixtures := writeBloodPrepareFixture(t)
+	paths := bloodPreparePaths{base: base, fixtures: fixtures, root: filepath.Join(base, "work"), registry: filepath.Join(base, "registry")}
+	assertBloodPrepareDirectorySuccess(t, binary, paths)
+	includeRoot := filepath.Join(t.TempDir(), "included")
+	out, err := runBloodWorkspacePrepare(t, binary, t.TempDir(), map[string]any{
+		"version": 1, "root": includeRoot, "registry_dir": t.TempDir(), "sensitive_paths": "include",
+		"inputs": []map[string]any{{"source": fixtures, "destination": "fixtures"}},
+	})
+	if err != nil {
+		t.Fatalf("include-sensitive prepare failed: %v\n%s", err, out)
+	}
+	if got, err := os.ReadFile(filepath.Join(includeRoot, "fixtures", ".env")); err != nil || string(got) != "SECRET=1\n" {
+		t.Fatalf("included sensitive file = %q, %v", got, err)
+	}
+}
+
+func TestBloodWorkspacePrepareRefusals(t *testing.T) {
+	binary := os.Getenv("STOW_BLOOD_APP")
+	if binary == "" {
+		t.Skip("STOW_BLOOD_APP not set")
+	}
+	base, fixtures := writeBloodPrepareFixture(t)
+	root := filepath.Join(t.TempDir(), "refused")
+	cases := []map[string]any{
+		{"version": 1, "root": root, "registry_dir": t.TempDir(), "inputs": []map[string]any{{"source": fixtures, "destination": "dupe"}, {"source": fixtures, "destination": "dupe"}}},
+		{"version": 1, "root": root, "registry_dir": t.TempDir(), "inputs": []map[string]any{{"source": fixtures, "destination": "CON/output.txt"}}},
+		{"version": 1, "root": root, "registry_dir": t.TempDir(), "sensitive_paths": "refuse", "inputs": []map[string]any{{"source": fixtures, "destination": "fixtures"}}},
+		{"version": 1, "root": root, "registry_dir": t.TempDir(), "max_bytes": 3, "inputs": []map[string]any{{"source": fixtures, "destination": "fixtures"}}},
+	}
+	for _, document := range cases {
+		assertBloodPrepareRefused(t, binary, root, document)
+	}
+	recursiveRoot := filepath.Join(base, "recursive-work")
+	recursive := map[string]any{"version": 1, "root": recursiveRoot, "registry_dir": t.TempDir(), "inputs": []map[string]any{{"source": base, "destination": "input"}}}
+	assertBloodPrepareRefused(t, binary, recursiveRoot, recursive)
+	linkBase := t.TempDir()
+	link := filepath.Join(linkBase, "link.txt")
+	if err := os.Symlink(filepath.Join(fixtures, "a.txt"), link); err == nil {
+		doc := map[string]any{"version": 1, "root": root, "registry_dir": t.TempDir(), "inputs": []map[string]any{{"source": link, "destination": "link.txt"}}}
+		assertBloodPrepareRefused(t, binary, root, doc)
+	}
+}
