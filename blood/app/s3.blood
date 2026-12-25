@@ -7,6 +7,7 @@ priv const METHOD_POST: u32 = 3u32;
 priv const METHOD_HEAD: u32 = 4u32;
 priv const METHOD_DELETE: u32 = 5u32
 priv const METHOD_OPTIONS: u32 = 6u32;
+priv const ROUTE_HEALTH: u32 = 7u32;
 
 priv const XML_DECL: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
 priv const S3_XMLNS: str = "http://s3.amazonaws.com/doc/2006-03-01/"
@@ -1080,11 +1081,12 @@ priv fn handle_s3(mut s: StoreState, move info: S3Request) -> http.Response need
 }
 
 pub fn stow_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-    b.add(http.Method.Get, "/*rest", METHOD_GET)?
-    b.add(http.Method.Put, "/*rest", METHOD_PUT)?
-    b.add(http.Method.Post, "/*rest", METHOD_POST)?
-    b.add(http.Method.Head, "/*rest", METHOD_HEAD)?
-    b.add(http.Method.Delete, "/*rest", METHOD_DELETE)?
+    b.add(http.Method.Get, "/_stow/health", ROUTE_HEALTH)?
+    b.add_with_plan(http.Method.Get, "/*rest", METHOD_GET, http.BodyPlan.Worker {})?
+    b.add_with_plan(http.Method.Put, "/*rest", METHOD_PUT, http.BodyPlan.Worker {})?
+    b.add_with_plan(http.Method.Post, "/*rest", METHOD_POST, http.BodyPlan.Worker {})?
+    b.add_with_plan(http.Method.Head, "/*rest", METHOD_HEAD, http.BodyPlan.Worker {})?
+    b.add_with_plan(http.Method.Delete, "/*rest", METHOD_DELETE, http.BodyPlan.Worker {})?
     b.add(http.Method.Options, "/*rest", METHOD_OPTIONS)?
 }
 
@@ -1462,6 +1464,14 @@ pub layer StowAppConfigured(state: std.sync.Shared<std.sync.Mutex<StoreState>>, 
 
     fn handle(mut req: http.Request) -> http.Response {
         handle_stow_http(state, creds, config, runtime, mut req)
+    }
+}
+
+/// Offloads S3 request handling to the HTTP worker pool while keeping the
+/// same state, credentials and run-through runtime as [[StowAppConfigured]].
+pub layer StowWorkerConfigured(state: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, config: StowAppConfig, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>): http.WorkerHandler needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.sys.Process } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(handle_stow_http(state, creds, config, runtime, mut req))
     }
 }
 
