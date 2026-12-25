@@ -36,3 +36,120 @@ test "upstream watch lists and persists a completed metadata index" {
         assert ok
     }
 }
+
+priv fn watch_test_meta(key: str, etag: str, size: u64) -> ObjectMeta {
+    ObjectMeta {
+        bucket: "bucket", key: key.clone(), version_id: "", size, etag: etag.clone(),
+        content_type: "text/plain", last_modified: "2026-12-24T00:00:00Z",
+        metadata: Vec.new<MetaPair>(), checksum_algorithm: "", checksum_value: "",
+    }
+}
+
+priv fn watch_test_seed_scope(mut rt: RunthroughRuntime, bucket: str, prefix: str, key: str) -> bool {
+    let _ = rt_watch_add_scope(mut rt, bucket, prefix)
+    match rt_watch_scope_index(rt, bucket, prefix) {
+        .Some(index) => {
+            rt.watch_scopes[index].entries.push(ObjectMeta {
+                bucket: bucket.clone(), key: key.clone(), version_id: "", size: 5u64, etag: "\"e1\"",
+                content_type: "text/plain", last_modified: "2026-12-24T00:00:00Z",
+                metadata: Vec.new<MetaPair>(), checksum_algorithm: "", checksum_value: "",
+            })
+            rt.watch_scopes[index].complete = true
+            true
+        },
+        .None => false,
+    }
+}
+
+test "upstream watch trust window only skips revalidation within a fresh completed scope" {
+  provide { std.sys.Random.Fixed } {
+    let rt: RunthroughRuntime = RunthroughRuntime.disabled()
+    rt.watch_enabled = true
+    rt.offline = false
+    rt.watch_trust_ns = 1_000_000_000i64
+    let seeded: bool = watch_test_seed_scope(mut rt, "bucket", "docs/", "docs/a.txt")
+    let meta: ObjectMeta = watch_test_meta("docs/a.txt", "\"e1\"", 5u64)
+    rt.watch_scopes[0u64].last_complete_ns = 10_000_000_000i64
+    let inside: bool = rt_watch_cached_trusted(rt, "bucket", "docs/a.txt", clone_meta(meta), 10_500_000_000i64)
+    let edge: bool = rt_watch_cached_trusted(rt, "bucket", "docs/a.txt", clone_meta(meta), 11_000_000_000i64)
+    let expired: bool = rt_watch_cached_trusted(rt, "bucket", "docs/a.txt", clone_meta(meta), 11_000_000_001i64)
+    let before_scan: bool = rt_watch_cached_trusted(rt, "bucket", "docs/a.txt", clone_meta(meta), 9_999_999_999i64)
+    let changed_etag: ObjectMeta = watch_test_meta("docs/a.txt", "\"e2\"", 5u64)
+    let mismatch: bool = rt_watch_cached_trusted(rt, "bucket", "docs/a.txt", changed_etag, 10_500_000_000i64)
+    let changed_size: ObjectMeta = watch_test_meta("docs/a.txt", "\"e1\"", 6u64)
+    let mismatch_size: bool = rt_watch_cached_trusted(rt, "bucket", "docs/a.txt", changed_size, 10_500_000_000i64)
+    let outside: ObjectMeta = watch_test_meta("other.txt", "\"e1\"", 5u64)
+    let uncovered: bool = rt_watch_cached_trusted(rt, "bucket", "other.txt", outside, 10_500_000_000i64)
+    rt.watch_scopes[0u64].last_complete_ns = 0i64
+    let loaded: bool = rt_watch_cached_trusted(rt, "bucket", "docs/a.txt", clone_meta(meta), 10_500_000_000i64)
+    rt.watch_scopes[0u64].last_complete_ns = 10_000_000_000i64
+    rt.offline = true
+    let offline: bool = rt_watch_cached_trusted(rt, "bucket", "docs/a.txt", clone_meta(meta), 10_500_000_000i64)
+    rt.offline = false
+    rt.watch_trust_ns = 0i64
+    let disabled: bool = rt_watch_cached_trusted(rt, "bucket", "docs/a.txt", clone_meta(meta), 10_500_000_000i64)
+    assert seeded && inside && edge
+    assert !expired && !before_scan
+    assert !mismatch && !mismatch_size && !uncovered
+    assert !loaded && !offline && !disabled
+  }
+}
+
+test "upstream watch prunes stale scopes and persists the pruned index" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let ok: bool = try {
+            std.sys.Fs.make_dir_all("/cache")?
+            let seeded: RunthroughRuntime = RunthroughRuntime.disabled()
+            seeded.cache_dir = "/cache"
+            seeded.watch_enabled = true
+            seeded.enabled = true
+            seeded.upstream.endpoint = "http://127.0.0.1:1"
+            seeded.upstream.access_key = "AK"
+            seeded.upstream.secret_key = "SK"
+            let keep_docs: bool = watch_test_seed_scope(mut seeded, "keep", "docs/", "docs/a.txt")
+            let keep_other: bool = watch_test_seed_scope(mut seeded, "keep", "other/", "other.txt")
+            let drop_docs: bool = watch_test_seed_scope(mut seeded, "drop", "docs/", "drop.txt")
+            runthrough_watch_persist(seeded)
+
+            let loaded: RunthroughRuntime = RunthroughRuntime.disabled()
+            loaded.cache_dir = "/cache"
+            loaded.watch_enabled = true
+            loaded.enabled = true
+            loaded.upstream.endpoint = "http://127.0.0.1:1"
+            loaded.upstream.access_key = "AK"
+            loaded.upstream.secret_key = "SK"
+            loaded.watch_prefixes.push("docs/")
+            runthrough_watch_load(mut loaded)
+            let loaded_all: bool = loaded.watch_scopes.len() == 3u64
+            rt_watch_ensure_scopes(mut loaded, ["keep"])
+            let pruned_in_memory: bool = loaded.watch_scopes.len() == 1u64 &&
+                loaded.watch_scopes[0u64].bucket == "keep" &&
+                loaded.watch_scopes[0u64].prefix == "docs/" &&
+                loaded.watch_scopes[0u64].entries.len() == 1u64 &&
+                loaded.watch_scopes[0u64].entries[0u64].key == "docs/a.txt"
+            let persisted_list: bool = match runthrough_watch_list_metas(loaded, "keep", "docs/") {
+                .Some(items) => items.len() == 1u64 && items[0u64].key == "docs/a.txt",
+                .None => false,
+            }
+
+            let reloaded: RunthroughRuntime = RunthroughRuntime.disabled()
+            reloaded.cache_dir = "/cache"
+            reloaded.watch_enabled = true
+            reloaded.watch_prefixes.push("docs/")
+            runthrough_watch_load(mut reloaded)
+            let persisted_only_current: bool = reloaded.watch_scopes.len() == 1u64 &&
+                reloaded.watch_scopes[0u64].bucket == "keep" &&
+                reloaded.watch_scopes[0u64].prefix == "docs/" &&
+                runthrough_watch_entry_count(reloaded) == 1u64
+            assert keep_docs
+            assert keep_other
+            assert drop_docs
+            assert loaded_all
+            assert pruned_in_memory
+            assert persisted_list
+            assert persisted_only_current
+            true
+        } catch { std.sys.IoError { .. } => false }
+        assert ok
+    }
+}

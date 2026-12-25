@@ -194,6 +194,12 @@ Flags and environment defaults:
 - `--upstream-watch-interval DURATION` (`STOW_UPSTREAM_WATCH_INTERVAL`, default
   `30s`) is the full-scan interval per scope. Pages within a scan advance at most
   once per second.
+- `--upstream-watch-trust DURATION` (`STOW_UPSTREAM_WATCH_TRUST`, default
+  disabled) serves an online cached `GET`/`HEAD` without upstream revalidation
+  when the cached metadata matches a completed watched scope whose last completed
+  scan is at most `DURATION` old. It requires `--upstream-watch`; `0s` disables
+  it. Persisted scopes loaded from disk are not trusted until a fresh scan
+  completes.
 - `--upstream-watch-prefix PREFIX` (repeatable, `STOW_UPSTREAM_WATCH_PREFIX` for
   one value) limits each scope. With no prefix, the watcher scans the whole
   locally created bucket. A listing is served from the index only when its prefix
@@ -214,9 +220,15 @@ Behavior and limits:
   key; local authoritative objects are never removed or overwritten.
 - The metadata index is persisted at `<cache-dir>/upstream-index.json`. Listing
   entries remain available after a restart, including an offline restart, while
-  body reads still require a cached or prefetched object.
-- `GET`/`HEAD` of an object continues to revalidate online as before; the watcher
-  speeds listings and optional body prefetch rather than per-object revalidation.
+  body reads still require a cached or prefetched object. Scopes that no longer
+  match a local bucket, configured watch prefix, or `STOW_BUCKET` filter are
+  pruned on the next watcher tick and removed from the persisted index.
+- Online `GET`/`HEAD` of a cached object revalidates with upstream `HEAD` and
+  updates or evicts the cache on change. With `--upstream-watch-trust`, a cached
+  object whose metadata matches a fresh completed watched scope within the trust
+  window skips that `HEAD`; mismatches, uncovered prefixes, expired trust, and
+  scopes loaded from disk still revalidate. Local objects are never served from
+  upstream watcher metadata.
 - `/_stow/inspect` reports `watch_enabled`, `watch_scanning`, `watch_scans`,
   `watch_entries`, `watch_changed`, `watch_deleted`, prefetch counters,
   `watch_last_ok` and `watch_last_error`. `/_stow/metrics` exports matching
