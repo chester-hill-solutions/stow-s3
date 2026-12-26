@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  coverageTestArgs,
   coverageProblems,
   lowestPerPackage,
   mergeCoverageProfile,
@@ -9,6 +10,17 @@ import {
   statementsByPackage,
   thinPackages,
 } from "./check-coverage.mjs";
+
+test("coverage measurements bypass Go's test-result cache", () => {
+  assert.deepEqual(coverageTestArgs("coverage.out"), [
+    "test",
+    "./...",
+    "-count=1",
+    "-coverpkg=./...",
+    "-coverprofile",
+    "coverage.out",
+  ]);
+});
 
 // The coverage gate decides whether a change is allowed to reduce what is tested.
 // It had no test: the decision lived inline between the measurement and the exit
