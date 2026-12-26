@@ -1,0 +1,118 @@
+/// Project the post-write footprint before mutating either backend. Staged
+/// parts consume bytes independently, while uploads sharing a missing target
+/// reserve a single object slot. See internal/runtime/state.go.
+namespace stow_blood;
+
+priv struct QuotaUsage {
+    bytes: u64,
+    objects: u64,
+    pending: Set<str>,
+    replace_bucket: str,
+    replace_key: str,
+    replace_upload: str,
+    replace_part: u64,
+}
+
+priv fn new_quota_usage() -> QuotaUsage {
+    QuotaUsage {
+        bytes: 0, objects: 0, pending: Set.new(), replace_bucket: "", replace_key: "",
+        replace_upload: "", replace_part: 0,
+    }
+}
+
+/// None reserves a target on initiation without replacing any committed bytes.
+priv fn quota_target(bucket: str, key: str, incoming: Option<u64>) -> QuotaUsage {
+    let usage = new_quota_usage()
+    let _ = usage.pending.insert("${bucket}/${key}")
+    if incoming is .Some(size) {
+        usage.bytes = size
+        usage.replace_bucket = bucket.clone()
+        usage.replace_key = key.clone()
+    }
+    usage
+}
+
+priv fn quota_part(id: str, number: u64, size: u64) -> QuotaUsage {
+    let usage = new_quota_usage()
+    usage.bytes = size
+    usage.replace_upload = id.clone()
+    usage.replace_part = number
+    usage
+}
+
+priv fn quota_add_bytes(mut usage: QuotaUsage, size: u64) {
+    usage.bytes = if size > std.u64.MAX - usage.bytes { std.u64.MAX } else { usage.bytes + size }
+}
+
+/// Record upload targets before walking the committed files so each existing
+/// object consumes its reservation. Bucket names cannot contain a slash.
+priv fn quota_stage(mut usage: QuotaUsage, uploads: Vec<UploadEntry>) {
+    for upload in uploads {
+        let _ = usage.pending.insert("${upload.bucket}/${upload.key}")
+        for part in upload.parts {
+            if upload.upload_id == usage.replace_upload && part.part_number == usage.replace_part { continue }
+            quota_add_bytes(mut usage, part.size)
+        }
+    }
+}
+
+priv fn quota_committed(mut usage: QuotaUsage, bucket: str, key: str, size: u64) {
+    if !usage.pending.is_empty() { let _ = usage.pending.remove("${bucket}/${key}") }
+    usage.objects += 1
+    if usage.replace_bucket != bucket || usage.replace_key != key { quota_add_bytes(mut usage, size) }
+}
+
+priv fn quota_exceeds(usage: QuotaUsage, max_bytes: u64, max_objects: u64) -> bool {
+    (max_bytes > 0 && usage.bytes > max_bytes) ||
+        (max_objects > 0 && usage.objects + usage.pending.len() > max_objects)
+}
+
+priv fn storage_quota_error(bucket: str, key: str) -> http.Response {
+    error_response(507u16, "InsufficientStorage", "The runtime storage quota was exceeded", resource_of(bucket, key))
+}
+
+priv fn native_over_quota(s: StoreState, move usage: QuotaUsage, max_bytes: u64, max_objects: u64) -> bool {
+    if max_bytes == 0 && max_objects == 0 { return false }
+    for bucket in s.buckets {
+        quota_stage(mut usage, bucket.uploads)
+        for object in bucket.objects {
+            quota_committed(mut usage, bucket.name, object.meta.key, object.meta.size)
+        }
+    }
+    quota_exceeds(usage, max_bytes, max_objects)
+}
+
+pub fn quota_violation(config: StowAppConfig, s: StoreState, bucket: str, key: str, incoming: u64) -> Option<http.Response> {
+    if find_bucket(s, bucket) is .None { return Option.None }
+    if native_over_quota(s, quota_target(bucket, key, Option.Some(incoming)), config.max_bytes, config.max_objects) {
+        return Option.Some(storage_quota_error(bucket, key))
+    }
+    Option.None
+}
+
+priv fn check_native_quota(config: StowAppConfig, s: StoreState, info: S3Request, id: str) -> Option<http.Response> {
+    if info.key == "" || (config.max_bytes == 0 && config.max_objects == 0) { return Option.None }
+    if info.method == METHOD_PUT && id == "" {
+        let size = info.body.len()
+        if info.copy_source != "" {
+            let (bucket, key) = parse_copy_source(info.copy_source)
+            let .Some(bi) = find_bucket(s, bucket) else { return Option.None }
+            let .Some(oi) = find_object(s.buckets[bi], key) else { return Option.None }
+            size = s.buckets[bi].objects[oi].meta.size
+        }
+        return quota_violation(config, s, info.bucket, info.key, size)
+    }
+    let usage = if info.method == METHOD_PUT {
+        quota_part(id, query_u64(info.query, "partNumber", 0), info.body.len())
+    } else if info.method == METHOD_POST && id == "" && query_present(info.query, "uploads") {
+        if find_bucket(s, info.bucket) is .None { return Option.None }
+        quota_target(info.bucket, info.key, Option.None)
+    } else {
+        // Completion consumes a subset of bytes and a slot already reserved.
+        return Option.None
+    }
+    if native_over_quota(s, move usage, config.max_bytes, config.max_objects) {
+        return Option.Some(storage_quota_error(info.bucket, info.key))
+    }
+    Option.None
+}

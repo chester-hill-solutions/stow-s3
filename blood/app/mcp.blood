@@ -88,14 +88,6 @@ pub struct McpObjectConfig {
 priv struct McpFlags {
     visited_object_dir: bool,
     visited_bucket: bool,
-    visited_any_workspace: bool,
-    visited_max_bytes: bool,
-    visited_max_objects: bool,
-    visited_max_object_bytes: bool,
-    visited_max_observations: bool,
-    visited_create_bucket: bool,
-    visited_read_only: bool,
-    visited_browser: bool,
     object_dir: str,
     bucket: str,
     max_bytes: i64,
@@ -117,14 +109,6 @@ priv fn mcp_flags_default() -> McpFlags {
     McpFlags {
         visited_object_dir: false,
         visited_bucket: false,
-        visited_any_workspace: false,
-        visited_max_bytes: false,
-        visited_max_objects: false,
-        visited_max_object_bytes: false,
-        visited_max_observations: false,
-        visited_create_bucket: false,
-        visited_read_only: false,
-        visited_browser: false,
         object_dir: "",
         bucket: "",
         max_bytes: 1073741824i64,
@@ -143,132 +127,30 @@ priv fn mcp_flags_default() -> McpFlags {
     }
 }
 
-priv fn mcp_parse_i64(value: str, fallback: i64) -> i64 {
-    try { std.num.parse_i64(value)? }
-    catch { std.Malformed { .. } => fallback, std.Overflow { .. } => fallback }
-}
-
-priv fn mcp_parse_bool_flag(raw: str, fallback: bool) -> bool {
-    let value: str = std.text.lower(std.text.trim(raw))
-    if value == "true" || value == "1" || value == "t" || value == "yes" {
-        return true
-    }
-    if value == "false" || value == "0" || value == "f" || value == "no" {
-        return false
-    }
-    fallback
-}
-
 priv fn mcp_parse_flags(args: Vec<str>, start: u64) -> McpFlags {
     let flags: McpFlags = mcp_flags_default()
-    let i: u64 = start
+    let i = start
     while i < args.len() {
-        let arg: str = args[i]
-        if arg == "--help" || arg == "-h" || arg == "-help" {
-            flags.help = true
-        } else if arg == "--version" || arg == "-version" || arg == "-v" {
-            flags.version = true
-        } else if arg == "--object-dir" && i + 1u64 < args.len() {
-            flags.object_dir = args[i + 1u64].clone()
-            flags.visited_object_dir = true
-            i += 1u64
-        } else if arg.starts_with("--object-dir=") {
-            flags.object_dir = arg[13u64..arg.len()].clone()
-            flags.visited_object_dir = true
-        } else if arg == "--bucket" && i + 1u64 < args.len() {
-            flags.bucket = args[i + 1u64].clone()
-            flags.visited_bucket = true
-            i += 1u64
-        } else if arg.starts_with("--bucket=") {
-            flags.bucket = arg[9u64..arg.len()].clone()
-            flags.visited_bucket = true
-        } else if arg == "--max-bytes" && i + 1u64 < args.len() {
-            flags.max_bytes = mcp_parse_i64(args[i + 1u64], -1i64)
-            flags.visited_max_bytes = true
-            i += 1u64
-        } else if arg.starts_with("--max-bytes=") {
-            flags.max_bytes = mcp_parse_i64(arg[12u64..arg.len()], -1i64)
-            flags.visited_max_bytes = true
-        } else if arg == "--max-objects" && i + 1u64 < args.len() {
-            flags.max_objects = mcp_parse_i64(args[i + 1u64], -1i64)
-            flags.visited_max_objects = true
-            i += 1u64
-        } else if arg.starts_with("--max-objects=") {
-            flags.max_objects = mcp_parse_i64(arg[14u64..arg.len()], -1i64)
-            flags.visited_max_objects = true
-        } else if arg == "--max-object-bytes" && i + 1u64 < args.len() {
-            flags.max_object_bytes = mcp_parse_i64(args[i + 1u64], -1i64)
-            flags.visited_max_object_bytes = true
-            i += 1u64
-        } else if arg.starts_with("--max-object-bytes=") {
-            flags.max_object_bytes = mcp_parse_i64(arg[19u64..arg.len()], -1i64)
-            flags.visited_max_object_bytes = true
-        } else if arg == "--max-observations" && i + 1u64 < args.len() {
-            flags.max_observations = mcp_parse_i64(args[i + 1u64], -1i64)
-            flags.visited_max_observations = true
-            i += 1u64
-        } else if arg.starts_with("--max-observations=") {
-            flags.max_observations = mcp_parse_i64(arg[19u64..arg.len()], -1i64)
-            flags.visited_max_observations = true
-        } else if arg == "--create-bucket" {
-            flags.create_bucket = true
-            flags.visited_create_bucket = true
-        } else if arg.starts_with("--create-bucket=") {
-            flags.create_bucket = mcp_parse_bool_flag(arg[16u64..arg.len()], false)
-            flags.visited_create_bucket = true
-        } else if arg == "--read-only" {
-            flags.read_only = true
-            flags.visited_read_only = true
-        } else if arg.starts_with("--read-only=") {
-            flags.read_only = mcp_parse_bool_flag(arg[12u64..arg.len()], false)
-            flags.visited_read_only = true
-        } else if arg == "--browser" {
-            flags.browser = true
-            flags.visited_browser = true
-        } else if arg.starts_with("--browser=") {
-            flags.browser = mcp_parse_bool_flag(arg[10u64..arg.len()], false)
-            flags.visited_browser = true
-        } else if arg == "--http-addr" && i + 1u64 < args.len() {
-            flags.http_addr = args[i + 1u64].clone()
-            i += 1u64
-        } else if arg.starts_with("--http-addr=") {
-            flags.http_addr = arg[12u64..arg.len()].clone()
-        } else if arg == "--mcp-token" && i + 1u64 < args.len() {
-            flags.mcp_token = args[i + 1u64].clone()
-            i += 1u64
-        } else if arg.starts_with("--mcp-token=") {
-            flags.mcp_token = arg[12u64..arg.len()].clone()
-        } else if arg == "--allow-insecure-remote" {
-            flags.allow_insecure_remote = true
-        } else if arg.starts_with("--allow-insecure-remote=") {
-            flags.allow_insecure_remote = mcp_parse_bool_flag(arg[23u64..arg.len()], false)
-        } else if arg == "--registry-dir" || arg == "--workspace-id" || arg == "--checkpoint-id"
-            || arg == "--max-files" || arg == "--export-root" || arg == "--adopt-root"
-            || arg == "--timeout" || arg == "--workspace-files" || arg == "--resources-only"
-            || arg == "--read-root" || arg == "--workspace-edit" || arg == "--write-root"
-            || arg == "--coordination" || arg == "--recover-file-saves" || arg == "--max-file-bytes" {
-            flags.visited_any_workspace = true
-            if i + 1u64 < args.len() && !args[i + 1u64].starts_with("--") {
-                if arg == "--registry-dir" || arg == "--workspace-id" || arg == "--checkpoint-id"
-                    || arg == "--max-files" || arg == "--export-root" || arg == "--adopt-root"
-                    || arg == "--timeout" || arg == "--read-root" || arg == "--write-root"
-                    || arg == "--coordination" || arg == "--max-file-bytes" {
-                    i += 1u64
-                }
-            }
-        } else if arg.starts_with("--registry-dir=") || arg.starts_with("--workspace-id=")
-            || arg.starts_with("--checkpoint-id=") || arg.starts_with("--max-files=")
-            || arg.starts_with("--export-root=") || arg.starts_with("--adopt-root=")
-            || arg.starts_with("--timeout=") || arg.starts_with("--workspace-files=")
-            || arg.starts_with("--resources-only=") || arg.starts_with("--read-root=")
-            || arg.starts_with("--workspace-edit=") || arg.starts_with("--write-root=")
-            || arg.starts_with("--coordination=") || arg.starts_with("--recover-file-saves=")
-            || arg.starts_with("--max-file-bytes=") || arg.starts_with("--browser=") {
-            flags.visited_any_workspace = true
-        } else {
-            flags.parse_error = "mcp takes flags only"
+        let flag = try { next_cli_flag(args, mut i)? } catch {
+            cli.Usage { message, .. } => { flags.parse_error = message; return flags },
         }
-        i += 1u64
+        match flag.name {
+            "--help" => flags.help = flag.enabled,
+            "--version" => flags.version = flag.enabled,
+            "--object-dir" => { flags.object_dir = flag.value.clone(); flags.visited_object_dir = true },
+            "--bucket" => { flags.bucket = flag.value.clone(); flags.visited_bucket = true },
+            "--max-bytes" => flags.max_bytes = parse_i64_arg(flag.value, -1i64),
+            "--max-objects" => flags.max_objects = parse_i64_arg(flag.value, -1i64),
+            "--max-object-bytes" => flags.max_object_bytes = parse_i64_arg(flag.value, -1i64),
+            "--max-observations" => flags.max_observations = parse_i64_arg(flag.value, -1i64),
+            "--create-bucket" => flags.create_bucket = flag.enabled,
+            "--read-only" => flags.read_only = flag.enabled,
+            "--browser" => flags.browser = flag.enabled,
+            "--http-addr" => flags.http_addr = flag.value.clone(),
+            "--mcp-token" => flags.mcp_token = flag.value.clone(),
+            "--allow-insecure-remote" => flags.allow_insecure_remote = flag.enabled,
+            _ => flags.parse_error = "flag provided but not defined: ${flag.name}",
+        }
     }
     flags
 }
@@ -279,9 +161,6 @@ priv fn mcp_validate_flags(flags: McpFlags) -> Option<McpObjectConfig> {
     }
     let object_mode: bool = flags.visited_object_dir || flags.visited_bucket
     if !object_mode {
-        return Option<McpObjectConfig>.None
-    }
-    if flags.visited_any_workspace {
         return Option<McpObjectConfig>.None
     }
     if flags.object_dir == "" || validate_bucket_name(flags.bucket).is_err() {
@@ -1017,7 +896,7 @@ priv fn mcp_print_help() needs { std.sys.Stdio } {
     print_out("  --create-bucket --read-only --browser\n")
     print_out("  --registry-dir DIR --workspace-id ID --timeout DURATION\n")
     print_out("  --checkpoint-id ID --workspace-files --workspace-edit --resources-only\n")
-    print_out("  --read-root PATH --write-root PATH --coordination MODE --max-file-bytes N\n")
+    print_out("  --read-root PATH --write-root PATH --coordination MODE --max-files N --max-file-bytes N\n")
     print_out("  --export-root DIR --adopt-root DIR --recover-file-saves\n")
     print_out("  --http-addr HOST:PORT --mcp-token TOKEN --allow-insecure-remote --help --version\n")
 }
@@ -1047,7 +926,7 @@ pub fn run_mcp(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.sys.
         return 1u8
     }
     if !(flags.visited_object_dir || flags.visited_bucket) {
-        std.sys.Stdio.eprintln("stow_blood: workspace MCP mode is not available in this Blood build yet (use --object-dir and --bucket)")
+        std.sys.Stdio.eprintln("mcp: specify --object-dir and --bucket or --registry-dir and --workspace-id")
         return 1u8
     }
     let raw_token: str = flags.mcp_token.clone()

@@ -18,6 +18,7 @@ priv fn put_default() -> PutOptions {
 
 priv fn test_request(method: u32, bucket: str, key: str) -> S3Request {
     S3Request {
+        delete_keys: [],
         method,
         path: "/${bucket.clone()}/${key.clone()}",
         query: "",
@@ -25,14 +26,10 @@ priv fn test_request(method: u32, bucket: str, key: str) -> S3Request {
         key: key.clone(),
         content_type: "",
         copy_source: "",
-        if_match: "",
-        if_none_match: "",
-        copy_if_match: "",
-        copy_if_none_match: "",
-        copy_if_modified_since: "",
-        copy_if_unmodified_since: "",
+        conditions: CopyOptions.default(),
         checksum_algorithm: "",
         checksum_value: "",
+        checksum_type: "",
         range_header: "",
         metadata: Vec.new<MetaPair>(),
         metadata_directive: "",
@@ -48,6 +45,59 @@ priv fn response_text(resp: http.Response) -> str {
         .Empty => "",
         .SizedEmpty(_) => "",
     }
+}
+
+test "upstream requires a validated endpoint and explicit consent for non-loopback HTTP" {
+    let cfg = UpstreamConfig.disabled()
+    for endpoint in ["https://storage.example/path", "http://127.0.0.1:9000", "http://127.0.0.2", "http://[::1]:9000"] {
+        cfg.endpoint = endpoint.clone()
+        assert upstream_config_error(cfg) == ""
+    }
+    for endpoint in ["http://localhost:9000", "http://storage.example", "http://127.0.0.1.example"] {
+        cfg.endpoint = endpoint.clone()
+        assert upstream_config_error(cfg) != ""
+    }
+    cfg.allow_insecure_http = true
+    assert upstream_config_error(cfg) == ""
+    for endpoint in ["https://user:secret@storage.example", "http://@localhost", "https://storage.example/#fragment", "file:///data", "relative"] {
+        cfg.endpoint = endpoint.clone()
+        assert upstream_config_error(cfg) != ""
+    }
+    assert upstream_redact_endpoint("https://user:secret@storage.example:9000/path?query#frag") == "storage.example:9000"
+    assert upstream_redact_endpoint("not an address") == ""
+}
+
+test "cache invalidation cancels only the matching in-flight prefetch" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs } {
+        let rt = RunthroughRuntime.disabled()
+        rt.enabled = true
+        rt.upstream.endpoint = "https://storage.example"
+        rt.upstream.access_key = "key"
+        rt.upstream.secret_key = "secret"
+        rt.watch_prefetch = true
+        rt.watch_prefetch_queue.push(("bucket", "key"))
+        assert rt_watch_find_prefetch(mut rt).is_some()
+        assert rt_remove_entry(mut rt, "other", "key").is_ok()
+        assert rt_take_prefetch(mut rt, "bucket", "key")
+        rt.watch_prefetch_queue.push(("bucket", "key"))
+        assert rt_watch_find_prefetch(mut rt).is_some()
+        assert rt_remove_entry(mut rt, "bucket", "key").is_ok()
+        assert !rt_take_prefetch(mut rt, "bucket", "key")
+    }
+}
+
+test "CLI durations share positive, fractional and overflow rules" {
+    assert parse_duration_ns("1h30m.25s", -1) == 5_400_250_000_000i64
+    assert parse_duration_ns("1.25ms500us", -1) == 1_750_000i64
+    assert parse_duration_ns("1µs", -1) == 1000i64
+    assert parse_duration_ns("2", -1) == 2_000_000_000i64
+    assert parse_duration_ns("9223372036854775807ns", -1) == std.i64.MAX
+    assert parse_duration_ns("9223372036854775807ns1ns", -1) == -1i64
+    assert parse_duration_ns("1h2", -1) == -1i64
+    assert wc_duration_ns("1500.5ms") == Option.Some(1_500_500_000u64)
+    assert wc_duration_ns("2") is .None
+    assert wc_duration_ns("18446744073709551615ns") is .None
+    assert wc_duration_ns("0s") is .None
 }
 
 test "s3 helpers" {
@@ -199,4 +249,21 @@ test "admin cache snapshot reporting" {
         assert m.contains("stow_cache_evictions_total 1")
         assert m.contains("stow_upstream_watch_trust_hits_total 4")
     }
+}
+
+test "S3 XML keeps fields inside their parent records and decodes references once" {
+    let body = "<s:Delete xmlns:s='ns'><s:Object><s:Key>A&#38;lt;<![CDATA[<B>]]>&#x1F600;</s:Key></s:Object></s:Delete>"
+    let doc = mutation_xml(std.bytes.of_str(body), "Delete") ?? MutationXml {}
+    assert doc.keys.len() == 1 && doc.keys[0] == "A&lt;<B>😀"
+    for text in ["<Delete><Object></Delete>", "<Delete><Quiet>???</Quiet></Delete>", "<Delete></Delete><Delete/>", "<Delete><!--x</Delete>", "<Delete><Object><Key>&#xD800;</Key></Object></Delete>", "<Delete><Object><Key>&#0;</Key></Object></Delete>"] {
+        assert mutation_xml(std.bytes.of_str(text), "Delete").is_none()
+    }
+}
+
+test "S3 routing decodes the bucket and key once after choosing the addressing style" {
+    assert s3_target("/bucket%2Fobject", .None).is_err()
+    assert s3_target("/bucket/%ff", .None).is_err()
+    assert s3_target("/bucket/bad%ZZ", .None).is_err()
+    assert s3_target("/bucket/a%20b%2520%2Fc", .None) is .Ok(("bucket", "a b%20/c"))
+    assert s3_target("/a%20b%2520%2Fc", .Some("bucket")) is .Ok(("bucket", "a b%20/c"))
 }

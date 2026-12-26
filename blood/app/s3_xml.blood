@@ -1,0 +1,196 @@
+/// Decode the two S3 mutation documents before changing any objects. They
+/// have a fixed, shallow grammar: a document, records and scalar fields.
+/// Keep fields in their own record. A truncated document, a comment or two
+/// incomplete parts must never accidentally describe a valid mutation.
+namespace stow_blood;
+
+priv struct MutationXml {
+    keys: Vec<str> = [],
+    quiet: bool = false,
+    parts: Vec<PartRef> = [],
+}
+
+priv fn malformed_xml(resource: str) -> http.Response {
+    error_response(400, "MalformedXML", "Malformed XML", resource)
+}
+
+priv fn xml_scalar(n: u64) -> bool {
+    n == 9 || n == 10 || n == 13 || (n >= 32 && n <= 0xd7ff) ||
+        (n >= 0xe000 && n <= 0xfffd) || (n >= 0x10000 && n <= 0x10ffff)
+}
+
+/// One pass so a decoded ampersand cannot start a second reference.
+priv fn xml_unescape(text: str) -> Option<str> {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let amp = text.find_from("&", at) ?? text.len()
+        out.push(text[at..amp])
+        if amp == text.len() { break }
+        let end = text.find_from(";", amp + 1) ?? return .None
+        let name = text[amp + 1..end]
+        match name {
+            "amp" => out.push("&"),
+            "lt" => out.push("<"),
+            "gt" => out.push(">"),
+            "quot" => out.push("\""),
+            "apos" => out.push("'"),
+            _ => {
+                if !name.starts_with("#") || name.contains("+") { return .None }
+                let n = if name.starts_with("#x") {
+                    std.num.parse_u64_radix(name[2..name.len()], 16) ?? return .None
+                } else {
+                    std.num.parse_u64(name[1..name.len()]) ?? return .None
+                }
+                if !xml_scalar(n) { return .None }
+                out.push_scalar(n.to_u32())
+            },
+        }
+        at = end + 1
+    }
+    .Some(move out)
+}
+
+priv fn xml_name_end(text: str, start: u64) -> u64 {
+    let i = start
+    while i < text.len() {
+        let c = text.byte(i)
+        if !std.text.is_ascii_alpha(c) && c != '_' && c != ':' &&
+            (i == start || (!std.text.is_ascii_digit(c) && c != '-' && c != '.')) { break }
+        i += 1
+    }
+    i
+}
+
+priv fn xml_space_end(text: str, start: u64) -> u64 {
+    let i = start
+    while i < text.len() && std.text.is_ascii_space(text.byte(i)) { i += 1 }
+    i
+}
+
+/// Attributes (normally the S3 namespace declaration) have no effect on
+/// object selection. Still require names, equals signs and quoted values.
+priv fn xml_open_name(tag: str) -> Option<str> {
+    let end = xml_name_end(tag, 0)
+    if end == 0 { return .None }
+    let i = end
+    while i < tag.len() {
+        let start = xml_space_end(tag, i)
+        if start == i { return .None }
+        i = xml_name_end(tag, start)
+        if i == start { return .None }
+        i = xml_space_end(tag, i)
+        if i >= tag.len() || tag.byte(i) != '=' { return .None }
+        i = xml_space_end(tag, i + 1)
+        if i >= tag.len() || (tag.byte(i) != '"' && tag.byte(i) != '\'') { return .None }
+        let close = tag.find_from(tag[i..i + 1], i + 1) ?? return .None
+        if xml_unescape(tag[i + 1..close]).is_none() { return .None }
+        i = close + 1
+    }
+    .Some(tag[0..end].clone())
+}
+
+priv fn xml_local(name: str) -> str {
+    let colon = name.find(":") ?? return name.clone()
+    name[colon + 1..name.len()].clone()
+}
+
+priv fn xml_field(mut doc: MutationXml, stack: Vec<str>, value: str) -> bool {
+    let field = xml_local(stack[stack.len() - 1])
+    if stack.len() == 2 && field == "Quiet" {
+        let flag = std.text.lower(value.trim())
+        if flag == "true" || flag == "1" || flag == "t" { doc.quiet = true }
+        else if flag == "false" || flag == "0" || flag == "f" || flag == "" { doc.quiet = false }
+        else { return false }
+    } else if stack.len() == 3 {
+        let parent = xml_local(stack[1])
+        if parent == "Object" && field == "Key" {
+            doc.keys[doc.keys.len() - 1] = value.clone()
+        } else if parent == "Part" && field == "ETag" {
+            doc.parts[doc.parts.len() - 1].etag = value.clone()
+        } else if parent == "Part" && field == "PartNumber" {
+            let n = std.num.parse_i64(value.trim()) ?? return false
+            doc.parts[doc.parts.len() - 1].part_number = if n > 0 { n.to_u64() } else { 0 }
+        }
+    }
+    true
+}
+
+priv fn mutation_xml(body: [u8], root: str) -> Option<MutationXml> {
+    let text = std.text.from_utf8_slice(body) ?? return .None
+    for c in text.chars() { if !xml_scalar(c.to_u64()) { return .None } }
+    let doc = MutationXml {}
+    let stack: Vec<str> = []
+    let closed = false
+    let value = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let tag = text.find_from("<", at) ?? text.len()
+        if tag > at {
+            let raw = text[at..tag]
+            if raw.contains("]]>") { return .None }
+            let decoded = xml_unescape(raw) ?? return .None
+            if stack.is_empty() && decoded.trim() != "" { return .None }
+            value.push(decoded)
+        }
+        if tag == text.len() { break }
+        let tail: view str = text[tag..text.len()]
+        if tail.starts_with("<!--") {
+            let end = text.find_from("--", tag + 4) ?? return .None
+            if end + 2 >= text.len() || text.byte(end + 2) != '>' { return .None }
+            at = end + 3
+            continue
+        }
+        if tail.starts_with("<?") {
+            let end = text.find_from("?>", tag + 2) ?? return .None
+            at = end + 2
+            continue
+        }
+        if tail.starts_with("<![CDATA[") {
+            if stack.is_empty() { return .None }
+            let end = text.find_from("]]>", tag + 9) ?? return .None
+            value.push(text[tag + 9..end])
+            at = end + 3
+            continue
+        }
+        let end = text.find_from(">", tag + 1) ?? return .None
+        let raw = text[tag + 1..end]
+        if raw.contains("<") { return .None }
+        at = end + 1
+        if raw.starts_with("/") {
+            if stack.is_empty() || stack[stack.len() - 1] != std.text.trim_end(raw[1..raw.len()]) { return .None }
+        } else {
+            let empty = raw.ends_with("/")
+            let n = if empty { raw.len() - 1 } else { raw.len() }
+            let name = xml_open_name(std.text.trim_end(raw[0..n])) ?? return .None
+            let local = xml_local(name)
+            if stack.is_empty() {
+                if closed || local != root { return .None }
+            } else if stack.len() == 1 {
+                if root == "Delete" && local == "Object" { doc.keys.push("") }
+                else if root == "CompleteMultipartUpload" && local == "Part" {
+                    doc.parts.push(PartRef { part_number: 0, etag: "" })
+                } else if root != "Delete" || local != "Quiet" { return .None }
+            } else if stack.len() >= 3 || xml_local(stack[1]) == "Quiet" { return .None }
+            stack.push(name)
+            value.clear()
+            if !empty { continue }
+        }
+        if !xml_field(mut doc, stack, value) { return .None }
+        let _ = stack.pop() ?? return .None
+        value.clear()
+        closed = stack.is_empty()
+    }
+    if !closed { return .None }
+    .Some(move doc)
+}
+
+priv fn delete_request(body: [u8], bucket: str) -> Result<MutationXml, http.Response> {
+    let .Some(doc) = mutation_xml(body, "Delete") else { return .Err(malformed_xml(resource_of(bucket, ""))) }
+    for key in doc.keys {
+        if validate_key(key).is_err() {
+            return .Err(error_response(400, "InvalidArgument", "Invalid key", resource_of(bucket, key)))
+        }
+    }
+    .Ok(move doc)
+}

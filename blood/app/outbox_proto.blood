@@ -1,4 +1,4 @@
-/// Framed protobuf schema-4 outbox journal codec and Blood sidecar extras.
+/// Framed protobuf schema-4 outbox journal codec.
 namespace stow_blood;
 
 priv fn op_write_varint(mut out: Vec<u8>, value: u64) {
@@ -39,8 +39,8 @@ priv fn op_encode_entry(e: OutboxEntry) -> Vec<u8> {
     op_write_bytes_field(mut out, 7u64, e.source_key)
     op_write_bytes_field(mut out, 8u64, e.version)
     op_write_bytes_field(mut out, 9u64, e.previous_version)
-    op_write_bytes_field(mut out, 10u64, e.if_match)
-    if e.if_none_match == "*" {
+    op_write_bytes_field(mut out, 10u64, e.upstream_version)
+    if e.upstream_absent {
         op_write_bool_field(mut out, 11u64, true)
     }
     op_write_bool_field(mut out, 12u64, e.prepared)
@@ -81,8 +81,7 @@ priv fn op_encode_provenance(p: (str, str, bool, bool)) -> Vec<u8> {
 }
 
 priv fn op_encode_proto(entries: Vec<OutboxEntry>, seq: u64, next_token: u64, provenance: Vec<(str, str, bool, bool)>) -> Vec<u8> {
-    let sorted: Vec<OutboxEntry> = Vec.new<OutboxEntry>()
-    for e in entries { sorted.push(rt_outbox_copy(e)) }
+    let sorted = entries.clone()
     sorted.sort_by(|a: OutboxEntry, b: OutboxEntry| -> std.Ordering { a.id.cmp(b.id) })
     let payload: Vec<u8> = Vec.new<u8>()
     op_write_tag(mut payload, 1u64, 0u64)
@@ -129,6 +128,7 @@ priv fn op_read_varint(data: [u8], at: u64) -> Option<(u64, u64)> {
     let limit: u64 = data.len
     while pos < limit {
         let byte: u8 = data[pos]
+        if shift == 63 && byte > 1 { return .None }
         value = value | ((byte & 127u8).to_u64() << shift)
         if byte < 128u8 { return Option<(u64, u64)>.Some((value, pos + 1u64)) }
         shift += 7u64
@@ -138,25 +138,19 @@ priv fn op_read_varint(data: [u8], at: u64) -> Option<(u64, u64)> {
     Option<(u64, u64)>.None
 }
 
-priv fn op_read_len(data: [u8], at: u64) -> Option<(u64, u64, u64)> {
-    let len_res: Option<(u64, u64)> = op_read_varint(data, at)
-    let (length, next): (u64, u64) = match len_res { .Some(v) => v, .None => return Option<(u64,u64,u64)>.None }
-    let end: u64 = next + length
-    if end > data.len { return Option<(u64,u64,u64)>.None }
-    Option<(u64, u64, u64)>.Some((next, end, end))
-}
-
-priv fn op_slice(data: [u8], start: u64, end: u64) -> [u8] {
-    data[start..end]
+priv fn op_read_len(data: [u8], at: u64) -> Option<(u64, u64)> {
+    let .Some((length, next)) = op_read_varint(data, at) else { return .None }
+    if length > data.len - next { return .None }
+    .Some((next, next + length))
 }
 
 priv fn op_decode_entry(data: [u8]) -> Option<OutboxEntry> {
     let entry: OutboxEntry = OutboxEntry {
         id: "", operation: "", bucket: "", key: "", source_bucket: "", source_key: "", version: "", previous_version: "",
-        content_type: "", metadata: Vec.new<MetaPair>(), data: "", if_match: "", if_none_match: "",
+        upstream_version: "", upstream_absent: false,
         prepared: false, created_at: "", attempts: 0u64, next_attempt: "", terminal: false,
         last_error: "", claim_owner: "", claim_until: "", claim_token: 0u64, attempted: false,
-        prepared_owner: "", prepared_until: "", prepared_token: 0u64, payload_missing: false,
+        prepared_owner: "", prepared_until: "", prepared_token: 0u64,
     }
     let identity: str = ""
     let upstream_version: str = ""
@@ -169,10 +163,8 @@ priv fn op_decode_entry(data: [u8]) -> Option<OutboxEntry> {
         let wire: u64 = tag & 7u64
         at = next
         if wire == 2u64 {
-            let len_res: Option<(u64, u64, u64)> = op_read_len(data, at)
-            let (start, end, next_at): (u64, u64, u64) = match len_res { .Some(v) => v, .None => return Option<OutboxEntry>.None }
-            let slice: [u8] = op_slice(data, start, end)
-            let text: str = std.text.from_utf8_lossy(slice)
+            let .Some((start, next_at)) = op_read_len(data, at) else { return .None }
+            let text = std.text.from_utf8_slice(data[start..next_at]) ?? return .None
             if field == 1u64 { identity = text.clone() }
             else if field == 2u64 { entry.id = text }
             else if field == 3u64 { entry.operation = text }
@@ -190,32 +182,25 @@ priv fn op_decode_entry(data: [u8]) -> Option<OutboxEntry> {
             else if field == 19u64 { if text != "0001-01-01T00:00:00Z" { entry.claim_until = text } }
             else if field == 22u64 { entry.prepared_owner = text }
             else if field == 23u64 { if text != "0001-01-01T00:00:00Z" { entry.prepared_until = text } }
+            else { return .None }
             at = next_at
         } else if wire == 0u64 {
             let val_res: Option<(u64, u64)> = op_read_varint(data, at)
             let (raw, next_at): (u64, u64) = match val_res { .Some(v) => v, .None => return Option<OutboxEntry>.None }
             if field == 11u64 { upstream_absent = raw != 0u64 }
             else if field == 12u64 { entry.prepared = raw != 0u64 }
-            else if field == 14u64 { entry.attempts = raw >> 1u64 }
+            else if field == 14u64 { if raw & 1 != 0 { return .None }; entry.attempts = raw >> 1u64 }
             else if field == 17u64 { entry.terminal = raw != 0u64 }
             else if field == 20u64 { entry.claim_token = raw }
             else if field == 21u64 { entry.attempted = raw != 0u64 }
             else if field == 24u64 { entry.prepared_token = raw }
+            else { return .None }
             at = next_at
-        } else if wire == 1u64 {
-            if at + 8u64 > data.len { return Option<OutboxEntry>.None }
-            at += 8u64
-        } else if wire == 5u64 {
-            if at + 4u64 > data.len { return Option<OutboxEntry>.None }
-            at += 4u64
-        } else {
-            return Option<OutboxEntry>.None
-        }
+        } else { return .None }
     }
-    if entry.id == "" && identity != "" { entry.id = identity }
-    if entry.id == "" { return Option<OutboxEntry>.None }
-    if upstream_version != "" { entry.if_match = upstream_version }
-    if upstream_absent { entry.if_none_match = "*" }
+    if entry.id == "" || identity != entry.id { return .None }
+    entry.upstream_version = upstream_version
+    entry.upstream_absent = upstream_absent
     Option<OutboxEntry>.Some(entry)
 }
 
@@ -241,176 +226,214 @@ priv fn op_decode_provenance(data: [u8]) -> Option<(str, str, bool, bool)> {
         let wire: u64 = tag & 7u64
         at = next
         if wire == 2u64 {
-            let len_res: Option<(u64, u64, u64)> = op_read_len(data, at)
-            let (start, end, next_at): (u64, u64, u64) = match len_res { .Some(v) => v, .None => return Option<(str, str, bool, bool)>.None }
-            let text: str = std.text.from_utf8_lossy(op_slice(data, start, end))
+            let .Some((start, next_at)) = op_read_len(data, at) else { return .None }
+            let text = std.text.from_utf8_slice(data[start..next_at]) ?? return .None
             if field == 1u64 { identity = text }
             else if field == 2u64 { etag = text }
+            else { return .None }
             at = next_at
         } else if wire == 0u64 {
             let val_res: Option<(u64, u64)> = op_read_varint(data, at)
             let (value, next_at): (u64, u64) = match val_res { .Some(v) => v, .None => return Option<(str, str, bool, bool)>.None }
             if field == 3u64 { absent = value != 0u64 }
             else if field == 4u64 { unknown = value != 0u64 }
+            else { return .None }
             at = next_at
-        } else if wire == 1u64 {
-            if at + 8u64 > data.len { return Option<(str, str, bool, bool)>.None }
-            at += 8u64
-        } else if wire == 5u64 {
-            if at + 4u64 > data.len { return Option<(str, str, bool, bool)>.None }
-            at += 4u64
-        } else {
-            return Option<(str, str, bool, bool)>.None
-        }
+        } else { return .None }
     }
     Option<(str, str, bool, bool)>.Some((identity, etag, absent, unknown))
 }
 
-priv fn op_decode_proto(data: [u8]) -> (Vec<OutboxEntry>, u64, u64, Vec<(str, str, bool, bool)>) {
-    let entries: Vec<OutboxEntry> = Vec.new<OutboxEntry>()
-    let provenance: Vec<(str, str, bool, bool)> = Vec.new<(str, str, bool, bool)>()
-    let magic: Vec<u8> = std.bytes.of_str("STOWOUT4")
-    if data.len < 12u64 { return (entries, 0u64, 0u64, provenance) }
-    for i in 0..8u64 {
-        if data[i] != magic[i] { return (entries, 0u64, 0u64, provenance) }
+priv fn op_decode_proto(data: [u8]) -> Option<OutboxJournal> {
+    let length = data[8].to_u64() | (data[9].to_u64() << 8) | (data[10].to_u64() << 16) | (data[11].to_u64() << 24)
+    if length != data.len - 12 { return .None }
+    let journal = empty_journal()
+    let version_ok = false
+    let at: u64 = 12
+    while at < data.len {
+        let .Some((tag, next)) = op_read_varint(data, at) else { return .None }
+        let field = tag >> 3
+        let wire = tag & 7
+        if wire == 0 {
+            let .Some((value, end)) = op_read_varint(data, next) else { return .None }
+            if field == 1 && value == 4 { version_ok = true }
+            else if field == 5 { journal.seq = value }
+            else if field == 6 { journal.next_token = value }
+            else { return .None }
+            at = end
+        } else if wire == 2 {
+            let .Some((start, end)) = op_read_len(data, next) else { return .None }
+            if field == 2 {
+                let .Some(p) = op_decode_provenance(data[start..end]) else { return .None }
+                journal.provenance.push(p)
+            } else if field == 3 || field == 4 {
+                let .Some(e) = op_decode_entry(data[start..end]) else { return .None }
+                if field == 4 { e.prepared = true }
+                journal.entries.push(e)
+            } else { return .None }
+            at = end
+        } else { return .None }
     }
-    let payload_len: u64 = data[8u64].to_u64() | (data[9u64].to_u64() << 8u64) | (data[10u64].to_u64() << 16u64) | (data[11u64].to_u64() << 24u64)
-    if payload_len != data.len - 12u64 { return (entries, 0u64, 0u64, provenance) }
-    let payload: [u8] = op_slice(data, 12u64, data.len)
-    let seq: u64 = 0u64
-    let next_token: u64 = 0u64
-    let version_ok: bool = false
-    let at: u64 = 0u64
-    while at < payload.len {
-        let tag_res: Option<(u64, u64)> = op_read_varint(payload, at)
-        let (tag, next): (u64, u64) = match tag_res { .Some(v) => v, .None => return (Vec.new<OutboxEntry>(), 0u64, 0u64, Vec.new<(str, str, bool, bool)>()) }
-        let field: u64 = tag >> 3u64
-        let wire: u64 = tag & 7u64
-        at = next
-        if wire == 0u64 {
-            let val_res: Option<(u64, u64)> = op_read_varint(payload, at)
-            let (value, next_at): (u64, u64) = match val_res { .Some(v) => v, .None => return (Vec.new<OutboxEntry>(), 0u64, 0u64, Vec.new<(str, str, bool, bool)>()) }
-            if field == 1u64 { version_ok = value == 4u64 }
-            else if field == 5u64 { seq = value }
-            else if field == 6u64 { next_token = value }
-            at = next_at
-        } else if wire == 2u64 {
-            let len_res: Option<(u64, u64, u64)> = op_read_len(payload, at)
-            let (start, end, next_at): (u64, u64, u64) = match len_res { .Some(v) => v, .None => return (Vec.new<OutboxEntry>(), 0u64, 0u64, Vec.new<(str, str, bool, bool)>()) }
-            if field == 2u64 {
-                let slice: [u8] = op_slice(payload, start, end)
-                match op_decode_provenance(slice) {
-                    .Some(p) => provenance.push(p),
-                    .None => return (Vec.new<OutboxEntry>(), 0u64, 0u64, Vec.new<(str, str, bool, bool)>()),
-                }
-            } else if field == 3u64 || field == 4u64 {
-                let slice: [u8] = op_slice(payload, start, end)
-                match op_decode_entry(slice) {
-                    .Some(e) => {
-                        if field == 4u64 { e.prepared = true }
-                        entries.push(e)
-                    },
-                    .None => return (Vec.new<OutboxEntry>(), 0u64, 0u64, Vec.new<(str, str, bool, bool)>()),
-                }
-            }
-            at = next_at
-        } else if wire == 1u64 {
-            if at + 8u64 > payload.len { return (Vec.new<OutboxEntry>(), 0u64, 0u64, Vec.new<(str, str, bool, bool)>()) }
-            at += 8u64
-        } else if wire == 5u64 {
-            if at + 4u64 > payload.len { return (Vec.new<OutboxEntry>(), 0u64, 0u64, Vec.new<(str, str, bool, bool)>()) }
-            at += 4u64
-        } else {
-            return (Vec.new<OutboxEntry>(), 0u64, 0u64, Vec.new<(str, str, bool, bool)>())
-        }
-    }
-    if !version_ok { return (Vec.new<OutboxEntry>(), 0u64, 0u64, Vec.new<(str, str, bool, bool)>()) }
-    (entries, seq, next_token, provenance)
+    if !version_ok { return .None }
+    .Some(move journal)
 }
 
-priv fn op_extras_path(outbox_path: str) -> str { "${outbox_path}.extras.json" }
-
-priv fn op_persist_extras(outbox_path: str, entries: Vec<OutboxEntry>) needs { std.sys.Fs } {
-    let text: str = "["
-    for i in 0..entries.len() {
-        if i > 0u64 { text.push(",") }
-        let e: OutboxEntry = entries[i]
-        text.push("{\"id\":")
-        text.push(json_string(e.id))
-        text.push(",\"content_type\":")
-        text.push(json_string(e.content_type))
-        text.push(",\"metadata\":")
-        text.push(rt_meta_json(e.metadata))
-        text.push(",\"data\":")
-        text.push(json_string(e.data))
-        text.push(",\"if_match\":")
-        text.push(json_string(e.if_match))
-        text.push(",\"if_none_match\":")
-        text.push(json_string(e.if_none_match))
-        text.push("}")
-    }
-    text.push("]")
-    let _ = try { std.sys.Fs.write_atomic(op_extras_path(outbox_path), std.bytes.of_str(text))?; true }
-        catch { std.sys.IoError { .. } => false }
+/// A journal contains versions and conditions only. The object store holds the
+/// payload; a retry must prove that it still has precisely the recorded version.
+priv struct OutboxJournal {
+    entries: Vec<OutboxEntry>,
+    seq: u64,
+    next_token: u64,
+    provenance: Vec<(str, str, bool, bool)>,
 }
 
-priv fn op_overlay_extras(outbox_path: str, entries: Vec<OutboxEntry>) -> Vec<OutboxEntry> needs { std.sys.Fs } {
-    let path: str = op_extras_path(outbox_path)
-    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
-    let extras: Vec<(str, str, Vec<MetaPair>, str, str, str)> = Vec.new<(str, str, Vec<MetaPair>, str, str, str)>()
-    if exists {
-        let text_opt: Option<str> = try { Option<str>.Some(std.sys.Fs.read_text(path)?) }
-            catch { std.sys.IoError { .. } => Option<str>.None, std.Malformed { .. } => Option<str>.None }
-        match text_opt {
-            .Some(text) => {
-                let bytes: Vec<u8> = std.bytes.of_str(text)
-                let root: std.json.Cursor = std.json.Cursor.new(bytes)
-                loop {
-                    let next: Option<std.json.Cursor> = try { root.next_elem()? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
-                    match next {
-                        .None => break,
-                        .Some(item) => {
-                            let id: str = rt_cstr_or(item, "id", "")
-                            if id == "" { continue }
-                            extras.push((id, rt_cstr_or(item, "content_type", ""), rt_parse_metadata(item), rt_cstr_or(item, "data", ""), rt_cstr_or(item, "if_match", ""), rt_cstr_or(item, "if_none_match", "")))
-                        },
-                    }
-                }
-            },
-            .None => {},
+priv fn empty_journal() -> OutboxJournal {
+    OutboxJournal { entries: [], seq: 0, next_token: 0, provenance: [] }
+}
+
+priv fn op_decode_collection(mut journal: OutboxJournal, cursor: std.json.Cursor, prepared: bool) -> bool fails { std.json.Bad } {
+    let entries = cursor
+    if entries.kind()? is .Null { return true }
+    if entries.kind()? is .Array {
+        // Older Blood snapshots used an array for the active queue.
+        while entries.next_elem()? is .Some(item) {
+            let entry = item.decode<OutboxEntry>()?
+            if prepared { entry.prepared = true }
+            journal.entries.push(entry)
+        }
+        return true
+    }
+    while entries.next_field()? is .Some(field) {
+        let entry = field.value.decode<OutboxEntry>()?
+        if field.key_str()? != entry.id { return false }
+        if prepared { entry.prepared = true }
+        journal.entries.push(entry)
+    }
+    true
+}
+
+priv fn op_decode_legacy(data: [u8]) -> Option<OutboxJournal> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(data)
+    let end: u64 = 0
+    std.json.skip_value(data, mut end)?
+    if std.json.skip_ws(data, end) != data.len || !(root.kind()? is .Object) { return .None }
+    let journal = empty_journal()
+    let active = root.opt_field("entries")?
+    let prepared = root.opt_field("prepared")?
+    if active is .None && prepared is .None {
+        if !op_decode_collection(mut journal, root, false)? { return .None }
+        return .Some(move journal)
+    }
+    if root.u64_or("version", 0)? > 3 { return .None }
+    journal.seq = root.u64_or("seq", 0)?
+    journal.next_token = root.u64_or("next_token", 0)?
+    if active is .Some(entries) && !op_decode_collection(mut journal, entries, false)? { return .None }
+    if prepared is .Some(entries) && !op_decode_collection(mut journal, entries, true)? { return .None }
+    if root.opt_field("provenance")? is .Some(provenance) {
+        let items = provenance
+        while items.next_field()? is .Some(field) {
+            let value = field.value
+            let etag = if value.opt_field("etag")? is .Some(v) { v.as_str()? } else { "" }
+            journal.provenance.push((field.key_str()?, etag, value.bool_or("absent", false)?, value.bool_or("unknown", false)?))
         }
     }
-    let out: Vec<OutboxEntry> = Vec.new<OutboxEntry>()
-    for e in entries {
-        let out_entry: OutboxEntry = rt_outbox_copy(e)
-        let mut_matched: bool = false
-        for extra in extras {
-            if extra.0 == out_entry.id {
-                mut_matched = true
-                out_entry = OutboxEntry {
-                    id: out_entry.id.clone(), operation: out_entry.operation.clone(), bucket: out_entry.bucket.clone(), key: out_entry.key.clone(),
-                    source_bucket: out_entry.source_bucket.clone(), source_key: out_entry.source_key.clone(), version: out_entry.version.clone(), previous_version: out_entry.previous_version.clone(),
-                    content_type: extra.1.clone(), metadata: clone_pairs(extra.2), data: extra.3.clone(), if_match: extra.4.clone(), if_none_match: extra.5.clone(),
-                    prepared: out_entry.prepared, created_at: out_entry.created_at.clone(), attempts: out_entry.attempts, next_attempt: out_entry.next_attempt.clone(),
-                    terminal: out_entry.terminal, last_error: out_entry.last_error.clone(), claim_owner: out_entry.claim_owner.clone(), claim_until: out_entry.claim_until.clone(),
-                    claim_token: out_entry.claim_token, attempted: out_entry.attempted, prepared_owner: out_entry.prepared_owner.clone(), prepared_until: out_entry.prepared_until.clone(),
-                    prepared_token: out_entry.prepared_token, payload_missing: false,
-                }
-                break
-            }
+    .Some(move journal)
+}
+
+priv fn op_decode(data: [u8]) -> Option<OutboxJournal> {
+    // Only a missing file is represented by an empty buffer. An existing
+    // zero-length file is rejected by op_read before reaching this point.
+    if data.len == 0 { return .Some(empty_journal()) }
+    let decoded = if op_is_proto(data) { op_decode_proto(data) } else { op_decode_legacy(data) ?? return .None }
+    let .Some(journal) = decoded else { return .None }
+    let ids: Set<str> = Set.new()
+    for i in 0..journal.entries.len() {
+        let e = journal.entries[i]
+        if e.id == "" || !ids.insert(e.id.clone()) || (e.upstream_absent && e.upstream_version != "") { return .None }
+        if e.attempts > std.i64.MAX.to_u64() { return .None }
+        for t in [e.created_at.clone(), e.next_attempt.clone(), e.claim_until.clone(), e.prepared_until.clone()] {
+            if t != "" && t != "0001-01-01T00:00:00Z" && rt_parse_timestamp_ns(t) is .None { return .None }
         }
-        if !mut_matched && (out_entry.operation == "put" || out_entry.operation == "copy" || out_entry.operation == "multipart_complete") {
-            out_entry = OutboxEntry {
-                id: out_entry.id.clone(), operation: out_entry.operation.clone(), bucket: out_entry.bucket.clone(), key: out_entry.key.clone(),
-                source_bucket: out_entry.source_bucket.clone(), source_key: out_entry.source_key.clone(), version: out_entry.version.clone(), previous_version: out_entry.previous_version.clone(),
-                content_type: out_entry.content_type.clone(), metadata: clone_pairs(out_entry.metadata), data: out_entry.data.clone(), if_match: out_entry.if_match.clone(), if_none_match: out_entry.if_none_match.clone(),
-                prepared: out_entry.prepared, created_at: out_entry.created_at.clone(), attempts: out_entry.attempts, next_attempt: out_entry.next_attempt.clone(),
-                terminal: out_entry.terminal, last_error: out_entry.last_error.clone(), claim_owner: out_entry.claim_owner.clone(), claim_until: out_entry.claim_until.clone(),
-                claim_token: out_entry.claim_token, attempted: out_entry.attempted, prepared_owner: out_entry.prepared_owner.clone(), prepared_until: out_entry.prepared_until.clone(),
-                prepared_token: out_entry.prepared_token, payload_missing: true,
-            }
-        }
-        out.push(out_entry)
+        journal.seq = std.num.max(journal.seq, rt_parse_seq(e.id))
+        journal.next_token = std.num.max(journal.next_token, std.num.max(e.claim_token, e.prepared_token))
+        if e.attempts != 0 { journal.entries[i].attempted = true }
     }
-    out
+    let keys: Set<str> = Set.new()
+    for p in journal.provenance {
+        if p.0 == "" || !keys.insert(p.0.clone()) || (p.2 && p.1 != "") { return .None }
+    }
+    // Native snapshots are encoded by ID. Restore numeric per-key ordering
+    // (outbox-2 precedes outbox-10) before considering any automatic retry.
+    journal.entries.sort_by(|a: OutboxEntry, b: OutboxEntry| -> std.Ordering {
+        let left = rt_parse_seq(a.id)
+        let right = rt_parse_seq(b.id)
+        if left > 0 && right > 0 && left != right { return left.cmp(right) }
+        let at = rt_parse_timestamp_ns(a.created_at).unwrap_or(std.i64.MIN)
+        let bt = rt_parse_timestamp_ns(b.created_at).unwrap_or(std.i64.MIN)
+        if at != bt { return at.cmp(bt) }
+        a.id.cmp(b.id)
+    })
+    .Some(move journal)
+}
+
+priv fn op_read(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return .Some([]),
+        std.sys.IoError { .. } => return .None,
+    }
+    if !(st.kind is .File) || st.len == 0 { return .None }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, st.len) ?? return .None
+    if bytes.len() != st.len { return .None }
+    .Some(std.bytes.Bytes.into_vec(move bytes))
+}
+
+priv fn op_locked_read(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    std.sys.Fs.with_lock("${path}.lock", .Exclusive, || -> Option<Vec<u8>> { op_read(path) }) ?? .None
+}
+
+priv fn op_restore(mut rt: RunthroughRuntime, move journal: OutboxJournal) {
+    rt.outbox = journal.entries
+    rt.outbox_seq = journal.seq
+    rt.outbox_next_token = journal.next_token
+    rt.provenance = journal.provenance
+}
+
+/// A Go handle can change claims or append entries while the server is up.
+/// Refresh only at operation boundaries; after work begins, op_replace fences
+/// an intervening change instead of discarding it or applying a stale result.
+priv fn op_reload(mut rt: RunthroughRuntime) -> bool needs { std.sys.Fs } {
+    if !rt.enabled { return true }
+    let .Some(raw) = op_locked_read(rt.outbox_path) else { return false }
+    if std.bytes.eq(raw, rt.outbox_bytes) { return true }
+    if raw.is_empty() { return false }
+    let .Some(journal) = op_decode(raw) else { return false }
+    op_restore(mut rt, move journal)
+    rt.outbox_bytes = raw
+    true
+}
+
+priv fn op_replace(rt: RunthroughRuntime, encoded: [u8]) -> bool needs { std.sys.Fs } {
+    // Use the Go FileOutbox lock. Never overwrite an intervening update, a
+    // missing journal previously seen on this handle, or an unreadable file.
+    std.sys.Fs.with_lock("${rt.outbox_path}.lock", .Exclusive, || -> bool {
+        let .Some(raw) = op_read(rt.outbox_path) else { return false }
+        if !std.bytes.eq(raw, rt.outbox_bytes) { return false }
+        std.sys.Fs.write_durable(rt.outbox_path, encoded, .Stable) ?? return false
+        true
+    }) ?? false
+}
+
+priv fn outbox_persist(mut rt: RunthroughRuntime) -> bool needs { std.sys.Fs } {
+    let encoded = op_encode_proto(rt.outbox, rt.outbox_seq, rt.outbox_next_token, rt.provenance)
+    if encoded.len() >= 12 && encoded.len() - 12 <= std.u32.MAX.to_u64() && op_replace(rt, encoded) {
+        rt.outbox_bytes = encoded
+        return true
+    }
+    // A failed durability fence can occur after rename. Restore the last
+    // confirmed snapshot until the next validated, locked reload.
+    rt.outbox_last_error = "outbox persistence failed"
+    if op_decode(rt.outbox_bytes) is .Some(previous) {
+        op_restore(mut rt, move previous)
+    }
+    false
 }

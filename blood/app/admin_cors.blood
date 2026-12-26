@@ -191,11 +191,13 @@ priv fn not_found_plain() -> http.Response {
     text_error(404u16, "404 page not found\n")
 }
 
+priv fn admin_health(method: u32) -> http.Response {
+    if method != METHOD_GET { return not_found_plain() }
+    json_response(200u16, "{\"status\":\"ok\"}")
+}
+
 pub fn handle_stow_admin(config: StowAppConfig, s: StoreState, snapshot: CacheSnapshot, method: u32, path: str, query: str) -> http.Response needs { std.sys.Clock } {
-    if path == "/_stow/health" {
-        if method != METHOD_GET { return not_found_plain() }
-        return json_response(200u16, "{\"status\":\"ok\"}")
-    }
+    if path == "/_stow/health" { return admin_health(method) }
     if path == "/_stow/status" {
         if method != METHOD_GET { return not_found_plain() }
         return admin_status(config, s)

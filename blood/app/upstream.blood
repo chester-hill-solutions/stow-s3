@@ -44,6 +44,14 @@ priv fn upstream_env_first(keys: Vec<str>) -> str needs { std.sys.Env } {
     ""
 }
 
+priv fn upstream_virtual_hosted() -> Option<bool> needs { std.sys.Env } {
+    match std.text.lower(upstream_env_first(["STOW_UPSTREAM_ADDRESSING"])) {
+        "" | "path" => Option.Some(false),
+        "virtual-hosted" | "virtualhosted" | "vhost" => Option.Some(true),
+        _ => Option.None,
+    }
+}
+
 pub fn upstream_from_env() -> UpstreamConfig needs { std.sys.Env } {
     let endpoint: str = upstream_env_first(["STOW_ENDPOINT", "S3_ENDPOINT", "AWS_ENDPOINT_URL_S3", "AWS_ENDPOINT_URL", "AWS_ENDPOINT"])
     let access_key: str = upstream_env_first(["STOW_ACCESS_KEY_ID", "S3_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID"])
@@ -54,7 +62,6 @@ pub fn upstream_from_env() -> UpstreamConfig needs { std.sys.Env } {
         reg = "us-east-1"
     }
     let bucket: str = upstream_env_first(["STOW_BUCKET", "S3_BUCKET"])
-    let addressing: str = std.text.lower(upstream_env_first(["STOW_UPSTREAM_ADDRESSING"]))
     UpstreamConfig {
         endpoint,
         access_key,
@@ -62,58 +69,36 @@ pub fn upstream_from_env() -> UpstreamConfig needs { std.sys.Env } {
         session_token,
         signing_region: reg,
         bucket_filter: bucket,
-        virtual_hosted: addressing == "virtual-hosted",
+        virtual_hosted: upstream_virtual_hosted().unwrap_or(false),
         allow_insecure_http: false,
     }
 }
 
+priv fn upstream_loopback(host: str) -> bool {
+    let bare: str = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    let .Some(ip) = http.parse_ip(bare) else { return false }
+    match ip {
+        .V4 { addr } => addr >> 24 == 127,
+        .V6 { hi, lo } => hi == 0 && (lo == 1 || lo >> 24 == 0xffff7f),
+    }
+}
+
 pub fn upstream_config_error(config: UpstreamConfig) -> str {
-    let endpoint: str = std.text.trim(config.endpoint)
-    if endpoint == "" {
-        return "upstream endpoint is required"
-    }
-    if !endpoint.starts_with("https://") && !endpoint.starts_with("http://") {
-        return "upstream endpoint must start with http:// or https://"
-    }
-    if endpoint.starts_with("http://") && !config.allow_insecure_http {
-        let rest: str = endpoint[7u64..endpoint.len()]
-        let slash: u64 = try { rest.find("/")? } catch { std.NotFound {} => rest.len() }
-        let authority: str = rest[0u64..slash]
-        let at: u64 = try { authority.find("@")? } catch { std.NotFound {} => 0u64 }
-        let hostport: str = if at > 0u64 { authority[at + 1u64..authority.len()].clone() } else { authority.clone() }
-        let colon: u64 = try { hostport.find(":")? } catch { std.NotFound {} => hostport.len() }
-        let host: str = hostport[0u64..colon]
-        if host != "127.0.0.1" && host != "localhost" && host != "[::1]" && host != "::1" {
-            return "HTTP upstream endpoints are permitted only for literal loopback addresses unless --allow-insecure-upstream is set"
-        }
+    let endpoint = config.endpoint.trim()
+    if endpoint == "" { return "upstream endpoint is required" }
+    let url = http.parse_url(endpoint) ?? return "upstream endpoint requires an absolute HTTP(S) URL without userinfo"
+    if endpoint.contains("#") { return "upstream endpoint must not contain a fragment" }
+    if url.scheme is .Http && !config.allow_insecure_http && !upstream_loopback(url.host) {
+        return "HTTP upstream endpoints are permitted only for literal loopback addresses unless --allow-insecure-upstream is set"
     }
     ""
 }
 
 pub fn upstream_redact_endpoint(raw: str) -> str {
-    let text: str = std.text.trim(raw)
-    let after: str = text.clone()
-    if text.starts_with("https://") {
-        after = text[8u64..text.len()].clone()
-    } else if text.starts_with("http://") {
-        after = text[7u64..text.len()].clone()
-    }
-    let end: u64 = after.len()
-    for sep in ["/", "?", "#"] {
-        let found: Option<u64> = try { Option<u64>.Some(after.find(sep)?) }
-        catch { std.NotFound { .. } => Option<u64>.None }
-        match found {
-            .Some(at) => if at < end { end = at },
-            .None => {},
-        }
-    }
-    let authority: str = after[0u64..end]
-    let at_sign: Option<u64> = try { Option<u64>.Some(authority.find("@")?) }
-    catch { std.NotFound { .. } => Option<u64>.None }
-    match at_sign {
-        .Some(at) => authority[at + 1u64..authority.len()].clone(),
-        .None => authority.clone(),
-    }
+    let url = std.url.parse(raw.trim()) ?? return ""
+    if url.host == "" { return "" }
+    if url.port is .Some(port) { return "${url.host}:${port}" }
+    url.host
 }
 
 priv fn aws_uri_encode(text: str, encode_slash: bool) -> str {
@@ -323,8 +308,19 @@ priv fn upstream_execute(spec: UpstreamRequestSpec) -> Result<http.ClientRespons
     if spec.body.len() > 0u64 {
         req = req.with_bytes_body(spec.body.clone())
     }
-    try { Result<http.ClientResponse, StoreError>.Ok(http.Client.execute(req)?) }
-    catch { _ => Result<http.ClientResponse, StoreError>.Err(StoreError { code: "UpstreamError", message: "upstream request failed" }) }
+    // The generic redirect policy also follows method-changing and cross-origin
+    // redirects. Signed requests must retain every header and the original origin.
+    for hop in 0..10u64 {
+        let resp = http.Client.execute(req) ?? return .Err(StoreError { code: "UpstreamError", message: "upstream request failed" })
+        if resp.status != 307u16 && resp.status != 308u16 { return .Ok(resp) }
+        let locations = resp.headers.get_all("location")
+        if locations.len() != 1 || hop == 9 { break }
+        let current = http.parse_url(req.url) ?? break
+        let next = http.resolve_location(current, locations[0]) ?? break
+        if !http.same_origin(current, next) { break }
+        req.url = http.url_text(next)
+    }
+    .Err(StoreError { code: "UpstreamError", message: "upstream redirect refused" })
 }
 
 priv fn upstream_error_status(status: u16) -> StoreError {
@@ -368,7 +364,7 @@ priv fn upstream_meta_from_headers(bucket: str, key: str, headers: http.ClientHe
     for entry in entries {
         let lower: str = std.text.ascii_lower_str(entry.name)
         if lower.starts_with("x-amz-meta-") {
-            let meta_key: str = lower[11u64..lower.len()].clone()
+            let meta_key = stored_metadata_key(lower)
             metadata.push(MetaPair { key: meta_key, value: header_bytes_text(entry.value) })
         }
     }
@@ -446,15 +442,19 @@ pub fn upstream_get(config: UpstreamConfig, bucket: str, key: str) -> Result<Obj
     Result<ObjectEntry, StoreError>.Ok(ObjectEntry { data: body, meta })
 }
 
-pub fn upstream_put(config: UpstreamConfig, bucket: str, key: str, move data: Vec<u8>, content_type: str, metadata: Vec<MetaPair>, if_match: str, if_none_match: str) -> Result<str, StoreError> needs { http.Client, std.sys.Clock } {
-    let extra: Vec<(str, str)> = Vec.new<(str, str)>()
-    if content_type != "" { extra.push(("content-type", content_type.clone())) }
-    for pair in metadata {
-        if pair.key != "" { extra.push(("x-amz-meta-${pair.key}", pair.value.clone())) }
+priv fn upstream_put(config: UpstreamConfig, move object: ObjectEntry, if_match: str, if_none_match: str) -> Result<str, StoreError> needs { http.Client, std.sys.Clock } {
+    let ObjectEntry { data, meta } = move object
+    let extra: Vec<(str, str)> = []
+    if meta.content_type != "" { extra.push(("content-type", meta.content_type.clone())) }
+    for pair in meta.metadata {
+        if pair.key != "" { extra.push((metadata_header(pair.key), pair.value.clone())) }
+    }
+    if meta.checksum_algorithm != "" && meta.checksum_value != "" {
+        extra.push(("x-amz-checksum-${std.text.lower(meta.checksum_algorithm)}", meta.checksum_value.clone()))
     }
     if if_match != "" { extra.push(("if-match", if_match.clone())) }
     if if_none_match != "" { extra.push(("if-none-match", if_none_match.clone())) }
-    let spec: UpstreamRequestSpec = sign_upstream_request_extra(config, http.Method.Put, bucket, key, Vec.new<(str, str)>(), move data, extra)
+    let spec = sign_upstream_request_extra(config, http.Method.Put, meta.bucket, meta.key, [], move data, extra)
     let resp: http.ClientResponse = match upstream_execute(spec) {
         .Ok(value) => value,
         .Err(e) => return Result<str, StoreError>.Err(e),
@@ -497,9 +497,7 @@ priv fn xml_between(text: str, tag: str, start: u64) -> Option<(u64, u64, u64)> 
 priv fn xml_value(text: str, tag: str) -> str {
     match xml_between(text, tag, 0u64) {
         .Some(found) => {
-            let raw: str = text[found.0..found.1].clone()
-            let unescaped: str = xml_unescape(raw)
-            unescaped
+            xml_unescape(text[found.0..found.1]) ?? ""
         },
         .None => "",
     }

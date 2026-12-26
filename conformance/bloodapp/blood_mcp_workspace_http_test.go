@@ -134,7 +134,7 @@ func checkBloodWorkspaceResourceOnlyHTTP(t *testing.T) {
 func checkBloodWorkspaceEditingHTTP(t *testing.T) {
 	t.Helper()
 	editFiles := map[string]string{"docs/note.txt": "hello", "private/secret.txt": "hidden"}
-	editEndpoint, editWID := startBloodWorkspaceHTTP(t, editFiles, "--workspace-files", "--workspace-edit", "--read-root", "docs", "--write-root", "docs", "--coordination", "host_quiesced", "--max-file-bytes", "5")
+	editEndpoint, editWID := startBloodWorkspaceHTTP(t, editFiles, "--workspace-files", "--workspace-edit", "--read-root", "docs", "--write-root", "docs", "--coordination", "host_quiesced", "-max-file-bytes=5")
 	editSession := connectBloodHTTPSession(t, editEndpoint)
 	defer func() { _ = editSession.session.Close() }()
 	observed := workspaceToolView(t, mustBloodTool(t, editSession.session, "stow_workspace_file_read_for_save", map[string]any{"path": "docs/note.txt"}))

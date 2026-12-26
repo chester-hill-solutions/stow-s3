@@ -188,9 +188,7 @@ func bloodOutboxBloodWritesGoReads(t *testing.T) {
 	if _, err := bloodClient.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("bucket")}); err != nil {
 		t.Fatalf("blood create bucket: %v", err)
 	}
-	if _, err := bloodClient.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String("bucket"), Key: aws.String("key"), Body: strings.NewReader("local")}); err != nil {
-		t.Fatalf("put through blood: %v", err)
-	}
+	bloodCheckCommittedFailure(t, bfields)
 	assertBloodOutboxGoReads(t, filepath.Join(cache2, "outbox.json"))
 }
 

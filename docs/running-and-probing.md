@@ -17,6 +17,25 @@ Choose how to manage the server:
 
 `--port 0` asks the OS for an ephemeral port.
 Read the bound endpoint from readiness output. A requested fixed port can be unavailable.
+Legacy single-dash spellings from the old Go CLI (`-port`, `-data-dir`, `-json`, `-id`, ...)
+are normalized to their `--flag` forms; unknown flags are rejected.
+
+On POSIX, `serve` chooses up to four HTTP reactor shards by default.
+`--http-shards N` or `STOW_HTTP_SHARDS` overrides the count. Each shard has its
+own worker pool and shares the listening socket. `SIGINT` and `SIGTERM` drain
+in-flight requests across all shards.
+
+`serve` and `workspace serve` admit up to 16 requests per process by default.
+`--max-concurrent-requests` sets that limit across all shards. Admission happens
+before body buffering and authentication. A saturated server replies with
+`503 SlowDown` and `Retry-After: 1`. Retry with backoff.
+
+`--max-request-bytes` defaults to 8 MiB per request, including each uploaded part.
+It leaves download sizes unrestricted. Oversized bodies normally return S3
+`EntityTooLarge`. If a chunk-size line arrives separately after the request
+headers and exceeds the parser's buffer bound, Blood 0.0.22 returns HTTP `413`
+and closes the connection. Clients should handle both responses and reduce
+the request size before retrying.
 
 Credentials are generated unless you supply `--access-key` and `--secret-key`,
 or `STOW_LOCAL_ACCESS_KEY_ID` and `STOW_LOCAL_SECRET_ACCESS_KEY`.
@@ -31,15 +50,20 @@ exactly one JSON object to that inherited descriptor instead of printing
 credentials to stdout:
 
 ```json
-{"protocolVersion":1,"binaryVersion":"0.3.5","endpoint":"http://127.0.0.1:39115",
+{"protocolVersion":1,"binaryVersion":"0.4.4","endpoint":"http://127.0.0.1:39115",
  "region":"us-east-1","accessKeyId":"...","secretAccessKey":"...","mode":"local",
  "backend":"memory","capabilities":{"persistent":false,"multipart":true,
  "upstream":false,"conditionalWrites":true,"presignedUrls":true,"maxBytes":0,
- "maxObjects":0,"maxRequestBytes":8388608}}
+ "maxObjects":0,"maxRequestBytes":8388608,"maxConcurrentRequests":16,
+ "maxMultipartUploads":1024}}
 ```
 
-`endpoint` is the bound address. `capabilities` reports enforced limits; zero means no configured limit.
-Reject unknown `protocolVersion` values.
+`capabilities` reports enforced limits. Zero for `maxBytes` or `maxObjects`
+means that storage limit is unset. Reject unknown `protocolVersion` values.
+`workspace serve` reports `max_request_bytes`, `max_concurrent_requests` and
+`max_multipart_uploads` in its workspace readiness object. Each pending upload
+uses a slot. Parts also count toward the storage byte limit. A workspace can
+narrow the persisted byte and object limits for a session.
 
 **The legacy line.** With no `--ready-fd`, the server prints one line to stdout:
 
@@ -98,10 +122,29 @@ Run-through mode reports an `override:` note.
 A `mirrorWrites` policy without live-write consent refuses mutations when upstream use is enabled; it stays local when upstream use is unavailable or unauthorized.
 Set `--mode local` explicitly in launchers that require local-only storage.
 
+Use HTTPS for upstream storage. HTTP is allowed for literal loopback addresses;
+DNS names such as `localhost` require `--allow-insecure-upstream`. The endpoint
+must omit user information and URL fragments. Stow follows 307/308 redirects
+only within the original scheme, host and port, with a ten-request limit.
+
+Run `prewarm` before starting the server. It needs exclusive access to the data
+and cache directories. Run-through live writes require a filesystem store.
+Stow records the upstream condition and local version in the
+[durable outbox](guides/outbox.md) and checks for due retries at startup and
+every second. If an error says to verify the outcome before retrying, inspect
+the local object and `/_stow/inspect`: the local change may already be visible.
+
 ## Serving beyond loopback
 
-This process does not terminate TLS.
-Terminate TLS in front of it, then pass the consent flag, which says the cleartext socket behind the proxy is deliberate:
+The server can terminate TLS 1.3 itself with `--tls-cert FILE --tls-key FILE`:
+
+```bash
+stow-s3 serve --host 0.0.0.0 --allow-insecure-remote \
+  --tls-cert cert.pem --tls-key key.pem \
+  --access-key "$ACCESS_KEY" --secret-key "$SECRET_KEY" --admin-token "$ADMIN_TOKEN"
+```
+
+Alternatively, terminate TLS in front of it and pass the consent flag, which says the cleartext socket behind the proxy is deliberate:
 
 ```bash
 stow-s3 serve --host 0.0.0.0 --allow-insecure-remote \
@@ -110,8 +153,9 @@ stow-s3 serve --host 0.0.0.0 --allow-insecure-remote \
 
 A remote bind requires those three values, from flags or from
 `STOW_LOCAL_ACCESS_KEY_ID`, `STOW_LOCAL_SECRET_ACCESS_KEY` and `STOW_ADMIN_TOKEN`.
-Without credentials the process generates a pair and reports it only to its own stdout, which no remote client can read.
-Without an admin token the diagnostic routes answer `404` to every caller that is not loopback.
+On a non-loopback listener, the server refuses to start if any of the three
+values are missing. Send the admin token with every diagnostic request to
+that listener, even from the same machine.
 
 Prefer keeping the process on loopback and terminating TLS in a proxy on the same host: that shape needs no consent flag and exposes no other interface. The proxy must set forwarding headers (for example `X-Forwarded-For`) or restrict `/_stow/*`; otherwise proxy-originated requests can qualify for token-free loopback diagnostics.
 [Run-through mode](guides/run-through.md#serving-a-shared-cache-node) describes that deployment as a shared cache node.

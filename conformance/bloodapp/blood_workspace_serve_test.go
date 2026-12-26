@@ -9,11 +9,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
@@ -56,9 +56,15 @@ func prepareBloodWorkspaceServe(t *testing.T, binary string) bloodWorkspaceServe
 	return bloodWorkspaceServeFixture{root: root, registry: registry, workspace: prep.WorkspaceID, bucket: prep.Bucket}
 }
 
-func startBloodWorkspaceServe(t *testing.T, binary string, fixture bloodWorkspaceServeFixture) (map[string]any, *exec.Cmd) {
+func startBloodWorkspaceServe(t *testing.T, binary string, fixture bloodWorkspaceServeFixture, extra ...string) (map[string]any, *exec.Cmd) {
 	t.Helper()
-	cmd := exec.Command(binary, "workspace", "serve", "--id", fixture.workspace, "--registry-dir", fixture.registry)
+	args := []string{"--id", fixture.workspace, "--registry-dir", fixture.registry}
+	return startBloodWorkspaceServeArgs(t, binary, append(args, extra...)...)
+}
+
+func startBloodWorkspaceServeArgs(t *testing.T, binary string, args ...string) (map[string]any, *exec.Cmd) {
+	t.Helper()
+	cmd := exec.Command(binary, append([]string{"workspace", "serve"}, args...)...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -94,6 +100,17 @@ func startBloodWorkspaceServe(t *testing.T, binary string, fixture bloodWorkspac
 		t.Fatal("serve did not report readiness")
 		return nil, nil
 	}
+}
+
+func bloodWorkspaceClientFromReady(t *testing.T, ready map[string]any) (string, *s3.Client) {
+	t.Helper()
+	endpoint, _ := ready["endpoint"].(string)
+	access, _ := ready["access_key_id"].(string)
+	secret, _ := ready["secret_access_key"].(string)
+	if endpoint == "" || access == "" || secret == "" {
+		t.Fatal("missing workspace endpoint or credentials")
+	}
+	return endpoint, s3TestClient(endpoint, access, secret)
 }
 
 func verifyBloodWorkspaceServeS3(t *testing.T, ctx context.Context, client *s3.Client, fixture bloodWorkspaceServeFixture) {
@@ -146,17 +163,7 @@ func TestBloodWorkspaceServeS3(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	ready, _ := startBloodWorkspaceServe(t, binary, fixture)
-	endpoint, _ := ready["endpoint"].(string)
-	access, _ := ready["access_key_id"].(string)
-	secret, _ := ready["secret_access_key"].(string)
-	if endpoint == "" || access == "" || secret == "" {
-		t.Fatalf("incomplete readiness: %+v", ready)
-	}
-	cfg := aws.Config{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider(access, secret, "")}
-	client := s3.NewFromConfig(cfg, func(o *s3.Options) {
-		o.BaseEndpoint = aws.String(endpoint)
-		o.UsePathStyle = true
-	})
+	_, client := bloodWorkspaceClientFromReady(t, ready)
 	verifyBloodWorkspaceServeS3(t, ctx, client, fixture)
 }
 
@@ -233,20 +240,13 @@ func TestBloodWorkspaceServeEnforcesPersistedAuthorityMask(t *testing.T) {
 		record["authority_mask"] = 73
 	})
 	ready, _ := startBloodWorkspaceServe(t, binary, fixture)
-	endpoint, _ := ready["endpoint"].(string)
-	access, _ := ready["access_key_id"].(string)
-	secret, _ := ready["secret_access_key"].(string)
+	_, client := bloodWorkspaceClientFromReady(t, ready)
 	authority, _ := ready["authority"].([]any)
 	if len(authority) != 3 || authority[0] != "bucket.list" || authority[1] != "object.list" || authority[2] != "object.read" {
 		t.Fatalf("serve authority=%v", authority)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	cfg := aws.Config{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider(access, secret, "")}
-	client := s3.NewFromConfig(cfg, func(o *s3.Options) {
-		o.BaseEndpoint = aws.String(endpoint)
-		o.UsePathStyle = true
-	})
 	if _, err := client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(fixture.bucket), Key: aws.String("blocked.txt"), Body: strings.NewReader("no")}); err == nil || !strings.Contains(err.Error(), "AccessDenied") {
 		t.Fatalf("read-only serve put err=%v", err)
 	}
@@ -392,4 +392,37 @@ func TestBloodWorkspacePrepareRefusals(t *testing.T) {
 		doc := map[string]any{"version": 1, "root": root, "registry_dir": t.TempDir(), "inputs": []map[string]any{{"source": link, "destination": "link.txt"}}}
 		assertBloodPrepareRefused(t, binary, root, doc)
 	}
+}
+
+func TestBloodWorkspacePersistedLimits(t *testing.T) {
+	binary := os.Getenv("STOW_BLOOD_APP")
+	if binary == "" {
+		t.Skip("STOW_BLOOD_APP not set")
+	}
+	fixture := prepareBloodWorkspaceServe(t, binary)
+	resume := []string{"workspace", "resume", "--id", fixture.workspace, "--registry-dir", fixture.registry}
+	for _, field := range []string{"max_bytes", "max_objects", "max_multipart_uploads", "max_checkpoint_bytes", "max_checkpoints"} {
+		t.Run(field, func(t *testing.T) {
+			path := rewriteBloodWorkspaceRecord(t, fixture.registry, fixture.workspace, func(record map[string]any) {
+				record[field] = -1
+			})
+			data, err := os.ReadFile(path)
+			bloodMust(t, err, "read invalid record")
+			bloodRunWorkspaceFailContains(t, field, resume...)
+			bloodRefuseWorkspaceServe(t, binary, fixture, field)
+			after, err := os.ReadFile(path)
+			bloodMust(t, err, "re-read invalid record")
+			bloodCheck(t, string(data) == string(after), "opening rewrote invalid %s", field)
+			rewriteBloodWorkspaceRecord(t, fixture.registry, fixture.workspace, func(record map[string]any) {
+				delete(record, field)
+			})
+		})
+	}
+	ready, cmd := startBloodWorkspaceServe(t, binary, fixture)
+	caps, _ := ready["capabilities"].(map[string]any)
+	bloodCheck(t, caps["max_bytes"] == float64(64<<20) && caps["max_objects"] == float64(10000) &&
+		ready["max_multipart_uploads"] == float64(1024), "missing limits: capabilities=%v, multipart=%v", caps, ready["max_multipart_uploads"])
+	bloodSignalShutdown(t, cmd, syscall.SIGTERM)
+	bloodMust(t, os.Rename(fixture.root, fixture.root+"-moved"), "move workspace")
+	bloodRunWorkspaceFail(t, resume...)
 }
