@@ -800,13 +800,14 @@ priv fn op_copy_object(mut s: StoreState, info: S3Request) -> http.Response need
 /// Verifies Content-MD5 against the request body. Returns an S3 error response
 /// on mismatch or malformed base64.
 priv fn check_content_md5(value: str, body: [u8], resource: str) -> Option<http.Response> {
-    if value == "" {
-        return Option<http.Response>.None
-    }
+    check_md5_digest(value, resource, || -> [u8; 16] { std.crypto.md5(body) })
+}
+
+priv fn check_md5_digest(value: str, resource: str, digest: () -> [u8; 16]) -> Option<http.Response> {
+    if value == "" { return .None }
     let expected: Vec<u8> = try { std.enc.base64_decode_vec(value, std.enc.Base64.Standard)? }
     catch { std.Malformed { .. } => return Option<http.Response>.Some(error_response(400u16, "InvalidArgument", "Content-MD5 is not valid base64", resource)) }
-    let digest: [u8; 16] = std.crypto.md5(body)
-    if std.enc.hex_str(expected) != std.enc.hex_str(digest) {
+    if std.enc.hex_str(expected) != std.enc.hex_str(digest()) {
         return Option<http.Response>.Some(error_response(400u16, "BadDigest", "The Content-MD5 you specified did not match what we received.", resource))
     }
     Option<http.Response>.None
@@ -844,56 +845,52 @@ priv fn part_response(etag: str, alg: str, value: str) -> http.Response {
     resp
 }
 
-priv fn op_put_object(mut s: StoreState, move info: S3Request) -> http.Response needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
-    let upload_id = query_str(info.query, "uploadId")
-    if info.copy_source == "" || upload_id != "" {
-        match check_content_md5(info.content_md5, info.body, resource_of(info.bucket, info.key)) {
-            .Some(err_resp) => return err_resp,
-            .None => {},
-        }
+priv fn op_upload_part(mut s: StoreState, move info: S3Request, upload_id: str) -> http.Response needs { std.sys.Clock, std.sys.Fs } {
+    let resource = resource_of(info.bucket, info.key)
+    if check_content_md5(info.content_md5, info.body, resource) is .Some(resp) { return resp }
+    if check_part_checksum(info.checksum_algorithm, info.checksum_value, info.body, resource) is .Some(resp) { return resp }
+    let part_number = query_u64(info.query, "partNumber", 0)
+    match upload_part(mut s, upload_id, part_number, move info.body) {
+        .Ok(part) => {
+            match persist_or_error(mut s) {
+                .Some(err_resp) => err_resp,
+                .None => part_response(part.etag, info.checksum_algorithm, info.checksum_value),
+            }
+        },
+        .Err(e) => store_error_response(e, resource),
     }
-    if upload_id != "" {
-        if check_part_checksum(info.checksum_algorithm, info.checksum_value, info.body, resource_of(info.bucket, info.key)) is .Some(resp) { return resp }
-        let part_number: u64 = query_u64(info.query, "partNumber", 0u64)
-        match upload_part(mut s, upload_id, part_number, move info.body) {
-            .Ok(part) => {
-                match persist_or_error(mut s) {
-                    .Some(err_resp) => err_resp,
-                    .None => part_response(part.etag, info.checksum_algorithm, info.checksum_value),
-                }
-            },
-            .Err(e) => store_error_response(e, resource_of(info.bucket, info.key)),
-        }
-    } else if info.copy_source != "" {
-        op_copy_object(mut s, info)
-    } else {
-        let content_type: str = if info.content_type != "" { info.content_type.clone() } else { DEFAULT_CONTENT_TYPE.clone() }
-        let opts: PutOptions = PutOptions {
-            content_type,
-            metadata: clone_pairs(info.metadata),
-            checksum_algorithm: info.checksum_algorithm.clone(),
-            checksum_value: info.checksum_value.clone(),
-            compute_checksum: false,
-            if_match: info.conditions.source_if_match.clone(),
-            if_none_match: info.conditions.source_if_none_match.clone(),
-            guard_present: false,
-            guard_absent: false,
-            guard_fingerprint: "",
-            request_key: "",
-        }
-        match put_object_owned(mut s, info.bucket, info.key, move info.body, opts) {
+}
+
+priv fn op_put_object(state: std.sync.Shared<std.sync.Mutex<StoreState>>, config: StowAppConfig, move info: S3Request) -> http.Response needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let size = info.body.len()
+    let resource = resource_of(info.bucket, info.key)
+    let opts = PutOptions {
+        content_type: if info.content_type != "" { info.content_type } else { DEFAULT_CONTENT_TYPE.clone() },
+        metadata: info.metadata,
+        checksum_algorithm: info.checksum_algorithm,
+        checksum_value: info.checksum_value,
+        compute_checksum: false,
+        if_match: info.conditions.source_if_match,
+        if_none_match: info.conditions.source_if_none_match,
+        guard_present: false,
+        guard_absent: false,
+        guard_fingerprint: "",
+        request_key: "",
+    }
+    let put = prepare_put(move info.body, move opts)
+    // Check quota and preconditions against the current store, and keep
+    // publication and persistence in the same critical section.
+    state.with_mutex(|mut s: StoreState| -> http.Response {
+        if quota_violation(config, s, info.bucket, info.key, size) is .Some(resp) { return resp }
+        if check_md5_digest(info.content_md5, resource, || -> [u8; 16] { put.md5() }) is .Some(resp) { return resp }
+        match put_prepared_object(mut s, info.bucket, info.key, move put) {
             .Ok(meta) => {
-                match persist_or_error(mut s) {
-                    .Some(err_resp) => err_resp,
-                    .None => {
-                        let resp: http.Response = http.Response.empty(200u16).with_header("ETag", meta.etag)
-                        with_checksum_header(move resp, meta)
-                    },
-                }
+                if persist_or_error(mut s) is .Some(resp) { return resp }
+                with_checksum_header(http.Response.empty(200).with_header("ETag", meta.etag), meta)
             },
-            .Err(e) => store_error_response(e, resource_of(info.bucket, info.key)),
+            .Err(e) => store_error_response(e, resource),
         }
-    }
+    })
 }
 
 priv fn object_response(move entry: ObjectEntry, range_header: str, resource: str) -> http.Response {
@@ -1077,7 +1074,7 @@ priv fn op_post_object(mut s: StoreState, info: S3Request) -> http.Response need
     unsupported_route(info.bucket, info.key)
 }
 
-priv fn handle_s3(mut s: StoreState, move info: S3Request) -> http.Response needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+priv fn handle_locked_s3(mut s: StoreState, move info: S3Request, upload_id: str) -> http.Response needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
     if info.method == METHOD_GET && info.path == "/_stow/health" {
         return http.Response.text(200u16, "{\"status\":\"ok\"}").with_content_type("application/json")
     }
@@ -1111,7 +1108,6 @@ priv fn handle_s3(mut s: StoreState, move info: S3Request) -> http.Response need
         }
         return unsupported_route(info.bucket, "")
     }
-    let upload_id: str = query_str(info.query, "uploadId")
     if info.method == METHOD_GET {
         if upload_id != "" {
             return op_list_parts(s, info.bucket, info.key, info.query, upload_id)
@@ -1122,7 +1118,8 @@ priv fn handle_s3(mut s: StoreState, move info: S3Request) -> http.Response need
         return op_head_object(s, info)
     }
     if info.method == METHOD_PUT {
-        return op_put_object(mut s, move info)
+        if upload_id != "" { return op_upload_part(mut s, move info, upload_id) }
+        return op_copy_object(mut s, info)
     }
     if info.method == METHOD_POST {
         return op_post_object(mut s, info)
@@ -1147,12 +1144,15 @@ pub fn stow_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
 }
 
 priv fn dispatch_local(state: std.sync.Shared<std.sync.Mutex<StoreState>>, config: StowAppConfig, move info: S3Request, upload_id: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if info.method == METHOD_PUT && info.bucket != "" && info.key != "" && upload_id == "" && info.copy_source == "" {
+        return op_put_object(state, config, move info)
+    }
     state.with_mutex(|mut local: StoreState| -> http.Response {
         if upload_id != "" && validate_multipart_upload(local, upload_id, info.bucket, info.key).is_err() {
             return error_response(404u16, "NoSuchUpload", "multipart upload not found", resource_of(info.bucket, info.key))
         }
         if check_native_quota(config, local, info, upload_id) is .Some(resp) { return resp }
-        handle_s3(mut local, move info)
+        handle_locked_s3(mut local, move info, upload_id)
     })
 }
 

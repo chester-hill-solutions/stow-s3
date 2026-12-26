@@ -72,7 +72,6 @@ priv fn storage_quota_error(bucket: str, key: str) -> http.Response {
 }
 
 priv fn native_over_quota(s: StoreState, move usage: QuotaUsage, max_bytes: u64, max_objects: u64) -> bool {
-    if max_bytes == 0 && max_objects == 0 { return false }
     for bucket in s.buckets {
         quota_stage(mut usage, bucket.uploads)
         for object in bucket.objects {
@@ -83,6 +82,7 @@ priv fn native_over_quota(s: StoreState, move usage: QuotaUsage, max_bytes: u64,
 }
 
 pub fn quota_violation(config: StowAppConfig, s: StoreState, bucket: str, key: str, incoming: u64) -> Option<http.Response> {
+    if config.max_bytes == 0 && config.max_objects == 0 { return Option.None }
     if find_bucket(s, bucket) is .None { return Option.None }
     if native_over_quota(s, quota_target(bucket, key, Option.Some(incoming)), config.max_bytes, config.max_objects) {
         return Option.Some(storage_quota_error(bucket, key))
@@ -93,14 +93,12 @@ pub fn quota_violation(config: StowAppConfig, s: StoreState, bucket: str, key: s
 priv fn check_native_quota(config: StowAppConfig, s: StoreState, info: S3Request, id: str) -> Option<http.Response> {
     if info.key == "" || (config.max_bytes == 0 && config.max_objects == 0) { return Option.None }
     if info.method == METHOD_PUT && id == "" {
-        let size = info.body.len()
-        if info.copy_source != "" {
-            let (bucket, key) = parse_copy_source(info.copy_source)
-            let .Some(bi) = find_bucket(s, bucket) else { return Option.None }
-            let .Some(oi) = find_object(s.buckets[bi], key) else { return Option.None }
-            size = s.buckets[bi].objects[oi].meta.size
-        }
-        return quota_violation(config, s, info.bucket, info.key, size)
+        // PutObject checks its prepared size in op_put_object. CopyObject
+        // must get the source size from the same snapshot as the copy.
+        let (bucket, key) = parse_copy_source(info.copy_source)
+        let .Some(bi) = find_bucket(s, bucket) else { return Option.None }
+        let .Some(oi) = find_object(s.buckets[bi], key) else { return Option.None }
+        return quota_violation(config, s, info.bucket, info.key, s.buckets[bi].objects[oi].meta.size)
     }
     let usage = if info.method == METHOD_PUT {
         quota_part(id, query_u64(info.query, "partNumber", 0), info.body.len())

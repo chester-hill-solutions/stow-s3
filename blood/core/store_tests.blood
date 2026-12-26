@@ -80,6 +80,30 @@ test "delimiter listing and pagination" {
     }
 }
 
+test "prepared PUT checks the current object at commit" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let s = new_state("memory", "")
+        assert create_bucket(mut s, "alpha").is_ok()
+        assert put_object_owned(mut s, "alpha", "k", std.bytes.of_str("seed"), put_opt()).is_ok()
+        let opts = put_opt()
+        opts.if_match = etag_for("seed")
+        opts.compute_checksum = true
+        opts.checksum_algorithm = "CRC32"
+        let first = prepare_put(std.bytes.of_str("hello"), opts.clone())
+        let stale = prepare_put(std.bytes.of_str("world"), move opts)
+        let .Ok(meta) = put_prepared_object(mut s, "alpha", "k", move first) else { assert false; return }
+        assert meta.etag == etag_for("hello")
+        assert meta.checksum_value == "NhCmhg=="
+        let revision = s.revision
+        let .Err(e) = put_prepared_object(mut s, "alpha", "k", move stale) else { assert false; return }
+        assert e.code == "PreconditionFailed"
+        assert s.revision == revision
+        let .Ok(got) = get_object(s, "alpha", "k") else { assert false; return }
+        assert got.data == std.bytes.of_str("hello")
+        assert got.meta.etag == meta.etag
+    }
+}
+
 test "preconditions and copy" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
         let s: StoreState = new_state("memory", "")

@@ -117,36 +117,38 @@ test "s3 helpers" {
 
 test "s3 app handles the object lifecycle" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
-        let s: StoreState = new_state("memory", "")
+        let s = Store.shared(Store.open_memory())
+        let config = StowAppConfig.default()
         let create: S3Request = test_request(METHOD_PUT, "app-bucket", "")
-        assert handle_s3(mut s, create).status == 200u16
+        assert dispatch_local(s, config, move create, "").status == 200u16
 
         let put: S3Request = test_request(METHOD_PUT, "app-bucket", "hello.txt")
         put.body.push_bytes(std.bytes.of_str("hello"))
         put.content_type = "text/plain"
-        assert handle_s3(mut s, put).status == 200u16
+        assert dispatch_local(s, config, move put, "").status == 200u16
 
         let get: S3Request = test_request(METHOD_GET, "app-bucket", "hello.txt")
-        let got: http.Response = handle_s3(mut s, get)
+        let got: http.Response = dispatch_local(s, config, move get, "")
         assert got.status == 200u16
         assert response_text(got) == "hello"
 
         let head: S3Request = test_request(METHOD_HEAD, "app-bucket", "hello.txt")
-        let headed: http.Response = handle_s3(mut s, head)
+        let headed: http.Response = dispatch_local(s, config, move head, "")
         assert headed.status == 200u16
         assert http.Body.len(headed.body) == 5u64
 
         let list: S3Request = test_request(METHOD_GET, "app-bucket", "")
         list.query = "list-type=2"
-        let listed: http.Response = handle_s3(mut s, list)
+        let listed: http.Response = dispatch_local(s, config, move list, "")
         assert listed.status == 200u16
         assert response_text(listed).contains("<Key>hello.txt</Key>")
 
         let del: S3Request = test_request(METHOD_DELETE, "app-bucket", "hello.txt")
-        assert handle_s3(mut s, del).status == 204u16
+        assert dispatch_local(s, config, move del, "").status == 204u16
 
         let missing: S3Request = test_request(METHOD_GET, "app-bucket", "hello.txt")
-        assert handle_s3(mut s, missing).status == 404u16
+        assert dispatch_local(s, config, move missing, "").status == 404u16
+        std.sync.Shared.release_mutex(move s)
     }
 }
 test "cors origin policy and preflight" {
@@ -202,6 +204,42 @@ test "admin routes report local state" {
         assert missing.status == 400u16
         let unknown: http.Response = handle_stow_admin(config, s, CacheSnapshot.empty(), METHOD_GET, "/_stow/nope", "")
         assert unknown.status == 404u16
+    }
+}
+
+test "PUT preserves quota, digest, bucket and precondition error order" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let s = Store.shared(Store.open_memory())
+        let config = StowAppConfig.default()
+        config.max_bytes = 5
+        let create = test_request(METHOD_PUT, "app-bucket", "")
+        assert dispatch_local(s, config, move create, "").status == 200
+
+        // A quota rejection takes precedence even when both digests are bad.
+        let put = test_request(METHOD_PUT, "app-bucket", "hello")
+        put.body = std.bytes.of_str("hello!")
+        put.content_md5 = "invalid!"
+        put.checksum_algorithm = "CRC32"
+        put.checksum_value = "AAAAAA=="
+        assert dispatch_local(s, config, put.clone(), "").status == 507
+        put.body = std.bytes.of_str("hello")
+        assert response_text(dispatch_local(s, config, put.clone(), "")).contains("<Code>InvalidArgument</Code>")
+        put.bucket = "missing"
+        put.content_md5 = "AAAAAAAAAAAAAAAAAAAAAA=="
+        assert response_text(dispatch_local(s, config, put.clone(), "")).contains("<Code>BadDigest</Code>")
+        put.content_md5 = "XUFAKrxLKna5cZ2REBfFkg=="
+        assert response_text(dispatch_local(s, config, put.clone(), "")).contains("<Code>NoSuchBucket</Code>")
+
+        put.bucket = "app-bucket"
+        put.conditions.source_if_match = "*"
+        assert response_text(dispatch_local(s, config, put.clone(), "")).contains("<Code>BadDigest</Code>")
+        put.checksum_value = "NhCmhg=="
+        assert dispatch_local(s, config, put.clone(), "").status == 412
+        put.conditions.source_if_match = ""
+        put.conditions.source_if_none_match = "*"
+        assert dispatch_local(s, config, put.clone(), "").status == 200
+        assert dispatch_local(s, config, move put, "").status == 412
+        std.sync.Shared.release_mutex(move s)
     }
 }
 
