@@ -1,0 +1,146 @@
+/// Version 3 workspace index shared with portable checkpoints and the Go
+/// storage API (internal/storage/workspace/manifest.go). Preserve all buckets
+/// when publishing one key. Files written by the host may have no entry.
+namespace stow_blood;
+
+@derive(std.Json)
+priv struct WsIndexEntry {
+    form: str,
+    @std.Json(default: true, omit_empty: true) digest: str,
+    size: u64,
+    @std.Json(default: true, omit_empty: true) etag: str,
+    @std.Json(default: true) multipart: bool,
+    @std.Json(default: true, omit_empty: true) content_etag: str,
+    @std.Json(default: true, omit_empty: true) version_id: str,
+    @std.Json(default: true, omit_empty: true) content_type: str,
+    @std.Json(omit_empty: true) metadata: Option<Map<str, str>>,
+    @std.Json(default: true, omit_empty: true) checksum_algorithm: str,
+    @std.Json(default: true, omit_empty: true) checksum_value: str,
+    modified: str,
+}
+
+@derive(std.Json)
+priv struct WsIndex {
+    version: u64,
+    buckets: Map<str, Map<str, WsIndexEntry>>,
+}
+
+priv fn ws_index_path(root: str) -> str {
+    std.path.join(std.path.join(root, ".stow"), "index.json")
+}
+
+priv fn ws_read_index(root: str) -> Option<WsIndex> needs { std.sys.Fs } {
+    let path = ws_index_path(root)
+    let st = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return Option.Some(WsIndex { version: 3u64, buckets: Map.new() }),
+        std.sys.IoError { .. } => return Option.None,
+    }
+    if !(st.kind is std.sys.FileKind.File) { return Option.None }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, st.len) ?? return Option.None
+    let text = raw.to_str() ?? return Option.None
+    let index = std.json.decode<WsIndex>(text) ?? return Option.None
+    if index.version != 3u64 { return Option.None }
+    Option.Some(move index)
+}
+
+priv fn ws_metadata_map(pairs: Vec<MetaPair>) -> Option<Map<str, str>> {
+    if pairs.is_empty() { return Option.None }
+    let metadata = Map.new<str, str>()
+    for p in pairs { metadata.insert(p.key.clone(), p.value.clone()) }
+    Option.Some(move metadata)
+}
+
+priv fn ws_metadata_pairs(metadata: Option<Map<str, str>>) -> Vec<MetaPair> {
+    let out: Vec<MetaPair> = []
+    if metadata is .Some(pairs) {
+        for key in pairs.keys_view() {
+            let name = std.text.lower(key)
+            out.push(MetaPair { key: stored_metadata_key(name), value: pairs.get(key) ?? continue })
+        }
+    }
+    out
+}
+
+priv fn ws_content_etag(entry: WsIndexEntry) -> str {
+    if entry.multipart { entry.content_etag.clone() } else { entry.etag.clone() }
+}
+
+priv fn ws_s3_meta_for(index: WsIndex, bucket: str, key: str, data: Vec<u8>, modified_ns: i64) -> ObjectMeta {
+    let modified = std.time.format_rfc3339(std.time.Timestamp { ns: modified_ns })
+    let etag = etag_for(data.view_of())
+    if index.buckets.get_view(bucket) is .Some(entries) {
+        if entries.get_view(key) is .Some(entry) {
+            if entry.size == data.len() && ws_content_etag(entry) == etag {
+                return ObjectMeta {
+                    bucket: bucket.clone(), key: key.clone(), version_id: entry.version_id.clone(), size: data.len(),
+                    etag: entry.etag.clone(), last_modified: modified, content_type: entry.content_type.clone(),
+                    metadata: ws_metadata_pairs(entry.metadata), checksum_algorithm: entry.checksum_algorithm.clone(),
+                    checksum_value: entry.checksum_value.clone(),
+                }
+            }
+        }
+    }
+    // A same-size host edit also invalidates a composite ETag and user metadata.
+    ObjectMeta {
+        bucket: bucket.clone(), key: key.clone(), version_id: etag.clone(), size: data.len(),
+        etag, last_modified: modified, content_type: wp_derived_content_type(data),
+        metadata: [], checksum_algorithm: "", checksum_value: "",
+    }
+}
+
+priv fn ws_s3_index_error() -> http.Response {
+    error_response(500u16, "InternalError", "Could not access the workspace index; verify the object before retrying", "")
+}
+
+/// Both restores and S3 writes select the same on-disk form and build a v3
+/// index entry from the actual file. A restore publishes the index once.
+priv fn ws_write_indexed(root: str, primary: str, mut index: WsIndex, mut meta: ObjectMeta, data: [u8], content_etag: str) -> bool needs { std.sys.Fs } {
+    let .Some(rel) = ws_resolve_key(root, primary, meta.bucket, index, meta.key) else { return false }
+    let escaped = rel.starts_with(".stow/keys/")
+    let path = std.path.join(root, rel)
+    if !ws_write(path, data) { return false }
+    let st = std.sys.Fs.lstat(path) ?? return false
+    if !(st.kind is std.sys.FileKind.File) || st.len != data.len() { return false }
+    meta.last_modified = std.time.format_rfc3339(st.modified)
+    let entries = index.buckets.remove(meta.bucket) ?? Map.new<str, WsIndexEntry>()
+    entries.insert(meta.key.clone(), WsIndexEntry {
+        form: if escaped { "escaped" } else { "natural" }, digest: if escaped { wp_sha256_str(meta.key) } else { "" },
+        size: data.len(), etag: meta.etag.clone(), multipart: content_etag != "",
+        content_etag: content_etag.clone(), version_id: meta.version_id.clone(),
+        content_type: meta.content_type.clone(), metadata: ws_metadata_map(meta.metadata),
+        checksum_algorithm: meta.checksum_algorithm.clone(), checksum_value: meta.checksum_value.clone(),
+        modified: meta.last_modified.clone(),
+    })
+    index.buckets.insert(meta.bucket.clone(), move entries)
+    true
+}
+
+priv fn ws_publish_object(ctx: WsServeCtx, mut index: WsIndex, key: str, data: [u8], content_type: str, metadata: Vec<MetaPair>, algorithm: str, checksum: str, multipart_etag: str) -> Option<ObjectMeta> needs { std.sys.Fs, std.sys.Random } {
+    let content_etag = etag_for(data)
+    let meta = ObjectMeta {
+        bucket: ctx.bucket.clone(), key: key.clone(), version_id: random_hex_32(), size: data.len(),
+        etag: if multipart_etag == "" { content_etag.clone() } else { multipart_etag.clone() },
+        last_modified: "", content_type: content_type.clone(), metadata: clone_pairs(metadata),
+        checksum_algorithm: algorithm.clone(), checksum_value: checksum.clone(),
+    }
+    let identity = if multipart_etag == "" { "" } else { content_etag }
+    if meta.version_id == "" || !ws_write_indexed(ctx.root, ctx.primary, mut index, mut meta, data, identity) { return Option.None }
+    if !ws_write(ws_index_path(ctx.root), std.bytes.of_str(std.json.encode(index))) { return Option.None }
+    Option.Some(move meta)
+}
+
+priv fn ws_delete_object(ctx: WsServeCtx, mut index: WsIndex, key: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let .Some(rel) = ws_object_path(ctx, index, key) else { return false }
+    let dir = std.os.DirFd.open_dir_nofollow(ctx.root) ?? return false
+    defer std.os.DirFd.close_quiet(move dir)
+    if !ws_dir_matches(dir, ctx.root_id) { return false }
+    let parts = rel.split("/")
+    let prune_from = if rel.starts_with(".stow/keys/") { parts.len() } else if ctx.primary == ctx.bucket { 0u64 } else { 3u64 }
+    try { ws_unlink_at(dir, parts, 0, prune_from)? } catch {
+        std.os.Errno { code } => if code != std.os.ENOENT { return false },
+    }
+    let .Some(entries) = index.buckets.remove(ctx.bucket) else { return true }
+    let removed = entries.remove(key)
+    index.buckets.insert(ctx.bucket.clone(), move entries)
+    removed.is_none() || ws_write(ws_index_path(ctx.root), std.bytes.of_str(std.json.encode(index)))
+}

@@ -200,4 +200,7 @@ func TestBloodMCPWorkspaceCheckpointResources(t *testing.T) {
 	}
 	wholeLargeURI := "stow://workspaces/" + fixture.wid + "/checkpoints/" + checkpointID + "/files/" + base64.RawURLEncoding.EncodeToString([]byte("docs/large.bin"))
 	assertBloodCheckpointRefusals(t, process, fixture, checkpointID, wholeLargeURI)
+	bloodReplaceWithLink(t, filepath.Join(fixture.registry, "checkpoints", checkpointID, "files", "docs"))
+	_, err := process.session.ReadResource(process.ctx, &mcp.ReadResourceParams{URI: largeRangeURI})
+	bloodCheck(t, err != nil, "checkpoint range followed a linked directory")
 }

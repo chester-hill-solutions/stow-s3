@@ -1,0 +1,111 @@
+/// One process-wide semaphore covers body reads, queued work and active handlers.
+/// Each reactor tracks just its own connections (ConnId is local to a reactor).
+namespace stow_blood;
+
+priv struct PendingBodies {
+    connections: Map<i32, u64>,
+    reading: Set<u64>,
+}
+
+priv fn new_pending_bodies() -> std.sync.Shared<std.sync.Mutex<PendingBodies>> {
+    std.sync.Shared.new_mutex<PendingBodies>(PendingBodies { connections: Map.new<i32, u64>(), reading: Set.new<u64>() })
+}
+
+priv fn release_request(admission: std.sync.Shared<std.sync.Semaphore>) {
+    admission.with(|sem: std.sync.Semaphore| -> () { sem.release(1u64) })
+}
+
+/// pkg/http skips Exchange.on_close on mid-body EOF, timeout and parser errors.
+/// ConnId.raw() is the documented poll token. The reactor deregisters the socket
+/// on these exits; after dispatch we have already transferred the permit.
+priv layer AdmissionPoll(pending: std.sync.Shared<std.sync.Mutex<PendingBodies>>, admission: std.sync.Shared<std.sync.Semaphore>): std.sys.Poll needs { std.sys.Poll } {
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        std.sys.Poll.register(mut p, fd, token, interest)?
+        pending.with_mutex(|mut state: PendingBodies| { state.connections.insert(fd, token.raw) })
+    }
+
+    fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
+        let abandoned: bool = pending.with_mutex(|mut state: PendingBodies| -> bool {
+            let .Some(id) = state.connections.remove(fd) else { return false }
+            state.reading.remove(id)
+        })
+        if abandoned { release_request(admission) }
+        std.sys.Poll.deregister(mut p, fd)?
+    }
+    ..
+}
+
+priv fn body_received(pending: std.sync.Shared<std.sync.Mutex<PendingBodies>>, id: http.ConnId) {
+    pending.with_mutex(|mut state: PendingBodies| { let _ = state.reading.remove(id.raw()) })
+}
+
+priv fn request_too_large(req: http.Request, config: StowAppConfig) -> http.Response {
+    let path = std.text.from_utf8_lossy(http.Request.path(req))
+    let message = "Your proposed upload exceeds the maximum allowed object size of ${config.max_request_bytes} bytes"
+    with_cors(error_response(400u16, "EntityTooLarge", message, path), config, header(req, "Origin"))
+}
+
+/// The reactor can receive chunk-size lines in the same read as the head.
+/// Give those declarations the same S3 error as a Content-Length overflow
+/// before pkg/http's generic parser refusal. Only inspect bytes already read.
+priv fn declared_too_large(req: http.Request, limit: u64) -> bool {
+    if !req.head.chunked { return req.head.content_length > limit }
+    let start = req.head.headers.off.to_u64() + req.head.headers.len.to_u64() + 2
+    if start >= req.rx.len() { return false }
+    let decoder = http.ChunkedDecoder.new()
+    let body = std.bytes.Bytes.new()
+    try {
+        let _ = decoder.feed_bounded(req.rx.view_range(start, req.rx.len()), mut body, limit)?
+        false
+    } catch {
+        http.BodyTooLarge { .. } => true,
+        http.BadReply { .. } => false,
+    }
+}
+
+priv layer StowExchange(pending: std.sync.Shared<std.sync.Mutex<PendingBodies>>, admission: std.sync.Shared<std.sync.Semaphore>, config: StowAppConfig): http.Exchange needs { http.WorkerHandler } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        stow_routes(mut b)?
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if !admission.with(|sem: std.sync.Semaphore| -> bool { sem.try_acquire_one() }) {
+            let path: str = std.text.from_utf8_lossy(http.Request.path(req))
+            let resp: http.Response = error_response(503u16, "SlowDown", "maximum concurrent requests reached", path)
+            return http.ExchangeHeadVerdict.Reply(with_cors(resp.with_header("Retry-After", "1"), config, header(req, "Origin")))
+        }
+        if declared_too_large(req, config.max_request_bytes) {
+            release_request(admission)
+            return http.ExchangeHeadVerdict.Reply(request_too_large(req, config))
+        }
+        if req.head.chunked || req.head.content_length > 0u64 {
+            pending.with_mutex(|mut state: PendingBodies| { let _ = state.reading.insert(meta.conn_id.raw()) })
+        }
+        http.ExchangeHeadVerdict.Proceed
+    }
+
+    // Health and OPTIONS run inline with the same release path as pooled work.
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        body_received(pending, meta.conn_id)
+        http.WorkerHandler.handle(meta, mut req, body)
+    }
+}
+
+/// Transfer before enqueueing: the reactor can stop polling a connection while
+/// its worker is queued. A refused submission never reaches AdmittedWorker.
+priv layer AdmissionLane(pending: std.sync.Shared<std.sync.Mutex<PendingBodies>>, admission: std.sync.Shared<std.sync.Semaphore>): http.WorkerLane needs { http.WorkerLane } {
+    fn try_submit(reactor_id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        body_received(pending, conn)
+        let result = http.WorkerLane.try_submit(reactor_id, conn, meta, move req, move body)
+        if result is .Err(_) { release_request(admission) }
+        result
+    }
+    ..
+}
+
+priv layer AdmittedWorker(admission: std.sync.Shared<std.sync.Semaphore>): http.WorkerHandler needs { http.WorkerHandler } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        defer release_request(admission)
+        http.WorkerHandler.handle(meta, mut req, body)
+    }
+}

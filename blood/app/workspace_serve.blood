@@ -1,47 +1,23 @@
-/// `workspace serve`: announce the workspace readiness record and wait for signals.
+/// `workspace serve`: announce the workspace readiness record and serve shards until signaled.
 namespace stow_blood;
 
-priv layer WorkspaceParentTicker(pid: i32): http.Ticker needs { std.sys.Process } {
-    fn on_tick(_now_ms: u64) -> http.TickAction {
-        if pid > 0i32 {
-            let alive: bool = try { std.sys.Process.kill(pid.to_u64(), 0)?; true }
-                catch { std.os.Errno { .. } => false }
-            if !alive { return http.TickAction.Stop }
-        }
-        http.TickAction.Continue
-    }
+priv layer WorkspaceShardTicker(pid: i32, stop: std.sync.Shared<std.sync.Atomic<bool>>): http.Ticker needs { std.sys.Process } {
+    fn on_tick(_now_ms: u64) -> http.TickAction { parent_tick(pid, stop) }
 }
 
-priv fn ws_serve_flag_known(name: str) -> bool {
-    name == "id" || name == "team" || name == "registry-dir" || name == "max-request-bytes"
-        || name == "max-concurrent-requests" || name == "ready-fd" || name == "parent-pid"
-        || name == "max-bytes" || name == "max-objects" || name == "help" || name == "version"
-}
-
-priv fn ws_serve_unknown_flag(args: Vec<str>, start: u64) -> str {
-    let i: u64 = start
-    while i < args.len() {
-        let arg: str = args[i]
-        if !arg.starts_with("-") { return arg.clone() }
-        let rest: str = if arg.starts_with("--") { arg[2u64..arg.len()].clone() } else { arg[1u64..arg.len()].clone() }
-        let eq: Option<u64> = try { Option<u64>.Some(rest.find("=")?) } catch { std.NotFound { .. } => Option<u64>.None }
-        let name: str = match eq { .Some(p) => rest[0u64..p].clone(), .None => rest.clone() }
-        if !ws_serve_flag_known(name.clone()) { return arg.clone() }
-        if eq is .None && name != "help" && name != "version" {
-            i += 2u64
-        } else {
-            i += 1u64
+priv layer WorkspaceShards(ctx: WsServeCtx, tree: std.sync.Shared<std.sync.Semaphore>, config: StowAppConfig, parent_pid: i32): ShardRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Process, std.tasks.Tasks } {
+    fn run(move server: http.BoundServer, _shard_id: u64, shards: u64, admission: std.sync.Shared<std.sync.Semaphore>, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Result<(), str> {
+        provide {
+            WorkspaceServeWorker(ctx, config, tree),
+            AdmittedWorker(admission),
+            WorkspaceShardTicker(parent_pid, stop),
+        } {
+            run_plain_shard(move server, config, shards, admission)
         }
     }
-    ""
 }
 
-pub fn ws_serve_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Signals, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } {
-    let unknown: str = ws_serve_unknown_flag(args.clone(), start)
-    if unknown != "" {
-        std.sys.Stdio.eprintln("workspace serve: flag provided but not defined: ${unknown}")
-        return false
-    }
+pub fn ws_serve_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Signals, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
     let id: str = ws_flag(args, start, "id")
     if id == "" { std.sys.Stdio.eprintln("workspace serve requires --id"); return false }
     let team: str = ws_flag(args, start, "team")
@@ -70,60 +46,55 @@ pub fn ws_serve_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Stdio, s
         return false
     }
     let root: str = ws_field(record, "root")
+    let .Some(root_id) = ws_root_id(root) else { std.sys.Stdio.eprintln("workspace: invalid root"); return false }
     let session_lock: i32 = ws_lock_session(root.clone())
     if session_lock < 0i32 {
         std.sys.Stdio.eprintln("workspace is in use by a live session: ${root}")
         return false
     }
+    defer unlock_dir(session_lock)
     let working: str = ws_field(record, "working_directory")
     if working == "" { working = root.clone() }
     let bucket: str = ws_field(record, "bucket")
-    let recorded_max_bytes: u64 = ws_u64(record.clone(), "max_bytes")
-    let recorded_max_objects: u64 = ws_u64(record.clone(), "max_objects")
+    let limits = match ws_limits(record) {
+        .Ok(v) => v,
+        .Err(message) => { std.sys.Stdio.eprintln(message); return false },
+    }
     let max_bytes: u64 = if max_bytes_flag > 0i64 {
         let requested: u64 = max_bytes_flag.to_u64()
-        if recorded_max_bytes != 0u64 && requested > recorded_max_bytes {
+        if limits.bytes != 0u64 && requested > limits.bytes {
             std.sys.Stdio.eprintln("workspace serve: --max-bytes would widen the workspace limit")
             return false
         }
         requested
-    } else { recorded_max_bytes }
+    } else { limits.bytes }
     let max_objects: u64 = if max_objects_flag > 0i64 {
         let requested: u64 = max_objects_flag.to_u64()
-        if recorded_max_objects != 0u64 && requested > recorded_max_objects {
+        if limits.objects != 0u64 && requested > limits.objects {
             std.sys.Stdio.eprintln("workspace serve: --max-objects would widen the workspace limit")
             return false
         }
         requested
-    } else { recorded_max_objects }
-    let max_ckpt_bytes: u64 = ws_u64(record.clone(), "max_checkpoint_bytes")
-    let max_ckpt_count: u64 = ws_u64(record.clone(), "max_checkpoints")
+    } else { limits.objects }
+    let max_multipart = limits.multipart
+    if !ws_s3_check_open(root, id, bucket, max_bytes, max_objects, max_multipart) { return false }
     let key_hex: str = random_hex_32()
     let access_key: str = "STOW${key_hex[0u64..16u64].clone()}"
     let secret_key: str = random_hex_32()
-    let tick_setting: Option<u64> = if parent_pid > 0i32 { Option<u64>.Some(500u64) } else { Option<u64>.None }
-    let server_config: http.ServerConfig = http.ServerConfig {
-        addr: http.LOOPBACK,
-        port: 0u16,
-        reuseport: false,
-        config: http.Config { max_body: max_request_bytes.to_u64() + 1u64 },
-        max_conns: max_concurrent.to_u64(),
-        tick_ms: tick_setting,
-        drain_ms: 5000u64,
-        handshake_timeout_ms: 10000u64,
-    }
-    let (server, server_handle): (http.BoundServer, http.ServerHandle) = try {
-        http.BoundServer.bind(server_config)?
-    } catch {
-        std.sys.IoError { .. } => {
+    let wanted_shards: u64 = resolve_http_shards(0i64)
+    let tick_setting: Option<u64> = Option<u64>.Some(500u64)
+    let bound = bind_servers_with_fallback(http.LOOPBACK, 0u16, wanted_shards, max_request_bytes.to_u64() + 1u64, transport_capacity(max_concurrent.to_u64()), tick_setting)
+    let packed: (Vec<http.BoundServer>, u16) = match move bound {
+        .Some(value) => value,
+        .None => {
             std.sys.Stdio.eprintln("workspace serve: failed to bind loopback endpoint")
             return false
         },
     }
-    let port: u16 = server.port()
-    let base: str = ws_result_full_mask(id.clone(), root.clone(), working.clone(), bucket.clone(), "", registry.clone(), team.clone(), max_bytes, max_objects, max_ckpt_bytes, max_ckpt_count, 0u64, 0u64, 0u64, 0u64, Vec.new<str>(), authority_mask)
+    let (servers, port) = packed
+    let base: str = ws_result_full_mask(id.clone(), root.clone(), working.clone(), bucket.clone(), "", registry.clone(), team.clone(), max_bytes, max_objects, limits.checkpoint_bytes, limits.checkpoints, 0u64, 0u64, 0u64, 0u64, Vec.new<str>(), authority_mask)
     let result: str = base[0u64..base.len - 1u64].clone()
-    result.push(",\"max_multipart_uploads\":1,\"max_concurrent_requests\":${max_concurrent},\"max_request_bytes\":${max_request_bytes},\"endpoint\":")
+    result.push(",\"max_multipart_uploads\":${max_multipart},\"max_concurrent_requests\":${max_concurrent},\"max_request_bytes\":${max_request_bytes},\"endpoint\":")
     result.push(json_string("http://127.0.0.1:${port}"))
     result.push(",\"region\":\"us-east-1\",\"access_key_id\":")
     result.push(json_string(access_key))
@@ -131,13 +102,17 @@ pub fn ws_serve_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Stdio, s
     result.push(json_string(secret_key))
     result.push("}\n")
     let watcher: std.sys.SignalWatcher = try { std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])? }
-        catch { std.sys.IoError { .. } => { server_handle.release(); server.close(); return false } }
+        catch {
+            std.sys.IoError { .. } => {
+                std.Vec.drain_with<http.BoundServer>(move servers, |move server: http.BoundServer| -> () { server.close() })
+                return false
+            },
+        }
     if ready_fd >= 0i32 {
         if !write_ready_fd(ready_fd, result) {
             std.sys.Stdio.eprintln("workspace serve: failed to write readiness")
             std.sys.SignalWatcher.close(move watcher) ?? ()
-            server_handle.release()
-            server.close()
+            std.Vec.drain_with<http.BoundServer>(move servers, |move server: http.BoundServer| -> () { server.close() })
             return false
         }
     } else {
@@ -164,26 +139,16 @@ pub fn ws_serve_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Stdio, s
         max_concurrent_requests: max_concurrent.to_u64(),
         base_host: "",
     }
-    let outcome: Result<(), str> = provide {
-        WorkspaceServeApp(root.clone(), bucket.clone(), serve_creds, created.clone(), authority_mask, max_bytes, max_objects, config),
-        http.Exchange.FromApp,
-        WorkspaceParentTicker(parent_pid),
-        http.SseHub.None,
-        http.WorkerLane.None,
-        http.PipeLane.None,
-    } {
-        try {
-            http.BoundServer.run_on_signals(move server, watcher)?
-            Result<(), str>.Ok(())
-        } catch {
-            std.sys.IoError { .. } => Result<(), str>.Err("workspace serve: server i/o error"),
-            _ => Result<(), str>.Err("workspace serve: route conflict"),
-        }
+    let ctx: WsServeCtx = WsServeCtx {
+        root, root_id, workspace_id: id, primary: bucket.clone(), bucket, created, authority_mask, max_bytes, max_objects, max_multipart, creds: serve_creds,
     }
-    std.sys.SignalWatcher.close(move watcher) ?? ()
-    server_handle.release()
+    let tree: std.sync.Shared<std.sync.Semaphore> = std.sync.Shared.new<std.sync.Semaphore>(std.sync.Semaphore.new(config.max_concurrent_requests))
+    defer std.sync.Shared.release<std.sync.Semaphore>(move tree)
+    let outcome: Result<(), str> = provide { WorkspaceShards(ctx, tree, config, parent_pid) } {
+        run_shards(move servers, move watcher, config)
+    }
     match outcome {
         .Ok(_) => true,
-        .Err(message) => { std.sys.Stdio.eprintln(message); false },
+        .Err(message) => { std.sys.Stdio.eprintln("workspace serve: ${message}"); false },
     }
 }

@@ -14,8 +14,10 @@ stow-s3 serve --mode run-through \
   --cache-dir /srv/agent-cache
 ```
 
-Keep the cache and data directories separate. The cache contains upstream copies;
-the data directory contains authoritative local objects.
+Keep the cache and data directories separate. The cache contains upstream copies
+and the propagation journal; the data directory contains authoritative local
+objects. `serve` and `prewarm` lock the directories they open. Finish prewarming
+before starting a server on the same directories.
 
 Create each bucket locally before reading upstream objects through it.
 A bucket that exists only upstream returns `NoSuchBucket`.
@@ -30,10 +32,16 @@ Set byte and object limits with `--cache-max-bytes` and `--cache-max-objects`, o
 `STOW_CACHE_MAX_BYTES` and `STOW_CACHE_MAX_OBJECTS`.
 Set entry lifetime with `--cache-ttl` or `STOW_CACHE_TTL`. Stow reapplies limits on startup.
 
-An object larger than the entire byte budget bypasses cache storage. GET streams
-the observed upstream version; HEAD and prewarm return metadata without consuming
-its body. Any older cached copy of that key is removed, while unrelated keys
-remain cached. The oversized object is unavailable offline.
+An object larger than the entire byte budget bypasses cache storage. GET returns
+the observed upstream version. HEAD and prewarm can skip the body when upstream
+metadata shows that the object exceeds the budget. Stow removes any older cached
+copy of that key and retains unrelated keys. The oversized object is unavailable
+offline.
+
+A refused PUT, copy or multipart completion leaves the previous cache entry
+available. A successful replacement takes precedence over cached data. Stow
+invalidates cached keys before deleting local objects so a restart cannot
+expose an old cached copy.
 
 TTL starts at the cache record's publication time. Reopening does not extend it.
 With a positive TTL, an entry without a verifiable publication time expires.
@@ -156,13 +164,20 @@ Operational limits to plan around:
 <!-- repo-only:start -->
 Scoped per-caller principals are [ADR 0016](../adr/0016-scoped-access-encrypted-cache.md).
 <!-- repo-only:end -->
-- The MCP surface is stdio-only, so an agent on another host reaches the node over S3 rather than through MCP.
+- Remote clients can use the S3 endpoint. The MCP server has a separate
+  listener and its own exposure and token settings.
 
 ## Upstream configuration
 
 Upstream settings come from command-line options or `STOW_*`, `S3_*` and `AWS_*` environment variables.
-Set `STOW_BUCKET` to restrict upstream reads to one bucket. Prewarming does not create a key allowlist.
+Set `STOW_BUCKET` to restrict upstream access to one bucket. Prewarming does not create a key allowlist.
 `STOW_MODE=local` selects local-only storage.
+
+Use HTTPS for upstream endpoints. Plain HTTP requires a literal loopback
+address or `--allow-insecure-upstream`. Stow rejects URLs with embedded
+credentials or fragments. Only same-origin 307 and 308 redirects are followed.
+Live writes require explicit consent and a filesystem backend. See the
+[durable outbox guide](outbox.md) for conditional writes and recovery.
 
 `STOW_UPSTREAM_ADDRESSING` accepts:
 
@@ -218,6 +233,8 @@ Behavior and limits:
   update counters and, when prefetch is enabled, a bounded queue (4,096 keys;
   up to 8 fetches per tick). Upstream deletions evict only the cache copy of the
   key; local authoritative objects are never removed or overwritten.
+  A foreground write or refresh cancels a pending prefetch result for that key.
+  Prefetch preserves any upstream validator previously observed by a caller.
 - The metadata index is persisted at `<cache-dir>/upstream-index.json`. Listing
   entries remain available after a restart, including an offline restart, while
   body reads still require a cached or prefetched object. Scopes that no longer

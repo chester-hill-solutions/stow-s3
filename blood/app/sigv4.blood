@@ -293,24 +293,15 @@ priv fn parse_u64_opt(text: str) -> Option<u64> {
 }
 
 priv fn parse_amz_date_ns(raw: str) -> Option<i64> {
-    let text: str = raw.trim()
-    if text.len == 16u64 && text.byte(8u64) == 84u8 && text.byte(15u64) == 90u8 {
-        let year: u64 = parse_u64_opt(text[0u64..4u64]) ?? 0u64
-        let month: u64 = parse_u64_opt(text[4u64..6u64]) ?? 0u64
-        let day: u64 = parse_u64_opt(text[6u64..8u64]) ?? 0u64
-        let hour: u64 = parse_u64_opt(text[9u64..11u64]) ?? 0u64
-        let minute: u64 = parse_u64_opt(text[11u64..13u64]) ?? 0u64
-        let second: u64 = parse_u64_opt(text[13u64..15u64]) ?? 0u64
-        if year < 1970u64 || month < 1u64 || month > 12u64 || day < 1u64 || day > 31u64 || hour > 23u64 || minute > 59u64 || second > 60u64 {
-            return Option<i64>.None
-        }
-        let date: std.time.Date = try { std.time.date(year.to_i32(), std.time.Month(month.to_u8()), std.time.Day(day.to_u8()))? }
-        catch { std.Malformed { .. } => return Option<i64>.None }
-        let days: i64 = std.time.days_from_civil(date)
-        let secs: i64 = hour.to_i64() * 3600i64 + minute.to_i64() * 60i64 + second.to_i64()
-        return Option<i64>.Some(days * 86_400_000_000_000i64 + secs * 1_000_000_000i64)
+    let text = raw.trim()
+    if text.len() != 16 || text.byte(8) != 'T' || text.byte(15) != 'Z' { return parse_http_date_ns(text) }
+    for i in 0..15 {
+        if i != 8 && !std.text.is_ascii_digit(text.byte(i)) { return .None }
     }
-    parse_http_date_ns(text)
+    let iso = "${text[0..4]}-${text[4..6]}-${text[6..8]}T${text[9..11]}:${text[11..13]}:${text[13..15]}Z"
+    let ts = std.time.parse_rfc3339(iso) ?? return .None
+    if ts.ns < 0 { return .None }
+    .Some(ts.ns)
 }
 
 priv fn time_check(amz_date: str, presigned: bool, expires: u64) -> Option<StoreError> needs { std.sys.Clock } {

@@ -1,11 +1,12 @@
 /// Go-compatible delta documents and checkpoint application.
 namespace stow_blood;
 
+@derive(std.Json)
 priv struct WdChange {
     path: str,
     kind: str,
-    from: Option<WcFile>,
-    to: Option<WcFile>,
+    @std.Json(omit_empty: true) from: Option<WcFile>,
+    @std.Json(omit_empty: true) to: Option<WcFile>,
 }
 
 priv struct WdContent {
@@ -17,15 +18,28 @@ priv fn wd_file_matches(a: WcFile, b: WcFile) -> bool {
     a.path == b.path && a.size == b.size && a.mode == b.mode && a.sha256 == b.sha256
 }
 
-priv fn wd_clone_file(f: WcFile) -> WcFile {
-    WcFile { path: f.path.clone(), size: f.size, mode: f.mode, sha256: f.sha256.clone() }
-}
-
-priv fn wd_clone_opt(o: Option<WcFile>) -> Option<WcFile> {
-    match o {
-        .Some(f) => Option<WcFile>.Some(wd_clone_file(f)),
-        .None => Option<WcFile>.None,
+/// Loaded manifests have unique, sorted paths. Merge them once for `diff`,
+/// `delta` and MCP's paginated checkpoint changes, including mode-only edits.
+priv fn wc_file_changes(before: Vec<WcFile>, after: Vec<WcFile>) -> Vec<WdChange> {
+    let changes: Vec<WdChange> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < before.len() || j < after.len() {
+        if j == after.len() || (i < before.len() && before[i].path < after[j].path) {
+            changes.push(WdChange { path: before[i].path.clone(), kind: "deleted", from: Option.Some(before[i].clone()), to: Option.None })
+            i += 1
+        } else if i == before.len() || after[j].path < before[i].path {
+            changes.push(WdChange { path: after[j].path.clone(), kind: "added", from: Option.None, to: Option.Some(after[j].clone()) })
+            j += 1
+        } else {
+            if before[i].sha256 != after[j].sha256 || before[i].mode != after[j].mode {
+                changes.push(WdChange { path: before[i].path.clone(), kind: "changed", from: Option.Some(before[i].clone()), to: Option.Some(after[j].clone()) })
+            }
+            i += 1
+            j += 1
+        }
     }
+    changes
 }
 
 priv fn wd_parse_file(cursor: std.json.Cursor) -> Option<WcFile> {
@@ -54,7 +68,7 @@ priv fn wd_content_lookup(entries: Vec<WdContent>, path: str) -> Option<Vec<u8>>
     Option<Vec<u8>>.None
 }
 
-pub fn wd_delta_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+pub fn wd_delta_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
     let from_id: str = ws_flag(args, start, "from")
     let to_id: str = ws_flag(args, start, "to")
     let output: str = ws_flag(args, start, "output")
@@ -88,126 +102,39 @@ pub fn wd_delta_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.
     }
     let base_limit: u64 = if max_bytes > 0i64 { max_bytes.to_u64() } else { 1073741824u64 }
     let file_limit: u64 = if max_files > 0i64 { max_files.to_u64() } else { 100000u64 }
-    let paths: Vec<str> = Vec.new<str>()
-    for f in base.files { paths.push(f.path.clone()) }
-    for f in target.files {
-        let exists: bool = false
-        for p in paths { if p == f.path { exists = true; break } }
-        if !exists { paths.push(f.path.clone()) }
-    }
-    paths.sort()
-    let changes: str = ""
-    let content: str = ""
-    let change_count: u64 = 0u64
-    let content_bytes: u64 = 0u64
-    let first_change: bool = true
-    let first_content: bool = true
-    for path in paths {
-        let old: Option<WcFile> = Option<WcFile>.None
-        let new: Option<WcFile> = Option<WcFile>.None
-        for f in base.files {
-            if f.path == path { old = Option<WcFile>.Some(WcFile { path: f.path.clone(), size: f.size, mode: f.mode, sha256: f.sha256.clone() }); break }
-        }
-        for f in target.files {
-            if f.path == path { new = Option<WcFile>.Some(WcFile { path: f.path.clone(), size: f.size, mode: f.mode, sha256: f.sha256.clone() }); break }
-        }
-        match old {
-            .None => {
-                match new {
-                    .Some(n) => {
-                        if wca_sensitive(path) && !include_sensitive {
-                            std.sys.Stdio.eprintln("stow: delta includes sensitive-looking path \"${path}\" (explicit opt-in required)")
-                            return false
-                        }
-                        let data: Vec<u8> = match wc_cp_file_bytes(registry, to_id, path) {
-                            .Some(v) => v,
-                            .None => { std.sys.Stdio.eprintln("stow: delta includes missing target file"); return false },
-                        }
-                        if data.len() != n.size || wca_sha256(data.view_of()) != n.sha256 {
-                            std.sys.Stdio.eprintln("stow: checkpoint file failed integrity validation")
-                            return false
-                        }
-                        content_bytes += data.len()
-                        if content_bytes > 16777216u64 {
-                            std.sys.Stdio.eprintln("stow: delta carries more than the 16777216 bytes a document may declare")
-                            return false
-                        }
-                        if !first_content { content.push(",") }
-                        first_content = false
-                        content.push(json_string(path.clone()))
-                        content.push(":")
-                        content.push(json_string(std.enc.base64_str(data, std.enc.Base64.Standard)))
-                        if !first_change { changes.push(",") }
-                        first_change = false
-                        changes.push("{\"path\":")
-                        changes.push(json_string(path.clone()))
-                        changes.push(",\"kind\":\"added\",\"to\":")
-                        changes.push(wc_file_json(n))
-                        changes.push("}")
-                        change_count += 1u64
-                    },
-                    .None => {},
-                }
-            },
-            .Some(o) => {
-                match new {
-                    .None => {
-                        if !first_change { changes.push(",") }
-                        first_change = false
-                        changes.push("{\"path\":")
-                        changes.push(json_string(path.clone()))
-                        changes.push(",\"kind\":\"deleted\",\"from\":")
-                        changes.push(wc_file_json(o))
-                        changes.push("}")
-                        change_count += 1u64
-                    },
-                    .Some(n) => {
-                        if o.sha256 != n.sha256 || o.mode != n.mode {
-                            if wca_sensitive(path) && !include_sensitive {
-                                std.sys.Stdio.eprintln("stow: delta includes sensitive-looking path \"${path}\" (explicit opt-in required)")
-                                return false
-                            }
-                            let data: Vec<u8> = match wc_cp_file_bytes(registry, to_id, path) {
-                                .Some(v) => v,
-                                .None => { std.sys.Stdio.eprintln("stow: delta includes missing target file"); return false },
-                            }
-                            if data.len() != n.size || wca_sha256(data.view_of()) != n.sha256 {
-                                std.sys.Stdio.eprintln("stow: checkpoint file failed integrity validation")
-                                return false
-                            }
-                            content_bytes += data.len()
-                            if content_bytes > 16777216u64 {
-                                std.sys.Stdio.eprintln("stow: delta carries more than the 16777216 bytes a document may declare")
-                                return false
-                            }
-                            if !first_content { content.push(",") }
-                            first_content = false
-                            content.push(json_string(path.clone()))
-                            content.push(":")
-                            content.push(json_string(std.enc.base64_str(data, std.enc.Base64.Standard)))
-                            if !first_change { changes.push(",") }
-                            first_change = false
-                            changes.push("{\"path\":")
-                            changes.push(json_string(path.clone()))
-                            changes.push(",\"kind\":\"changed\",\"from\":")
-                            changes.push(wc_file_json(o))
-                            changes.push(",\"to\":")
-                            changes.push(wc_file_json(n))
-                            changes.push("}")
-                            change_count += 1u64
-                        }
-                    },
-                }
-            },
-        }
-    }
+    let changes = wc_file_changes(base.files, target.files)
+    let change_count = changes.len()
     if change_count > file_limit {
         std.sys.Stdio.eprintln("stow: delta describes ${change_count} files, over the cap of ${file_limit}")
         return false
     }
-    if content_bytes > base_limit {
-        std.sys.Stdio.eprintln("stow: delta carries ${content_bytes} bytes, over the cap of ${base_limit}")
-        return false
+    let dir = wc_open_checkpoint(registry, to_id) ?? { std.sys.Stdio.eprintln("stow: target checkpoint unavailable"); return false }
+    defer std.os.DirFd.close_quiet(move dir)
+    let content: str = ""
+    let content_bytes: u64 = 0
+    for change in changes {
+        let .Some(file) = change.to else { continue }
+        if wca_sensitive(file.path) && !include_sensitive {
+            std.sys.Stdio.eprintln("stow: delta includes sensitive-looking path \"${file.path}\" (explicit opt-in required)")
+            return false
+        }
+        if file.size > 16_777_216u64 - content_bytes {
+            std.sys.Stdio.eprintln("stow: delta exceeds content limit")
+            return false
+        }
+        content_bytes += file.size
+        if content_bytes > base_limit {
+            std.sys.Stdio.eprintln("stow: delta carries ${content_bytes} bytes, over the cap of ${base_limit}")
+            return false
+        }
+        let data = match wc_read_payload(dir, "files/${file.path}", file.size, file.sha256) {
+            .Ok(v) => v,
+            .Err(e) => { std.sys.Stdio.eprintln(e); return false },
+        }
+        if content != "" { content.push(",") }
+        content.push(json_string(file.path))
+        content.push(":")
+        content.push(json_string(std.enc.base64_str(data, std.enc.Base64.Standard)))
     }
     let created: str = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
     let doc: str = "{\"version\":1,\"base_id\":"
@@ -216,9 +143,9 @@ pub fn wd_delta_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.
     doc.push(json_string(to_id.clone()))
     doc.push(",\"created\":")
     doc.push(json_string(created))
-    doc.push(",\"changes\":[")
-    doc.push(changes)
-    doc.push("],\"files\":${change_count},\"bytes\":${content_bytes}")
+    doc.push(",\"changes\":")
+    doc.push(std.json.encode(changes))
+    doc.push(",\"files\":${change_count},\"bytes\":${content_bytes}")
     if content != "" {
         doc.push(",\"content\":{")
         doc.push(content)
@@ -234,7 +161,7 @@ pub fn wd_delta_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.
         return false
     }
     let raw: Vec<u8> = std.bytes.of_str(doc)
-    if !ws_write(output.clone(), raw.clone()) {
+    if !ws_write(output, raw) {
         std.sys.Stdio.eprintln("write delta document: failed")
         return false
     }
@@ -252,7 +179,7 @@ pub fn wd_delta_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.
     true
 }
 
-pub fn wd_apply_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+pub fn wd_apply_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let path: str = ws_flag(args, start, "delta")
     let base_id: str = ws_flag(args, start, "base")
     if path == "" || base_id == "" {
@@ -262,15 +189,13 @@ pub fn wd_apply_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.
     let expect_sha: str = ws_flag(args, start, "expect-sha256")
     let include_sensitive: bool = ws_flag_bool(args, start, "include-sensitive")
     let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), ws_flag(args, start, "team"))
-    let raw: Option<Vec<u8>> = ws_read_bytes(path)
-    let data: Vec<u8> = match raw {
-        .Some(v) => v,
-        .None => { std.sys.Stdio.eprintln("read delta document: failed"); return false },
-    }
-    if data.len() > 34603008u64 {
+    let stat = std.sys.Fs.lstat(path) ?? { std.sys.Stdio.eprintln("read delta document: failed"); return false }
+    if stat.len > 34_603_008 {
         std.sys.Stdio.eprintln("delta refused: file is over the 34603008 byte read limit")
         return false
     }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, stat.len) ?? { std.sys.Stdio.eprintln("read delta document: failed"); return false }
+    let data = std.bytes.Bytes.into_vec(move raw)
     if std.text.trim(expect_sha) != "" {
         let actual: str = wca_sha256(data.view_of())
         if !actual.eq_ignore_ascii_case(std.text.trim(expect_sha)) {
@@ -291,10 +216,6 @@ pub fn wd_apply_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.
     if !wca_valid_id(doc_base) || !wca_valid_id(doc_target) {
         std.sys.Stdio.eprintln("stow: invalid delta checkpoint IDs")
         return false
-    }
-    if doc_base != base_id {
-        // Go applies against the supplied base checkpoint; document base mismatch is tolerated
-        // only when the caller named the right precondition checkpoint.
     }
     let doc_include_sensitive: bool = try { cursor.bool_or("include_sensitive", false)? } catch { std.json.Bad { .. } => false }
     let declared_files: u64 = ws_cursor_u64(cursor, "files") ?? 0u64
@@ -394,11 +315,7 @@ pub fn wd_apply_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.
     }
     let referenced: Vec<str> = Vec.new<str>()
     for change in changes {
-        let target_file: Option<WcFile> = match change.to {
-            .Some(t) => Option<WcFile>.Some(WcFile { path: t.path.clone(), size: t.size, mode: t.mode, sha256: t.sha256.clone() }),
-            .None => Option<WcFile>.None,
-        }
-        match target_file {
+        match change.to {
             .Some(t) => {
                 referenced.push(change.path.clone())
                 let bytes: Option<Vec<u8>> = wd_content_lookup(contents, change.path.clone())
@@ -432,102 +349,76 @@ pub fn wd_apply_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.
             return false
         }
     }
-    let base: WcManifest = match wc_load_manifest(registry.clone(), base_id.clone()) {
+    let registry_lock = ws_lock_registry_mutation(registry)
+    if registry_lock < 0 { std.sys.Stdio.eprintln("workspace: workspace registry is busy"); return false }
+    defer unlock_dir(registry_lock)
+    let base = match wc_load_manifest(registry, base_id) {
         .Ok(v) => v,
-        .Err(e) => { std.sys.Stdio.eprintln("${e}"); return false },
+        .Err(e) => { std.sys.Stdio.eprintln(e); return false },
     }
-    for change in changes {
-        let existing: Option<WcFile> = Option<WcFile>.None
-        for f in base.files {
-            if f.path == change.path { existing = Option<WcFile>.Some(WcFile { path: f.path.clone(), size: f.size, mode: f.mode, sha256: f.sha256.clone() }); break }
-        }
-        if change.kind == "added" {
-            if existing is .Some(_) {
-                std.sys.Stdio.eprintln("delta refused: the base has diverged from the delta (delta target has diverged from the delta's base: \"${change.path}\" is marked added but the target already has it)")
-                return false
-            }
-        } else if change.kind == "deleted" {
-            let old_file: Option<WcFile> = wd_clone_opt(change.from)
-            match (existing, old_file) {
-                (.None, _) => { std.sys.Stdio.eprintln("delta refused: the base has diverged from the delta (\"${change.path}\" is marked deleted but the target does not have it)"); return false },
-                (.Some(e), .Some(f)) => if !wd_file_matches(e, f) {
-                    std.sys.Stdio.eprintln("delta refused: the base has diverged from the delta (\"${change.path}\" precondition mismatch)")
-                    return false
-                },
-                _ => {},
-            }
-        } else if change.kind == "changed" {
-            let old_file: Option<WcFile> = wd_clone_opt(change.from)
-            match (existing, old_file) {
-                (.None, _) => { std.sys.Stdio.eprintln("delta refused: the base has diverged from the delta (\"${change.path}\" is marked changed but the target does not have it)"); return false },
-                (.Some(e), .Some(f)) => if !wd_file_matches(e, f) {
-                    std.sys.Stdio.eprintln("delta refused: the base has diverged from the delta (\"${change.path}\" precondition mismatch)")
-                    return false
-                },
-                _ => {},
-            }
-        }
-    }
-    let out_files: Vec<WcFile> = Vec.new<WcFile>()
-    for f in base.files {
-        let removed: bool = false
-        let replaced: Option<WcFile> = Option<WcFile>.None
-        for change in changes {
-            if change.path == f.path {
-                if change.kind == "deleted" { removed = true }
-                else if change.kind == "changed" { replaced = wd_clone_opt(change.to) }
-                break
-            }
-        }
-        if removed { continue }
-        match replaced {
-            .Some(n) => out_files.push(n),
-            .None => out_files.push(WcFile { path: f.path.clone(), size: f.size, mode: f.mode, sha256: f.sha256.clone() }),
-        }
-    }
-    for change in changes {
-        if change.kind == "added" {
-            match wd_clone_opt(change.to) {
-                .Some(n) => out_files.push(n),
-                .None => {},
-            }
-        }
-    }
-    out_files.sort_by(|a: WcFile, b: WcFile| -> std.Ordering { a.path.cmp(b.path) })
-    let hexid: str = random_hex_32()
-    let short: str = hexid[0u64..24u64].clone()
-    let new_id: str = "cp_${short}"
-    let new_dir: str = wc_cp_files_dir(registry.clone(), new_id.clone())
-    wc_make_dir(new_dir.clone())
-    let total_bytes: u64 = 0u64
-    for f in out_files {
-        total_bytes += f.size
-        let bytes_opt: Option<Vec<u8>> = match wd_content_lookup(contents, f.path) {
-            .Some(v) => Option<Vec<u8>>.Some(v),
-            .None => wc_cp_file_bytes(registry, base_id, f.path),
-        }
-        let bytes: Vec<u8> = match bytes_opt {
-            .Some(v) => v,
-            .None => { std.sys.Stdio.eprintln("stow: read base file \"${f.path}\" failed"); return false },
-        }
-        if bytes.len() != f.size || wca_sha256(bytes.view_of()) != f.sha256 {
-            std.sys.Stdio.eprintln("stow: checkpoint content \"${f.path}\" disagrees with manifest")
-            return false
-        }
-        if !ws_write(std.path.join(new_dir, f.path), bytes) {
-            std.sys.Stdio.eprintln("stow: stage delta files failed")
-            return false
-        }
-    }
-    let created: str = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
-    let manifest: WcManifest = WcManifest {
-        version: 1u64, id: new_id.clone(), workspace_id: base.workspace_id.clone(), parent_id: base.id.clone(),
-        created: created.clone(), files: out_files, excluded: Vec.new<str>(), bytes: total_bytes, primary_bucket: "", buckets: Vec.new<str>(), objects: Vec.new<WcObject>(), payloads: Vec.new<WcFile>(), working_directory: "", provenance_json: "",
-    }
-    if !ws_write(wc_cp_manifest(registry.clone(), new_id.clone()), std.bytes.of_str(wca_manifest_json(manifest))) {
-        std.sys.Stdio.eprintln("write checkpoint manifest: failed")
+    if base.version != 1 {
+        std.sys.Stdio.eprintln("stow: portable object checkpoints do not support deltas")
         return false
     }
-    print_out("${wca_result_json(manifest)}\n")
-    true
+    let capture_lock = ws_lock_capture(registry, base.workspace_id)
+    if capture_lock < 0 { std.sys.Stdio.eprintln("workspace: another capture of this workspace is in progress"); return false }
+    defer unlock_dir(capture_lock)
+    let files = Map.new<str, WcFile>()
+    for f in base.files { files.insert(f.path.clone(), f.clone()) }
+    for change in changes {
+        let existing = files.lookup(change.path)
+        if change.from is .Some(old) {
+            let .Some(current) = existing else {
+                std.sys.Stdio.eprintln("delta refused: the base has diverged from the delta (\"${change.path}\" is marked ${change.kind} but the target does not have it)")
+                return false
+            }
+            if !wd_file_matches(current, old) {
+                std.sys.Stdio.eprintln("delta refused: the base has diverged from the delta (\"${change.path}\" precondition mismatch)")
+                return false
+            }
+        } else if existing is .Some(_) {
+            std.sys.Stdio.eprintln("delta refused: the base has diverged from the delta (\"${change.path}\" is marked added but the target already has it)")
+            return false
+        }
+        if change.to is .Some(next) { files.insert(change.path.clone(), next.clone()) }
+        else { let _ = files.remove(change.path) }
+    }
+    let out_files: Vec<WcFile> = []
+    for key in files.keys_view() { out_files.push(files.get(key) ?? return false) }
+    out_files.sort_by { a, b => a.path.cmp(b.path) }
+    let hexid = random_hex_32()
+    let new_id = "cp_${hexid[0..24]}"
+    match wd_publish(registry, base, new_id, out_files, contents) {
+        .Ok(manifest) => { print_out("${wca_result_json(manifest)}\n"); true },
+        .Err(message) => {
+            wc_remove_checkpoint_dir(registry, new_id)
+            std.sys.Stdio.eprintln(message)
+            false
+        },
+    }
+}
+
+priv fn wd_publish(registry: str, base: WcManifest, new_id: str, files: Vec<WcFile>, contents: Vec<WdContent>) -> Result<WcManifest, str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let dir = wc_open_checkpoint(registry, base.id) ?? return Result.Err("stow: base checkpoint unavailable")
+    defer std.os.DirFd.close_quiet(move dir)
+    let new_dir = wc_cp_files_dir(registry, new_id)
+    wc_make_dir(new_dir)
+    let total: u64 = 0
+    for f in files {
+        if f.size > std.i64.MAX.to_u64() - total { return Result.Err("stow: checkpoint size overflow") }
+        total += f.size
+        // Delta content was verified against change.to before staging.
+        let bytes = match wd_content_lookup(contents, f.path) {
+            .Some(v) => v,
+            .None => wc_read_payload(dir, "files/${f.path}", f.size, f.sha256)?,
+        }
+        if !ws_write(std.path.join(new_dir, f.path), bytes) { return Result.Err("stow: stage delta files failed") }
+    }
+    let manifest = WcManifest {
+        version: 1, id: new_id.clone(), workspace_id: base.workspace_id.clone(), parent_id: base.id.clone(),
+        created: wc_now(), files: files.clone(), excluded: [], bytes: total, primary_bucket: "", buckets: [],
+        objects: [], payloads: [], working_directory: "", provenance_json: "",
+    }
+    if !wc_publish_capture(registry, manifest, "", "") { return Result.Err("write checkpoint manifest: failed") }
+    Result.Ok(move manifest)
 }

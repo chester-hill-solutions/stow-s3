@@ -153,18 +153,14 @@ priv fn mcpwcp_text_content(mime_type: str, text: str) -> McpCheckpointContent {
     McpCheckpointContent { mime_type: mime_type.clone(), text: text.clone(), is_blob: false, blob_b64: "" }
 }
 
-pub fn mcpwcp_prepare(registry: str, wid: str, checkpoint_id: str, configured_roots: Vec<str>) -> Result<McpCheckpointConfig, str> needs { std.sys.Fs, std.sys.Clock } {
+pub fn mcpwcp_prepare(registry: str, wid: str, checkpoint_id: str, configured_roots: Vec<str>) -> Result<McpCheckpointConfig, str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
     if !wca_valid_id(checkpoint_id) {
         return Result<McpCheckpointConfig, str>.Err("checkpoint resources unavailable")
     }
-    let raw: Vec<u8> = match ws_read_bytes(wc_cp_manifest(registry, checkpoint_id.clone())) {
-        .Some(v) => v,
-        .None => return Result<McpCheckpointConfig, str>.Err("checkpoint resources unavailable"),
+    let .Some(raw) = wc_read_document(registry, checkpoint_id, "manifest.json", 4_194_304) else {
+        return Result.Err("checkpoint resources unavailable")
     }
-    if raw.len() > 4194304u64 || !mcpwcp_utf8_valid(raw.view_of()) {
-        return Result<McpCheckpointConfig, str>.Err("checkpoint resources unavailable")
-    }
-    let manifest: WcManifest = match wca_parse_manifest(std.text.from_utf8_lossy(raw.view_of())) {
+    let manifest: WcManifest = match wca_parse_manifest(raw) {
         .Ok(v) => v,
         .Err(_) => return Result<McpCheckpointConfig, str>.Err("checkpoint resources unavailable"),
     }
@@ -236,8 +232,7 @@ pub fn mcpwcp_prepare(registry: str, wid: str, checkpoint_id: str, configured_ro
         }
     }
     roots.sort()
-    let digest: [u8; 32] = std.crypto.sha256(raw.view_of())
-    let digest_hex: str = std.enc.hex_str(digest)
+    let digest_hex = wp_sha256_str(raw)
     let expires_ns: i64 = std.time.wall_ns() + 300000000000i64
     let expires_at: str = std.time.format_rfc3339(std.time.Timestamp { ns: expires_ns })
     Result<McpCheckpointConfig, str>.Ok(McpCheckpointConfig {
@@ -250,20 +245,11 @@ pub fn mcpwcp_prepare(registry: str, wid: str, checkpoint_id: str, configured_ro
     })
 }
 
-priv fn mcpwcp_load(registry: str, wid: str, checkpoint_id: str, expected_sha: str, expires_ns: i64) -> Option<(str, Vec<WcFile>)> needs { std.sys.Fs, std.sys.Clock } {
+priv fn mcpwcp_load(registry: str, wid: str, checkpoint_id: str, expected_sha: str, expires_ns: i64) -> Option<(str, Vec<WcFile>)> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
     if std.time.wall_ns() >= expires_ns { return Option<(str, Vec<WcFile>)>.None }
-    let raw: Vec<u8> = match ws_read_bytes(wc_cp_manifest(registry, checkpoint_id.clone())) {
-        .Some(v) => v,
-        .None => return Option<(str, Vec<WcFile>)>.None,
-    }
-    if raw.len() > 4194304u64 || !mcpwcp_utf8_valid(raw.view_of()) {
-        return Option<(str, Vec<WcFile>)>.None
-    }
-    let digest: [u8; 32] = std.crypto.sha256(raw.view_of())
-    if std.enc.hex_str(digest) != expected_sha {
-        return Option<(str, Vec<WcFile>)>.None
-    }
-    let manifest: WcManifest = match wca_parse_manifest(std.text.from_utf8_lossy(raw.view_of())) {
+    let .Some(raw) = wc_read_document(registry, checkpoint_id, "manifest.json", 4_194_304) else { return Option.None }
+    if wp_sha256_str(raw) != expected_sha { return Option.None }
+    let manifest: WcManifest = match wca_parse_manifest(raw) {
         .Ok(v) => v,
         .Err(_) => return Option<(str, Vec<WcFile>)>.None,
     }
@@ -446,17 +432,13 @@ priv fn mcpwcp_tree_content(wid: str, cfg: McpCheckpointConfig, created: str, fi
     Option<McpCheckpointContent>.Some(mcpwcp_text_content("application/json", out))
 }
 
-priv fn mcpwcp_read_payload(registry: str, checkpoint_id: str, file: WcFile) -> Option<Vec<u8>> needs { std.sys.Fs } {
-    let data: Vec<u8> = match ws_read_bytes(std.path.join(wc_cp_files_dir(registry, checkpoint_id), file.path.clone())) {
-        .Some(v) => v,
-        .None => return Option<Vec<u8>>.None,
-    }
-    if data.len() != file.size { return Option<Vec<u8>>.None }
-    if wca_sha256(data.view_of()) != file.sha256 { return Option<Vec<u8>>.None }
-    Option<Vec<u8>>.Some(data)
+priv fn mcpwcp_read_payload(registry: str, checkpoint_id: str, file: WcFile) -> Option<Vec<u8>> needs { std.sys.Fs, std.os.Libc } {
+    let dir = wc_open_checkpoint(registry, checkpoint_id) ?? return Option.None
+    defer std.os.DirFd.close_quiet(move dir)
+    wc_read_payload(dir, "files/${file.path}", file.size, file.sha256).ok()
 }
 
-priv fn mcpwcp_file_content(registry: str, wid: str, cfg: McpCheckpointConfig, files: Vec<WcFile>, name: str) -> Option<McpCheckpointContent> needs { std.sys.Fs } {
+priv fn mcpwcp_file_content(registry: str, wid: str, cfg: McpCheckpointConfig, files: Vec<WcFile>, name: str) -> Option<McpCheckpointContent> needs { std.sys.Fs, std.os.Libc } {
     if !mcpwcp_valid_path(name.clone(), false) || mcpwcp_excluded(name.clone()) {
         return Option<McpCheckpointContent>.None
     }
@@ -486,7 +468,7 @@ priv fn mcpwcp_file_content(registry: str, wid: str, cfg: McpCheckpointConfig, f
     Option<McpCheckpointContent>.Some(McpCheckpointContent { mime_type, text: "", is_blob: true, blob_b64: encoded })
 }
 
-priv fn mcpwcp_range_content(registry: str, wid: str, cfg: McpCheckpointConfig, created: str, files: Vec<WcFile>, name: str, offset: u64, length: u64) -> Option<McpCheckpointContent> needs { std.sys.Fs } {
+priv fn mcpwcp_range_content(registry: str, wid: str, cfg: McpCheckpointConfig, created: str, files: Vec<WcFile>, name: str, offset: u64, length: u64) -> Option<McpCheckpointContent> needs { std.sys.Fs, std.os.Libc } {
     if !mcpwcp_valid_path(name.clone(), false) || mcpwcp_excluded(name.clone()) {
         return Option<McpCheckpointContent>.None
     }
@@ -545,7 +527,7 @@ priv fn mcpwcp_range_content(registry: str, wid: str, cfg: McpCheckpointConfig, 
     Option<McpCheckpointContent>.Some(mcpwcp_text_content("application/json", out))
 }
 
-pub fn mcpwcp_resource_read(registry: str, wid: str, cfg: McpCheckpointConfig, uri: str) -> Option<McpCheckpointContent> needs { std.sys.Fs, std.sys.Clock } {
+pub fn mcpwcp_resource_read(registry: str, wid: str, cfg: McpCheckpointConfig, uri: str) -> Option<McpCheckpointContent> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
     if !cfg.active { return Option<McpCheckpointContent>.None }
     if uri.len() > 2048u64 || uri.contains("?") || uri.contains("#") || uri.contains("\\") { return Option<McpCheckpointContent>.None }
     let prefix: str = "stow://workspaces/${wid}/checkpoints/${cfg.checkpoint_id}/"

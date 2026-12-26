@@ -1,6 +1,7 @@
 /// The S3-compatible HTTP surface of the Blood Stow application.
 namespace stow_blood;
 
+priv const DEFAULT_MAX_MULTIPART_UPLOADS: u64 = 1024u64
 priv const METHOD_GET: u32 = 1u32;
 priv const METHOD_PUT: u32 = 2u32;
 priv const METHOD_POST: u32 = 3u32;
@@ -14,6 +15,8 @@ priv const S3_XMLNS: str = "http://s3.amazonaws.com/doc/2006-03-01/"
 priv const DEFAULT_CONTENT_TYPE: str = "application/octet-stream"
 
 priv struct S3Request {
+    delete_keys: Vec<str>,
+    delete_quiet: bool = false,
     method: u32,
     path: str,
     query: str,
@@ -21,14 +24,10 @@ priv struct S3Request {
     key: str,
     content_type: str,
     copy_source: str,
-    if_match: str,
-    if_none_match: str,
-    copy_if_match: str,
-    copy_if_none_match: str,
-    copy_if_modified_since: str,
-    copy_if_unmodified_since: str,
+    conditions: CopyOptions,
     checksum_algorithm: str,
     checksum_value: str,
+    checksum_type: str,
     range_header: str,
     metadata: Vec<MetaPair>,
     metadata_directive: str,
@@ -69,21 +68,6 @@ priv fn xml_escape(text: str) -> str {
     std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move out))
 }
 
-priv fn xml_unescape(text: str) -> str {
-    let out: str = text.replace("&#34;", "\"")
-    out = out.replace("&#x22;", "\"")
-    out = out.replace("&#39;", "'")
-    out = out.replace("&#38;", "&")
-    out = out.replace("&#60;", "<")
-    out = out.replace("&#62;", ">")
-    out = out.replace("&lt;", "<")
-    out = out.replace("&gt;", ">")
-    out = out.replace("&quot;", "\"")
-    out = out.replace("&apos;", "'")
-    out = out.replace("&amp;", "&")
-    out
-}
-
 priv fn json_bool(value: bool) -> str {
     if value { "true" } else { "false" }
 }
@@ -108,19 +92,34 @@ priv fn decode_path_text(text: str) -> str {
     std.text.from_utf8_lossy(bytes)
 }
 
+/// Split on a literal slash before decoding. In path style an encoded slash
+/// in a bucket is invalid, never a way to address a different object. A
+/// virtual-hosted key uses the whole path after the first slash.
+priv fn s3_target(path: str, virtual: Option<str>) -> Result<(str, str), StoreError> {
+    let start: u64 = if path.starts_with("/") { 1 } else { 0 }
+    let from = start
+    let bucket = ""
+    if virtual is .Some(name) {
+        bucket = name.clone()
+    } else {
+        if path.len() == start { return .Ok(("", "")) }
+        let slash = path.find_from("/", start) ?? path.len()
+        let invalid = StoreError { code: "InvalidBucketName", message: "Invalid bucket name" }
+        let bytes = std.enc.percent_decode_bytes(path[start..slash]) ?? return .Err(invalid)
+        bucket = std.text.from_utf8(bytes) ?? return .Err(invalid)
+        validate_bucket_name(bucket)?
+        from = if slash < path.len() { slash + 1 } else { slash }
+    }
+    let invalid = StoreError { code: "InvalidKey", message: "Invalid key" }
+    let bytes = std.enc.percent_decode_bytes(path[from..path.len()]) ?? return .Err(invalid)
+    let key = std.text.from_utf8(bytes) ?? return .Err(invalid)
+    if key != "" { validate_key(key)? }
+    .Ok((bucket, key))
+}
+
 pub fn parse_object_path(path: str) -> (str, str) {
-    let decoded: str = decode_path_text(path)
-    if decoded.len == 0u64 || decoded.byte(0u64) != 47u8 {
-        return ("", "")
-    }
-    let rest: str = decoded[1u64..decoded.len()]
-    let slash: u64 = try { rest.find("/")? } catch { std.NotFound {} => rest.len() }
-    let bucket: str = rest[0u64..slash]
-    if slash >= rest.len() {
-        return (bucket.clone(), "")
-    }
-    let key: str = rest[slash + 1u64..rest.len()]
-    (bucket.clone(), key.clone())
+    if !path.starts_with("/") { return ("", "") }
+    s3_target(path, .None).ok() ?? ("", "")
 }
 
 pub fn bucket_from_virtual_host(host: str) -> Option<str> {
@@ -180,57 +179,45 @@ priv fn header_present(req: http.Request, name: str) -> bool {
     http.Request.header(req, name) is .Some(_)
 }
 
+/// Split on the literal separator before decoding each segment; a plus is
+/// part of the key. An invalid source is refused before quota or journal work.
 pub fn parse_copy_source(raw: str) -> (str, str) {
-    let decoded: str = decode_path_text(raw)
-    let start: u64 = if decoded.len > 0u64 && decoded.byte(0u64) == 47u8 { 1u64 } else { 0u64 }
-    let rest: str = decoded[start..decoded.len()]
-    let slash: u64 = try { rest.find("/")? } catch { std.NotFound {} => rest.len() }
-    let bucket: str = rest[0u64..slash]
-    if slash >= rest.len() {
-        return (bucket.clone(), "")
-    }
-    (bucket.clone(), rest[slash + 1u64..rest.len()].clone())
+    s3_target(raw, .None).ok() ?? ("", "")
 }
 
-priv fn extract_metadata(req: http.Request) -> Vec<MetaPair> {
-    let out: Vec<MetaPair> = Vec.new<MetaPair>()
-    let raw: [u8] = req.rx.view_of()
-    let start: u64 = req.head.headers.off.to_u64()
-    let end: u64 = start + req.head.headers.len.to_u64()
-    if end > raw.len {
-        return out
-    }
-    let text: str = std.text.from_utf8_lossy(raw[start..end])
-    let lines: Vec<str> = text.lines()
-    for line in lines {
-        let colon: u64 = try { line.find(":")? } catch { std.NotFound {} => line.len() }
-        if colon >= line.len() {
-            continue
-        }
-        let name: str = std.text.ascii_lower_str(line[0u64..colon].trim()).clone()
-        if !name.starts_with("x-amz-meta-") {
-            continue
-        }
-        let value: str = line[colon + 1u64..line.len()].trim().clone()
-        out.push(MetaPair { key: name, value })
-    }
-    out
+/// Strip one wire prefix for storage. Keep the complete header when the SDK
+/// key itself starts with that prefix: legacy stores also accept prefixed keys.
+priv fn stored_metadata_key(name: str) -> str {
+    if !name.starts_with("x-amz-meta-") { return name.clone() }
+    let key = name["x-amz-meta-".len()..name.len()]
+    if key.starts_with("x-amz-meta-") { return name.clone() }
+    key.clone()
 }
 
-priv fn xml_tag_values(text: str, tag: str) -> Vec<str> {
-    let out: Vec<str> = Vec.new<str>()
-    let open_tag: str = "<${tag}>"
-    let close_tag: str = "</${tag}>"
-    let position: u64 = 0u64
-    while position < text.len() {
-        let start: u64 = try { text.find_from(open_tag, position)? } catch { std.NotFound {} => break }
-        let value_start: u64 = start + open_tag.len()
-        let end: u64 = try { text.find_from(close_tag, value_start)? } catch { std.NotFound {} => break }
-        let raw: str = text[value_start..end].clone()
-        out.push(xml_unescape(raw))
-        position = end + close_tag.len()
+priv fn metadata_header(name: str) -> str {
+    if name.starts_with("x-amz-meta-") { name.clone() } else { "x-amz-meta-${name}" }
+}
+
+priv fn extract_metadata(req: http.Request) -> Result<Vec<MetaPair>, StoreError> {
+    let out: Vec<MetaPair> = []
+    let total: u64 = 0
+    for h in scan_headers(req) {
+        if !h.name.starts_with("x-amz-meta-") { continue }
+        let key = stored_metadata_key(h.name)
+        if key == "" { return .Err(StoreError { code: "InvalidArgument", message: "invalid user metadata" }) }
+        let seen = false
+        for pair in out {
+            if pair.key != key { continue }
+            if pair.value != h.value { return .Err(StoreError { code: "InvalidArgument", message: "conflicting user metadata" }) }
+            seen = true
+            break
+        }
+        if seen { continue }
+        total += h.name.len() + h.value.len()
+        if total > 2048 { return .Err(StoreError { code: "InvalidArgument", message: "metadata too large" }) }
+        out.push(MetaPair { key, value: h.value.clone() })
     }
-    out
+    .Ok(move out)
 }
 
 priv fn error_response(status: u16, code: str, message: str, resource: str) -> http.Response {
@@ -249,31 +236,34 @@ priv fn error_status(code: str) -> u16 {
     if code == "BucketNotFound" || code == "ObjectNotFound" || code == "UploadNotFound" || code == "NoSuchUpload" || code == "SaveRequestNotFound" {
         return 404u16
     }
-    if code == "BucketExists" || code == "BucketNotEmpty" {
+    if code == "BucketExists" || code == "BucketNotEmpty" || code == "OperationAborted" {
         return 409u16
     }
     if code == "PreconditionFailed" || code == "SaveConflict" || code == "SaveRequestConflict" {
         return 412u16
     }
-    if code == "InvalidBucketName" || code == "InvalidKey" || code == "InvalidPart" || code == "EntityTooSmall" || code == "ChecksumMismatch" || code == "InvalidUpload" || code == "InvalidSaveRequest" {
+    if code == "InvalidArgument" || code == "InvalidBucketName" || code == "InvalidKey" || code == "InvalidPart" || code == "EntityTooSmall" || code == "ChecksumMismatch" || code == "InvalidUpload" || code == "InvalidSaveRequest" {
         return 400u16
     }
-    if code == "ChecksumTypeUnsupported" {
+    if code == "ChecksumTypeUnsupported" { return 501u16 }
+    if code == "ChecksumError" {
         return 400u16
     }
     500u16
 }
 
 priv fn s3_error_code(code: str) -> str {
+    if code == "IoError" || code == "CorruptState" { return "InternalError" }
     if code == "BucketNotFound" { return "NoSuchBucket" }
     if code == "ObjectNotFound" { return "NoSuchKey" }
     if code == "BucketExists" { return "BucketAlreadyOwnedByYou" }
     if code == "InvalidBucketName" { return "InvalidBucketName" }
-    if code == "InvalidKey" { return "InvalidArgument" }
+    if code == "InvalidKey" || code == "ChecksumError" { return "InvalidArgument" }
     if code == "UploadNotFound" || code == "NoSuchUpload" { return "NoSuchUpload" }
     if code == "EntityTooSmall" { return "EntityTooSmall" }
     if code == "InvalidPart" { return "InvalidPart" }
     if code == "ChecksumMismatch" { return "BadDigest" }
+    if code == "ChecksumTypeUnsupported" { return "NotImplemented" }
     if code == "PreconditionFailed" { return "PreconditionFailed" }
     code.clone()
 }
@@ -290,6 +280,12 @@ priv fn with_checksum_header(move resp: http.Response, meta: ObjectMeta) -> http
     resp.with_header("x-amz-checksum-${alg}", meta.checksum_value)
 }
 
+priv fn with_read_validators(move resp: http.Response, meta: ObjectMeta) -> http.Response {
+    if meta.etag != "" { resp = resp.with_header("ETag", meta.etag) }
+    if meta.last_modified != "" { resp = resp.with_header("Last-Modified", http_date(meta.last_modified)) }
+    resp
+}
+
 priv fn meta_headers(status: u16, move body: Vec<u8>, meta: ObjectMeta, is_head: bool, include_checksum: bool) -> http.Response {
     let resp: http.Response = if is_head {
         http.Response { status, content_type: "", headers: "", body: .SizedEmpty(meta.size) }
@@ -298,13 +294,10 @@ priv fn meta_headers(status: u16, move body: Vec<u8>, meta: ObjectMeta, is_head:
     }
     let ct: str = if meta.content_type != "" { meta.content_type.clone() } else { DEFAULT_CONTENT_TYPE }
     resp = resp.with_content_type(ct)
-    resp = resp.with_header("ETag", meta.etag)
-    resp = resp.with_header("Last-Modified", http_date(meta.last_modified))
+    resp = with_read_validators(move resp, meta)
     resp = resp.with_header("Accept-Ranges", "bytes")
     for i in 0..meta.metadata.len() {
-        let name: str = meta.metadata[i].key.clone()
-        let header_name: str = if name.starts_with("x-amz-meta-") { name.clone() } else { "x-amz-meta-${name}" }
-        resp = resp.with_header(header_name, meta.metadata[i].value.clone())
+        resp = resp.with_header(metadata_header(meta.metadata[i].key), meta.metadata[i].value.clone())
     }
     if include_checksum {
         resp = with_checksum_header(move resp, meta)
@@ -586,7 +579,7 @@ priv fn parse_range(spec: str, total: u64) -> Option<(u64, u64)> {
     } else {
         let parsed: u64 = try { std.num.parse_u64(end_text)? }
         catch { std.Malformed { .. } => return Option<(u64, u64)>.None, std.Overflow { .. } => return Option<(u64, u64)>.None }
-        if parsed + 1u64 > total { total } else { parsed + 1u64 }
+        if parsed >= total { total } else { parsed + 1u64 }
     }
     if end <= start {
         return Option<(u64, u64)>.None
@@ -613,15 +606,22 @@ priv fn op_head_bucket(s: StoreState, bucket: str) -> http.Response {
     }
 }
 
+priv fn bucket_location_response() -> http.Response {
+    let body: str = XML_DECL
+    body.push("\n<LocationConstraint xmlns=\"${S3_XMLNS}\"></LocationConstraint>")
+    http.Response.text(200u16, body).with_content_type("application/xml")
+}
+
 priv fn op_get_bucket_location(s: StoreState, bucket: str) -> http.Response {
     match head_bucket(s, bucket) {
-        .Ok(_) => {
-            let body: str = XML_DECL
-            body.push("\n<LocationConstraint xmlns=\"${S3_XMLNS}\"></LocationConstraint>")
-            http.Response.text(200u16, body).with_content_type("application/xml")
-        },
+        .Ok(_) => bucket_location_response(),
         .Err(e) => store_error_response(e, resource_of(bucket, "")),
     }
+}
+
+priv fn valid_s3_query(query: str) -> bool {
+    let bytes = std.enc.percent_decode_form_bytes(query) ?? return false
+    std.bytes.is_valid_utf8(bytes)
 }
 
 priv fn unsupported_marker_present(query: str) -> bool {
@@ -642,6 +642,9 @@ priv fn unsupported_marker_present(query: str) -> bool {
 }
 
 priv fn unsupported_semantic_response(req: http.Request, query: str, method_id: u32, bucket: str, key: str) -> Option<http.Response> {
+    if query != "" && (query.contains(";") || (query.contains("%") && !valid_s3_query(query))) {
+        return .Some(error_response(400, "InvalidArgument", "Malformed query string", resource_of(bucket, key)))
+    }
     if unsupported_marker_present(query) {
         return Option<http.Response>.Some(error_response(501u16, "NotImplemented", "operation is not implemented", resource_of(bucket, key)))
     }
@@ -650,6 +653,39 @@ priv fn unsupported_semantic_response(req: http.Request, query: str, method_id: 
     }
     if query_present(query, "versionId") {
         return Option<http.Response>.Some(error_response(400u16, "InvalidArgument", "versionId is not supported", resource_of(bucket, key)))
+    }
+    // Missing or empty multipart selectors must never fall through to an
+    // object PUT or DELETE. Both stores share this check before dispatch.
+    let upload = query_present(query, "uploadId")
+    if upload {
+        let .Ok(id) = exact_query(query, "uploadId") else {
+            return .Some(error_response(400, "InvalidArgument", "Ambiguous upload ID", resource_of(bucket, key)))
+        }
+        if id == "" || key == "" {
+            return .Some(error_response(404, "NoSuchUpload", "multipart upload not found", resource_of(bucket, key)))
+        }
+        if query_present(query, "uploads") {
+            return .Some(error_response(400, "InvalidArgument", "Ambiguous multipart operation", resource_of(bucket, key)))
+        }
+    }
+    if method_id == METHOD_PUT && (upload || query_present(query, "partNumber")) {
+        if !upload || !query_present(query, "partNumber") || part_parameter(query, "partNumber", 1, 10000, 0).is_none() {
+            return .Some(error_response(400, "InvalidArgument", "Invalid part number or upload ID", resource_of(bucket, key)))
+        }
+    }
+    if method_id == METHOD_PUT && key != "" && header(req, "x-amz-copy-source") != "" {
+        let resource = resource_of(bucket, key)
+        if header(req, "If-Match") != "" || header(req, "If-None-Match") != "" {
+            return .Some(error_response(501, "NotImplemented", "Copy destination conditions are not supported", resource))
+        }
+        let (source_bucket, source_key) = parse_copy_source(header(req, "x-amz-copy-source"))
+        if validate_bucket_name(source_bucket).is_err() || validate_key(source_key).is_err() {
+            return .Some(error_response(400, "InvalidArgument", "Invalid copy source", resource))
+        }
+        let directive = std.text.upper(header(req, "x-amz-metadata-directive").trim())
+        if directive != "" && directive != "COPY" && directive != "REPLACE" {
+            return .Some(error_response(400, "InvalidArgument", "invalid metadata directive", resource))
+        }
     }
     let kms: str = header(req, "X-Amz-Server-Side-Encryption")
     if std.text.eq_ignore_ascii_case(kms, "aws:kms") || std.text.eq_ignore_ascii_case(kms, "aws:kms:dsse") {
@@ -699,44 +735,39 @@ priv fn op_delete_bucket(mut s: StoreState, bucket: str) -> http.Response needs 
     }
 }
 
+priv fn list_options(bucket: str, query: str) -> Result<ListOptions, http.Response> {
+    let v2 = query_str(query, "list-type") == "2"
+    let raw = query_u64(query, "max-keys", 0)
+    let token = query_str(query, if v2 { "continuation-token" } else { "marker" })
+    if v2 && token != "" && validate_key(token).is_err() {
+        return .Err(error_response(400, "InvalidArgument", "Invalid continuation token", resource_of(bucket, "")))
+    }
+    .Ok(ListOptions {
+        prefix: query_str(query, "prefix"), delimiter: query_str(query, "delimiter"),
+        continuation_token: token, max_keys: if raw == 0 || raw > 1000 { 1000 } else { raw },
+        start_after: query_str(query, "start-after"),
+    })
+}
+
+priv fn list_response(bucket: str, query: str, opts: ListOptions, result: ListResult) -> http.Response {
+    let v2 = query_str(query, "list-type") == "2"
+    let encode = query_str(query, "encoding-type") == "url"
+    let xml = list_objects_xml(bucket, result, opts.prefix, opts.delimiter, opts.max_keys, v2, query_str(query, "marker"), encode)
+    http.Response.text(200, xml).with_content_type("application/xml")
+}
+
 priv fn op_list_objects(s: StoreState, bucket: str, query: str) -> http.Response {
-    let prefix: str = query_str(query, "prefix")
-    let delimiter: str = query_str(query, "delimiter")
-    let v2: bool = query_str(query, "list-type") == "2"
-    let raw_max: u64 = query_u64(query, "max-keys", 0u64)
-    let max_keys: u64 = if raw_max == 0u64 || raw_max > 1000u64 { 1000u64 } else { raw_max }
-    let continuation: str = query_str(query, "continuation-token")
-    let marker: str = query_str(query, "marker")
-    let start_after: str = query_str(query, "start-after")
-    let encode_url: bool = query_str(query, "encoding-type") == "url"
-    if v2 && continuation != "" {
-        match validate_key(continuation) {
-            .Err(_) => return error_response(400u16, "InvalidArgument", "Invalid continuation token", resource_of(bucket, "")),
-            .Ok(_) => {},
-        }
-    }
-    let opts: ListOptions = ListOptions {
-        prefix: prefix.clone(),
-        delimiter: delimiter.clone(),
-        continuation_token: if v2 { continuation.clone() } else { marker.clone() },
-        max_keys: max_keys,
-        start_after: start_after.clone(),
-    }
+    let opts = match list_options(bucket, query) { .Ok(v) => v, .Err(resp) => return resp }
     match list_objects(s, bucket, opts) {
-        .Ok(result) => http.Response.text(200u16, list_objects_xml(bucket, result, prefix, delimiter, max_keys, v2, marker, encode_url)).with_content_type("application/xml"),
+        .Ok(result) => list_response(bucket, query, opts, result),
         .Err(e) => store_error_response(e, resource_of(bucket, "")),
     }
 }
 
 priv fn op_copy_object(mut s: StoreState, info: S3Request) -> http.Response needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let (source_bucket, source_key) = parse_copy_source(info.copy_source)
-    let opts: CopyOptions = CopyOptions {
-        source_if_match: info.copy_if_match.clone(),
-        source_if_none_match: info.copy_if_none_match.clone(),
-        source_if_modified_since: info.copy_if_modified_since.clone(),
-        source_if_unmodified_since: info.copy_if_unmodified_since.clone(),
-    }
-    let replace_metadata: bool = std.text.upper(std.text.trim(info.metadata_directive)) == "REPLACE"
+    let opts = info.conditions.clone()
+    let replace_metadata: bool = info.metadata_directive == "REPLACE"
     let copy_content_type: str = if info.content_type != "" { info.content_type.clone() } else { DEFAULT_CONTENT_TYPE.clone() }
     let request: CopyRequest = CopyRequest {
         source_bucket,
@@ -774,42 +805,54 @@ priv fn check_content_md5(value: str, body: [u8], resource: str) -> Option<http.
     Option<http.Response>.None
 }
 
-/// Applies conditional GET/HEAD preconditions against an object's validators.
-/// Returns a 412 or 304 response when the request must not return the body.
-priv fn check_read_preconditions(info: S3Request, meta: ObjectMeta, resource: str) -> Option<http.Response> {
-    if info.if_match != "" && !etag_header_matches(info.if_match, meta.etag, false) {
-        return Option<http.Response>.Some(error_response(412u16, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold", resource))
+priv fn request_conditions(req: http.Request, prefix: str) -> CopyOptions {
+    CopyOptions {
+        source_if_match: header(req, "${prefix}If-Match"),
+        source_if_none_match: header(req, "${prefix}If-None-Match"),
+        source_if_modified_since: header(req, "${prefix}If-Modified-Since"),
+        source_if_unmodified_since: header(req, "${prefix}If-Unmodified-Since"),
     }
-    if info.if_none_match != "" && etag_header_matches(info.if_none_match, meta.etag, true) {
-        let resp: http.Response = http.Response.empty(304u16)
-            .with_header("ETag", meta.etag.clone())
-            .with_header("Last-Modified", http_date(meta.last_modified))
-        return Option<http.Response>.Some(resp)
-    }
-    Option<http.Response>.None
 }
+
+priv fn check_read_preconditions(conditions: CopyOptions, meta: ObjectMeta, resource: str) -> Option<http.Response> {
+    match object_condition(conditions, meta.etag, meta.last_modified) {
+        .Satisfied => .None,
+        .NotModified => .Some(with_read_validators(http.Response.empty(304), meta)),
+        .Failed => .Some(error_response(412, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold", resource)),
+    }
+}
+
+priv fn check_part_checksum(alg: str, value: str, body: [u8], resource: str) -> Option<http.Response> {
+    if resolve_put_checksum(false, alg, value, body) is .Err(e) {
+        return Option.Some(store_error_response(e, resource))
+    }
+    Option.None
+}
+
+priv fn part_response(etag: str, alg: str, value: str) -> http.Response {
+    let resp = http.Response.empty(200u16).with_header("ETag", etag)
+    if alg != "" && value != "" {
+        return resp.with_header("x-amz-checksum-${std.text.lower(alg)}", value)
+    }
+    resp
+}
+
 priv fn op_put_object(mut s: StoreState, move info: S3Request) -> http.Response needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
-    if info.copy_source == "" {
+    let upload_id = query_str(info.query, "uploadId")
+    if info.copy_source == "" || upload_id != "" {
         match check_content_md5(info.content_md5, info.body, resource_of(info.bucket, info.key)) {
             .Some(err_resp) => return err_resp,
             .None => {},
         }
     }
-    let upload_id: str = query_str(info.query, "uploadId")
     if upload_id != "" {
+        if check_part_checksum(info.checksum_algorithm, info.checksum_value, info.body, resource_of(info.bucket, info.key)) is .Some(resp) { return resp }
         let part_number: u64 = query_u64(info.query, "partNumber", 0u64)
         match upload_part(mut s, upload_id, part_number, move info.body) {
             .Ok(part) => {
                 match persist_or_error(mut s) {
                     .Some(err_resp) => err_resp,
-                    .None => {
-                        let resp: http.Response = http.Response.empty(200u16).with_header("ETag", part.etag)
-                        if info.checksum_algorithm != "" && info.checksum_value != "" {
-                            let alg: str = std.text.lower(info.checksum_algorithm)
-                            resp = resp.with_header("x-amz-checksum-${alg}", info.checksum_value)
-                        }
-                        resp
-                    },
+                    .None => part_response(part.etag, info.checksum_algorithm, info.checksum_value),
                 }
             },
             .Err(e) => store_error_response(e, resource_of(info.bucket, info.key)),
@@ -824,8 +867,8 @@ priv fn op_put_object(mut s: StoreState, move info: S3Request) -> http.Response 
             checksum_algorithm: info.checksum_algorithm.clone(),
             checksum_value: info.checksum_value.clone(),
             compute_checksum: false,
-            if_match: info.if_match.clone(),
-            if_none_match: info.if_none_match.clone(),
+            if_match: info.conditions.source_if_match.clone(),
+            if_none_match: info.conditions.source_if_none_match.clone(),
             guard_present: false,
             guard_absent: false,
             guard_fingerprint: "",
@@ -846,26 +889,30 @@ priv fn op_put_object(mut s: StoreState, move info: S3Request) -> http.Response 
     }
 }
 
+priv fn object_response(move entry: ObjectEntry, range_header: str, resource: str) -> http.Response {
+    let total: u64 = entry.data.len()
+    if range_header != "" {
+        if parse_range(range_header, total) is .Some(range) {
+            let (start, end) = range
+            let body: Vec<u8> = entry.data.slice(start, end)
+            let resp: http.Response = meta_headers(206u16, move body, entry.meta, false, false)
+            let content_range: str = "bytes ${start}-${end - 1u64}/${total}"
+            return resp.with_header("Content-Range", content_range)
+        }
+        let out_of_range: http.Response = error_response(416u16, "InvalidRange", "The requested range is not satisfiable", resource)
+        return out_of_range.with_header("Content-Range", "bytes */${total}")
+    }
+    meta_headers(200u16, move entry.data, entry.meta, false, true)
+}
+
 priv fn op_get_object(s: StoreState, info: S3Request) -> http.Response needs { std.sys.Fs } {
     match get_object(s, info.bucket, info.key) {
         .Ok(entry) => {
-            match check_read_preconditions(info, entry.meta, resource_of(info.bucket, info.key)) {
+            match check_read_preconditions(info.conditions, entry.meta, resource_of(info.bucket, info.key)) {
                 .Some(cond_resp) => return cond_resp,
                 .None => {},
             }
-            let total: u64 = entry.data.len()
-            if info.range_header != "" {
-                if parse_range(info.range_header, total) is .Some(range) {
-                    let (start, end) = range
-                    let body: Vec<u8> = entry.data.slice(start, end)
-                    let resp: http.Response = meta_headers(206u16, move body, entry.meta, false, false)
-                    let content_range: str = "bytes ${start}-${end - 1u64}/${total}"
-                    return resp.with_header("Content-Range", content_range)
-                }
-                let out_of_range: http.Response = error_response(416u16, "InvalidRange", "The requested range is not satisfiable", resource_of(info.bucket, info.key))
-                return out_of_range.with_header("Content-Range", "bytes */${total}")
-            }
-            meta_headers(200u16, move entry.data, entry.meta, false, true)
+            object_response(move entry, info.range_header, resource_of(info.bucket, info.key))
         },
         .Err(e) => store_error_response(e, resource_of(info.bucket, info.key)),
     }
@@ -874,7 +921,7 @@ priv fn op_get_object(s: StoreState, info: S3Request) -> http.Response needs { s
 priv fn op_head_object(s: StoreState, info: S3Request) -> http.Response {
     match head_object(s, info.bucket, info.key) {
         .Ok(meta) => {
-            match check_read_preconditions(info, meta, resource_of(info.bucket, info.key)) {
+            match check_read_preconditions(info.conditions, meta, resource_of(info.bucket, info.key)) {
                 .Some(cond_resp) => cond_resp,
                 .None => meta_headers(200u16, Vec.new<u8>(), meta, true, true),
             }
@@ -901,18 +948,14 @@ priv fn op_delete_object(mut s: StoreState, info: S3Request) -> http.Response ne
 }
 
 priv fn op_delete_objects(mut s: StoreState, info: S3Request) -> http.Response needs { std.sys.Fs } {
-    let text: str = std.text.from_utf8_lossy(info.body.view_of())
-    let keys: Vec<str> = xml_tag_values(text, "Key")
-    let quiet_values: Vec<str> = xml_tag_values(text, "Quiet")
-    let quiet: bool = quiet_values.len() > 0u64 && std.text.eq_ignore_ascii_case(quiet_values[0], "true")
-    let result: DeleteManyResult = delete_objects(mut s, info.bucket, keys)
+    let result: DeleteManyResult = delete_objects(mut s, info.bucket, info.delete_keys)
     match result.error {
         .Some(e) => store_error_response(e, resource_of(info.bucket, "")),
         .None => {
             match persist_or_error(mut s) {
                 .Some(err_resp) => err_resp,
                 .None => {
-                    let reported: Vec<str> = if quiet { Vec.new<str>() } else { result.deleted.clone() }
+                    let reported: Vec<str> = if info.delete_quiet { [] } else { result.deleted }
                     http.Response.text(200u16, delete_result_xml(reported)).with_content_type("application/xml")
                 },
             }
@@ -921,6 +964,7 @@ priv fn op_delete_objects(mut s: StoreState, info: S3Request) -> http.Response n
 }
 
 priv fn op_create_multipart(mut s: StoreState, info: S3Request) -> http.Response needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    if s.upload_bucket.len() >= DEFAULT_MAX_MULTIPART_UPLOADS { return storage_quota_error(info.bucket, info.key) }
     let content_type: str = if info.content_type != "" { info.content_type.clone() } else { DEFAULT_CONTENT_TYPE.clone() }
     match create_multipart(
         mut s,
@@ -941,37 +985,27 @@ priv fn op_create_multipart(mut s: StoreState, info: S3Request) -> http.Response
     }
 }
 
+priv fn multipart_response(bucket: str, key: str, meta: ObjectMeta) -> http.Response {
+    let resp = http.Response.text(200u16, complete_multipart_xml(bucket, key, meta)).with_content_type("application/xml")
+    let with_sum = with_checksum_header(move resp, meta)
+    if meta.checksum_algorithm != "" { return with_sum.with_header("x-amz-checksum-type", "FULL_OBJECT") }
+    with_sum
+}
+
 priv fn op_complete_multipart(mut s: StoreState, info: S3Request, upload_id: str) -> http.Response needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
-    let text: str = std.text.from_utf8_lossy(info.body.view_of())
-    let numbers: Vec<str> = xml_tag_values(text, "PartNumber")
-    let etags: Vec<str> = xml_tag_values(text, "ETag")
-    let parts: Vec<PartRef> = Vec.new<PartRef>()
-    let count: u64 = if numbers.len() < etags.len() { numbers.len() } else { etags.len() }
-    for i in 0..count {
-        let number: u64 = try { std.num.parse_u64(numbers[i])? }
-        catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
-        parts.push(PartRef { part_number: number, etag: etags[i].clone() })
-    }
+    let .Some(doc) = mutation_xml(info.body, "CompleteMultipartUpload") else { return malformed_xml(resource_of(info.bucket, info.key)) }
     match complete_multipart(
         mut s,
         upload_id,
-        parts,
+        doc.parts,
         info.checksum_algorithm,
         info.checksum_value,
-        "",
+        info.checksum_type,
     ) {
         .Ok(meta) => {
             match persist_or_error(mut s) {
                 .Some(err_resp) => err_resp,
-                .None => {
-                    let resp: http.Response = http.Response.text(200u16, complete_multipart_xml(info.bucket, info.key, meta)).with_content_type("application/xml")
-                    let with_sum: http.Response = with_checksum_header(move resp, meta)
-                    if meta.checksum_algorithm != "" {
-                        with_sum.with_header("x-amz-checksum-type", "FULL_OBJECT")
-                    } else {
-                        with_sum
-                    }
-                },
+                .None => multipart_response(info.bucket, info.key, meta),
             }
         },
         .Err(e) => store_error_response(e, resource_of(info.bucket, info.key)),
@@ -990,26 +1024,38 @@ priv fn op_abort_multipart(mut s: StoreState, info: S3Request, upload_id: str) -
     }
 }
 
-priv fn op_list_parts(s: StoreState, info: S3Request, upload_id: str) -> http.Response {
-    let marker: u64 = query_u64(info.query, "part-number-marker", 0u64)
-    let max_parts: u64 = query_u64(info.query, "max-parts", 0u64)
+priv fn part_parameter(query: str, name: str, minimum: u64, maximum: u64, fallback: u64) -> Option<u64> {
+    if !query_present(query, name) { return .Some(fallback) }
+    let .Ok(raw) = exact_query(query, name) else { return .None }
+    let n = std.num.parse_u64(raw) ?? return .None
+    if n < minimum || n > maximum { return .None }
+    .Some(n)
+}
+
+priv fn op_list_parts(s: StoreState, bucket: str, key: str, query: str, upload_id: str) -> http.Response {
+    let .Some(marker) = part_parameter(query, "part-number-marker", 0, 10000, 0) else {
+        return error_response(400, "InvalidArgument", "Invalid part-number-marker", resource_of(bucket, key))
+    }
+    let .Some(max_parts) = part_parameter(query, "max-parts", 1, 1000, 1000) else {
+        return error_response(400, "InvalidArgument", "Invalid max-parts", resource_of(bucket, key))
+    }
     match list_parts_page(s, upload_id, marker, max_parts) {
-        .Ok(page) => http.Response.text(200u16, list_parts_xml(info.bucket, info.key, upload_id, page)).with_content_type("application/xml"),
-        .Err(e) => store_error_response(e, resource_of(info.bucket, info.key)),
+        .Ok(page) => http.Response.text(200u16, list_parts_xml(bucket, key, upload_id, page)).with_content_type("application/xml"),
+        .Err(e) => store_error_response(e, resource_of(bucket, key)),
     }
 }
 
-priv fn op_list_uploads(s: StoreState, info: S3Request) -> http.Response {
+priv fn op_list_uploads(s: StoreState, bucket: str, query: str) -> http.Response {
     let opts: ListUploadsOptions = ListUploadsOptions {
-        prefix: query_str(info.query, "prefix"),
-        delimiter: query_str(info.query, "delimiter"),
-        key_marker: query_str(info.query, "key-marker"),
-        upload_id_marker: query_str(info.query, "upload-id-marker"),
-        max_uploads: query_u64(info.query, "max-uploads", 0u64),
+        prefix: query_str(query, "prefix"),
+        delimiter: query_str(query, "delimiter"),
+        key_marker: query_str(query, "key-marker"),
+        upload_id_marker: query_str(query, "upload-id-marker"),
+        max_uploads: query_u64(query, "max-uploads", 0u64),
     }
-    match list_multipart_uploads(s, info.bucket, opts) {
-        .Ok(result) => http.Response.text(200u16, list_uploads_xml(info.bucket, result)).with_content_type("application/xml"),
-        .Err(e) => store_error_response(e, resource_of(info.bucket, "")),
+    match list_multipart_uploads(s, bucket, opts) {
+        .Ok(result) => http.Response.text(200u16, list_uploads_xml(bucket, result)).with_content_type("application/xml"),
+        .Err(e) => store_error_response(e, resource_of(bucket, "")),
     }
 }
 
@@ -1037,7 +1083,7 @@ priv fn handle_s3(mut s: StoreState, move info: S3Request) -> http.Response need
     if info.key == "" {
         if info.method == METHOD_GET {
             if query_present(info.query, "uploads") {
-                return op_list_uploads(s, info)
+                return op_list_uploads(s, info.bucket, info.query)
             }
             return op_list_objects(s, info.bucket, info.query)
         }
@@ -1061,7 +1107,7 @@ priv fn handle_s3(mut s: StoreState, move info: S3Request) -> http.Response need
     let upload_id: str = query_str(info.query, "uploadId")
     if info.method == METHOD_GET {
         if upload_id != "" {
-            return op_list_parts(s, info, upload_id)
+            return op_list_parts(s, info.bucket, info.key, info.query, upload_id)
         }
         return op_get_object(s, info)
     }
@@ -1093,16 +1139,76 @@ pub fn stow_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
     b.add(http.Method.Options, "/*rest", METHOD_OPTIONS)?
 }
 
-priv fn local_object_version(state: std.sync.Shared<std.sync.Mutex<StoreState>>, bucket: str, key: str) -> str {
-    std.sync.Shared.with_mutex<StoreState, str>(state, |mut state_view: StoreState| -> str {
-        match head_object(state_view, bucket.clone(), key.clone()) {
-            .Ok(meta) => meta.version_id,
-            .Err(_) => "",
+priv fn dispatch_local(state: std.sync.Shared<std.sync.Mutex<StoreState>>, config: StowAppConfig, move info: S3Request, upload_id: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    state.with_mutex(|mut local: StoreState| -> http.Response {
+        if upload_id != "" && validate_multipart_upload(local, upload_id, info.bucket, info.key).is_err() {
+            return error_response(404u16, "NoSuchUpload", "multipart upload not found", resource_of(info.bucket, info.key))
         }
+        if check_native_quota(config, local, info, upload_id) is .Some(resp) { return resp }
+        handle_s3(mut local, move info)
     })
 }
 
+/// Staging a part or aborting an upload does not publish an object. Only the
+/// completed mutation invalidates its cache entry and can reach the provider.
+priv fn runthrough_mutation(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mutex<StoreState>>, config: StowAppConfig, move info: S3Request, upload_id: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.sys.Process } {
+    let batch = info.method == METHOD_POST && info.key == "" && query_present(info.query, "delete")
+    if info.key == "" && !batch { return dispatch_local(state, config, move info, upload_id) }
+    let action = upstream_write(rt, info.bucket)
+    let resource = resource_of(info.bucket, info.key)
+    if action is .Refuse {
+        return error_response(403u16, "AccessDenied", "Access Denied: live writes are not permitted by this environment", resource)
+    }
+    let operation = if batch || (info.method == METHOD_DELETE && upload_id == "") { "delete" }
+        else if info.method == METHOD_POST && upload_id != "" { "multipart_complete" }
+        else if info.method == METHOD_PUT && upload_id == "" { if info.copy_source == "" { "put" } else { "copy" } }
+        else { return dispatch_local(state, config, move info, upload_id) }
+    let bucket = info.bucket.clone()
+    let targets: Vec<str> = if batch { info.delete_keys.clone() } else { [info.key.clone()] }
+    let ids: Vec<str> = []
+    if action is .Propagate && !targets.is_empty() {
+        if operation == "multipart_complete" && info.checksum_value != "" {
+            return error_response(501u16, "NotImplemented", "run-through multipart checksum claims are unsupported", resource)
+        }
+        match rt_prepare(mut rt, state, operation, bucket, targets, info.copy_source) {
+            .Ok(prepared) => ids = prepared,
+            .Err(err) => return store_error_response(err, resource),
+        }
+    }
+    // A deletion must not reveal a stale cache copy. A replacement is
+    // authoritative once published, so retain cached bytes through all
+    // validation and any failure before the local commit.
+    if operation == "delete" {
+        if rt_invalidate_deletes(mut rt, bucket, targets) is .Err(e) {
+            if !ids.is_empty() && !rt_finish(mut rt, state, ids, false) { return store_error_response(journal_error(), resource) }
+            return store_error_response(e, resource)
+        }
+    }
+    let response = dispatch_local(state, config, move info, upload_id)
+    let committed = response.status >= 200 && response.status < 300
+    if committed && operation != "delete" && rt_remove_entry(mut rt, bucket, targets[0]).is_err() {
+        // Leave the prepared version for retry, which invalidates again
+        // before sending it. Readers already prefer this local object.
+        return committed_error(resource)
+    }
+    if !committed && !ids.is_empty() && state.with_mutex(|mut local: StoreState| -> bool { local.reopen_required }) {
+        // Metadata may already have been renamed. Startup will reconcile
+        // the prepared record against the version it actually opens.
+        return response
+    }
+    if !ids.is_empty() && !rt_finish(mut rt, state, ids, committed) {
+        if committed { return committed_error(resource) }
+        return store_error_response(journal_error(), resource)
+    }
+    response
+}
+
+priv fn committed_error(resource: str) -> http.Response {
+    error_response(500, "InternalError", "The local mutation completed but a follow-up step failed; verify the outcome before retrying", resource)
+}
+
 pub fn handle_stow_http(state: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, config: StowAppConfig, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, mut req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.sys.Process } {
+    if http.Request.body_bytes(req).len() > config.max_request_bytes { return request_too_large(req, config) }
     let path_text: str = std.text.from_utf8_lossy(http.Request.path(req))
     let query_text: str = std.text.from_utf8_lossy(http.Request.query(req))
     let origin: str = header(req, "Origin")
@@ -1110,59 +1216,40 @@ pub fn handle_stow_http(state: std.sync.Shared<std.sync.Mutex<StoreState>>, cred
         return preflight_response(config, origin)
     }
     let host_text: str = header(req, "Host")
-    let (path_bucket, path_key) = parse_object_path(path_text)
     let virtual_bucket: Option<str> = if config.base_host != "" {
         bucket_from_base_host(host_text, config.base_host)
     } else {
         bucket_from_virtual_host(host_text)
     }
-    let (bucket, key) = match virtual_bucket {
-        .Some(virtual_bucket) => {
-            if path_text == "/" {
-                (virtual_bucket.clone(), "")
-            } else if path_text.starts_with("/") {
-                (virtual_bucket.clone(), path_text[1u64..path_text.len()].clone())
-            } else {
-                (virtual_bucket.clone(), path_text.clone())
-            }
-        },
-        .None => (path_bucket, path_key),
-    }
+
     let method_id: u32 = method_id_of(req.head.method)
     if !is_admin_path(path_text) && config.read_only && method_id != METHOD_GET && method_id != METHOD_HEAD && method_id != METHOD_OPTIONS {
-        return with_cors(error_response(403u16, "AccessDenied", "Access Denied: write is not permitted by this environment", resource_of(bucket, key)), config, origin)
-    }
-    let mirror_refusal: bool = if !is_admin_path(path_text) && config.mode == "run-through" && config.cache_policy == "mirrorWrites" && config.write_policy != "allowLiveWrites" && key != "" && (method_id == METHOD_PUT || method_id == METHOD_POST || method_id == METHOD_DELETE) {
-        std.sync.Shared.with_mutex<RunthroughRuntime, bool>(runtime, |mut rt: RunthroughRuntime| -> bool {
-            runthrough_upstream_write_refused(rt, bucket.clone())
-        })
-    } else { false }
-    if mirror_refusal {
-        return with_cors(error_response(403u16, "AccessDenied", "Access Denied: live writes are not permitted by this environment", resource_of(bucket, key)), config, origin)
+        return with_cors(error_response(403u16, "AccessDenied", "Access Denied: write is not permitted by this environment", path_text), config, origin)
     }
     if is_admin_path(path_text) {
         if !admin_authorized(config, req, path_text) {
             return with_cors(http.Response.text(404u16, "404 page not found\n").with_content_type("text/plain; charset=utf-8"), config, origin)
         }
+        if path_text == "/_stow/health" { return with_cors(admin_health(method_id), config, origin) }
         if config.mode == "run-through" && method_id == METHOD_POST && path_text == "/_stow/outbox/retry" {
-            let ok: bool = std.sync.Shared.with_mutex<RunthroughRuntime, bool>(runtime, |mut rt: RunthroughRuntime| -> bool {
-                runthrough_retry_outbox(mut rt)
-            })
-            let status: u16 = if ok { 200u16 } else { 500u16 }
-            return with_cors(http.Response.text(status, "{\"status\":\"ok\"}\n").with_content_type("application/json"), config, origin)
+            let ok = outbox_retry_once(state, runtime)
+            let resp = if ok { http.Response.text(200, "{\"status\":\"ok\"}\n") }
+                else { http.Response.text(500, "{\"status\":\"error\"}\n") }
+            return with_cors(resp.with_content_type("application/json"), config, origin)
         }
         if config.mode == "run-through" && method_id == METHOD_POST && path_text == "/_stow/outbox/discard" {
             let id: str = std.text.trim(query_str(query_text, "id"))
             if id == "" {
                 return with_cors(http.Response.text(400u16, "id is required\n").with_content_type("text/plain; charset=utf-8"), config, origin)
             }
-            let outcome: u64 = std.sync.Shared.with_mutex<RunthroughRuntime, u64>(runtime, |mut rt: RunthroughRuntime| -> u64 {
+            let outcome = runtime.with_mutex(|mut rt: RunthroughRuntime| -> DiscardResult {
                 runthrough_discard_outbox(mut rt, id)
             })
-            if outcome == 1u64 {
+            if outcome is .Failed { return with_cors(http.Response.text(500, "outbox persistence failed\n"), config, origin) }
+            if outcome is .Removed {
                 return with_cors(http.Response.text(200u16, "{\"status\":\"ok\"}\n").with_content_type("application/json"), config, origin)
             }
-            if outcome == 2u64 {
+            if outcome is .Claimed {
                 return with_cors(http.Response.text(409u16, "outbox entry is currently claimed\n").with_content_type("text/plain; charset=utf-8"), config, origin)
             }
             return with_cors(http.Response.text(404u16, "outbox entry was not found\n").with_content_type("text/plain; charset=utf-8"), config, origin)
@@ -1188,9 +1275,9 @@ pub fn handle_stow_http(state: std.sync.Shared<std.sync.Mutex<StoreState>>, cred
         },
         .None => {},
     }
-    if body.len() > config.max_request_bytes {
-        let message: str = "Your proposed upload exceeds the maximum allowed object size of ${config.max_request_bytes} bytes"
-        return with_cors(error_response(400u16, "EntityTooLarge", message, resource_of(bucket, key)), config, origin)
+    let (bucket, key) = match s3_target(path_text, virtual_bucket) {
+        .Ok(target) => target,
+        .Err(e) => return with_cors(store_error_response(e, path_text), config, origin),
     }
     match unsupported_semantic_response(req, query_text, method_id, bucket, key) {
         .Some(resp) => return with_cors(resp, config, origin),
@@ -1205,54 +1292,22 @@ pub fn handle_stow_http(state: std.sync.Shared<std.sync.Mutex<StoreState>>, cred
     }
     // Run-through listing merges local objects with upstream (or cache) objects.
     if config.mode == "run-through" && method_id == METHOD_GET && key == "" && !query_present(query_text, "uploads") {
-        let list_prefix: str = query_str(query_text, "prefix")
-        let list_delimiter: str = query_str(query_text, "delimiter")
-        let list_v2: bool = query_str(query_text, "list-type") == "2"
-        let raw_max_keys: u64 = query_u64(query_text, "max-keys", 0u64)
-        let max_keys_page: u64 = if raw_max_keys == 0u64 || raw_max_keys > 1000u64 { 1000u64 } else { raw_max_keys }
-        let list_continuation: str = query_str(query_text, "continuation-token")
-        let list_marker: str = query_str(query_text, "marker")
-        let list_start_after: str = query_str(query_text, "start-after")
-        let list_encode_url: bool = query_str(query_text, "encoding-type") == "url"
-        if list_v2 && list_continuation != "" && validate_key(list_continuation).is_err() {
-            return with_cors(error_response(400u16, "InvalidArgument", "Invalid continuation token", resource_of(bucket, "")), config, origin)
+        let opts = match list_options(bucket, query_text) {
+            .Ok(v) => v,
+            .Err(resp) => return with_cors(resp, config, origin),
         }
-        let local_list: Result<Vec<ObjectMeta>, StoreError> = std.sync.Shared.with_mutex<StoreState, Result<Vec<ObjectMeta>, StoreError>>(state, |mut state_view: StoreState| -> Result<Vec<ObjectMeta>, StoreError> {
-            validate_bucket_name(bucket)?
-            let bi: u64 = bucket_index_or_fail(state_view, bucket)?
-            let items: Vec<ObjectMeta> = Vec.new<ObjectMeta>()
-            for o in state_view.buckets[bi].objects {
-                if list_prefix != "" && !o.meta.key.starts_with(list_prefix) { continue }
-                items.push(clone_meta(o.meta))
-            }
-            Result<Vec<ObjectMeta>, StoreError>.Ok(items)
+        let result = state.with_mutex(|mut local: StoreState| -> Result<ListResult, StoreError> {
+            list_objects(local, bucket, opts)
         })
-        let local_items: Vec<ObjectMeta> = match local_list {
-            .Ok(value) => value,
+        let local = match result {
+            .Ok(v) => v,
             .Err(e) => return with_cors(store_error_response(e, resource_of(bucket, "")), config, origin),
         }
-        let remote_items: Vec<ObjectMeta> = std.sync.Shared.with_mutex<RunthroughRuntime, Vec<ObjectMeta>>(runtime, |mut rt: RunthroughRuntime| -> Vec<ObjectMeta> {
-            runthrough_list_metas(rt, bucket, list_prefix)
+        let remote = runtime.with_mutex(|mut rt: RunthroughRuntime| -> ListResult {
+            runthrough_list_page(rt, bucket, opts)
         })
-        let merged: Vec<ObjectMeta> = Vec.new<ObjectMeta>()
-        for item in local_items { merged.push(clone_meta(item)) }
-        for item in remote_items {
-            let seen: bool = false
-            for existing in merged {
-                if existing.key == item.key { seen = true; break }
-            }
-            if !seen { merged.push(clone_meta(item)) }
-        }
-        let opts: ListOptions = ListOptions {
-            prefix: list_prefix.clone(),
-            delimiter: list_delimiter.clone(),
-            continuation_token: if list_v2 { list_continuation.clone() } else { list_marker.clone() },
-            max_keys: max_keys_page,
-            start_after: list_start_after.clone(),
-        }
-        let result: ListResult = paginate_objects(merged, opts)
-        let body_xml: str = list_objects_xml(bucket, result, list_prefix, list_delimiter, max_keys_page, list_v2, list_marker, list_encode_url)
-        return with_cors(http.Response.text(200u16, body_xml).with_content_type("application/xml"), config, origin)
+        let merged = rt_merge_pages(move local, move remote, opts)
+        return with_cors(list_response(bucket, query_text, opts, merged), config, origin)
     }
     // Run-through read-through for GET/HEAD of an object missing locally.
     if config.mode == "run-through" && (method_id == METHOD_GET || method_id == METHOD_HEAD) && key != "" && upload_id_query == "" {
@@ -1273,29 +1328,14 @@ pub fn handle_stow_http(state: std.sync.Shared<std.sync.Mutex<StoreState>>, cred
                 })
                 match resolved {
                     .Ok(entry) => {
-                        let range_spec: str = header(req, "Range")
-                        let body_bytes: Vec<u8> = entry.data.clone()
-                        let status: u16 = 200u16
-                        let meta: ObjectMeta = clone_meta(entry.meta)
-                        if need_body && range_spec != "" {
-                            match parse_range(range_spec, meta.size) {
-                                .Some(bounds) => {
-                                    let (start, end) = bounds
-                                    body_bytes = entry.data[start..end].to_vec()
-                                    status = 206u16
-                                },
-                                .None => return with_cors(error_response(416u16, "InvalidRange", "The requested range is not satisfiable", resource_of(bucket, key)), config, origin),
-                            }
+                        let resource = resource_of(bucket, key)
+                        if check_read_preconditions(request_conditions(req, ""), entry.meta, resource) is .Some(cond) {
+                            return with_cors(cond, config, origin)
                         }
-                        let response: http.Response = meta_headers(status, move body_bytes, meta, method_id == METHOD_HEAD, status != 206u16)
-                        if status == 206u16 {
-                            match parse_range(range_spec, entry.meta.size) {
-                                .Some(bounds) => {
-                                    let (start, end) = bounds
-                                    response = response.with_header("Content-Range", "bytes ${start}-${end - 1u64}/${entry.meta.size}")
-                                },
-                                .None => {},
-                            }
+                        let response = if need_body {
+                            object_response(move entry, header(req, "Range"), resource)
+                        } else {
+                            meta_headers(200, [], entry.meta, true, true)
                         }
                         return with_cors(response, config, origin)
                     },
@@ -1303,6 +1343,7 @@ pub fn handle_stow_http(state: std.sync.Shared<std.sync.Mutex<StoreState>>, cred
                         if e.code == "ObjectNotFound" {
                             return with_cors(error_response(404u16, "NoSuchKey", "The specified key does not exist", resource_of(bucket, key)), config, origin)
                         }
+                        if e.code == "InternalError" { return with_cors(store_error_response(e, resource_of(bucket, key)), config, origin) }
                         return with_cors(error_response(502u16, "BadGateway", "upstream read failed", resource_of(bucket, key)), config, origin)
                     },
                 }
@@ -1311,131 +1352,50 @@ pub fn handle_stow_http(state: std.sync.Shared<std.sync.Mutex<StoreState>>, cred
     }
     let checksums: (str, str) = checksum_pair(req)
     let (checksum_algorithm, checksum_value) = checksums
-    let copy_source_header: str = header(req, "x-amz-copy-source")
-    let quota_key: str = key.clone()
-    let quota_bucket: str = bucket.clone()
-    let quota_incoming: u64 = if method_id == METHOD_PUT && info_key_present(key) && upload_id_query == "" && copy_source_header == "" {
-        body.len()
-    } else { 0u64 }
-    let live_precheck: bool = config.mode == "run-through" && config.write_policy == "allowLiveWrites" && upload_id_query == "" && ((method_id == METHOD_PUT && key != "" && copy_source_header == "") || (method_id == METHOD_DELETE && key != ""))
-    let live_operation: str = if live_precheck { if method_id == METHOD_PUT { "put" } else { "delete" } } else { "" }
-    let live_body: Vec<u8> = if live_precheck && live_operation == "put" { body.clone() } else { Vec.new<u8>() }
-    let live_content_type: str = header(req, "Content-Type")
-    let live_metadata: Vec<MetaPair> = extract_metadata(req)
-    let live_condition_etag: str = if live_precheck {
-        std.sync.Shared.with_mutex<RunthroughRuntime, str>(runtime, |mut rt: RunthroughRuntime| -> str {
-            runthrough_condition_etag(rt, quota_bucket, quota_key)
-        })
-    } else { "" }
-    let live_if_match: str = live_condition_etag.clone()
-    let live_if_none_match: str = if live_precheck && live_operation == "put" && live_condition_etag == "" { "*" } else { "" }
-    let live_previous_version: str = if live_precheck && live_operation != "" {
-        local_object_version(state, quota_bucket.clone(), quota_key.clone())
-    } else { "" }
-    let live_prepared_id: str = if live_precheck && live_operation != "" {
-        std.sync.Shared.with_mutex<RunthroughRuntime, str>(runtime, |mut rt: RunthroughRuntime| -> str {
-            runthrough_outbox_prepare(mut rt, live_operation.clone(), quota_bucket.clone(), quota_key.clone(), live_previous_version.clone(), live_body.clone(), live_content_type.clone(), clone_pairs(live_metadata))
-        })
-    } else { "" }
+    let batch = if method_id == METHOD_POST && key == "" && query_present(query_text, "delete") {
+        match delete_request(body, bucket) {
+            .Ok(doc) => doc,
+            .Err(resp) => return with_cors(resp, config, origin),
+        }
+    } else { MutationXml {} }
+    let copy_source = header(req, "x-amz-copy-source")
+    let copying = method_id == METHOD_PUT && copy_source != ""
+    let directive = std.text.upper(header(req, "x-amz-metadata-directive").trim())
+    let publishing = (method_id == METHOD_PUT && upload_id_query == "" && (!copying || directive == "REPLACE")) ||
+        (method_id == METHOD_POST && query_present(query_text, "uploads"))
+    let metadata: Vec<MetaPair> = if publishing {
+        match extract_metadata(req) {
+            .Ok(pairs) => pairs,
+            .Err(err) => return with_cors(store_error_response(err, resource_of(bucket, key)), config, origin),
+        }
+    } else { [] }
     let info: S3Request = S3Request {
+        delete_keys: batch.keys,
+        delete_quiet: batch.quiet,
         method: method_id,
         path: path_text.clone(),
         query: query_text.clone(),
         bucket,
         key,
         content_type: header(req, "Content-Type"),
-        copy_source: header(req, "x-amz-copy-source"),
-        if_match: header(req, "If-Match"),
-        if_none_match: header(req, "If-None-Match"),
-        copy_if_match: header(req, "x-amz-copy-source-if-match"),
-        copy_if_none_match: header(req, "x-amz-copy-source-if-none-match"),
-        copy_if_modified_since: header(req, "x-amz-copy-source-if-modified-since"),
-        copy_if_unmodified_since: header(req, "x-amz-copy-source-if-unmodified-since"),
+        copy_source,
+        conditions: request_conditions(req, if copying { "x-amz-copy-source-" } else { "" }),
         checksum_algorithm,
         checksum_value,
+        checksum_type: header(req, "x-amz-checksum-type"),
         range_header: header(req, "Range"),
-        metadata: extract_metadata(req),
-        metadata_directive: header(req, "x-amz-metadata-directive"),
+        metadata,
+        metadata_directive: directive,
         content_md5: header(req, "Content-MD5"),
         body,
     }
-    let mutating: bool = method_id == METHOD_PUT || method_id == METHOD_POST || method_id == METHOD_DELETE
-    let response: http.Response = std.sync.Shared.with_mutex<StoreState, http.Response>(state, |mut state: StoreState| -> http.Response {
-        if config.max_bytes > 0u64 || config.max_objects > 0u64 {
-            let incoming: u64 = quota_incoming
-            let check: bool = false
-            if method_id == METHOD_PUT && quota_key.len > 0u64 && upload_id_query == "" {
-                if copy_source_header != "" {
-                    let (source_bucket, source_key) = parse_copy_source(copy_source_header)
-                    if find_bucket(state, source_bucket) is .Some(bi) {
-                        if find_object(state.buckets[bi], source_key) is .Some(oi) {
-                            incoming = state.buckets[bi].objects[oi].meta.size
-                            check = true
-                        }
-                    }
-                } else {
-                    check = true
-                }
-            }
-            if method_id == METHOD_POST && quota_key.len > 0u64 && upload_id_query != "" {
-                match find_upload_loc(state, upload_id_query) {
-                    .Some(loc) => {
-                        let (ubi, uui) = loc
-                        let xml_text: str = std.text.from_utf8_lossy(info.body)
-                        let part_numbers: Vec<str> = xml_tag_values(xml_text, "PartNumber")
-                        let total: u64 = 0u64
-                        let matched: bool = false
-                        for part_text in part_numbers {
-                            let number: Option<u64> = try { Option<u64>.Some(std.num.parse_u64(std.text.trim(part_text))?) }
-                                catch { std.Malformed { .. } => Option<u64>.None, std.Overflow { .. } => Option<u64>.None }
-                            if number is .Some(wanted) {
-                                for pi in 0..state.buckets[ubi].uploads[uui].parts.len() {
-                                    if state.buckets[ubi].uploads[uui].parts[pi].part_number == wanted {
-                                        total += state.buckets[ubi].uploads[uui].parts[pi].size
-                                        matched = true
-                                    }
-                                }
-                            }
-                        }
-                        if matched {
-                            incoming = total
-                            check = true
-                        }
-                    },
-                    .None => {},
-                }
-            }
-            if check {
-                match quota_violation(config, state, quota_bucket, quota_key, incoming) {
-                    .Some(resp) => return resp,
-                    .None => {},
-                }
-            }
-        }
-        handle_s3(mut state, move info)
-    })
-    if config.mode == "run-through" && mutating && quota_key != "" && response.status >= 200u16 && response.status < 300u16 {
-        let _ = std.sync.Shared.with_mutex<RunthroughRuntime, ()>(runtime, |mut rt: RunthroughRuntime| -> () {
-            runthrough_invalidate(mut rt, quota_bucket, quota_key)
+    let mutating = method_id == METHOD_PUT || method_id == METHOD_POST || method_id == METHOD_DELETE
+    let response = if config.mode == "run-through" && mutating {
+        runtime.with_mutex(|mut rt: RunthroughRuntime| -> http.Response {
+            runthrough_mutation(mut rt, state, config, move info, upload_id_query)
         })
-        if live_prepared_id != "" {
-            let succeeded: bool = response.status >= 200u16 && response.status < 300u16
-            let committed_version: str = if succeeded {
-                if live_operation == "delete" { live_previous_version.clone() } else { local_object_version(state, quota_bucket.clone(), quota_key.clone()) }
-            } else { "" }
-            let prepared_id: str = live_prepared_id.clone()
-            let _ = std.sync.Shared.with_mutex<RunthroughRuntime, ()>(runtime, |mut rt: RunthroughRuntime| -> () {
-                if succeeded {
-                    let _ = runthrough_outbox_commit_prepared(mut rt, prepared_id.clone(), committed_version.clone())
-                } else {
-                    runthrough_outbox_discard_prepared(mut rt, prepared_id.clone())
-                }
-            })
-        } else if live_precheck && live_operation != "" {
-            let _ = std.sync.Shared.with_mutex<RunthroughRuntime, ()>(runtime, |mut rt: RunthroughRuntime| -> () {
-                runthrough_outbox_enqueue(mut rt, live_operation, quota_bucket, quota_key, live_body, live_content_type, live_metadata, live_if_match, live_if_none_match)
-            })
-        }
+    } else {
+        dispatch_local(state, config, move info, upload_id_query)
     }
     with_cors(response, config, origin)
 }
@@ -1476,36 +1436,6 @@ pub layer StowWorkerConfigured(state: std.sync.Shared<std.sync.Mutex<StoreState>
     fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         http.Outcome.Reply(handle_stow_http(state, creds, config, runtime, mut req))
     }
-}
-
-
-priv fn info_key_present(key: str) -> bool {
-    key.len > 0u64
-}
-
-/// Checks a put/copy against the configured byte and object quotas.
-pub fn quota_violation(config: StowAppConfig, s: StoreState, bucket: str, key: str, incoming: u64) -> Option<http.Response> {
-    let bi: u64 = match find_bucket(s, bucket) {
-        .Some(index) => index,
-        .None => return Option<http.Response>.None,
-    }
-    let usage: Usage = match scan_object_usage(s, bucket) {
-        .Ok(value) => value,
-        .Err(_) => return Option<http.Response>.None,
-    }
-    let existed: bool = false
-    let existing_size: u64 = 0u64
-    if find_object(s.buckets[bi], key) is .Some(oi) {
-        existed = true
-        existing_size = s.buckets[bi].objects[oi].meta.size
-    }
-    let new_bytes: u64 = usage.bytes() - existing_size + incoming
-    let new_objects: u64 = usage.objects() + if existed { 0u64 } else { 1u64 }
-    if (config.max_bytes > 0u64 && new_bytes > config.max_bytes)
-        || (config.max_objects > 0u64 && new_objects > config.max_objects) {
-        return Option<http.Response>.Some(error_response(507u16, "InsufficientStorage", "The runtime storage quota was exceeded", resource_of(bucket, key)))
-    }
-    Option<http.Response>.None
 }
 
 

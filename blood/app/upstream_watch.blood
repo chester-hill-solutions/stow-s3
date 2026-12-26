@@ -297,16 +297,19 @@ pub fn runthrough_watch_persist(rt: RunthroughRuntime) needs { std.sys.Fs } {
         catch { std.sys.IoError { .. } => false }
 }
 
+/// Only shard zero drives the watcher. Its GET runs outside the mutex; an
+/// intervening write or foreground refresh cancels the matching result.
+priv fn rt_take_prefetch(mut rt: RunthroughRuntime, bucket: str, key: str) -> bool {
+    if rt.watch_fetching == "" || rt.watch_fetching != rt_provenance_identity(bucket, key) { return false }
+    rt.watch_fetching = ""
+    true
+}
+
 priv fn rt_watch_find_prefetch(mut rt: RunthroughRuntime) -> Option<WatchJob> {
     while rt.watch_prefetch && rt.watch_prefetch_queue.len() > 0u64 {
-        let bucket: str = rt.watch_prefetch_queue[0u64].0.clone()
-        let key: str = rt.watch_prefetch_queue[0u64].1.clone()
-        let rest: Vec<(str, str)> = Vec.new<(str, str)>()
-        for i in 1..rt.watch_prefetch_queue.len() {
-            rest.push((rt.watch_prefetch_queue[i].0.clone(), rt.watch_prefetch_queue[i].1.clone()))
-        }
-        rt.watch_prefetch_queue = rest
+        let (bucket, key) = rt.watch_prefetch_queue.remove(0) ?? return .None
         if rt_bucket_allowed(rt, bucket) {
+            rt.watch_fetching = rt_provenance_identity(bucket, key)
             return Option<WatchJob>.Some(WatchJob {
                 prefetch: true,
                 config: rt_watch_config_copy(rt),
@@ -343,8 +346,6 @@ pub fn runthrough_watch_next(mut rt: RunthroughRuntime, buckets: Vec<str>, now_n
     }
     match selected {
         .None => {
-            let idle_due: bool = rt.watch_scopes.len() > 0u64
-            let _ = idle_due
             for offset in 0..rt.watch_scopes.len() {
                 let idx: u64 = (rt.watch_cursor + offset) % rt.watch_scopes.len()
                 if rt.watch_scopes[idx].scan_active { continue }
@@ -435,7 +436,7 @@ pub fn runthrough_watch_apply_page(mut rt: RunthroughRuntime, bucket: str, prefi
         }
         if changed {
             mut_changed += 1u64
-            if rt.watch_prefetch && rt.watch_prefetch_queue.len() < WATCH_PREFETCH_MAX_QUEUE {
+            if rt.watch_prefetch && (rt.max_bytes == 0 || sorted_new[i].size <= rt.max_bytes) && rt.watch_prefetch_queue.len() < WATCH_PREFETCH_MAX_QUEUE {
                 rt.watch_prefetch_queue.push((prefetch_bucket.clone(), sorted_new[i].key.clone()))
             }
         }
@@ -444,7 +445,11 @@ pub fn runthrough_watch_apply_page(mut rt: RunthroughRuntime, bucket: str, prefi
     for old in old_entries {
         if rt_watch_meta_index(sorted_new, old.key) is .None {
             mut_deleted += 1u64
-            rt_remove_entry(mut rt, bucket, old.key)
+            if rt_remove_entry(mut rt, bucket, old.key) is .Err(e) {
+                rt.watch_scopes[idx].scan_active = false
+                runthrough_watch_apply_error(mut rt, bucket, prefix, e.message, now_ns)
+                return
+            }
         }
     }
     rt.watch_scopes[idx].entries = sorted_new
@@ -478,12 +483,13 @@ pub fn runthrough_watch_tick(runtime: std.sync.Shared<std.sync.Mutex<RunthroughR
         if work.prefetch {
             let fetched: Result<ObjectEntry, StoreError> = upstream_get(work.config, work.bucket.clone(), work.key.clone())
             std.sync.Shared.with_mutex<RunthroughRuntime, ()>(runtime, |mut rt: RunthroughRuntime| -> () {
+                if !rt_take_prefetch(mut rt, work.bucket, work.key) { return }
                 match fetched {
                     .Ok(entry) => {
-                        if rt.watch_prefetch {
-                            runthrough_cache_put(mut rt, work.bucket.clone(), work.key.clone(), entry)
-                        }
-                        rt.watch_prefetch_ok += 1u64
+                        if rt.watch_prefetch && (rt.max_bytes == 0 || entry.meta.size <= rt.max_bytes) &&
+                            runthrough_cache_put(mut rt, work.bucket, work.key, entry, true).is_ok() {
+                            rt.watch_prefetch_ok += 1
+                        } else { rt.watch_prefetch_failed += 1 }
                     },
                     .Err(_) => {
                         rt.watch_prefetch_failed += 1u64

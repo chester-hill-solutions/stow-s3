@@ -8,8 +8,10 @@ pub fn lock_dir(dir: str) -> i32 needs { std.sys.Fs } {
     try { std.sys.Fs.make_dir_all(dir)? }
     catch { std.sys.IoError { .. } => return -1i32 }
     let path: str = std.path.join(dir, ".stow.lock")
-    let file: std.os.Fd = try { std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreate)? }
+    let file: std.os.Fd = try { std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNoFollow)? }
     catch { std.sys.IoError { .. } => return -2i32 }
+    let regular = try { std.sys.Fs.stat_fd(file)?.kind is .File } catch { std.sys.IoError { .. } => false }
+    if !regular { std.sys.Fs.close_quiet(move file); return -2i32 }
     try { std.sys.Fs.lock(file, std.os.FlockMode.ExclusiveNonBlocking)? }
     catch { std.sys.IoError { .. } => {
         std.sys.Fs.close_quiet(move file)

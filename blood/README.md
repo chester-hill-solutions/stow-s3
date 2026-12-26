@@ -4,8 +4,9 @@ This directory contains the Blood implementation of Stow: the object-store
 backend (also compiled to a C-ABI static library linked into the Go API surface
 through `internal/storage/blood`) and the standalone Blood application,
 `stow_blood.main`, that implements the S3-compatible HTTP server, CLI, workspace
-commands, MCP profiles and the static marketing-site preview server. The Go server and CLI have been removed; Go remains
-one of the public API surfaces (`pkg/stow`) alongside TypeScript and Python.
+commands, MCP profiles and the static marketing-site preview server. The
+standalone executable builds entirely from Blood. Go remains a public API
+through `pkg/stow`, alongside the TypeScript and Python clients.
 
 Blood is fetched and installed from
 <https://github.com/anomalyco/blood>; the project follows the instructions in
@@ -31,20 +32,24 @@ Everything below is implemented in Blood, under `namespace stow_blood`:
 | `core/api.blood` | Public Blood embedding API (`stow_blood.Store`). |
 | `core/lock.blood` | Advisory exclusive directory lock for filesystem stores. |
 | `cabi/abi.blood` | The exported C ABI: `stow_blood_abi_version`, `stow_blood_open`, `stow_blood_call`, `stow_blood_call_body`, `stow_blood_get_object`, `stow_blood_get_object_range`, `stow_blood_close`. |
+| `app/admission.blood` | Admission before body buffering, request-size checks and permit release on disconnect. |
+| `app/storage_quota.blood` | Shared byte, object and multipart reservation accounting for both S3 backends. |
 | `app/s3.blood` | The Blood-native S3 HTTP application: routing, SigV4-authenticated request handling, bucket/object/multipart/delete/copy/list handlers, range reads, XML responses and header/metadata mapping. Uses Blood's `pkg/http` server. |
+| `app/s3_xml.blood` | Shared request decoding for batch delete and multipart completion. Checks the document structure and keeps keys, part numbers and ETags within their records. |
 | `app/sigv4.blood` | AWS Signature Version 4 verification for header auth and presigned query URLs, including canonical request construction, payload hashes, credential scope, time skew and signature comparison. |
 | `app/admin_cors.blood` | CORS allowlist/preflight handling and `/_stow/*` admin routes: loopback-or-token authorization, `health`, `status`, `inspect`, Prometheus `metrics`, and local-mode outbox responses. |
 | `app/doctor.blood` | `stow-s3 doctor [--json]`: binary path/version, platform, writable temp directory, memory/filesystem backend round-trip, upstream configuration redaction, and loopback bind/health checks. |
-| `app/upstream.blood` | Upstream S3 client: environment config resolution and redaction, SigV4 request signing, HeadObject/GetObject/ListObjectsV2 calls and XML list parsing. |
+| `app/upstream.blood` | Upstream S3 client: endpoint validation and redaction, redirect policy, SigV4 signing, reads, listings, conditional PUT and DELETE. |
 | `app/runthrough.blood` | Read-through cache runtime: separate cache store, cache entries with TTL/limits/eviction, startup cache-index reconciliation, paginated cache-aware listing, revalidation with stale-if-error fallback, offline reads, upstream provenance that survives cache eviction/restart, and durable outbox ordering/retry/reconciliation with write-ahead prepared intents and startup recovery. |
-| `app/outbox_proto.blood` | Framed protobuf schema-4 outbox journal codec (Go-compatible) including upstream provenance plus Blood payload sidecar extras, with legacy JSON migration support. |
+| `app/outbox_proto.blood` | Framed protobuf schema-4 outbox journal codec (Go-compatible) with durable provenance, ownership checks, coordinated reloads and legacy JSON migration. |
 | `app/prewarm.blood` | `stow-s3 prewarm`: exact-key list parsing (comma/file/comment/dedupe/pattern refusal), online fetch into the cache through the run-through runtime, offline cache reporting, and JSON result summary. |
 | `app/mcp.blood` | `stow-s3 mcp` object profile: newline-delimited JSON-RPC 2.0 on stdio or streamable HTTP with the five bounded object tools (`stow_object_read_for_save`, `stow_object_save`, `stow_object_resolve_save`, `stow_object_release_observation`, `stow_object_capabilities`), guarded saves, request-key replay/resolve, observation tokens and the read-only browser resource. |
 | `app/mcp_workspace.blood`, `app/mcp_workspace_files.blood`, `app/mcp_workspace_handoff.blood` | `stow-s3 mcp` workspace profile: inspect, checkpoints, file resources/editing with binary MIME/blob content, 64-entry/5-minute observation tokens, bounded paged directory observations, handoff export/adopt, browser resource, reader/session/checkpoint locks, recovery-hold enforcement and request-key receipts. |
 | `app/mcp_browser.blood`, `app/browser_asset.blood` | Shared embedded read-only browser UI for the object and workspace MCP profiles: gzip/base64 asset decoding, Go-compatible `_meta.ui` response, workspace overview bootstrap injection, and resource serving for `ui://stow/browser-v1` / `ui://stow/workspace-browser-v1`. `extensions/stow/build.mjs` regenerates the asset files and checks them with `--check`. |
 | `app/workspace_backend.blood` | Workspace registry (Go-compatible `<registry>/<id>.json` entries, `.stow` identity manifest/index, team partitions), `prepare`/`list`/`resume`/`destroy` with task manifests, limits, TTL and handoff resume. |
 | `app/workspace_checkpoints.blood` | `workspace checkpoint`, `preview`, `restore`, `diff`, `export`, `import`, `handoff`, `adopt`, `prune`/`collect` and `serve` over Go-compatible manifests and archives. |
-| `app/workspace_serve.blood`, `app/workspace_serve_s3.blood` | `workspace serve` over `BoundServer` + `Exchange` with signal drain, parent watch and loopback admin routes. Serves the full workspace S3 surface: object CRUD, ranges, copy with metadata replacement, batch delete, conditionals, checksums, multipart staging under `.stow` with completion/abort/listing, quota enforcement with `--max-bytes`/`--max-objects` overrides, authority masks and host-file reconciliation. |
+| `app/workspace_paths.blood`, `app/workspace_index.blood`, `app/workspace_multipart.blood` | Confined reads, logical keys, v3 metadata and the multipart staging format shared with Go. |
+| `app/workspace_serve.blood`, `app/workspace_serve_s3.blood` | `workspace serve` over the same sharded `BoundServer` + `Exchange` + `WorkerPool` stack as `serve`, with signal drain, parent watch and loopback admin routes. Serves the full workspace S3 surface: object CRUD, ranges, copy with metadata replacement, batch delete, conditionals, checksums, multipart staging under `.stow` with completion/abort/listing, quota enforcement with `--max-bytes`/`--max-objects` overrides, authority masks and host-file reconciliation. |
 | `app/workspace_archive.blood` | Go-compatible checkpoint manifests (path/size/mode/sha256), sensitive-path exclusions, gzip+tar checkpoint archives, verified preview/import and payload integrity checks. |
 | `app/workspace_delta.blood` | Go-compatible delta documents (`base_id`, `target_id`, changes, base64 content) with digest verification, precondition/conflict refusals and checkpoint-producing apply. |
 | `app/mcp_http.blood` | Streamable HTTP MCP transport for object and workspace profiles: loopback/consent/token exposure checks, bearer auth, JSON responses and signal shutdown. |
@@ -109,23 +114,36 @@ handling from the reactor while keeping `GET /_stow/health` and `OPTIONS` on
 it. On POSIX, multiple reactor shards share one listening socket (descriptor
 duplicated per shard; `SO_REUSEPORT` on macOS does not distribute loopback
 connections); the default chooses up to four shards from the task width and
-`--http-shards N` overrides it. Each shard owns its own connection admission and
-worker pool, so `--max-concurrent-requests` bounds one shard, not the whole
-process. `SIGINT`/`SIGTERM` drain all shards; run-through mode retries pending
-outbox entries in the background every second, matching the removed Go worker.
+`--http-shards N` overrides it. Each shard owns its own worker pool, while
+`--max-concurrent-requests` is a process-wide admission cap shared across shards:
+the default is 16. Excess requests receive `503 SlowDown` with `Retry-After: 1`
+before buffering or authentication. Closing an incomplete upload releases
+the permit. `SIGINT` and `SIGTERM` drain all shards. Run-through mode checks
+for due outbox entries at startup and every second.
+
+The default request-body limit is 8 MiB. Declared lengths and buffered
+overflows return S3 `EntityTooLarge`. Blood 0.0.22 handles one case inside
+its HTTP parser: an oversized chunk declaration received after the headers
+can trigger a plain `413` and connection close. Buffering remains bounded
+at the configured limit plus one detection byte. The limit applies only to
+requests.
 
 The application implements path-style S3: `ListBuckets`, `CreateBucket`,
 `HeadBucket`, `DeleteBucket`, `PutObject`, `GetObject` (including byte ranges),
 `HeadObject`, `DeleteObject`, `DeleteObjects`, `CopyObject`, `ListObjectsV2`
 (and basic v1), `CreateMultipartUpload`, `UploadPart`, `ListParts`,
 `CompleteMultipartUpload`, `AbortMultipartUpload`, `ListMultipartUploads`,
-`x-amz-meta-*` metadata and the `/_stow/health` endpoint. The readiness line is
-printed on stdout as `STOW_READY endpoint=… access_key=… secret_key=… mode=local`.
-The Blood app verifies SigV4 header signatures and presigned URLs with
-`--access-key` (default `STOWBLOODACCESSKEY`), `--secret-key` and `--region`
-(default `us-east-1`). With `--ready-fd N` it writes the versioned JSON readiness
-record to that descriptor (as the TypeScript/Python launchers expect); otherwise
-it prints `STOW_READY endpoint=… access_key=… secret_key=… mode=local` on stdout.
+`x-amz-meta-*` metadata and the `/_stow/health` endpoint. Batch deletes and
+multipart completions validate the complete request before changing objects.
+Malformed XML returns `400 MalformedXML`. Missing or ambiguous upload IDs
+cannot turn an upload request into a PUT or DELETE of the published object.
+
+The app verifies SigV4 header signatures and presigned URLs. It generates
+local credentials unless supplied by flags or environment variables. The
+default region is `us-east-1`. With `--ready-fd N` it writes the versioned
+JSON readiness record to that descriptor for the TypeScript and Python
+launchers. Otherwise it prints
+`STOW_READY endpoint=… access_key=… secret_key=… mode=local` on stdout.
 With `--tls-cert FILE --tls-key FILE` it serves TLS 1.3 through Blood's `pkg/tls`
 using `BoundServer.run_tls`; without them it serves plain HTTP on loopback. The
 complete shared S3 conformance suite passes against this binary with
@@ -176,12 +194,18 @@ in sibling directories:
 <data-dir>/parts/<upload-id>/<n>.bin   raw multipart part bodies
 ```
 
-`state.json` stores only metadata (`PersistObject.data` and `PersistPart.data`
-are empty), so mutations stay small and object reads load the body lazily via
-`bodies/` or `read_at` for byte ranges. Version 2 snapshots with inline base64
-bodies are still read and are rewritten as version 3 on the next mutation.
-Writes are atomic replacements through `std.sys.Fs.write_atomic`. Newer
-versions are rejected at load time with `CorruptState`.
+`state.json` holds descriptors. Bodies are loaded on demand; range reads
+check the file type and recorded length before reading the requested bytes.
+Version 2 snapshots with inline base64 bodies migrate on the next write.
+Newer versions are rejected with `CorruptState`.
+
+A mutation stages changed bytes beside the canonical body as
+`<path>.next-<sha256>`. A durable `state.json` replacement commits the
+descriptors, then the staged files are renamed into place. A failure before
+commit restores the previous in-memory snapshot. An interrupted publication
+requires reopening the store. Recovery verifies the length and SHA-256 of
+the staged or already published file before using it. An abort or completion
+records retired upload IDs before reclaiming their parts.
 
 ## Blood embedding API
 
@@ -200,37 +224,71 @@ For a durable store use `Store.open_filesystem(dir)`; every mutating `Store`
 method persists automatically. For the HTTP surface, pass `store.shared()` and
 `Credentials` to the public `stow_blood.StowApp` layer.
 
-## Blood application feature coverage
+## Run-through and prewarm
 
-Ported to the Blood application: `serve`, `doctor`, `site serve`, optional run-through upstream metadata watcher (`--upstream-watch`), CORS configuration,
-`--admin-token`, `prewarm` (online fetch into cache and offline reporting),
-`STOW_MODE`, `STOW_OFFLINE`, `STOW_CACHE_DIR`/`STOW_CACHE_MAX_BYTES`/`STOW_CACHE_MAX_OBJECTS`/`STOW_CACHE_TTL` environment defaults, `--mode run-through` read-through GET/HEAD, cache-aware listing, `--allow-live-writes`
-with a durable JSON outbox, `/_stow/outbox/retry` and `/_stow/outbox/discard`,
-`--mode run-through` read-through GET/HEAD with cache reuse, revalidation,
-stale-if-error fallback, `--offline`, cache limits/TTL, local-mutation
-invalidation and cache counters/cached-key listing in admin status/inspect/metrics, the upstream S3 client and read-through cache runtime,
-`--read-only`, `--host`, `--base-host` virtual-hosted routing, `--allow-insecure-remote` (requires explicit credentials and admin token), `STOW_LOCAL_ACCESS_KEY_ID`/`STOW_LOCAL_SECRET_ACCESS_KEY`, `--parent-pid` (plain and TLS server watch), TLS host binding, storage quotas (`--max-bytes`, `--max-objects`),
-request limits (`--max-request-bytes`, `--max-concurrent-requests`), multi-reactor HTTP sharding (`--http-shards`), the local
-`/_stow/*` admin routes (`health`, `status`, `inspect`, `metrics`), the MCP
-object and workspace profiles over stdio and streamable HTTP (`--object-dir`,
-`--bucket`, `--registry-dir`, `--workspace-id`, `--workspace-files`,
-`--workspace-edit`, `--browser`, `--export-root`, `--adopt-root`), and all 17
-`workspace` verbs. `workspace serve` accepts `--max-bytes`/`--max-objects` overrides (narrowing the persisted quota) and exposes the same workspace S3 surface as the old Go facade, including copy, multipart, batch delete, conditionals, checksums, authority masks and `/_stow/*` diagnostics. The workspace registry, `.stow` identity, checkpoint manifests, tar.gz archives, handoff references/bundles and delta documents are Go-compatible in both directions, and the CLI contract in `conformance/workspace/cases.json` passes against the Blood binary. MCP object and workspace profiles enforce the concurrent-call admission limits and busy responses, including parallel HTTP transport calls and workspace resource/file-tool/page bounds.
+`serve` defaults to local storage. `--mode run-through` enables read-through
+GET/HEAD and merged listings. Local objects take precedence. A page reads a
+bounded upstream window; a continuation can resume after a local-only key.
+`--offline` uses retained entries without contacting the provider. Online
+revalidation compares the upstream validators and can serve an unexpired
+cached object if the provider is unavailable. `--upstream-watch` can maintain
+a listing index and prefetch changed keys. Prefetch preserves the last
+validator observed by a caller.
 
-Persisted workspace authority masks and policy versions survive resume and gate workspace serving; direct CLI capture policy records are enforced. Go `WorkspaceOptions.Policy` and authority callback sources remain part of the Go embedding API surface.
+`serve` and `prewarm` share cache limits, TTL and revalidation settings from
+the environment. Each takes an exclusive lock on every filesystem store it
+opens. Give each concurrent server its own data and cache directories. An object
+larger than the byte limit bypasses the cache; HEAD and prewarm can determine
+this from upstream metadata alone. See the [run-through guide](../docs/guides/run-through.md).
 
-The Blood binary is the only application build. The Go packages remain one public
-API surface alongside TypeScript and Python; Go-format interop (registry,
-checkpoints, archives, outbox, cache state and provenance) is compatible in both
-directions with the Go API surface.
+Live writes require the filesystem backend and explicit consent. For an
+authorized PUT, copy, multipart completion or deletion, Stow prepares an
+intent in `<cache-dir>/outbox.json`, commits locally and binds the intent to
+the resulting version. The journal uses the Go schema-4 framed protobuf
+format and reads legacy JSON. Retries read the authoritative local bytes,
+check the version and use the recorded upstream condition. Parts and aborts
+stay local. An interrupted send is reconciled against remote validators.
+A conditional conflict is terminal. If a response says to verify the outcome
+before retrying, inspect the local object and `/_stow/inspect` first. The
+[durable outbox guide](../docs/guides/outbox.md) describes manual retry and discard.
+
+## Workspaces and MCP
+
+`workspace serve` shares the HTTP admission and signal handling used by
+`serve`. Multiple reads can run together. Mutations serialize the quota and
+precondition checks, object or part update, and index publication across
+shards. The primary bucket and secondary buckets share the workspace budget.
+`--max-bytes` and `--max-objects` can narrow persisted limits. Staged bytes
+count toward `max_bytes`; uploads for one missing key share its reserved
+object slot. Each upload uses one of the `max_multipart_uploads` slots
+(default 1,024) until completion or abort.
+
+The Go and Blood APIs share the v3 `.stow/index.json`, escaped-key layout
+and `.stow/multipart/<upload-id>/upload.json`. Each part is one atomic
+`STOWPART1` descriptor and payload. Reopening checks ownership and lengths
+before accepting requests. Unknown staging data or an exceeded quota blocks
+startup and leaves the uploads available for repair.
+
+The workspace CLI and MCP share checkpoint capture, verification, diff and
+restore logic. Reads resolve paths relative to an open directory and reject
+symbolic links, replaced roots and changed payloads. Keep host writers idle
+during capture. `workspace restore` requires `--checkpoint-id` and a new
+`--root` under an existing directory. It cannot overwrite a live workspace.
+Portable restore and adoption return the recorded working directory under
+the new root, including when that directory is empty.
+The registry, checkpoints, archives, handoff bundles and
+deltas interoperate with the Go API. Persisted policy versions and authority
+masks gate workspace operations. Go `WorkspaceOptions.Policy` and authority
+callbacks remain available to embedders.
+
+The MCP object and workspace profiles support stdio and streamable HTTP.
+They enforce concurrent-call limits and workspace resource, file and page
+bounds. See `conformance/workspace/cases.json` for the workspace CLI contract.
 
 ## Upstream Blood compiler limits and local workarounds
 
-One request remains open upstream in `anomalyco/blood` and is worked around in
-Stow until a toolchain release includes it:
-
-- #2281 (`std.hash.crc64nvme`): `core/checksum.blood` carries the local CRC-64/NVME
-  implementation used by S3 checksum headers and validation.
+#2281 (`std.hash.crc64nvme`): `core/checksum.blood` carries the local CRC-64/NVME
+implementation used by S3 checksum headers and validation.
 
 #2282 (`std.sync.RwLock<T>`) is open upstream, but Stow does not block on it:
 the S3 server uses a `WorkerPool` for request offload and keeps

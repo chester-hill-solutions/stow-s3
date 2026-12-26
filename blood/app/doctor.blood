@@ -33,38 +33,6 @@ priv fn check_failed(check: DoctorCheck, detail: str, message: str) -> DoctorChe
     }
 }
 
-priv fn doctor_env_or_empty(name: str) -> str needs { std.sys.Env } {
-    match std.sys.Env.var(name) {
-        .Some(value) => value,
-        .None => "",
-    }
-}
-
-priv fn doctor_redact_endpoint(raw: str) -> str {
-    let text: str = std.text.trim(raw)
-    let after: str = text.clone()
-    if text.starts_with("https://") {
-        after = text[8u64..text.len()].clone()
-    } else if text.starts_with("http://") {
-        after = text[7u64..text.len()].clone()
-    }
-    let end: u64 = after.len()
-    for sep in ["/", "?", "#"] {
-        let found: Option<u64> = try { Option<u64>.Some(after.find(sep)?) }
-        catch { std.NotFound { .. } => Option<u64>.None }
-        match found {
-            .Some(at) => if at < end { end = at },
-            .None => {},
-        }
-    }
-    let authority: str = after[0u64..end]
-    let at_sign: Option<u64> = try { Option<u64>.Some(authority.find("@")?) } catch { std.NotFound { .. } => Option<u64>.None }
-    match at_sign {
-        .Some(at) => authority[at + 1u64..authority.len()].clone(),
-        .None => authority.clone(),
-    }
-}
-
 priv fn doctor_binary_path() -> DoctorCheck needs { std.sys.Process } {
     let check: DoctorCheck = doctor_check("binary.path", true)
     let path: str = try { std.sys.Process.self_path()? }
@@ -99,7 +67,7 @@ priv fn doctor_platform() -> DoctorCheck needs { std.sys.Env } {
 
 priv fn doctor_temp_dir() -> DoctorCheck needs { std.sys.Env, std.sys.Fs, std.os.Libc } {
     let check: DoctorCheck = doctor_check("tempDir", true)
-    let base: str = doctor_env_or_empty("TMPDIR")
+    let base: str = std.sys.Env.var("TMPDIR").unwrap_or("")
     if std.text.trim(base) == "" {
         base = "/tmp"
     }
@@ -155,21 +123,11 @@ priv fn doctor_backends() -> DoctorCheck needs { std.sys.Clock, std.sys.Random, 
 
 priv fn doctor_s3_upstream() -> DoctorCheck needs { std.sys.Env } {
     let check: DoctorCheck = doctor_check("s3.upstream", false)
-    let endpoint: str = doctor_env_or_empty("STOW_ENDPOINT")
-    if endpoint == "" { endpoint = doctor_env_or_empty("S3_ENDPOINT") }
-    if endpoint == "" { endpoint = doctor_env_or_empty("AWS_ENDPOINT_URL_S3") }
-    if endpoint == "" { endpoint = doctor_env_or_empty("AWS_ENDPOINT_URL") }
-    if endpoint == "" { endpoint = doctor_env_or_empty("AWS_ENDPOINT") }
-    let access: str = doctor_env_or_empty("STOW_ACCESS_KEY_ID")
-    if access == "" { access = doctor_env_or_empty("S3_ACCESS_KEY_ID") }
-    if access == "" { access = doctor_env_or_empty("AWS_ACCESS_KEY_ID") }
-    let secret: str = doctor_env_or_empty("STOW_SECRET_ACCESS_KEY")
-    if secret == "" { secret = doctor_env_or_empty("S3_SECRET_ACCESS_KEY") }
-    if secret == "" { secret = doctor_env_or_empty("AWS_SECRET_ACCESS_KEY") }
-    if std.text.trim(endpoint) == "" || std.text.trim(access) == "" || std.text.trim(secret) == "" {
+    let config = upstream_from_env()
+    if !UpstreamConfig.configured(config) {
         return check_ok(check, "not configured (optional; needed only for run-through mode)")
     }
-    check_ok(check, "configured for ${doctor_redact_endpoint(endpoint)}")
+    check_ok(check, "configured for ${upstream_redact_endpoint(config.endpoint)}")
 }
 
 priv fn doctor_endpoint() -> Vec<DoctorCheck> needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } {
@@ -279,6 +237,12 @@ pub fn run_doctor(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.s
         let arg: str = args[i]
         if arg == "--json" || arg == "-json" {
             as_json = true
+        } else if arg.starts_with("--json=") {
+            let .Some(value) = cli_bool_value(arg["--json=".len()..arg.len()]) else {
+                std.sys.Stdio.eprintln("stow doctor: invalid value for --json")
+                return 2u8
+            }
+            as_json = value
         } else if arg == "--version" || arg == "-version" || arg == "version" {
             print_out("stow-s3 ${STOW_VERSION}\n")
             return 0u8

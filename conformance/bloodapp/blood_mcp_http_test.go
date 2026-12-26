@@ -212,6 +212,7 @@ func TestBloodMCPObjectHTTPExposureRefusals(t *testing.T) {
 	}{
 		{"wildcard needs consent", []string{"--http-addr", "0.0.0.0:0"}, "--allow-insecure-remote"},
 		{"consent needs token", []string{"--http-addr", "192.0.2.1:0", "--allow-insecure-remote"}, "--mcp-token"},
+		{"inline consent needs token", []string{"-http-addr=192.0.2.1:0", "-allow-insecure-remote=true"}, "--mcp-token"},
 		{"blank token", []string{"--http-addr", "127.0.0.1:0", "--mcp-token", "   "}, "--mcp-token"},
 		{"malformed address", []string{"--http-addr", "not-an-address"}, "invalid --http-addr"},
 	}

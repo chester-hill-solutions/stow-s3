@@ -1,0 +1,209 @@
+/// The workspace layout matches internal/storage/workspace/{multipart,part_record}.go.
+/// Each upload has one immutable owner and independently replaceable parts.
+namespace stow_blood;
+
+@derive(std.Json)
+@std.Json(rename_all: "PascalCase")
+priv struct WsUploadOptions {
+    content_type: str,
+    metadata: Option<Map<str, str>>,
+    checksum_algorithm: str,
+    checksum_value: str,
+}
+
+@derive(std.Json)
+priv struct WsUploadOwner {
+    upload_id: str,
+    bucket: str,
+    key: str,
+    initiated: str,
+    options: WsUploadOptions,
+}
+
+priv fn ws_s3_upload_dir(root: str) -> str {
+    std.path.join(std.path.join(root, ".stow"), "multipart")
+}
+
+priv fn ws_s3_part_dir(root: str, id: str) -> str {
+    std.path.join(ws_s3_upload_dir(root), id)
+}
+
+priv fn ws_s3_part_path(root: str, id: str, number: u64) -> str {
+    std.path.join(ws_s3_part_dir(root, id), "part-${number}")
+}
+
+priv fn ws_s3_create_owner(root: str, upload: UploadEntry) -> bool needs { std.sys.Fs } {
+    if validate_upload_id(upload.upload_id).is_err() { return false }
+    let owner = WsUploadOwner {
+        upload_id: upload.upload_id.clone(), bucket: upload.bucket.clone(), key: upload.key.clone(),
+        initiated: upload.initiated.clone(), options: WsUploadOptions {
+            content_type: upload.content_type.clone(), metadata: ws_metadata_map(upload.metadata),
+            checksum_algorithm: upload.checksum_algorithm.clone(), checksum_value: upload.checksum_value.clone(),
+        },
+    }
+    let dir = ws_s3_part_dir(root, upload.upload_id)
+    std.sys.Fs.make_dir_all(ws_s3_upload_dir(root)) ?? return false
+    std.sys.Fs.create_dir_mode(dir, 448u32) ?? return false
+    if ws_write(std.path.join(dir, "upload.json"), std.bytes.of_str(std.json.encode(owner))) { return true }
+    std.sys.Fs.remove_tree(dir) ?? ()
+    false
+}
+
+// Move out of the active namespace before unlinking anything. A failed
+// rename leaves the owner and all acknowledged parts intact for retry.
+priv fn ws_s3_finish_upload(root: str, id: str) -> bool needs { std.sys.Fs } {
+    let retired = std.path.join(std.path.join(root, ".stow"), "finished-${id}")
+    std.sys.Fs.rename(ws_s3_part_dir(root, id), retired) ?? return false
+    std.sys.Fs.remove_tree(retired) ?? ()
+    true
+}
+
+// STOWPART1, little-endian part number, size, seconds, nanos, binary ETag.
+priv const WS_PART_PREFIX: u64 = 47u64
+
+priv fn ws_s3_write_part(path: str, number: u64, data: [u8]) -> Option<str> needs { std.sys.Clock, std.sys.Fs } {
+    let now = std.time.wall_ns().to_u64()
+    let digest = std.crypto.md5(data)
+    let record = std.bytes.Bytes.with_capacity(WS_PART_PREFIX + data.len())
+    record.push_str("STOWPART1")
+    record.push_u16_le(number.to_u16())
+    record.push_u64_le(data.len())
+    record.push_u64_le(now / 1_000_000_000u64)
+    record.push_u32_le((now % 1_000_000_000u64).to_u32())
+    record.push_bytes(digest)
+    record.push_bytes(data)
+    std.sys.Fs.write_atomic(path, record.view_of()) ?? return Option.None
+    Option.Some("\"${std.enc.hex_str(digest)}\"")
+}
+
+priv fn ws_s3_read_part(path: str, number: u64, with_data: bool) -> Option<PartEntry> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow) ?? return Option.None
+    defer std.sys.Fs.close(move fd) ?? ()
+    let stat = std.sys.Fs.stat_fd(fd) ?? return Option.None
+    if !(stat.kind is std.sys.FileKind.File) || stat.len < WS_PART_PREFIX { return Option.None }
+    let header = std.sys.Fs.read_exact_at(fd, 0u64, WS_PART_PREFIX) ?? return Option.None
+    if (std.text.from_utf8_slice(header[0u64..9u64]) ?? "") != "STOWPART1" { return Option.None }
+    if header[9u64].to_u64() + 256u64 * header[10u64].to_u64() != number { return Option.None }
+    let size = std.bytes.load_u64_le(header, 11u64)
+    let seconds = std.bytes.load_u64_le(header, 19u64)
+    let nanos = std.bytes.load_u32_le(header, 27u64).to_u64()
+    if size != stat.len - WS_PART_PREFIX || nanos >= 1_000_000_000u64 { return Option.None }
+    if seconds > (std.i64.MAX.to_u64() - nanos) / 1_000_000_000u64 { return Option.None }
+    let modified = std.time.Timestamp { ns: (seconds * 1_000_000_000u64 + nanos).to_i64() }
+    let etag: str = "\"${std.enc.hex_str(header[31u64..WS_PART_PREFIX])}\""
+    let data: Vec<u8> = if with_data {
+        std.sys.Fs.read_exact_at(fd, WS_PART_PREFIX, size) ?? return Option.None
+    } else { [] }
+    Option.Some(PartEntry { part_number: number, size, last_modified: std.time.format_rfc3339(modified), etag, data })
+}
+
+priv fn ws_s3_load_owner(root: str, id: str) -> Option<UploadEntry> needs { std.sys.Fs } {
+    if validate_upload_id(id).is_err() { return Option.None }
+    let dir = ws_s3_part_dir(root, id)
+    let owner_path = std.path.join(dir, "upload.json")
+    let st = std.sys.Fs.lstat(owner_path) ?? return Option.None
+    if !(st.kind is std.sys.FileKind.File) { return Option.None }
+    let .Some(text) = ws_read_text(owner_path) else { return Option.None }
+    let owner = std.json.decode<WsUploadOwner>(text) ?? return Option.None
+    if owner.upload_id != id || validate_bucket_name(owner.bucket).is_err() || validate_key(owner.key).is_err() { return Option.None }
+    let _ = std.time.parse_rfc3339(owner.initiated) ?? return Option.None
+    let metadata = ws_metadata_pairs(owner.options.metadata)
+    let parts: Vec<PartEntry> = []
+    let entries = std.sys.Fs.list(dir) ?? return Option.None
+    for file in entries {
+        if !file.name.starts_with("part-") { continue }
+        let number = std.num.parse_u64(file.name[5u64..file.name.len()]) ?? return Option.None
+        if number == 0u64 || number > 10000u64 || file.name != "part-${number}" { return Option.None }
+        let .Some(part) = ws_s3_read_part(std.path.join(dir, file.name), number, false) else { return Option.None }
+        parts.push(move part)
+    }
+    Option.Some(UploadEntry {
+        upload_id: id.clone(), bucket: owner.bucket.clone(), key: owner.key.clone(), initiated: owner.initiated.clone(),
+        content_type: owner.options.content_type.clone(), metadata,
+        checksum_algorithm: owner.options.checksum_algorithm.clone(), checksum_value: owner.options.checksum_value.clone(), parts,
+    })
+}
+
+/// Only a missing staging directory means there are no uploads. A missing
+/// owner inside it must block reconciliation, even for another bucket.
+priv fn ws_s3_load_uploads(root: str) -> Option<Vec<UploadEntry>> needs { std.sys.Fs } {
+    let dir = ws_s3_upload_dir(root)
+    let st = try { std.sys.Fs.lstat(dir)? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return Option.Some(Vec.new<UploadEntry>()),
+        std.sys.IoError { .. } => return Option.None,
+    }
+    if !(st.kind is std.sys.FileKind.Dir) { return Option.None }
+    let entries = std.sys.Fs.list(dir) ?? return Option.None
+    let uploads: Vec<UploadEntry> = []
+    for entry in entries {
+        if !(entry.kind is std.sys.FileKind.Dir) { return Option.None }
+        let .Some(owner) = ws_s3_load_owner(root, entry.name) else { return Option.None }
+        uploads.push(move owner)
+    }
+    Option.Some(uploads)
+}
+
+priv fn ws_s3_find_upload(uploads: Vec<UploadEntry>, bucket: str, key: str, id: str) -> Option<u64> {
+    for i in 0..uploads.len() {
+        if uploads[i].upload_id == id && uploads[i].bucket == bucket && uploads[i].key == key { return Option.Some(i) }
+    }
+    Option.None
+}
+
+/// Use the native S3 ordering, markers and XML for both list APIs.
+priv fn ws_s3_list_uploads(ctx: WsServeCtx, key: str, query: str, upload_id: str, head: bool) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let .Some(uploads) = ws_s3_load_uploads(ctx.root) else { return ws_s3_upload_error() }
+    let state = new_state("workspace", ctx.root)
+    if create_bucket(mut state, ctx.bucket).is_err() { return ws_s3_upload_error() }
+    while !uploads.is_empty() {
+        let upload = uploads.pop() ?? break
+        if upload.bucket == ctx.bucket { state.buckets[0u64].uploads.push(move upload) }
+    }
+    rebuild_indexes(mut state)
+    if upload_id != "" && validate_multipart_upload(state, upload_id, ctx.bucket, key).is_err() {
+        return error_response(404u16, "NoSuchUpload", "multipart upload not found", resource_of(ctx.bucket, key))
+    }
+    if head { return http.Response.empty(200u16) }
+    if upload_id != "" { return op_list_parts(state, ctx.bucket, key, query, upload_id) }
+    op_list_uploads(state, ctx.bucket, query)
+}
+
+priv fn ws_s3_upload_error() -> http.Response {
+    error_response(500u16, "InternalError", "Could not access multipart upload state", "")
+}
+
+priv fn ws_s3_check_open(root: str, id: str, bucket: str, max_bytes: u64, max_objects: u64, max_multipart: u64) -> bool needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let identity = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(root, ".stow/manifest.json"), 1_048_576) ?? {
+        std.sys.Stdio.eprintln("workspace: cannot read workspace identity")
+        return false
+    }
+    let cursor = std.json.Cursor.new(identity.view_of())
+    if ws_cursor_u64(cursor, "version") != Option.Some(3u64) ||
+        ws_cursor_str(cursor, "workspace_id") != Option.Some(id.clone()) ||
+        ws_cursor_str(cursor, "bucket") != Option.Some(bucket.clone()) {
+        std.sys.Stdio.eprintln("workspace: workspace identity does not match the registry")
+        return false
+    }
+    if ws_file_save_barrier_message(root, id, bucket) is .Some(message) { std.sys.Stdio.eprintln(message); return false }
+    let .Some(index) = ws_read_index(root) else { std.sys.Stdio.eprintln("workspace: invalid object index"); return false }
+    if validate_bucket_name(bucket).is_err() { std.sys.Stdio.eprintln("workspace: invalid bucket"); return false }
+    let .Some(uploads) = ws_s3_load_uploads(root) else {
+        std.sys.Stdio.eprintln("workspace: invalid multipart upload state")
+        return false
+    }
+    if uploads.len() > max_multipart {
+        std.sys.Stdio.eprintln("workspace: multipart upload quota exceeded (${max_multipart})")
+        return false
+    }
+    let usage = new_quota_usage()
+    quota_stage(mut usage, uploads)
+    if !ws_count_objects(root, bucket, index, mut usage) {
+        std.sys.Stdio.eprintln("workspace: failed to scan stored objects")
+        return false
+    }
+    if quota_exceeds(usage, max_bytes, max_objects) {
+        std.sys.Stdio.eprintln("workspace: storage quota exceeded")
+        return false
+    }
+    true
+}

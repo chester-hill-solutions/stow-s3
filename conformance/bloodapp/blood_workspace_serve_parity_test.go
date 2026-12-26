@@ -1,7 +1,6 @@
 package bloodapp
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -14,32 +13,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
 )
-
-func bloodWorkspaceClientFromReady(t *testing.T, ready map[string]any) (string, *s3.Client) {
-	t.Helper()
-	endpoint, _ := ready["endpoint"].(string)
-	access, _ := ready["access_key_id"].(string)
-	secret, _ := ready["secret_access_key"].(string)
-	if endpoint == "" || access == "" || secret == "" {
-		t.Fatalf("incomplete readiness: %+v", ready)
-	}
-	cfg := aws.Config{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider(access, secret, "")}
-	client := s3.NewFromConfig(cfg, func(o *s3.Options) {
-		o.BaseEndpoint = aws.String(endpoint)
-		o.UsePathStyle = true
-	})
-	return endpoint, client
-}
 
 func bloodAPIErrorCode(t *testing.T, err error) string {
 	t.Helper()
@@ -199,9 +180,7 @@ func TestBloodWorkspaceServeMultipartAndChecksum(t *testing.T) {
 	defer cancel()
 	ready, _ := startBloodWorkspaceServe(t, binary, fixture)
 	_, client := bloodWorkspaceClientFromReady(t, ready)
-	if ready["max_multipart_uploads"] == nil {
-		t.Fatalf("ready missing max_multipart_uploads: %+v", ready)
-	}
+	bloodCheck(t, ready["max_multipart_uploads"] == float64(1024), "default multipart cap=%v", ready["max_multipart_uploads"])
 	bloodWorkspaceCheckMultipartLifecycle(t, ctx, client, fixture)
 	bloodWorkspaceCheckMultipartChecksum(t, ctx, client, fixture)
 }
@@ -280,8 +259,8 @@ func bloodWorkspaceCheckMultipartAbort(t *testing.T, ctx context.Context, client
 	if _, err := os.Stat(filepath.Join(fixture.root, "multi", "aborted.bin")); !os.IsNotExist(err) {
 		t.Fatalf("aborted key exists: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(fixture.root, ".stow", "serve-uploads.json")); err != nil {
-		t.Fatalf("upload registry missing: %v", err)
+	if _, err := os.Stat(filepath.Join(fixture.root, ".stow", "multipart", abortID)); !os.IsNotExist(err) {
+		t.Fatalf("abort left staged state: %v", err)
 	}
 }
 
@@ -347,11 +326,11 @@ func TestBloodWorkspaceServeQuotaFlagsAndEnforcement(t *testing.T) {
 	_, err = client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String(fixture.bucket), Key: aws.String("two.txt"), Body: strings.NewReader("abcd")})
 	bloodMust(t, err, "replace second key")
 
-	// Multipart part staging counts against the byte quota.
-	created, err := client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: aws.String(fixture.bucket), Key: aws.String("large.bin")})
+	// An existing target needs no new slot, but its parts still cost bytes.
+	created, err := client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: aws.String(fixture.bucket), Key: aws.String("two.txt")})
 	bloodMust(t, err, "create quota multipart")
 	_, err = client.UploadPart(ctx, &s3.UploadPartInput{
-		Bucket: aws.String(fixture.bucket), Key: aws.String("large.bin"), UploadId: created.UploadId,
+		Bucket: aws.String(fixture.bucket), Key: aws.String("two.txt"), UploadId: created.UploadId,
 		PartNumber: aws.Int32(1), Body: strings.NewReader("12345"),
 	})
 	if code := bloodAPIErrorCode(t, err); code != "InsufficientStorage" {
@@ -455,7 +434,7 @@ func bloodWorkspaceCheckAdminOutbox(t *testing.T, endpoint string, ready map[str
 		t.Fatalf("unauthenticated retry status=%d", unauthRetry.StatusCode)
 	}
 	req, _ := http.NewRequest(http.MethodPost, endpoint+"/_stow/outbox/retry", nil)
-	req.Header.Set("X-Stow-Admin", aws.ToString(aws.String(ready["secret_access_key"].(string))))
+	req.Header.Set("X-Stow-Admin", ready["secret_access_key"].(string))
 	authRetry, err := http.DefaultClient.Do(req)
 	bloodMust(t, err, "authenticated retry")
 	_ = authRetry.Body.Close()
@@ -487,70 +466,5 @@ func bloodWorkspaceCheckHostReconciliation(t *testing.T, ctx context.Context, cl
 	}
 	if !foundHost {
 		t.Fatalf("host file missing from listing: %+v", listed.Contents)
-	}
-}
-
-func TestBloodWorkspaceServeLegacyFlagsAndSignalShutdown(t *testing.T) {
-	binary := os.Getenv("STOW_BLOOD_APP")
-	if binary == "" {
-		t.Skip("STOW_BLOOD_APP not set")
-	}
-	fixture := prepareBloodWorkspaceServe(t, binary)
-	cmd := exec.Command(binary, "workspace", "serve", "-id", fixture.workspace, "-registry-dir", fixture.registry, "-max-bytes", "6")
-	stdout, err := cmd.StdoutPipe()
-	bloodMust(t, err, "stdout pipe")
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("start workspace serve: %v", err)
-	}
-	ready := bloodReadWorkspaceReady(t, stdout)
-	caps, _ := ready["capabilities"].(map[string]any)
-	if caps["max_bytes"] != float64(6) {
-		t.Fatalf("ready capabilities=%v", caps)
-	}
-	bloodSignalWorkspaceShutdown(t, cmd)
-}
-
-func bloodReadWorkspaceReady(t *testing.T, stdout io.Reader) map[string]any {
-	t.Helper()
-	readyCh := make(chan map[string]any, 1)
-	go func() {
-		line, readErr := bufio.NewReader(stdout).ReadString('\n')
-		if readErr != nil {
-			close(readyCh)
-			return
-		}
-		var ready map[string]any
-		if json.Unmarshal([]byte(line), &ready) == nil {
-			readyCh <- ready
-		}
-	}()
-	select {
-	case ready := <-readyCh:
-		if ready == nil {
-			t.Fatal("workspace serve exited before readiness")
-		}
-		return ready
-	case <-time.After(10 * time.Second):
-		t.Fatal("workspace serve did not report readiness")
-		return nil
-	}
-}
-
-func bloodSignalWorkspaceShutdown(t *testing.T, cmd *exec.Cmd) {
-	t.Helper()
-	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
-		_ = cmd.Process.Kill()
-		t.Fatalf("signal: %v", err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	select {
-	case err := <-done:
-		if err != nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 0 {
-			t.Fatalf("workspace serve shutdown err=%v state=%v", err, cmd.ProcessState)
-		}
-	case <-time.After(8 * time.Second):
-		_ = cmd.Process.Kill()
-		t.Fatal("workspace serve did not exit on signal")
 	}
 }

@@ -17,11 +17,7 @@ priv struct CliOptions {
     max_concurrent_requests: i64,
     http_shards: i64,
     mode: str,
-    offline: bool,
-    cache_dir: str,
-    cache_max_bytes: i64,
-    cache_max_objects: i64,
-    cache_ttl_ns: i64,
+    cache: CacheOptions,
     upstream_watch: bool,
     upstream_watch_interval_ns: i64,
     upstream_watch_trust_ns: i64,
@@ -48,64 +44,63 @@ priv fn print_out(text: str) needs { std.sys.Stdio } {
     catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln(text) }
 }
 
-priv fn parse_port(value: str, fallback: u16) -> u16 {
-    let parsed: Option<u64> = try { Option<u64>.Some(std.num.parse_u64(value)?) }
-    catch { std.Malformed { .. } => Option<u64>.None, std.Overflow { .. } => Option<u64>.None }
-    match parsed {
-        .Some(v) => if v <= 65535u64 { v.to_u16() } else { fallback },
-        .None => fallback,
-    }
-}
-
-priv fn parse_duration_ns(value: str, fallback: i64) -> i64 {
-    let text: str = std.text.trim(value)
+/// Parse the non-negative Go duration syntax used by the legacy CLI, including
+/// compound and fractional units. Native cache settings also accept seconds
+/// without a suffix. Bound every intermediate before converting to nanoseconds.
+priv fn parse_duration_ns(value: str, fallback: i64, bare_seconds: bool = true) -> i64 {
+    let text = value.trim()
     if text == "0" { return 0i64 }
-    if text == "" { return fallback }
-    let unit: str = "s"
-    let digits: str = text.clone()
-    if text.ends_with("ns") {
-        unit = "ns"
-        digits = text[0u64..text.len() - 2u64].clone()
-    } else if text.ends_with("ms") {
-        unit = "ms"
-        digits = text[0u64..text.len() - 2u64].clone()
-    } else if text.ends_with("s") {
-        unit = "s"
-        digits = text[0u64..text.len() - 1u64].clone()
-    } else if text.ends_with("m") {
-        unit = "m"
-        digits = text[0u64..text.len() - 1u64].clone()
-    } else if text.ends_with("h") {
-        unit = "h"
-        digits = text[0u64..text.len() - 1u64].clone()
+    let start: u64 = if text.starts_with("+") { 1 } else { 0 }
+    if start == text.len() { return fallback }
+    let i = start
+    let total: i64 = 0
+    while i < text.len() {
+        let whole = i
+        while i < text.len() && std.text.is_ascii_digit(text.byte(i)) { i += 1 }
+        let has_integer = i != whole
+        let integer = if has_integer { std.num.parse_i64(text[whole..i]) ?? return fallback } else { 0i64 }
+        let fraction = i
+        if i < text.len() && text.byte(i) == '.' {
+            i += 1
+            fraction = i
+            while i < text.len() && std.text.is_ascii_digit(text.byte(i)) { i += 1 }
+        }
+        let end = i
+        if !has_integer && end == fraction { return fallback }
+        while i < text.len() && !std.text.is_ascii_digit(text.byte(i)) && text.byte(i) != '.' { i += 1 }
+        let factor: i64 = match text[end..i] {
+            "ns" => 1,
+            "us" | "µs" | "μs" => 1_000,
+            "ms" => 1_000_000,
+            "s" => 1_000_000_000,
+            "m" => 60_000_000_000,
+            "h" => 3_600_000_000_000,
+            "" if bare_seconds && whole == start && end == text.len() => 1_000_000_000,
+            _ => return fallback,
+        }
+        if integer > (std.i64.MAX - total) / factor { return fallback }
+        total += integer * factor
+        // Fold right to truncate sub-nanosecond digits without a float or
+        // an unbounded decimal accumulator.
+        let sub: i64 = 0
+        let j = end
+        while j > fraction {
+            j -= 1
+            sub = ((text.byte(j).to_i64() - 48) * factor + sub) / 10
+        }
+        if sub > std.i64.MAX - total { return fallback }
+        total += sub
     }
-    let number: Option<i64> = try { Option<i64>.Some(std.num.parse_i64(digits)?) }
-        catch { std.Malformed { .. } => Option<i64>.None, std.Overflow { .. } => Option<i64>.None }
-    let n: i64 = match number { .Some(v) => v, .None => return fallback }
-    if n < 0i64 { return fallback }
-    if unit == "ns" { return n }
-    if unit == "ms" { return n * 1_000_000i64 }
-    if unit == "m" { return n * 60_000_000_000i64 }
-    if unit == "h" { return n * 3_600_000_000_000i64 }
-    n * 1_000_000_000i64
+    total
 }
 
 priv fn parse_i64_arg(value: str, fallback: i64) -> i64 {
-    let parsed: Option<i64> = try { Option<i64>.Some(std.num.parse_i64(value)?) }
-    catch { std.Malformed { .. } => Option<i64>.None, std.Overflow { .. } => Option<i64>.None }
-    match parsed {
-        .Some(v) => v,
-        .None => fallback,
-    }
+    try { std.num.parse_i64(value)? } catch { std.Malformed { .. } => fallback, std.Overflow { .. } => fallback }
 }
 
 priv fn parse_i32(value: str, fallback: i32) -> i32 {
-    let parsed: Option<i64> = try { Option<i64>.Some(std.num.parse_i64(value)?) }
-    catch { std.Malformed { .. } => Option<i64>.None, std.Overflow { .. } => Option<i64>.None }
-    match parsed {
-        .Some(v) => if v >= -2147483648i64 && v <= 2147483647i64 { v.to_i32() } else { fallback },
-        .None => fallback,
-    }
+    let n = parse_i64_arg(value, std.i64.MIN)
+    if n >= -2147483648i64 && n <= 2147483647i64 { n.to_i32() } else { fallback }
 }
 
 priv fn write_ready_fd(fd: i32, payload: str) -> bool needs { std.os.Libc } {
@@ -124,10 +119,10 @@ priv fn startup_banner(cli: CliOptions) -> str needs { std.sys.Env } {
         if upstream.bucket_filter != "" {
             out.push("  upstream bucket filter: ${upstream.bucket_filter}\n")
         }
-        out.push("  cache policy: ${policy_from_env()}\n")
-        out.push("  revalidation: enabled (ETag/Last-Modified)\n")
-        if cli.cache_dir != "" {
-            out.push("  cache dir: ${cli.cache_dir}\n")
+        out.push("  cache policy: ${cli.cache.policy.clone()}\n")
+        out.push(if cli.cache.revalidate { "  revalidation: enabled (ETag/Last-Modified)\n" } else { "  revalidation: disabled\n" })
+        if cli.cache.directory != "" {
+            out.push("  cache dir: ${cli.cache.directory}\n")
         }
         if cli.upstream_watch {
             out.push("  upstream watch: enabled (interval ${cli.upstream_watch_interval_ns / 1_000_000i64}ms prefetch=${if cli.upstream_watch_prefetch { "enabled" } else { "disabled" }})\n")
@@ -135,9 +130,7 @@ priv fn startup_banner(cli: CliOptions) -> str needs { std.sys.Env } {
     } else {
         out.push("  cache policy: none\n")
     }
-    let write_policy: str = if mode == "run-through" {
-        if cli.allow_live_writes { "allowLiveWrites" } else if policy_from_env() == "mirrorWrites" { "mirrorWrites-disabled" } else { "local-only" }
-    } else { "local-only" }
+    let write_policy = effective_write_policy(cli)
     if write_policy == "mirrorWrites" {
         out.push("  WARNING: mirrorWrites propagates supported mutations upstream\n")
     } else if write_policy == "mirrorWrites-disabled" {
@@ -164,7 +157,7 @@ priv fn announce_ready(cli: CliOptions, kind: str, port: u16, scheme: str) -> bo
         let persistent: str = if kind == "filesystem" { "true" } else { "false" }
         let max_bytes_ready: i64 = if cli.max_bytes > 0i64 { cli.max_bytes } else { 0i64 }
         let max_objects_ready: i64 = if cli.max_objects > 0i64 { cli.max_objects } else { 0i64 }
-        let ready_json: str = "{\"protocolVersion\":1,\"binaryVersion\":\"0.4.4\",\"endpoint\":\"${scheme}://127.0.0.1:${port}\",\"region\":\"${cli.signing_region}\",\"accessKeyId\":\"${cli.access_key}\",\"secretAccessKey\":\"${cli.secret_key}\",\"mode\":\"${mode}\",\"backend\":\"${cli.backend}\",\"capabilities\":{\"persistent\":${persistent},\"multipart\":true,\"upstream\":${if mode == "run-through" { "true" } else { "false" }},\"conditionalWrites\":true,\"presignedUrls\":true,\"maxBytes\":${max_bytes_ready},\"maxMultipartUploads\":1024,\"maxObjects\":${max_objects_ready},\"maxRequestBytes\":${cli.max_request_bytes},\"maxConcurrentRequests\":${cli.max_concurrent_requests}}}\n"
+        let ready_json: str = "{\"protocolVersion\":1,\"binaryVersion\":\"${STOW_VERSION}\",\"endpoint\":\"${scheme}://127.0.0.1:${port}\",\"region\":${json_string(cli.signing_region)},\"accessKeyId\":${json_string(cli.access_key)},\"secretAccessKey\":${json_string(cli.secret_key)},\"mode\":\"${mode}\",\"backend\":\"${cli.backend}\",\"capabilities\":{\"persistent\":${persistent},\"multipart\":true,\"upstream\":${if mode == "run-through" { "true" } else { "false" }},\"conditionalWrites\":true,\"presignedUrls\":true,\"maxBytes\":${max_bytes_ready},\"maxMultipartUploads\":${DEFAULT_MAX_MULTIPART_UPLOADS},\"maxObjects\":${max_objects_ready},\"maxRequestBytes\":${cli.max_request_bytes},\"maxConcurrentRequests\":${cli.max_concurrent_requests}}}\n"
         return write_ready_fd(cli.ready_fd, ready_json)
     }
     print_out("STOW_READY endpoint=${scheme}://127.0.0.1:${port} access_key=${cli.access_key} secret_key=${cli.secret_key} mode=${mode}\n")
@@ -174,6 +167,17 @@ priv fn announce_ready(cli: CliOptions, kind: str, port: u16, scheme: str) -> bo
 priv fn random_credentials_key(byte_count: u64) -> str needs { std.sys.Random } {
     let raw: Vec<u8> = std.sys.Random.bytes(byte_count) ?? Vec.new<u8>()
     std.enc.hex_str(raw)
+}
+
+priv fn cli_bool_value(raw: str) -> Option<bool> {
+    let value: str = std.text.lower(std.text.trim(raw))
+    if value == "true" || value == "1" || value == "t" || value == "yes" {
+        return Option.Some(true)
+    }
+    if value == "false" || value == "0" || value == "f" || value == "no" {
+        return Option.Some(false)
+    }
+    Option.None
 }
 
 priv fn cli_flag_is_bool(name: str) -> bool {
@@ -224,7 +228,95 @@ pub fn normalize_cli_flags(args: Vec<str>) -> Vec<str> {
     out
 }
 
-priv fn parse_args() -> CliOptions needs { std.sys.Env, std.sys.Random } {
+priv struct CliFlag {
+    name: str,
+    value: str,
+    enabled: bool,
+}
+
+/// Consume exactly one option. Only the first '=' separates a flag from
+/// its value; a following word used as a value stays byte-for-byte intact.
+priv fn next_cli_flag(args: Vec<str>, mut i: u64) -> CliFlag fails { cli.Usage } {
+    let arg: str = args[i]
+    i += 1u64
+    if !arg.starts_with("--") { fail cli.refuse("unexpected argument: ${arg}") }
+    let eq = arg.find("=") ?? arg.len()
+    let name: str = arg[0u64..eq].clone()
+    let toggle = cli_flag_is_bool(name[2u64..name.len()])
+    let value: str = if eq < arg.len() {
+        arg[eq + 1u64..arg.len()].clone()
+    } else if toggle {
+        "true"
+    } else {
+        if i >= args.len() { fail cli.refuse("flag needs an argument: ${name}") }
+        i += 1u64
+        args[i - 1u64].clone()
+    }
+    let enabled = if toggle {
+        let .Some(on) = cli_bool_value(value) else { fail cli.refuse("invalid value for ${name}") }
+        on
+    } else { false }
+    CliFlag { name, value, enabled }
+}
+
+/// Shared environment defaults for serve and prewarm. A malformed offline
+/// setting must never silently enable access to a live provider.
+priv struct CacheOptions {
+    directory: str = "",
+    max_bytes: i64 = 0,
+    max_objects: i64 = 0,
+    ttl_ns: i64 = 0,
+    offline: bool = false,
+    revalidate: bool = true,
+    policy: str = "readThroughCache",
+}
+
+priv fn env_switch(name: str, fallback: bool = false) -> bool needs { std.sys.Env } fails { cli.Usage } {
+    match std.text.lower(std.text.trim(std.sys.Env.var(name).unwrap_or(""))) {
+        "" => fallback,
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => fail cli.refuse("invalid ${name}: expected a boolean"),
+    }
+}
+
+priv fn cache_limit_env(name: str) -> i64 needs { std.sys.Env } fails { cli.Usage } {
+    let raw = std.text.trim(std.sys.Env.var(name).unwrap_or(""))
+    if raw == "" { return 0 }
+    let n = if name == "STOW_CACHE_TTL" { parse_duration_ns(raw, -1, false) } else { parse_i64_arg(raw, -1) }
+    if n < 0 { fail cli.refuse("invalid ${name}: expected a non-negative limit") }
+    n
+}
+
+priv fn cache_from_env() -> CacheOptions needs { std.sys.Env } fails { cli.Usage } {
+    let policy = upstream_env_first(["STOW_POLICY"])
+    if policy != "" && policy != "readThroughCache" && policy != "mirrorWrites" {
+        fail cli.refuse("invalid STOW_POLICY: expected readThroughCache or mirrorWrites")
+    }
+    if upstream_virtual_hosted() is .None {
+        fail cli.refuse("invalid STOW_UPSTREAM_ADDRESSING: expected path or virtual-hosted")
+    }
+    let revalidate = std.text.lower(upstream_env_first(["STOW_CACHE"])) != "revalidate-never"
+    CacheOptions {
+        directory: upstream_env_first(["STOW_CACHE_DIR"]),
+        max_bytes: cache_limit_env("STOW_CACHE_MAX_BYTES")?,
+        max_objects: cache_limit_env("STOW_CACHE_MAX_OBJECTS")?,
+        ttl_ns: cache_limit_env("STOW_CACHE_TTL")?,
+        offline: env_switch("STOW_OFFLINE")?,
+        revalidate: env_switch("STOW_REVALIDATE", revalidate)?,
+        policy: if policy == "" { "readThroughCache" } else { policy },
+    }
+}
+
+priv fn effective_write_policy(cli: CliOptions) -> str {
+    if cli.mode != "run-through" { return "local-only" }
+    if cli.cache.policy == "mirrorWrites" {
+        return if cli.allow_live_writes { "mirrorWrites" } else { "mirrorWrites-disabled" }
+    }
+    if cli.allow_live_writes { "allowLiveWrites" } else { "local-only" }
+}
+
+priv fn parse_args(args: Vec<str>) -> CliOptions needs { std.sys.Env, std.sys.Random } {
     let cli: CliOptions = CliOptions {
         port: 9000u16,
         data_dir: ".stow",
@@ -241,11 +333,7 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env, std.sys.Random } {
         max_concurrent_requests: 16i64,
         http_shards: 0i64,
         mode: "local",
-        offline: false,
-        cache_dir: "",
-        cache_max_bytes: 0i64,
-        cache_max_objects: 0i64,
-        cache_ttl_ns: 0i64,
+        cache: CacheOptions {},
         upstream_watch: false,
         upstream_watch_interval_ns: 30_000_000_000i64,
         upstream_watch_trust_ns: 0i64,
@@ -266,37 +354,12 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env, std.sys.Random } {
         version: false,
         parse_error: "",
     }
-    match std.sys.Env.var("STOW_MODE") {
-        .Some(raw) => {
-            let value: str = std.text.lower(std.text.trim(raw))
-            if value == "run-through" || value == "runthrough" { cli.mode = "run-through" }
-        },
-        .None => {},
-    }
-    match std.sys.Env.var("STOW_OFFLINE") {
-        .Some(raw) => {
-            let value: str = std.text.lower(std.text.trim(raw))
-            if value == "1" || value == "true" || value == "yes" || value == "on" { cli.offline = true }
-        },
-        .None => {},
-    }
-    match std.sys.Env.var("STOW_CACHE_DIR") {
-        .Some(raw) => if std.text.trim(raw) != "" { cli.cache_dir = std.text.trim(raw) },
-        .None => {},
-    }
-    match std.sys.Env.var("STOW_CACHE_MAX_BYTES") {
-        .Some(raw) => {
-            let parsed: i64 = parse_i64_arg(std.text.trim(raw), -1i64)
-            if parsed >= 0i64 { cli.cache_max_bytes = parsed }
-        },
-        .None => {},
-    }
-    match std.sys.Env.var("STOW_CACHE_MAX_OBJECTS") {
-        .Some(raw) => {
-            let parsed: i64 = parse_i64_arg(std.text.trim(raw), -1i64)
-            if parsed >= 0i64 { cli.cache_max_objects = parsed }
-        },
-        .None => {},
+    let mode_env = std.text.lower(upstream_env_first(["STOW_MODE"]))
+    let env_mode: str = if mode_env == "run-through" || mode_env == "runthrough" { "run-through" } else { "local" }
+    cli.mode = env_mode.clone()
+    cli.allow_live_writes = env_switch("STOW_ALLOW_LIVE_WRITES") ?? false
+    cli.cache = try { cache_from_env()? } catch {
+        cli.Usage { message, .. } => { cli.parse_error = message; return cli },
     }
     match std.sys.Env.var("STOW_HTTP_SHARDS") {
         .Some(raw) => {
@@ -305,20 +368,7 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env, std.sys.Random } {
         },
         .None => {},
     }
-    match std.sys.Env.var("STOW_CACHE_TTL") {
-        .Some(raw) => {
-            let parsed: i64 = parse_duration_ns(std.text.trim(raw), -1i64)
-            if parsed >= 0i64 { cli.cache_ttl_ns = parsed }
-        },
-        .None => {},
-    }
-    match std.sys.Env.var("STOW_UPSTREAM_WATCH") {
-        .Some(raw) => {
-            let value: str = std.text.lower(std.text.trim(raw))
-            if value == "1" || value == "true" || value == "yes" || value == "on" { cli.upstream_watch = true }
-        },
-        .None => {},
-    }
+    cli.upstream_watch = env_switch("STOW_UPSTREAM_WATCH") ?? false
     match std.sys.Env.var("STOW_UPSTREAM_WATCH_INTERVAL") {
         .Some(raw) => {
             let parsed: i64 = parse_duration_ns(std.text.trim(raw), -1i64)
@@ -337,249 +387,102 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env, std.sys.Random } {
         .Some(raw) => if std.text.trim(raw) != "" { cli.upstream_watch_prefixes.push(std.text.trim(raw)) },
         .None => {},
     }
-    match std.sys.Env.var("STOW_UPSTREAM_WATCH_PREFETCH") {
-        .Some(raw) => {
-            let value: str = std.text.lower(std.text.trim(raw))
-            if value == "1" || value == "true" || value == "yes" || value == "on" { cli.upstream_watch_prefetch = true }
-        },
-        .None => {},
-    }
-    let args: Vec<str> = normalize_cli_flags(std.os.args())
-    let i: u64 = 0u64
+    cli.upstream_watch_prefetch = env_switch("STOW_UPSTREAM_WATCH_PREFETCH") ?? false
+    let i: u64 = if !args.is_empty() && args[0u64] == "serve" { 1u64 } else { 0u64 }
     while i < args.len() {
-        let arg: str = args[i]
-        if arg == "--help" || arg == "-h" {
-            cli.help = true
-        } else if arg == "--version" || arg == "-version" || arg == "-v" {
-            cli.version = true
-        } else if arg == "--memory" {
-            cli.backend = "memory"
-        } else if arg == "--backend" && i + 1u64 < args.len() {
-            cli.backend = std.text.lower(args[i + 1u64])
-            i += 1u64
-        } else if arg.starts_with("--backend=") {
-            let raw: str = arg[10u64..arg.len()].clone()
-            cli.backend = std.text.lower(raw)
-        } else if arg == "--port" && i + 1u64 < args.len() {
-            cli.port = parse_port(args[i + 1u64], cli.port)
-            i += 1u64
-        } else if arg.starts_with("--port=") {
-            cli.port = parse_port(arg[7u64..arg.len()], cli.port)
-        } else if arg == "--data-dir" && i + 1u64 < args.len() {
-            cli.data_dir = args[i + 1u64].clone()
-            i += 1u64
-        } else if arg.starts_with("--data-dir=") {
-            cli.data_dir = arg[11u64..arg.len()].clone()
-        } else if arg == "--access-key" && i + 1u64 < args.len() {
-            cli.access_key = args[i + 1u64].clone()
-            cli.access_key_set = true
-            i += 1u64
-        } else if arg.starts_with("--access-key=") {
-            cli.access_key = arg[13u64..arg.len()].clone()
-            cli.access_key_set = true
-        } else if arg == "--secret-key" && i + 1u64 < args.len() {
-            cli.secret_key = args[i + 1u64].clone()
-            cli.secret_key_set = true
-            i += 1u64
-        } else if arg.starts_with("--secret-key=") {
-            cli.secret_key = arg[13u64..arg.len()].clone()
-            cli.secret_key_set = true
-        } else if arg == "--region" && i + 1u64 < args.len() {
-            cli.signing_region = args[i + 1u64].clone()
-            i += 1u64
-        } else if arg.starts_with("--region=") {
-            cli.signing_region = arg[9u64..arg.len()].clone()
-        } else if arg == "--ready-fd" && i + 1u64 < args.len() {
-            cli.ready_fd = parse_i32(args[i + 1u64], cli.ready_fd)
-            i += 1u64
-        } else if arg.starts_with("--ready-fd=") {
-            cli.ready_fd = parse_i32(arg[11u64..arg.len()], cli.ready_fd)
-        } else if arg == "--tls-cert" && i + 1u64 < args.len() {
-            cli.tls_cert = args[i + 1u64].clone()
-            i += 1u64
-        } else if arg.starts_with("--tls-cert=") {
-            cli.tls_cert = arg[11u64..arg.len()].clone()
-        } else if arg == "--tls-key" && i + 1u64 < args.len() {
-            cli.tls_key = args[i + 1u64].clone()
-            i += 1u64
-        } else if arg.starts_with("--tls-key=") {
-            cli.tls_key = arg[10u64..arg.len()].clone()
-        } else if arg == "--admin-token" && i + 1u64 < args.len() {
-            cli.admin_token = args[i + 1u64].clone()
-            i += 1u64
-        } else if arg.starts_with("--admin-token=") {
-            cli.admin_token = arg[14u64..arg.len()].clone()
-        } else if arg == "--cors-origin" && i + 1u64 < args.len() {
-            let origin: str = args[i + 1u64].clone()
-            if std.text.trim(origin) == "" {
-                cli.parse_error = "--cors-origin must not be empty"
-            }
-            cli.cors_origins.push(origin)
-            i += 1u64
-        } else if arg.starts_with("--cors-origin=") {
-            let origin: str = arg[13u64..arg.len()].clone()
-            if std.text.trim(origin) == "" {
-                cli.parse_error = "--cors-origin must not be empty"
-            }
-            cli.cors_origins.push(origin)
-        } else if arg == "--mode" && i + 1u64 < args.len() {
-            let mode: str = std.text.lower(std.text.trim(args[i + 1u64]))
-            if mode == "run-through" || mode == "runthrough" {
-                cli.mode = "run-through"
-            } else if mode == "" || mode == "local" || mode == "auto" {
-                cli.mode = "local"
-            } else {
-                cli.parse_error = "invalid --mode (want local or run-through)"
-            }
-            i += 1u64
-        } else if arg.starts_with("--mode=") {
-            let mode: str = std.text.lower(std.text.trim(arg[7u64..arg.len()]))
-            if mode == "run-through" || mode == "runthrough" {
-                cli.mode = "run-through"
-            } else if mode == "" || mode == "local" || mode == "auto" {
-                cli.mode = "local"
-            } else {
-                cli.parse_error = "invalid --mode (want local or run-through)"
-            }
-        } else if arg == "--offline" {
-            cli.offline = true
-        } else if arg.starts_with("--offline=") {
-            cli.offline = mcp_parse_bool_flag(arg[10u64..arg.len()], false)
-        } else if arg == "--allow-insecure-upstream" {
-            cli.allow_insecure_upstream = true
-        } else if arg.starts_with("--allow-insecure-upstream=") {
-            cli.allow_insecure_upstream = mcp_parse_bool_flag(arg[26u64..arg.len()], false)
-        } else if arg == "--cache-dir" && i + 1u64 < args.len() {
-            cli.cache_dir = args[i + 1u64].clone()
-            i += 1u64
-        } else if arg.starts_with("--cache-dir=") {
-            cli.cache_dir = arg[12u64..arg.len()].clone()
-        } else if arg == "--host" && i + 1u64 < args.len() {
-            cli.host = std.text.trim(args[i + 1u64]).clone()
-            i += 1u64
-        } else if arg.starts_with("--host=") {
-            cli.host = std.text.trim(arg[7u64..arg.len()]).clone()
-        } else if arg == "--base-host" && i + 1u64 < args.len() {
-            cli.base_host = std.text.trim(args[i + 1u64]).clone()
-            i += 1u64
-        } else if arg.starts_with("--base-host=") {
-            cli.base_host = std.text.trim(arg[12u64..arg.len()]).clone()
-        } else if arg == "--allow-insecure-remote" {
-            cli.allow_insecure_remote = true
-        } else if arg.starts_with("--allow-insecure-remote=") {
-            cli.allow_insecure_remote = mcp_parse_bool_flag(arg[24u64..arg.len()], false)
-        } else if arg == "--parent-pid" && i + 1u64 < args.len() {
-            cli.parent_pid = parse_i32(args[i + 1u64], 0i32)
-            i += 1u64
-        } else if arg.starts_with("--parent-pid=") {
-            cli.parent_pid = parse_i32(arg[13u64..arg.len()], 0i32)
-        } else if arg == "--allow-live-writes" {
-            cli.allow_live_writes = true
-        } else if arg.starts_with("--allow-live-writes=") {
-            cli.allow_live_writes = mcp_parse_bool_flag(arg[20u64..arg.len()], false)
-        } else if arg == "--cache-max-bytes" && i + 1u64 < args.len() {
-            cli.cache_max_bytes = parse_i64_arg(args[i + 1u64], -1i64)
-            if cli.cache_max_bytes < 0i64 { cli.parse_error = "--cache-max-bytes must not be negative" }
-            i += 1u64
-        } else if arg.starts_with("--cache-max-bytes=") {
-            cli.cache_max_bytes = parse_i64_arg(arg[18u64..arg.len()], -1i64)
-            if cli.cache_max_bytes < 0i64 { cli.parse_error = "--cache-max-bytes must not be negative" }
-        } else if arg == "--cache-max-objects" && i + 1u64 < args.len() {
-            cli.cache_max_objects = parse_i64_arg(args[i + 1u64], -1i64)
-            if cli.cache_max_objects < 0i64 { cli.parse_error = "--cache-max-objects must not be negative" }
-            i += 1u64
-        } else if arg.starts_with("--cache-max-objects=") {
-            cli.cache_max_objects = parse_i64_arg(arg[20u64..arg.len()], -1i64)
-            if cli.cache_max_objects < 0i64 { cli.parse_error = "--cache-max-objects must not be negative" }
-        } else if arg == "--cache-ttl" && i + 1u64 < args.len() {
-            cli.cache_ttl_ns = parse_duration_ns(args[i + 1u64], -1i64)
-            if cli.cache_ttl_ns < 0i64 { cli.parse_error = "invalid --cache-ttl duration" }
-            i += 1u64
-        } else if arg.starts_with("--cache-ttl=") {
-            cli.cache_ttl_ns = parse_duration_ns(arg[12u64..arg.len()], -1i64)
-            if cli.cache_ttl_ns < 0i64 { cli.parse_error = "invalid --cache-ttl duration" }
-        } else if arg == "--upstream-watch" {
-            cli.upstream_watch = true
-        } else if arg.starts_with("--upstream-watch=") {
-            cli.upstream_watch = mcp_parse_bool_flag(arg[17u64..arg.len()], false)
-        } else if arg == "--upstream-watch-interval" {
-            if i + 1u64 >= args.len() {
-                cli.parse_error = "--upstream-watch-interval requires a value"
-            } else {
-                i += 1u64
-                cli.upstream_watch_interval_ns = parse_duration_ns(args[i], -1i64)
-            }
-        } else if arg.starts_with("--upstream-watch-interval=") {
-            cli.upstream_watch_interval_ns = parse_duration_ns(arg[26u64..arg.len()], -1i64)
-        } else if arg == "--upstream-watch-trust" {
-            if i + 1u64 >= args.len() {
-                cli.parse_error = "--upstream-watch-trust requires a value"
-            } else {
-                i += 1u64
-                cli.upstream_watch_trust_ns = parse_duration_ns(args[i], -1i64)
-            }
-        } else if arg.starts_with("--upstream-watch-trust=") {
-            cli.upstream_watch_trust_ns = parse_duration_ns(arg[23u64..arg.len()], -1i64)
-        } else if arg == "--upstream-watch-prefix" {
-            if i + 1u64 >= args.len() {
-                cli.parse_error = "--upstream-watch-prefix requires a value"
-            } else {
-                i += 1u64
-                cli.upstream_watch_prefixes.push(args[i].clone())
-            }
-        } else if arg.starts_with("--upstream-watch-prefix=") {
-            cli.upstream_watch_prefixes.push(arg[24u64..arg.len()].clone())
-        } else if arg == "--upstream-watch-prefetch" {
-            cli.upstream_watch_prefetch = true
-        } else if arg.starts_with("--upstream-watch-prefetch=") {
-            cli.upstream_watch_prefetch = mcp_parse_bool_flag(arg[26u64..arg.len()], false)
-        } else if arg == "--read-only" {
-            cli.read_only = true
-        } else if arg.starts_with("--read-only=") {
-            cli.read_only = mcp_parse_bool_flag(arg[12u64..arg.len()], false)
-        } else if arg == "--allow-public-admin" {
-            cli.help = cli.help
-        } else if arg.starts_with("--allow-public-admin=") {
-            cli.help = cli.help
-        } else if arg == "--max-bytes" && i + 1u64 < args.len() {
-            cli.max_bytes = parse_i64_arg(args[i + 1u64], -1i64)
-            if cli.max_bytes < 0i64 { cli.parse_error = "--max-bytes must not be negative" }
-            i += 1u64
-        } else if arg.starts_with("--max-bytes=") {
-            cli.max_bytes = parse_i64_arg(arg[12u64..arg.len()], -1i64)
-            if cli.max_bytes < 0i64 { cli.parse_error = "--max-bytes must not be negative" }
-        } else if arg == "--max-objects" && i + 1u64 < args.len() {
-            cli.max_objects = parse_i64_arg(args[i + 1u64], -1i64)
-            if cli.max_objects < 0i64 { cli.parse_error = "--max-objects must not be negative" }
-            i += 1u64
-        } else if arg.starts_with("--max-objects=") {
-            cli.max_objects = parse_i64_arg(arg[14u64..arg.len()], -1i64)
-            if cli.max_objects < 0i64 { cli.parse_error = "--max-objects must not be negative" }
-        } else if arg == "--max-request-bytes" && i + 1u64 < args.len() {
-            cli.max_request_bytes = parse_i64_arg(args[i + 1u64], -1i64)
-            if cli.max_request_bytes <= 0i64 { cli.parse_error = "--max-request-bytes must be positive" }
-            i += 1u64
-        } else if arg.starts_with("--max-request-bytes=") {
-            cli.max_request_bytes = parse_i64_arg(arg[20u64..arg.len()], -1i64)
-            if cli.max_request_bytes <= 0i64 { cli.parse_error = "--max-request-bytes must be positive" }
-        } else if arg == "--max-concurrent-requests" && i + 1u64 < args.len() {
-            cli.max_concurrent_requests = parse_i64_arg(args[i + 1u64], -1i64)
-            if cli.max_concurrent_requests <= 0i64 { cli.parse_error = "--max-concurrent-requests must be positive" }
-            i += 1u64
-        } else if arg.starts_with("--max-concurrent-requests=") {
-            cli.max_concurrent_requests = parse_i64_arg(arg[25u64..arg.len()], -1i64)
-            if cli.max_concurrent_requests <= 0i64 { cli.parse_error = "--max-concurrent-requests must be positive" }
-        } else if arg == "--http-shards" && i + 1u64 < args.len() {
-            cli.http_shards = parse_i64_arg(args[i + 1u64], -1i64)
-            if cli.http_shards <= 0i64 { cli.parse_error = "--http-shards must be positive" }
-            i += 1u64
-        } else if arg.starts_with("--http-shards=") {
-            cli.http_shards = parse_i64_arg(arg[14u64..arg.len()], -1i64)
-            if cli.http_shards <= 0i64 { cli.parse_error = "--http-shards must be positive" }
-        } else if arg.starts_with("-") {
-            cli.parse_error = "flag provided but not defined: ${arg}"
+        let flag = try { next_cli_flag(args, mut i)? } catch {
+            cli.Usage { message, .. } => { cli.parse_error = message; return cli },
         }
-        i += 1u64
+        let value: str = flag.value
+        match flag.name {
+            "--help" => cli.help = flag.enabled,
+            "--version" => cli.version = flag.enabled,
+            "--memory" => if flag.enabled { cli.backend = "memory" },
+            "--backend" => cli.backend = std.text.lower(value),
+            "--port" => {
+                let port = parse_i64_arg(value, -1i64)
+                if port < 0i64 || port > 65535i64 { cli.parse_error = "invalid --port" }
+                else { cli.port = port.to_u16() }
+            },
+            "--data-dir" => cli.data_dir = value.clone(),
+            "--access-key" => { cli.access_key = value.clone(); cli.access_key_set = true },
+            "--secret-key" => { cli.secret_key = value.clone(); cli.secret_key_set = true },
+            "--region" => cli.signing_region = value.clone(),
+            "--ready-fd" => {
+                cli.ready_fd = parse_i32(value, -2i32)
+                if cli.ready_fd < -1i32 { cli.parse_error = "invalid --ready-fd" }
+            },
+            "--parent-pid" => {
+                cli.parent_pid = parse_i32(value, -1i32)
+                if cli.parent_pid < 0i32 { cli.parse_error = "invalid --parent-pid" }
+            },
+            "--tls-cert" => cli.tls_cert = value.clone(),
+            "--tls-key" => cli.tls_key = value.clone(),
+            "--admin-token" => cli.admin_token = value.clone(),
+            "--cors-origin" => {
+                if std.text.trim(value) == "" { cli.parse_error = "--cors-origin must not be empty" }
+                cli.cors_origins.push(value.clone())
+            },
+            "--mode" => {
+                let mode: str = std.text.lower(std.text.trim(value))
+                if mode == "run-through" || mode == "runthrough" { cli.mode = "run-through" }
+                else if mode == "local" { cli.mode = "local" }
+                else if mode == "" || mode == "auto" { cli.mode = env_mode.clone() }
+                else { cli.parse_error = "invalid --mode (want local or run-through)" }
+            },
+            "--offline" => cli.cache.offline = flag.enabled,
+            "--allow-insecure-upstream" => cli.allow_insecure_upstream = flag.enabled,
+            "--cache-dir" => cli.cache.directory = value.clone(),
+            "--host" => cli.host = std.text.trim(value),
+            "--base-host" => cli.base_host = std.text.trim(value),
+            "--allow-insecure-remote" => cli.allow_insecure_remote = flag.enabled,
+            "--allow-live-writes" => cli.allow_live_writes = flag.enabled,
+            "--cache-max-bytes" => {
+                let n = parse_i64_arg(value, -2i64)
+                if n < -1i64 { cli.parse_error = "--cache-max-bytes must be -1 or non-negative" }
+                if n >= 0i64 { cli.cache.max_bytes = n }
+            },
+            "--cache-max-objects" => {
+                let n = parse_i64_arg(value, -2i64)
+                if n < -1i64 { cli.parse_error = "--cache-max-objects must be -1 or non-negative" }
+                if n >= 0i64 { cli.cache.max_objects = n }
+            },
+            "--cache-ttl" => {
+                if value != "-1ns" && value != "-1" {
+                    cli.cache.ttl_ns = parse_duration_ns(value, -1i64)
+                    if cli.cache.ttl_ns < 0i64 { cli.parse_error = "invalid --cache-ttl duration" }
+                }
+            },
+            "--upstream-watch" => cli.upstream_watch = flag.enabled,
+            "--upstream-watch-interval" => cli.upstream_watch_interval_ns = parse_duration_ns(value, -1i64),
+            "--upstream-watch-trust" => cli.upstream_watch_trust_ns = parse_duration_ns(value, -1i64),
+            "--upstream-watch-prefix" => cli.upstream_watch_prefixes.push(value.clone()),
+            "--upstream-watch-prefetch" => cli.upstream_watch_prefetch = flag.enabled,
+            "--read-only" => cli.read_only = flag.enabled,
+            "--allow-public-admin" => {}, // Deprecated; never grants remote access.
+            "--max-bytes" => {
+                cli.max_bytes = parse_i64_arg(value, -1i64)
+                if cli.max_bytes < 0i64 { cli.parse_error = "--max-bytes must not be negative" }
+            },
+            "--max-objects" => {
+                cli.max_objects = parse_i64_arg(value, -1i64)
+                if cli.max_objects < 0i64 { cli.parse_error = "--max-objects must not be negative" }
+            },
+            "--max-request-bytes" => {
+                cli.max_request_bytes = parse_i64_arg(value, -1i64)
+                if cli.max_request_bytes <= 0i64 { cli.parse_error = "--max-request-bytes must be positive" }
+            },
+            "--max-concurrent-requests" => {
+                cli.max_concurrent_requests = parse_i64_arg(value, -1i64)
+                if cli.max_concurrent_requests <= 0i64 { cli.parse_error = "--max-concurrent-requests must be positive" }
+            },
+            "--http-shards" => {
+                cli.http_shards = parse_i64_arg(value, -1i64)
+                if cli.http_shards <= 0i64 { cli.parse_error = "--http-shards must be positive" }
+            },
+            _ => cli.parse_error = "flag provided but not defined: ${flag.name}",
+        }
+        if cli.parse_error != "" { return cli }
     }
     if cli.upstream_watch && cli.mode != "run-through" && cli.parse_error == "" {
         cli.parse_error = "--upstream-watch requires --mode run-through"
@@ -611,15 +514,7 @@ priv fn parse_args() -> CliOptions needs { std.sys.Env, std.sys.Random } {
     if !cli.secret_key_set {
         cli.secret_key = random_credentials_key(20u64)
     }
-    if !cli.allow_live_writes {
-        match std.sys.Env.var("STOW_ALLOW_LIVE_WRITES") {
-            .Some(raw) => {
-                let value: str = std.text.lower(std.text.trim(raw))
-                if value == "1" || value == "true" || value == "yes" || value == "on" { cli.allow_live_writes = true }
-            },
-            .None => {},
-        }
-    }
+    if cli.read_only { cli.allow_live_writes = false }
     if cli.admin_token == "" {
         match std.sys.Env.var("STOW_ADMIN_TOKEN") {
             .Some(value) => cli.admin_token = std.text.trim(value),
@@ -666,8 +561,8 @@ priv fn app_config(cli: CliOptions, listen: str) -> StowAppConfig needs { std.sy
         listen: listen.clone(),
         mode: if cli.mode == "run-through" { "run-through" } else { "local" },
         signing_region: cli.signing_region.clone(),
-        cache_policy: if cli.mode == "run-through" { policy_from_env() } else { "none" },
-        write_policy: if cli.mode == "run-through" { if cli.allow_live_writes { "allowLiveWrites" } else if policy_from_env() == "mirrorWrites" { "mirrorWrites-disabled" } else { "local-only" } } else { "local-only" },
+        cache_policy: if cli.mode == "run-through" { cli.cache.policy.clone() } else { "none" },
+        write_policy: effective_write_policy(cli),
         upstream_host: upstream_host_value,
         version: STOW_VERSION,
         started_ns: std.time.wall_ns(),
@@ -680,19 +575,8 @@ priv fn app_config(cli: CliOptions, listen: str) -> StowAppConfig needs { std.sy
     }
 }
 
-priv fn policy_from_env() -> str needs { std.sys.Env } {
-    match std.sys.Env.var("STOW_POLICY") {
-        .Some(raw) => {
-            let value: str = std.text.trim(raw)
-            if value == "mirrorWrites" { return "mirrorWrites" }
-            "readThroughCache"
-        },
-        .None => "readThroughCache",
-    }
-}
-
-priv fn make_runtime(cli: CliOptions) -> Result<std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, str> needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Clock, std.sys.Process } {
-    if cli.mode != "run-through" {
+priv fn make_runtime(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>) -> Result<std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, str> needs { std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if cli.mode != "run-through" || cli.read_only {
         return Result<std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, str>.Ok(std.sync.Shared.new_mutex<RunthroughRuntime>(RunthroughRuntime.disabled()))
     }
     let config: UpstreamConfig = upstream_from_env()
@@ -704,19 +588,17 @@ priv fn make_runtime(cli: CliOptions) -> Result<std.sync.Shared<std.sync.Mutex<R
     if err != "" {
         return Result<std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, str>.Err(err)
     }
-    let offline: bool = cli.offline
-    let cache_dir: str = if cli.cache_dir != "" { cli.cache_dir.clone() } else { "${cli.data_dir}/cache" }
-    match RunthroughRuntime.open(config, cache_dir, if cli.cache_max_bytes > 0i64 { cli.cache_max_bytes.to_u64() } else { 0u64 }, if cli.cache_max_objects > 0i64 { cli.cache_max_objects.to_u64() } else { 0u64 }, if cli.cache_ttl_ns > 0i64 { cli.cache_ttl_ns } else { 0i64 }, offline, true) {
+    let offline: bool = cli.cache.offline
+    match RunthroughRuntime.open(config, cli.cache.directory, cli.cache.max_bytes.to_u64(), cli.cache.max_objects.to_u64(), cli.cache.ttl_ns, offline, cli.cache.revalidate) {
         .Ok(rt) => {
             rt.allow_live_writes = cli.allow_live_writes
-            rt.local_dir = cli.data_dir.clone()
-            rt.policy = policy_from_env()
+            rt.policy = cli.cache.policy.clone()
             rt.watch_enabled = cli.upstream_watch
             rt.watch_interval_ns = cli.upstream_watch_interval_ns
             rt.watch_trust_ns = cli.upstream_watch_trust_ns
             rt.watch_prefixes = cli.upstream_watch_prefixes.clone()
             rt.watch_prefetch = cli.upstream_watch_prefetch
-            if cli.backend != "memory" { runthrough_recover_prepared(mut rt) }
+            if !runthrough_recover_prepared(mut rt, shared) { return .Err("failed to recover outbox journal") }
             Result<std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, str>.Ok(std.sync.Shared.new_mutex<RunthroughRuntime>(rt))
         },
         .Err(e) => Result<std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, str>.Err(e.message.clone()),
@@ -724,7 +606,7 @@ priv fn make_runtime(cli: CliOptions) -> Result<std.sync.Shared<std.sync.Mutex<R
 }
 
 priv fn watch_tick_enabled(cli: CliOptions) -> bool {
-    cli.upstream_watch && cli.mode == "run-through" && !cli.offline
+    cli.upstream_watch && cli.mode == "run-through" && !cli.cache.offline && !cli.read_only
 }
 
 priv fn watch_tick_interval_ms(cli: CliOptions) -> u64 {
@@ -732,10 +614,8 @@ priv fn watch_tick_interval_ms(cli: CliOptions) -> u64 {
     if raw_ms < 10u64 { 10u64 } else if raw_ms > 1000u64 { 1000u64 } else { raw_ms }
 }
 
-priv fn resolve_http_shards(cli: CliOptions) -> u64 needs { std.tasks.Tasks } {
-    if cli.http_shards > 0i64 {
-        return cli.http_shards.to_u64()
-    }
+priv fn resolve_http_shards(requested: i64) -> u64 needs { std.tasks.Tasks } {
+    if requested > 0i64 { return requested.to_u64() }
     if std.os.target_os() >= 2u8 {
         return 1u64
     }
@@ -744,6 +624,10 @@ priv fn resolve_http_shards(cli: CliOptions) -> u64 needs { std.tasks.Tasks } {
     let auto: u64 = width - 2u64
     if auto > 4u64 { 4u64 } else { auto }
 }
+
+/// Leave room for idle keep-alives and rejected requests. The global
+/// handler limit is independent of the per-reactor connection/queue limit.
+priv fn transport_capacity(limit: u64) -> u64 { limit + 16u64 }
 
 priv fn serve_loop_tick_ms(cli: CliOptions) -> Option<u64> {
     match serve_tick_ms(cli) {
@@ -764,18 +648,12 @@ priv fn serve_tick_ms(cli: CliOptions) -> Option<u64> {
     }
 }
 
-priv fn worker_pool_config(cli: CliOptions, workers: u64) -> http.WorkerConfig {
-    let max_in_flight: u64 = if cli.max_concurrent_requests > 0i64 { cli.max_concurrent_requests.to_u64() } else { 16u64 }
-    let requested_cap: u64 = if cli.max_request_bytes > 0i64 { cli.max_request_bytes.to_u64() + 1_048_576u64 } else { 16_777_216u64 }
-    let max_response_bytes: u64 = if requested_cap > 16_777_216u64 { requested_cap } else { 16_777_216u64 }
-    http.WorkerConfig {
-        offload: http.OffloadOptions { max_in_flight },
-        workers,
-        max_response_bytes,
-    }
-}
-
-priv fn open_worker_pool(cli: CliOptions, shards: u64) -> Option<http.WorkerPool> needs { std.tasks.Tasks } {
+priv fn open_worker_pool(config: StowAppConfig, shards: u64) -> Option<http.WorkerPool> needs { std.tasks.Tasks } {
+    let max_in_flight: u64 = transport_capacity(config.max_concurrent_requests)
+    // The reactor queues an already materialized reply. Host files and joined
+    // multipart objects can be larger than any individual request; applying
+    // the request limit here would drop the connection mid-download.
+    let max_response_bytes = std.u64.MAX
     let workers: u64 = if shards > 1u64 {
         let limit: u64 = http.WorkerPool.max_workers()
         if limit >= 2u64 { 2u64 } else { 1u64 }
@@ -783,7 +661,10 @@ priv fn open_worker_pool(cli: CliOptions, shards: u64) -> Option<http.WorkerPool
         0u64
     }
     try {
-        Option<http.WorkerPool>.Some(http.WorkerPool.new(worker_pool_config(cli, workers))?)
+        Option<http.WorkerPool>.Some(http.WorkerPool.new(http.WorkerConfig {
+            offload: http.OffloadOptions { max_in_flight },
+            workers, max_response_bytes,
+        })?)
     } catch {
         http.WorkerLimitExceeded { .. } => Option<http.WorkerPool>.None,
     }
@@ -801,15 +682,15 @@ priv fn request_stop(stop: std.sync.Shared<std.sync.Atomic<bool>>) {
     })
 }
 
-priv fn outbox_retry_once(runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.sys.Process } {
+priv fn outbox_retry_once(shared: std.sync.Shared<std.sync.Mutex<StoreState>>, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.sys.Process } {
     std.sync.Shared.with_mutex<RunthroughRuntime, bool>(runtime, |mut rt: RunthroughRuntime| -> bool {
-        runthrough_retry_outbox(mut rt)
+        runthrough_retry_outbox(mut rt, shared)
     })
 }
 
-priv fn outbox_retry_loop(runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.sys.Process } {
+priv fn outbox_retry_loop(shared: std.sync.Shared<std.sync.Mutex<StoreState>>, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.sys.Process } {
     while !stop_requested(stop) {
-        let _ = outbox_retry_once(runtime)
+        let _ = outbox_retry_once(shared, runtime)
         std.sys.Clock.sleep(std.time.seconds(1))
     }
     Result<(), str>.Ok(())
@@ -828,18 +709,98 @@ priv fn watch_tick(shared: std.sync.Shared<std.sync.Mutex<StoreState>>, runtime:
     runthrough_watch_tick(runtime, buckets)
 }
 
-priv layer ParentTicker(pid: i32, watch: bool, shard_id: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>): http.Ticker needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
-    fn on_tick(_now_ms: u64) -> http.TickAction {
-        if stop_requested(stop) { return http.TickAction.Stop }
-        if pid > 0i32 {
-            let alive: bool = try { std.sys.Process.kill(pid.to_u64(), 0)?; true }
-                catch { std.os.Errno { .. } => false }
-            if !alive {
-                request_stop(stop)
-                return http.TickAction.Stop
+/// Each shard owns its reactor and pool; the whole group shares the same
+/// admission counter, signal watcher and stop flag. The transport stays in a
+/// layer so the plain-only binary has no reference to TLS.
+priv shareable service ShardRunner {
+    fn run(move server: http.BoundServer, shard_id: u64, shards: u64, admission: std.sync.Shared<std.sync.Semaphore>, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Result<(), str>;
+    fn retry(_stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Result<(), str> { Result<(), str>.Ok(()) }
+}
+
+priv fn run_shards(move servers: Vec<http.BoundServer>, move watcher: std.sys.SignalWatcher, config: StowAppConfig) -> Result<(), str> needs { ShardRunner, std.sys.Net, std.sys.Signals, std.tasks.Tasks } {
+    let shards: u64 = servers.len()
+    let admission: std.sync.Shared<std.sync.Semaphore> = std.sync.Shared.new<std.sync.Semaphore>(std.sync.Semaphore.new(config.max_concurrent_requests))
+    let stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+    let shard_servers: std.sync.Channel<http.BoundServer> = std.sync.Channel.new<http.BoundServer>(shards)
+    for server in move servers {
+        match shard_servers.send(move server) {
+            .Ok(_) => {},
+            .Err(err) => match err {
+                .Closed { item } => item.close(),
+                .Full { item } => item.close(),
+            },
+        }
+    }
+    let outcome: Result<(), str> = shard_servers.with_receiver(|rx: std.sync.Receiver<http.BoundServer>| -> Result<(), str> {
+        scope {
+            let tasks: Vec<std.tasks.Task<Result<(), str>, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<Result<(), str>, std.tasks.NoError>>()
+            for shard_id in 0..shards {
+                let task: std.tasks.Task<Result<(), str>, std.tasks.NoError> = fork {
+                    let rx2: std.sync.Receiver<http.BoundServer> = rx.share()
+                    defer std.sync.Receiver.release<http.BoundServer>(move rx2)
+                    let received: Result<http.BoundServer, std.sync.ChannelClosed> = try {
+                        Result<http.BoundServer, std.sync.ChannelClosed>.Ok(rx2.recv()?)
+                    } catch {
+                        std.sync.ChannelClosed { .. } => Result<http.BoundServer, std.sync.ChannelClosed>.Err(std.sync.ChannelClosed {})
+                    }
+                    let result: Result<(), str> = match move received {
+                        .Ok(server) => ShardRunner.run(move server, shard_id, shards, admission, stop),
+                        .Err(_) => Result<(), str>.Err("worker pool"),
+                    }
+                    if result is .Err(_) { request_stop(stop) }
+                    result
+                }
+                tasks.push_linear(move task)
+            }
+            if config.mode == "run-through" {
+                let retry_task: std.tasks.Task<Result<(), str>, std.tasks.NoError> = fork { ShardRunner.retry(stop) }
+                tasks.push_linear(move retry_task)
+            }
+            while !stop_requested(stop) {
+                let pending: Option<std.sys.Signal> = try {
+                    std.sys.Signals.wait(watcher, Option<u64>.Some(200_000_000u64))?
+                } catch {
+                    std.sys.IoError { .. } => Option<std.sys.Signal>.None
+                }
+                if pending is .Some(_) { request_stop(stop) }
+            }
+            let first_failure: Option<str> = Option.None
+            for task in move tasks {
+                let result: Result<(), str> = std.tasks.Task.join_ok<Result<(), str>>(move task)
+                if result is .Err(message) && first_failure is .None {
+                    first_failure = Option.Some(message)
+                }
+            }
+            match first_failure {
+                .Some(message) => Result<(), str>.Err(message),
+                .None => Result<(), str>.Ok(()),
             }
         }
-        if watch && shard_id == 0u64 { watch_tick(shared, runtime) }
+    })
+    std.sys.SignalWatcher.close(move watcher) ?? ()
+    shard_servers.close_drain<http.BoundServer>(|move server: http.BoundServer| -> () { server.close() })
+    std.sync.Shared.release_atomic<bool>(move stop)
+    std.sync.Shared.release<std.sync.Semaphore>(move admission)
+    outcome
+}
+
+priv fn parent_tick(pid: i32, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> http.TickAction needs { std.sys.Process } {
+    if stop_requested(stop) { return http.TickAction.Stop }
+    if pid > 0i32 {
+        let alive: bool = try { std.sys.Process.kill(pid.to_u64(), 0)?; true }
+            catch { std.os.Errno { .. } => false }
+        if !alive {
+            request_stop(stop)
+            return http.TickAction.Stop
+        }
+    }
+    http.TickAction.Continue
+}
+
+priv layer ParentTicker(pid: i32, watch: bool, stop: std.sync.Shared<std.sync.Atomic<bool>>, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>): http.Ticker needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        if parent_tick(pid, stop) is http.TickAction.Stop { return http.TickAction.Stop }
+        if watch { watch_tick(shared, runtime) }
         http.TickAction.Continue
     }
 }
@@ -877,172 +838,107 @@ priv fn load_tls_server(cli: CliOptions) -> Result<tls.TlsServer, str> needs { s
     Result<tls.TlsServer, str>.Ok(server)
 }
 
-priv fn run_tls_shard(move server: http.BoundServer, cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, config: StowAppConfig, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, shard_id: u64, shards: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.Client, std.sys.Process, std.tasks.Tasks } {
-    let tls_server: tls.TlsServer = match load_tls_server(cli) {
-        .Ok(value) => value,
-        .Err(_) => {
-            server.close()
-            request_stop(stop)
-            return Result<(), str>.Err("TLS configuration")
-        },
-    }
-    let pool: http.WorkerPool = match open_worker_pool(cli, shards) {
-        .Some(value) => value,
-        .None => {
-            tls_server.close()
-            server.close()
-            request_stop(stop)
-            return Result<(), str>.Err("worker pool")
-        },
-    }
-    defer pool.release()
-    let outcome: Result<(), str> = provide {
-        StowAppConfigured(shared, creds, config, runtime),
-        StowWorkerConfigured(shared, creds, config, runtime),
-        http.Exchange.FromApp,
-        ParentTicker(cli.parent_pid, watch_tick_enabled(cli) && shard_id == 0u64, shard_id, stop, shared, runtime),
-        http.SseHub.None,
-    } {
-        scope {
-            let pool_task: std.tasks.Task<(), std.tasks.NoError> = fork { pool.run() }
-            defer pool.close()
-            let ended: Result<(), str> = provide { http.WorkerLane.FromPool(pool), http.PipeLane.None } {
-                try {
-                    server.run_tls(move tls_server)?
-                    Result<(), str>.Ok(())
-                } catch {
-                    std.sys.IoError { .. } => Result<(), str>.Err("server i/o error"),
-                    http.RouteConflict.Duplicate { .. }
-                    | http.RouteConflict.AmbiguousParam { .. }
-                    | http.RouteConflict.AmbiguousAffix { .. }
-                    | http.RouteConflict.DuplicateRouteId { .. }
-                    | http.RouteConflict.InvalidPattern { .. }
-                    | http.RouteConflict.BacktrackLimitExceeded { .. } => Result<(), str>.Err("route conflict"),
+priv layer TlsShards(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, config: StowAppConfig, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>): ShardRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.Client, std.sys.Process, std.tasks.Tasks } {
+    fn run(move server: http.BoundServer, shard_id: u64, shards: u64, admission: std.sync.Shared<std.sync.Semaphore>, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Result<(), str> {
+        let tls_server: tls.TlsServer = match load_tls_server(cli) {
+            .Ok(value) => value,
+            .Err(_) => {
+                server.close()
+                return Result<(), str>.Err("TLS configuration")
+            },
+        }
+        let pool: http.WorkerPool = match open_worker_pool(config, shards) {
+            .Some(value) => value,
+            .None => {
+                tls_server.close()
+                server.close()
+                return Result<(), str>.Err("worker pool")
+            },
+        }
+        defer pool.release()
+        let pending = new_pending_bodies()
+        defer std.sync.Shared.release_mutex<PendingBodies>(move pending)
+        provide {
+            StowWorkerConfigured(shared, creds, config, runtime),
+            AdmittedWorker(admission),
+            ParentTicker(cli.parent_pid, watch_tick_enabled(cli) && shard_id == 0u64, stop, shared, runtime),
+            http.SseHub.None,
+        } {
+            scope {
+                let pool_task: std.tasks.Task<(), std.tasks.NoError> = fork { pool.run() }
+                defer pool.close()
+                let ended: Result<(), str> = provide {
+                    http.WorkerLane.FromPool(pool), AdmissionLane(pending, admission),
+                    AdmissionPoll(pending, admission), StowExchange(pending, admission, config), http.PipeLane.None,
+                } {
+                    try {
+                        server.run_tls(move tls_server)?
+                        Result<(), str>.Ok(())
+                    } catch {
+                        std.sys.IoError { .. } => Result<(), str>.Err("server i/o error"),
+                        _ => Result<(), str>.Err("route conflict"),
+                    }
                 }
+                pool.close()
+                let _ = std.tasks.Task.join_ok<()>(move pool_task)
+                ended
             }
-            pool.close()
-            let _ = std.tasks.Task.join_ok<()>(move pool_task)
-            ended
         }
     }
-    match outcome {
-        .Err(_) => {
-            request_stop(stop)
-            outcome
-        },
-        .Ok(_) => outcome,
+
+    fn retry(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Result<(), str> {
+        outbox_retry_loop(shared, runtime, stop)
     }
 }
 
-priv fn run_tls(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, http.Client, std.sys.Env, std.sys.Process, std.sys.Signals, std.tasks.Tasks } {
+/// Finish validation before announcing readiness. Both native entry points
+/// use the same listener, signal lifetime and post-bind cleanup.
+priv fn bind_cli(cli: CliOptions, scheme: str) -> Option<(Vec<http.BoundServer>, std.sys.SignalWatcher, StowAppConfig)> needs { std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Stdio, std.sys.Env, std.os.Libc, std.tasks.Tasks } {
+    let watcher = try { std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])? } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("stow_blood: failed to watch signals"); return .None },
+    }
+    let addr = parse_ipv4_bits(cli.host) ?? http.LOOPBACK
+    let shards = resolve_http_shards(cli.http_shards)
+    let capacity = transport_capacity(cli.max_concurrent_requests.to_u64())
+    let bound = bind_servers_with_fallback(addr, cli.port, shards, cli.max_request_bytes.to_u64() + 1, capacity, serve_loop_tick_ms(cli))
+    let .Some(pair) = move bound else {
+        std.sys.SignalWatcher.close(move watcher) ?? ()
+        std.sys.Stdio.eprintln("stow_blood: failed to listen on ${cli.host}:${cli.port}")
+        return .None
+    }
+    let (servers, port) = move pair
+    let kind = if cli.backend == "memory" { "memory" } else { "filesystem" }
+    if !announce_ready(cli, kind, port, scheme) {
+        std.sys.SignalWatcher.close(move watcher) ?? ()
+        std.sys.Stdio.eprintln("stow_blood: failed to write ready message")
+        std.Vec.drain_with<http.BoundServer>(move servers, |move server: http.BoundServer| -> () { server.close() })
+        return .None
+    }
+    .Some((move servers, move watcher, app_config(cli, "127.0.0.1:${port}")))
+}
+
+priv fn serve_shards(move servers: Vec<http.BoundServer>, move watcher: std.sys.SignalWatcher, config: StowAppConfig) -> u8 needs { ShardRunner, std.sys.Net, std.sys.Signals, std.tasks.Tasks, std.sys.Stdio } {
+    match run_shards(move servers, move watcher, config) {
+        .Ok(_) => 0u8,
+        .Err(message) => { std.sys.Stdio.eprintln("stow_blood: ${message}"); 1u8 },
+    }
+}
+
+priv fn serve_native(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, http.Client, std.sys.Env, std.sys.Process, std.sys.Signals, std.tasks.Tasks } {
+    if cli.tls_cert == "" && cli.tls_key == "" { return serve_plain(cli, shared, creds, runtime) }
     if cli.tls_cert == "" || cli.tls_key == "" {
         std.sys.Stdio.eprintln("stow_blood: both --tls-cert and --tls-key are required")
         return 1u8
     }
-    let watcher: std.sys.SignalWatcher = try {
-        std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
-    } catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("stow_blood: failed to watch signals")
-            return 1u8
-        },
-    }
-    let validated: tls.TlsServer = match load_tls_server(cli) {
+    let validated = match load_tls_server(cli) {
         .Ok(value) => value,
-        .Err(message) => {
-            std.sys.SignalWatcher.close(move watcher) ?? ()
-            std.sys.Stdio.eprintln("stow_blood: ${message}")
-            return 1u8
-        },
+        .Err(message) => { std.sys.Stdio.eprintln("stow_blood: ${message}"); return 1u8 },
     }
     validated.close()
-    let tls_bind_addr: u32 = parse_ipv4_bits(cli.host) ?? http.LOOPBACK
-    let wanted_shards: u64 = resolve_http_shards(cli)
-    let tick_setting: Option<u64> = serve_loop_tick_ms(cli)
-    let bound = bind_shards_with_fallback(cli, tls_bind_addr, wanted_shards, tick_setting)
-    let packed: (Vec<http.BoundServer>, u16, u64) = match move bound {
-        .Some(value) => value,
-        .None => {
-            std.sys.SignalWatcher.close(move watcher) ?? ()
-            std.sys.Stdio.eprintln("stow_blood: failed to listen on 127.0.0.1:${cli.port}")
-            return 1u8
-        },
-    }
-    let (servers, tls_port, shards) = packed
-    let kind: str = if cli.backend == "memory" { "memory" } else { "filesystem" }
-    if !announce_ready(cli, kind, tls_port, "https") {
-        std.sys.SignalWatcher.close(move watcher) ?? ()
-        std.sys.Stdio.eprintln("stow_blood: failed to write ready message")
-        std.Vec.drain_with<http.BoundServer>(move servers, |move server: http.BoundServer| -> () { server.close() })
-        return 1u8
-    }
-    let tls_config: StowAppConfig = app_config(cli, "127.0.0.1:${tls_port}")
-    let tls_stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
-    let shard_servers: std.sync.Channel<http.BoundServer> = std.sync.Channel.new<http.BoundServer>(shards)
-    for server in move servers {
-        match shard_servers.send(move server) {
-            .Ok(_) => {},
-            .Err(err) => match err {
-                .Closed { item } => item.close(),
-                .Full { item } => item.close(),
-            },
-        }
-    }
-    let tls_outcome: Result<(), str> = shard_servers.with_receiver(|rx: std.sync.Receiver<http.BoundServer>| -> Result<(), str> {
-        scope {
-            let tasks: Vec<std.tasks.Task<Result<(), str>, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<Result<(), str>, std.tasks.NoError>>()
-            for shard_id in 0..shards {
-                let task: std.tasks.Task<Result<(), str>, std.tasks.NoError> = fork {
-                    let rx2: std.sync.Receiver<http.BoundServer> = rx.share()
-                    defer std.sync.Receiver.release<http.BoundServer>(move rx2)
-                    let received: Result<http.BoundServer, std.sync.ChannelClosed> = try {
-                        Result<http.BoundServer, std.sync.ChannelClosed>.Ok(rx2.recv()?)
-                    } catch {
-                        std.sync.ChannelClosed { .. } => Result<http.BoundServer, std.sync.ChannelClosed>.Err(std.sync.ChannelClosed {})
-                    }
-                    match move received {
-                        .Ok(server) => run_tls_shard(move server, cli, shared, creds, tls_config, runtime, shard_id, shards, tls_stop),
-                        .Err(_) => Result<(), str>.Err("worker pool"),
-                    }
-                }
-                tasks.push_linear(move task)
-            }
-            if cli.mode == "run-through" {
-                let retry_task: std.tasks.Task<Result<(), str>, std.tasks.NoError> = fork {
-                    outbox_retry_loop(runtime, tls_stop)
-                }
-                tasks.push_linear(move retry_task)
-            }
-            while !stop_requested(tls_stop) {
-                let pending: Option<std.sys.Signal> = try {
-                    std.sys.Signals.wait(watcher, Option<u64>.Some(200_000_000u64))?
-                } catch {
-                    std.sys.IoError { .. } => Option<std.sys.Signal>.None
-                }
-                if pending is .Some(_) { request_stop(tls_stop) }
-            }
-            let first_failure: Option<str> = Option.None
-            for task in move tasks {
-                let result: Result<(), str> = std.tasks.Task.join_ok<Result<(), str>>(move task)
-                if result is .Err(message) && first_failure is .None {
-                    first_failure = Option.Some(message)
-                }
-            }
-            match first_failure {
-                .Some(message) => Result<(), str>.Err(message),
-                .None => Result<(), str>.Ok(()),
-            }
-        }
-    })
-    std.sys.SignalWatcher.close(move watcher) ?? ()
-    shard_servers.close_drain<http.BoundServer>(|move server: http.BoundServer| -> () { server.close() })
-    std.sync.Shared.release_atomic<bool>(move tls_stop)
-    match tls_outcome {
-        .Ok(_) => 0u8,
-        .Err(message) => {
-            std.sys.Stdio.eprintln("stow_blood: ${message}")
-            1u8
-        },
+    let .Some(pair) = bind_cli(cli, "https") else { return 1u8 }
+    let (servers, watcher, config) = move pair
+    provide { TlsShards(cli, shared, creds, config, runtime) } {
+        serve_shards(move servers, move watcher, config)
     }
 }
 
@@ -1080,13 +976,29 @@ priv fn open_cli_store(cli: CliOptions) -> Option<(StoreState, i32)> needs { std
             return Option<(StoreState, i32)>.None
         },
     }
+    if kind == "memory" && cli.mode == "run-through" && cli.allow_live_writes {
+        std.sys.Stdio.eprintln("stow_blood: run-through live writes require the filesystem backend")
+        return Option.None
+    }
     let lock_fd: i32 = if kind == "filesystem" { lock_dir(cli.data_dir) } else { -1i32 }
     if kind == "filesystem" && lock_fd < 0i32 {
         std.sys.Stdio.eprintln("stow_blood: data directory is already in use: ${cli.data_dir}")
         return Option<(StoreState, i32)>.None
     }
     match load_state(kind, cli.data_dir) {
-        .Ok(state) => Option<(StoreState, i32)>.Some((state, lock_fd)),
+        .Ok(state) => {
+            if state.upload_bucket.len() > DEFAULT_MAX_MULTIPART_UPLOADS {
+                std.sys.Stdio.eprintln("stow_blood: multipart upload quota exceeded (${DEFAULT_MAX_MULTIPART_UPLOADS})")
+                unlock_dir(lock_fd)
+                return Option.None
+            }
+            if native_over_quota(state, new_quota_usage(), cli.max_bytes.to_u64(), cli.max_objects.to_u64()) {
+                std.sys.Stdio.eprintln("stow_blood: storage quota exceeded")
+                unlock_dir(lock_fd)
+                return Option.None
+            }
+            Option.Some((state, lock_fd))
+        },
         .Err(e) => {
             std.sys.Stdio.eprintln("stow_blood: ${e.message}")
             unlock_dir(lock_fd)
@@ -1115,15 +1027,66 @@ priv fn dup_listener_fd(raw: i32) -> Option<i32> needs { std.os.Libc } {
     }
 }
 
-priv fn bind_shard_servers(cli: CliOptions, addr: u32, shards: u64, tick_setting: Option<u64>) -> Option<(Vec<http.BoundServer>, u16)> needs { std.sys.Net, std.os.Libc } {
+priv fn run_plain_shard(move server: http.BoundServer, config: StowAppConfig, shards: u64, admission: std.sync.Shared<std.sync.Semaphore>) -> Result<(), str> needs { http.WorkerHandler, http.Ticker, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let pool: http.WorkerPool = match open_worker_pool(config, shards) {
+        .Some(value) => value,
+        .None => {
+            server.close()
+            return Result<(), str>.Err("worker pool")
+        },
+    }
+    defer pool.release()
+    let pending = new_pending_bodies()
+    defer std.sync.Shared.release_mutex<PendingBodies>(move pending)
+    provide { http.SseHub.None } {
+        scope {
+            let pool_task: std.tasks.Task<(), std.tasks.NoError> = fork { pool.run() }
+            defer pool.close()
+            let ended: Result<(), str> = provide {
+                http.WorkerLane.FromPool(pool), AdmissionLane(pending, admission),
+                AdmissionPoll(pending, admission), StowExchange(pending, admission, config), http.PipeLane.None,
+            } {
+                try {
+                    server.run()?
+                    Result<(), str>.Ok(())
+                } catch {
+                    std.sys.IoError { .. } => Result<(), str>.Err("server i/o error"),
+                    _ => Result<(), str>.Err("route conflict"),
+                }
+            }
+            pool.close()
+            let _ = std.tasks.Task.join_ok<()>(move pool_task)
+            ended
+        }
+    }
+}
+
+priv layer PlainShards(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, config: StowAppConfig, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>): ShardRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.Client, std.sys.Process, std.tasks.Tasks } {
+    fn run(move server: http.BoundServer, shard_id: u64, shards: u64, admission: std.sync.Shared<std.sync.Semaphore>, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Result<(), str> {
+        provide {
+            StowWorkerConfigured(shared, creds, config, runtime),
+            AdmittedWorker(admission),
+            ParentTicker(cli.parent_pid, watch_tick_enabled(cli) && shard_id == 0u64, stop, shared, runtime),
+        } {
+            run_plain_shard(move server, config, shards, admission)
+        }
+    }
+
+    fn retry(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Result<(), str> {
+        outbox_retry_loop(shared, runtime, stop)
+    }
+}
+
+/// Binds `shards` TCP listeners sharing one socket.
+priv fn bind_sharded_servers(addr: u32, port: u16, shards: u64, max_body: u64, max_conns: u64, tick_setting: Option<u64>) -> Option<(Vec<http.BoundServer>, u16)> needs { std.sys.Net, std.os.Libc } {
     let servers: Vec<http.BoundServer> = Vec.new_linear<http.BoundServer>()
     if shards <= 1u64 {
         let only_config: http.ServerConfig = http.ServerConfig {
             addr,
-            port: cli.port,
+            port,
             reuseport: false,
-            config: http.Config { max_body: cli.max_request_bytes.to_u64() + 1u64 },
-            max_conns: cli.max_concurrent_requests.to_u64(),
+            config: http.Config { max_body },
+            max_conns,
             tick_ms: tick_setting,
         }
         let (only_server, only_handle): (http.BoundServer, http.ServerHandle) = try {
@@ -1135,12 +1098,12 @@ priv fn bind_shard_servers(cli: CliOptions, addr: u32, shards: u64, tick_setting
             },
         }
         only_handle.release()
-        let port: u16 = only_server.port()
+        let bound_port: u16 = only_server.port()
         servers.push_linear(move only_server)
-        return Option<(Vec<http.BoundServer>, u16)>.Some((move servers, port))
+        return Option<(Vec<http.BoundServer>, u16)>.Some((move servers, bound_port))
     }
     let base_listener: std.os.Fd = try {
-        http.listen_on(addr, cli.port)?
+        http.listen_on(addr, port)?
     } catch {
         std.sys.IoError { .. } => {
             std.Vec.drain_with<http.BoundServer>(move servers, |move server: http.BoundServer| -> () { server.close() })
@@ -1161,7 +1124,7 @@ priv fn bind_shard_servers(cli: CliOptions, addr: u32, shards: u64, tick_setting
     let actual_port: u16 = try {
         std.sys.Net.local_port(base_listener)?
     } catch {
-        std.sys.IoError { .. } => cli.port,
+        std.sys.IoError { .. } => port,
     }
     let base_raw: i32 = base_listener.borrow().raw_fd()
     for _ in 0..shards {
@@ -1179,8 +1142,8 @@ priv fn bind_shard_servers(cli: CliOptions, addr: u32, shards: u64, tick_setting
             addr,
             port: actual_port,
             reuseport: false,
-            config: http.Config { max_body: cli.max_request_bytes.to_u64() + 1u64 },
-            max_conns: cli.max_concurrent_requests.to_u64(),
+            config: http.Config { max_body },
+            max_conns,
             tick_ms: tick_setting,
         }
         let (shard_server, shard_handle): (http.BoundServer, http.ServerHandle) = http.BoundServer.from_listener(move fd, http.BoundAddr.Tcp { addr, port: actual_port }, shard_config)
@@ -1191,178 +1154,31 @@ priv fn bind_shard_servers(cli: CliOptions, addr: u32, shards: u64, tick_setting
     Option<(Vec<http.BoundServer>, u16)>.Some((move servers, actual_port))
 }
 
-priv fn run_plain_shard(move server: http.BoundServer, cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, config: StowAppConfig, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, shard_id: u64, shards: u64, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.Client, std.sys.Process, std.tasks.Tasks } {
-    let pool: http.WorkerPool = match open_worker_pool(cli, shards) {
-        .Some(value) => value,
-        .None => {
-            server.close()
-            request_stop(stop)
-            return Result<(), str>.Err("worker pool")
-        },
-    }
-    defer pool.release()
-    let outcome: Result<(), str> = provide {
-        StowAppConfigured(shared, creds, config, runtime),
-        StowWorkerConfigured(shared, creds, config, runtime),
-        http.Exchange.FromApp,
-        ParentTicker(cli.parent_pid, watch_tick_enabled(cli) && shard_id == 0u64, shard_id, stop, shared, runtime),
-        http.SseHub.None,
-    } {
-        scope {
-            let pool_task: std.tasks.Task<(), std.tasks.NoError> = fork { pool.run() }
-            defer pool.close()
-            let ended: Result<(), str> = provide { http.WorkerLane.FromPool(pool), http.PipeLane.None } {
-                try {
-                    server.run()?
-                    Result<(), str>.Ok(())
-                } catch {
-                    std.sys.IoError { .. } => Result<(), str>.Err("server i/o error"),
-                    http.RouteConflict.Duplicate { .. }
-                    | http.RouteConflict.AmbiguousParam { .. }
-                    | http.RouteConflict.AmbiguousAffix { .. }
-                    | http.RouteConflict.DuplicateRouteId { .. }
-                    | http.RouteConflict.InvalidPattern { .. }
-                    | http.RouteConflict.BacktrackLimitExceeded { .. } => Result<(), str>.Err("route conflict"),
-                }
-            }
-            pool.close()
-            let _ = std.tasks.Task.join_ok<()>(move pool_task)
-            ended
-        }
-    }
-    match outcome {
-        .Err(_) => {
-            request_stop(stop)
-            outcome
-        },
-        .Ok(_) => outcome,
-    }
-}
-
-priv fn bind_shards_with_fallback(cli: CliOptions, addr: u32, shards: u64, tick_setting: Option<u64>) -> Option<(Vec<http.BoundServer>, u16, u64)> needs { std.sys.Net, std.os.Libc } {
-    match bind_shard_servers(cli, addr, shards, tick_setting) {
-        .Some(pair) => {
-            let (servers, port) = pair
-            Option<(Vec<http.BoundServer>, u16, u64)>.Some((move servers, port, shards))
-        },
+/// Binds `shards` listeners and falls back to one shard if the shared-listener setup fails.
+priv fn bind_servers_with_fallback(addr: u32, port: u16, shards: u64, max_body: u64, max_conns: u64, tick_setting: Option<u64>) -> Option<(Vec<http.BoundServer>, u16)> needs { std.sys.Net, std.os.Libc } {
+    match bind_sharded_servers(addr, port, shards, max_body, max_conns, tick_setting) {
+        .Some(pair) => Option<(Vec<http.BoundServer>, u16)>.Some(move pair),
         .None => if shards > 1u64 {
-            match bind_shard_servers(cli, addr, 1u64, serve_loop_tick_ms(cli)) {
-                .Some(one) => {
-                    let (servers, port) = one
-                    Option<(Vec<http.BoundServer>, u16, u64)>.Some((move servers, port, 1u64))
-                },
-                .None => Option<(Vec<http.BoundServer>, u16, u64)>.None,
-            }
+            bind_sharded_servers(addr, port, 1u64, max_body, max_conns, tick_setting)
         } else {
-            Option<(Vec<http.BoundServer>, u16, u64)>.None
+            Option<(Vec<http.BoundServer>, u16)>.None
         },
     }
 }
 
-priv fn serve_plain(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, kind: str, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, http.Client, std.sys.Env, std.sys.Process, std.sys.Signals, std.tasks.Tasks } {
-    let bind_addr: u32 = parse_ipv4_bits(cli.host) ?? http.LOOPBACK
-    let watcher: std.sys.SignalWatcher = try {
-        std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
-    } catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("stow_blood: failed to watch signals")
-            return 1u8
-        },
-    }
-    let wanted_shards: u64 = resolve_http_shards(cli)
-    let tick_setting: Option<u64> = serve_loop_tick_ms(cli)
-    let bound = bind_shards_with_fallback(cli, bind_addr, wanted_shards, tick_setting)
-    let packed: (Vec<http.BoundServer>, u16, u64) = match move bound {
-        .Some(value) => value,
-        .None => {
-            std.sys.SignalWatcher.close(move watcher) ?? ()
-            std.sys.Stdio.eprintln("stow_blood: failed to listen on 127.0.0.1:${cli.port}")
-            return 1u8
-        },
-    }
-    let (servers, actual_port, shards) = packed
-    if !announce_ready(cli, kind, actual_port, "http") {
-        std.sys.SignalWatcher.close(move watcher) ?? ()
-        std.sys.Stdio.eprintln("stow_blood: failed to write ready message")
-        std.Vec.drain_with<http.BoundServer>(move servers, |move server: http.BoundServer| -> () { server.close() })
-        return 1u8
-    }
-    let plain_config: StowAppConfig = app_config(cli, "127.0.0.1:${actual_port}")
-    let stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
-    let shard_servers: std.sync.Channel<http.BoundServer> = std.sync.Channel.new<http.BoundServer>(shards)
-    for server in move servers {
-        match shard_servers.send(move server) {
-            .Ok(_) => {},
-            .Err(err) => match err {
-                .Closed { item } => item.close(),
-                .Full { item } => item.close(),
-            },
-        }
-    }
-    let outcome: Result<(), str> = shard_servers.with_receiver(|rx: std.sync.Receiver<http.BoundServer>| -> Result<(), str> {
-        scope {
-            let tasks: Vec<std.tasks.Task<Result<(), str>, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<Result<(), str>, std.tasks.NoError>>()
-            for shard_id in 0..shards {
-                let task: std.tasks.Task<Result<(), str>, std.tasks.NoError> = fork {
-                    let rx2: std.sync.Receiver<http.BoundServer> = rx.share()
-                    defer std.sync.Receiver.release<http.BoundServer>(move rx2)
-                    let received: Result<http.BoundServer, std.sync.ChannelClosed> = try {
-                        Result<http.BoundServer, std.sync.ChannelClosed>.Ok(rx2.recv()?)
-                    } catch {
-                        std.sync.ChannelClosed { .. } => Result<http.BoundServer, std.sync.ChannelClosed>.Err(std.sync.ChannelClosed {})
-                    }
-                    match move received {
-                        .Ok(server) => run_plain_shard(move server, cli, shared, creds, plain_config, runtime, shard_id, shards, stop),
-                        .Err(_) => Result<(), str>.Err("worker pool"),
-                    }
-                }
-                tasks.push_linear(move task)
-            }
-            if cli.mode == "run-through" {
-                let retry_task: std.tasks.Task<Result<(), str>, std.tasks.NoError> = fork {
-                    outbox_retry_loop(runtime, stop)
-                }
-                tasks.push_linear(move retry_task)
-            }
-            while !stop_requested(stop) {
-                let pending: Option<std.sys.Signal> = try {
-                    std.sys.Signals.wait(watcher, Option<u64>.Some(200_000_000u64))?
-                } catch {
-                    std.sys.IoError { .. } => Option<std.sys.Signal>.None
-                }
-                if pending is .Some(_) { request_stop(stop) }
-            }
-            let first_failure: Option<str> = Option.None
-            for task in move tasks {
-                let result: Result<(), str> = std.tasks.Task.join_ok<Result<(), str>>(move task)
-                if result is .Err(message) && first_failure is .None {
-                    first_failure = Option.Some(message)
-                }
-            }
-            match first_failure {
-                .Some(message) => Result<(), str>.Err(message),
-                .None => Result<(), str>.Ok(()),
-            }
-        }
-    })
-    std.sys.SignalWatcher.close(move watcher) ?? ()
-    shard_servers.close_drain<http.BoundServer>(|move server: http.BoundServer| -> () { server.close() })
-    std.sync.Shared.release_atomic<bool>(move stop)
-    match outcome {
-        .Ok(_) => 0u8,
-        .Err(message) => {
-            std.sys.Stdio.eprintln("stow_blood: ${message}")
-            1u8
-        },
+priv fn serve_plain(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, http.Client, std.sys.Env, std.sys.Process, std.sys.Signals, std.tasks.Tasks } {
+    let .Some(pair) = bind_cli(cli, "http") else { return 1u8 }
+    let (servers, watcher, config) = move pair
+    provide { PlainShards(cli, shared, creds, config, runtime) } {
+        serve_shards(move servers, move watcher, config)
     }
 }
 
-priv fn dispatch_before_serve() -> Option<u8> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.os.Libc, http.Client, std.sys.Signals } {
-    let args: Vec<str> = normalize_cli_flags(std.os.args())
+priv fn dispatch_before_serve(args: Vec<str>) -> Option<u8> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.os.Libc, http.Client, std.sys.Signals, std.tasks.Tasks } {
     if args.len() > 0u64 {
         let cmd: str = args[0u64]
         if cmd == "--version" || cmd == "-version" || cmd == "-v" || cmd == "version" {
-            print_out("stow-s3 0.4.4\n")
+            print_out("stow-s3 ${STOW_VERSION}\n")
             return Option<u8>.Some(0u8)
         }
         if cmd == "doctor" {
@@ -1391,12 +1207,14 @@ priv fn dispatch_before_serve() -> Option<u8> needs { std.sys.Stdio, std.sys.Env
     Option<u8>.None
 }
 
-priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.os.Libc, http.Client, std.sys.Signals, std.tasks.Tasks } {
-    match dispatch_before_serve() {
+@inline
+priv fn run(plain_only: bool, start: (CliOptions, std.sync.Shared<std.sync.Mutex<StoreState>>, Credentials, std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>) -> u8) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.os.Libc, http.Client, std.sys.Signals, std.tasks.Tasks } {
+    let args = normalize_cli_flags(std.os.args())
+    match dispatch_before_serve(args) {
         .Some(code) => return code,
         .None => {},
     }
-    let cli: CliOptions = parse_args()
+    let cli: CliOptions = parse_args(args)
     if cli.parse_error != "" {
         std.sys.Stdio.eprintln("stow_blood: ${cli.parse_error}")
         return 1u8
@@ -1416,75 +1234,14 @@ priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
         }
     }
     if cli.version {
-        print_out("stow-s3 0.4.4\n")
+        print_out("stow-s3 ${STOW_VERSION}\n")
         return 0u8
     }
     if cli.help {
         print_help()
         return 0u8
     }
-    let opened: Option<(StoreState, i32)> = open_cli_store(cli)
-    let (state, lock_fd) = match opened {
-        .Some(pair) => pair,
-        .None => return 1u8,
-    }
-    defer unlock_dir(lock_fd)
-    let shared: std.sync.Shared<std.sync.Mutex<StoreState>> = std.sync.Shared.new_mutex<StoreState>(state)
-    defer std.sync.Shared.release_mutex<StoreState>(move shared)
-    let runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>> = match make_runtime(cli) {
-        .Ok(value) => value,
-        .Err(message) => {
-            std.sys.Stdio.eprintln("stow_blood: ${message}")
-            return 1u8
-        },
-    }
-    defer std.sync.Shared.release_mutex<RunthroughRuntime>(move runtime)
-    let creds: Credentials = Credentials {
-        access_key: cli.access_key.clone(),
-        secret_key: cli.secret_key.clone(),
-        signing_region: cli.signing_region.clone(),
-    }
-    let kind: str = if cli.backend == "memory" { "memory" } else { "filesystem" }
-    if cli.tls_cert != "" || cli.tls_key != "" {
-        return run_tls(cli, shared, creds, runtime)
-    }
-    serve_plain(cli, shared, creds, kind, runtime)
-}
-
-/// Entry for a build without TLS code linked in: same flags and storage, plain HTTP only.
-pub fn run_plain() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.os.Libc, http.Client, std.sys.Signals, std.tasks.Tasks } {
-    match dispatch_before_serve() {
-        .Some(code) => return code,
-        .None => {},
-    }
-    let cli: CliOptions = parse_args()
-    if cli.parse_error != "" {
-        std.sys.Stdio.eprintln("stow_blood: ${cli.parse_error}")
-        return 1u8
-    }
-    if parse_ipv4_bits(cli.host) is .None || (!host_is_loopback(cli.host) && !cli.allow_insecure_remote) {
-        std.sys.Stdio.eprintln("stow_blood: refusing to serve on ${cli.host}: pass --allow-insecure-remote to accept a non-loopback listener")
-        return 1u8
-    }
-    if !host_is_loopback(cli.host) {
-        if !cli.access_key_set || !cli.secret_key_set {
-            std.sys.Stdio.eprintln("stow_blood: serving on ${cli.host} requires --access-key and --secret-key (or STOW_LOCAL_ACCESS_KEY_ID and STOW_LOCAL_SECRET_ACCESS_KEY)")
-            return 1u8
-        }
-        if std.text.trim(cli.admin_token) == "" {
-            std.sys.Stdio.eprintln("stow_blood: serving on ${cli.host} requires --admin-token (or STOW_ADMIN_TOKEN)")
-            return 1u8
-        }
-    }
-    if cli.version {
-        print_out("stow-s3 0.4.4\n")
-        return 0u8
-    }
-    if cli.help {
-        print_help()
-        return 0u8
-    }
-    if cli.tls_cert != "" || cli.tls_key != "" {
+    if plain_only && (cli.tls_cert != "" || cli.tls_key != "") {
         std.sys.Stdio.eprintln("stow_blood: TLS is not available in this build")
         return 1u8
     }
@@ -1494,9 +1251,19 @@ pub fn run_plain() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys
         .None => return 1u8,
     }
     defer unlock_dir(lock_fd)
+    let cache_lock: i32 = -1
+    if cli.mode == "run-through" && !cli.read_only {
+        if cli.cache.directory == "" { cli.cache.directory = "${cli.data_dir}/cache" }
+        cache_lock = lock_dir(cli.cache.directory)
+        if cache_lock < 0 {
+            std.sys.Stdio.eprintln("stow_blood: cache directory is already in use: ${cli.cache.directory}")
+            return 1u8
+        }
+    }
+    defer unlock_dir(cache_lock)
     let shared: std.sync.Shared<std.sync.Mutex<StoreState>> = std.sync.Shared.new_mutex<StoreState>(state)
     defer std.sync.Shared.release_mutex<StoreState>(move shared)
-    let runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>> = match make_runtime(cli) {
+    let runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>> = match make_runtime(cli, shared) {
         .Ok(value) => value,
         .Err(message) => {
             std.sys.Stdio.eprintln("stow_blood: ${message}")
@@ -1509,13 +1276,17 @@ pub fn run_plain() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys
         secret_key: cli.secret_key.clone(),
         signing_region: cli.signing_region.clone(),
     }
-    let kind: str = if cli.backend == "memory" { "memory" } else { "filesystem" }
-    serve_plain(cli, shared, creds, kind, runtime)
+    start(cli, shared, creds, runtime)
+}
+
+/// Entry for a build without TLS code linked in: same flags and storage, plain HTTP only.
+pub fn run_plain() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.os.Libc, http.Client, std.sys.Signals, std.tasks.Tasks } {
+    run(true, serve_plain)
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), std.tasks.PoolTasks } {
-        run()
+        run(false, serve_native)
     }
 }
 

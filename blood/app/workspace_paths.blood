@@ -1,0 +1,229 @@
+/// Workspace key layout shared by the S3 facade and portable checkpoints.
+/// Mirrors internal/storage/workspace/{layout,buckets,resolve}.go.
+namespace stow_blood;
+
+priv fn ws_root_id(root: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(root) ?? return Option.None
+    if !(st.kind is std.sys.FileKind.Dir) { return Option.None }
+    let meta = std.sys.Fs.lstat(std.path.join(root, ".stow")) ?? return Option.None
+    if !(meta.kind is std.sys.FileKind.Dir) { return Option.None }
+    st.file_id()
+}
+
+priv fn ws_session_valid(ctx: WsServeCtx) -> bool needs { std.sys.Fs } {
+    let .Some(id) = ws_root_id(ctx.root) else { return false }
+    id == ctx.root_id && ws_file_save_barrier_message(ctx.root, ctx.workspace_id, ctx.bucket).is_none()
+}
+
+priv fn ws_escaped_key(bucket: str, key: str) -> str {
+    ".stow/keys/${wp_sha256_str(bucket)}/${wp_sha256_str(key)}"
+}
+
+/// Missing directories can be created on first write. Refuse links and
+/// non-directory components, including in the internal escaped-key tree.
+priv fn ws_directory_present(path: str) -> Option<bool> needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return Option.Some(false),
+        std.sys.IoError { .. } => return Option.None,
+    }
+    if !(st.kind is std.sys.FileKind.Dir) { return Option.None }
+    Option.Some(true)
+}
+
+priv fn ws_escaped_path(root: str, bucket: str, key: str) -> Option<str> needs { std.sys.Fs } {
+    let keys = std.path.join(root, ".stow/keys")
+    if ws_directory_present(keys) is .None { return Option.None }
+    if ws_directory_present(std.path.join(keys, wp_sha256_str(bucket))) is .None { return Option.None }
+    Option.Some(ws_escaped_key(bucket, key))
+}
+
+priv fn ws_bucket_base(primary: str, bucket: str) -> str {
+    if bucket == primary { "" } else { ".stow/buckets/${bucket}" }
+}
+
+priv fn ws_object_path(ctx: WsServeCtx, index: WsIndex, key: str) -> Option<str> needs { std.sys.Fs } {
+    ws_resolve_key(ctx.root, ctx.primary, ctx.bucket, index, key)
+}
+
+/// Keep escaped keys in their recorded form. Compare actual directory entries
+/// before using a natural name: stat alone aliases different cases on macOS.
+priv fn ws_resolve_key(root: str, primary: str, bucket: str, index: WsIndex, key: str) -> Option<str> needs { std.sys.Fs } {
+    if validate_key(key).is_err() { return Option.None }
+    if !wp_key_natural(key) { return ws_escaped_path(root, bucket, key) }
+    if index.buckets.get_view(bucket) is .Some(entries) {
+        if entries.get_view(key) is .Some(entry) {
+            if entry.form == "escaped" { return ws_escaped_path(root, bucket, key) }
+        }
+    }
+    let base = ws_bucket_base(primary, bucket)
+    let dir = std.path.join(root, base)
+    let segments = key.split("/")
+    for i in 0..segments.len() {
+        let entries = std.sys.Fs.list(dir) ?? return Option.None
+        let exact = false
+        let collision = false
+        let lower = std.text.lower(segments[i])
+        for entry in entries {
+            if entry.name == segments[i] {
+                if entry.kind is std.sys.FileKind.Symlink { return Option.None }
+                if i + 1 == segments.len() {
+                    if !(entry.kind is std.sys.FileKind.File) { return ws_escaped_path(root, bucket, key) }
+                } else if !(entry.kind is std.sys.FileKind.Dir) {
+                    return ws_escaped_path(root, bucket, key)
+                }
+                exact = true
+                break
+            }
+            if std.text.lower(entry.name) == lower { collision = true }
+        }
+        if !exact {
+            if collision { return ws_escaped_path(root, bucket, key) }
+            break
+        }
+        dir = std.path.join(dir, segments[i])
+    }
+    Option.Some(if base == "" { key.clone() } else { "${base}/${key}" })
+}
+
+/// Resolve one component at a time under an open directory. Checking the
+/// descriptor before reading also avoids following a replacement symlink
+/// between the scan and the copy, or blocking on a FIFO.
+priv fn ws_read_at(dir: std.os.DirFd, parts: Vec<str>, i: u64, maximum: u64) -> Option<(Vec<u8>, std.sys.Stat)> needs { std.sys.Fs, std.os.Libc } {
+    if i >= parts.len() { return Option.None }
+    let name = parts[i]
+    if name == "" || name == "." || name == ".." { return Option.None }
+    if i + 1 != parts.len() {
+        let child = dir.open_dir_at_nofollow(name) ?? return Option.None
+        defer std.os.DirFd.close_quiet(move child)
+        return ws_read_at(child, parts, i + 1, maximum)
+    }
+    let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK
+    let fd = dir.open_at_bytes(std.bytes.of_str(name), flags, 0u32) ?? return Option.None
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? return Option.None
+    if !(st.kind is std.sys.FileKind.File) || st.len > maximum { return Option.None }
+    let data = std.sys.Fs.read_regular_bounded_fd(fd, st.len) ?? return Option.None
+    if data.len() != st.len { return Option.None }
+    Option.Some((std.bytes.Bytes.into_vec(move data), st))
+}
+
+/// Remove only the selected leaf and its empty natural parents, stopping at
+/// the bucket directory. Never prune the internal escaped-object hierarchy.
+priv fn ws_unlink_at(dir: std.os.DirFd, parts: Vec<str>, i: u64, prune_from: u64) needs { std.os.Libc } fails { std.os.Errno } {
+    let name = parts[i]
+    if i + 1 == parts.len() {
+        dir.unlink_at_bytes(std.bytes.of_str(name), 0)?
+        return
+    }
+    let child = dir.open_dir_at_nofollow(name)?
+    defer std.os.DirFd.close_quiet(move child)
+    ws_unlink_at(child, parts, i + 1, prune_from)?
+    if i >= prune_from { dir.unlink_at_bytes(std.bytes.of_str(name), std.os.AT_REMOVEDIR) ?? () }
+}
+
+priv fn ws_dir_matches(dir: std.os.DirFd, expected: std.sys.FileId) -> bool needs { std.os.Libc } {
+    let st = dir.borrow().fstat() ?? return false
+    let .Some(id) = std.sys.stat_meta(st).file_id() else { return false }
+    id == expected
+}
+
+priv fn ws_same_root(dir: std.os.DirFd, root: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let .Some(id) = ws_root_id(root) else { return false }
+    ws_dir_matches(dir, id)
+}
+
+priv fn ws_read_object(ctx: WsServeCtx, index: WsIndex, key: str, rel: str) -> Option<ObjectEntry> needs { std.sys.Fs, std.os.Libc } {
+    let dir = std.os.DirFd.open_dir_nofollow(ctx.root) ?? return Option.None
+    defer std.os.DirFd.close_quiet(move dir)
+    if !ws_dir_matches(dir, ctx.root_id) { return Option.None }
+    let .Some(result) = ws_read_at(dir, rel.split("/"), 0, std.u64.MAX) else { return Option.None }
+    let (data, st) = result
+    let meta = ws_s3_meta_for(index, ctx.bucket, key, data, st.modified.ns)
+    Option.Some(ObjectEntry { data, meta })
+}
+
+priv fn ws_bucket_names(root: str, primary: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let buckets: Vec<str> = [primary.clone()]
+    let dir = std.path.join(root, ".stow/buckets")
+    let .Some(present) = ws_directory_present(dir) else { return Option.None }
+    if present {
+        let entries = std.sys.Fs.list(dir) ?? return Option.None
+        for entry in entries {
+            if entry.kind is std.sys.FileKind.Dir && entry.name != primary && validate_bucket_name(entry.name).is_ok() {
+                buckets.push(entry.name.clone())
+            }
+        }
+        buckets.sort()
+    }
+    Option.Some(move buckets)
+}
+
+priv fn ws_open_bucket(dir: std.os.DirFd, primary: str, bucket: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    // list_dir consumes a directory cursor. Use a fresh cursor for each scan.
+    if primary == bucket { return dir.open_dir_at_nofollow(".")? }
+    let meta = dir.open_dir_at_nofollow(".stow")?
+    defer std.os.DirFd.close_quiet(move meta)
+    let buckets = meta.open_dir_at_nofollow("buckets")?
+    defer std.os.DirFd.close_quiet(move buckets)
+    buckets.open_dir_at_nofollow(bucket)?
+}
+
+priv fn ws_collect_files(dir: std.os.DirFd, base: str, rel: str, portable: bool, mut out: Map<str, str>) -> Result<(), str> needs { std.os.Libc } {
+    let entries = dir.list_dir() ?? return Result.Err("failed to list workspace")
+    for entry in entries {
+        let lower = std.text.lower(entry.name)
+        if (rel == "" && lower == ".stow") || (portable && lower == ".git") { continue }
+        let child = if rel == "" { entry.name.clone() } else { "${rel}/${entry.name}" }
+        if entry.kind is std.sys.FileKind.Dir {
+            let sub = dir.open_dir_at_nofollow(entry.name) ?? return Result.Err("cannot open workspace directory")
+            defer std.os.DirFd.close_quiet(move sub)
+            ws_collect_files(sub, base, child, portable, mut out)?
+        } else if entry.kind is std.sys.FileKind.File {
+            out.insert(child.clone(), if base == "" { child } else { "${base}/${child}" })
+        } else if portable {
+            if entry.kind is std.sys.FileKind.Symlink { return Result.Err("checkpoint refuses symbolic link \"${child}\"") }
+            return Result.Err("checkpoint supports regular files only: \"${child}\"")
+        }
+    }
+    Result.Ok(())
+}
+
+/// Map logical keys to workspace-relative files, preferring recorded escaped
+/// objects. The same inventory drives listing, quota scans and checkpoints.
+priv fn ws_bucket_files(root: str, dir: std.os.DirFd, primary: str, bucket: str, index: WsIndex, portable: bool) -> Result<Map<str, str>, str> needs { std.sys.Fs, std.os.Libc } {
+    let files = Map.new<str, str>()
+    let base = ws_bucket_base(primary, bucket)
+    let cursor = ws_open_bucket(dir, primary, bucket) ?? return Result.Err("cannot open bucket directory")
+    defer std.os.DirFd.close_quiet(move cursor)
+    ws_collect_files(cursor, base, "", portable, mut files)?
+    if index.buckets.get_view(bucket) is .Some(entries) {
+        for key in entries.keys_view() {
+            let .Some(entry) = entries.get_view(key) else { continue }
+            if entry.form != "escaped" { continue }
+            let .Some(rel) = ws_escaped_path(root, bucket, key) else { return Result.Err("invalid escaped key directory") }
+            let st = try { std.sys.Fs.lstat(std.path.join(root, rel))? } catch {
+                std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => continue,
+                std.sys.IoError { .. } => return Result.Err("cannot read escaped key"),
+            }
+            if !(st.kind is std.sys.FileKind.File) { return Result.Err("invalid escaped key file") }
+            files.insert(key.clone(), move rel)
+        }
+    }
+    Result.Ok(move files)
+}
+
+priv fn ws_count_objects(root: str, primary: str, index: WsIndex, mut usage: QuotaUsage) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let dir = std.os.DirFd.open_dir_nofollow(root) ?? return false
+    defer std.os.DirFd.close_quiet(move dir)
+    let .Some(buckets) = ws_bucket_names(root, primary) else { return false }
+    for bucket in buckets {
+        let .Ok(files) = ws_bucket_files(root, dir, primary, bucket, index, false) else { return false }
+        for key in files.keys_view() {
+            let rel = files.get(key) ?? return false
+            let st = std.sys.Fs.lstat(std.path.join(root, rel)) ?? return false
+            if !(st.kind is std.sys.FileKind.File) { return false }
+            quota_committed(mut usage, bucket, key, st.len)
+        }
+    }
+    true
+}

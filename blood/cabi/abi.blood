@@ -13,21 +13,18 @@ pub fn stow_blood_open(kind: [u8], dir: [u8]) -> u64 {
     let kind_text: str = try { std.text.from_utf8_slice(kind)? } catch { std.Malformed { .. } => return 0u64 }
     let dir_text: str = try { std.text.from_utf8_slice(dir)? } catch { std.Malformed { .. } => return 0u64 }
     provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
-        let state: Result<StoreState, StoreError> = load_state(kind_text, dir_text)
-        let ready: StoreState = match state {
+        // Opening a store can finish a publication or reclaim retired parts.
+        // Hold the same directory lock as serve before touching either.
+        let lock = if kind_text == "filesystem" { lock_dir(dir_text) } else { -1i32 }
+        if kind_text == "filesystem" && lock < 0 { return 0u64 }
+        let ready = match load_state(kind_text, dir_text) {
             .Ok(loaded) => loaded,
-            .Err(_) => return 0u64,
+            .Err(_) => { unlock_dir(lock); return 0u64 },
         }
-        if kind_text == "filesystem" {
-            let lock: i32 = lock_dir(dir_text)
-            if lock < 0i32 {
-                return 0u64
-            }
-            ready.lock_fd = lock
-        }
+        ready.lock_fd = lock
         match std.hot.try_box_new_shared<StoreState>(ready) {
             .Ok(handle) => handle,
-            .Err(_) => 0u64,
+            .Err(_) => { unlock_dir(lock); 0u64 },
         }
     }
 }

@@ -9,34 +9,31 @@ pub struct CacheEntry {
     pub expires_ns: i64,
 }
 
+@derive(std.Json)
 pub struct OutboxEntry {
     pub id: str,
     pub operation: str,
     pub bucket: str,
     pub key: str,
-    pub source_bucket: str,
-    pub source_key: str,
-    pub version: str,
-    pub previous_version: str,
-    pub content_type: str,
-    pub metadata: Vec<MetaPair>,
-    pub data: str,
-    pub if_match: str,
-    pub if_none_match: str,
-    pub prepared: bool,
-    pub created_at: str,
-    pub attempts: u64,
-    pub next_attempt: str,
-    pub terminal: bool,
-    pub last_error: str,
-    pub claim_owner: str,
-    pub claim_until: str,
-    pub claim_token: u64,
-    pub attempted: bool,
-    pub prepared_owner: str,
-    pub prepared_until: str,
-    pub prepared_token: u64,
-    pub payload_missing: bool,
+    @std.Json(default: true) pub source_bucket: str,
+    @std.Json(default: true) pub source_key: str,
+    @std.Json(default: true) pub version: str,
+    @std.Json(default: true) pub previous_version: str,
+    @std.Json(default: true) pub upstream_version: str,
+    @std.Json(default: true) pub upstream_absent: bool,
+    @std.Json(default: true) pub prepared: bool,
+    @std.Json(default: true) pub created_at: str,
+    @std.Json(default: true) pub attempts: u64,
+    @std.Json(default: true) pub next_attempt: str,
+    @std.Json(default: true) pub terminal: bool,
+    @std.Json(default: true) pub last_error: str,
+    @std.Json(default: true) pub claim_owner: str,
+    @std.Json(default: true) pub claim_until: str,
+    @std.Json(default: true) pub claim_token: u64,
+    @std.Json(default: true) pub attempted: bool,
+    @std.Json(default: true) pub prepared_owner: str,
+    @std.Json(default: true) pub prepared_until: str,
+    @std.Json(default: true) pub prepared_token: u64,
 }
 
 pub struct RunthroughRuntime {
@@ -46,7 +43,8 @@ pub struct RunthroughRuntime {
     pub allow_live_writes: bool,
     pub policy: str,
     pub outbox_path: str,
-    pub local_dir: str,
+    pub outbox_owner: str = "",
+    pub outbox_bytes: Vec<u8>,
     pub outbox: Vec<OutboxEntry>,
     pub outbox_seq: u64,
     pub outbox_next_token: u64,
@@ -72,6 +70,7 @@ pub struct RunthroughRuntime {
     pub watch_scopes: Vec<WatchScope>,
     pub watch_cursor: u64,
     pub watch_prefetch_queue: Vec<(str, str)>,
+    pub watch_fetching: str = "",
     pub watch_scans: u64,
     pub watch_scanned: u64,
     pub watch_changed: u64,
@@ -91,7 +90,7 @@ pub fn RunthroughRuntime.disabled() -> RunthroughRuntime needs { std.sys.Random 
         allow_live_writes: false,
         policy: "readThroughCache",
         outbox_path: "",
-        local_dir: "",
+        outbox_bytes: [],
         outbox: Vec.new<OutboxEntry>(),
         outbox_seq: 0u64,
         outbox_next_token: 0u64,
@@ -120,13 +119,6 @@ priv fn rt_cstr(c: std.json.Cursor, key: str) -> Option<str> {
     try { Option<str>.Some(c.str_or(key, "")?) } catch { std.json.Bad { .. } => Option<str>.None }
 }
 
-priv fn rt_cstr_or(c: std.json.Cursor, key: str, fallback: str) -> str {
-    match rt_cstr(c, key) {
-        .Some(v) => v.clone(),
-        .None => fallback.clone(),
-    }
-}
-
 priv fn rt_cu64(c: std.json.Cursor, key: str) -> Option<u64> {
     try { Option<u64>.Some(c.u64_or(key, 0u64)?) } catch { std.json.Bad { .. } => Option<u64>.None }
 }
@@ -141,172 +133,8 @@ priv fn rt_parse_seq(id: str) -> u64 {
     try { std.num.parse_u64(tail)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
 }
 
-priv fn rt_outbox_copy(e: OutboxEntry) -> OutboxEntry {
-    OutboxEntry {
-        id: e.id.clone(), operation: e.operation.clone(), bucket: e.bucket.clone(), key: e.key.clone(),
-        source_bucket: e.source_bucket.clone(), source_key: e.source_key.clone(), version: e.version.clone(), previous_version: e.previous_version.clone(),
-        content_type: e.content_type.clone(), metadata: clone_pairs(e.metadata), data: e.data.clone(),
-        if_match: e.if_match.clone(), if_none_match: e.if_none_match.clone(), prepared: e.prepared,
-        created_at: e.created_at.clone(), attempts: e.attempts, next_attempt: e.next_attempt.clone(),
-        terminal: e.terminal, last_error: e.last_error.clone(), claim_owner: e.claim_owner.clone(),
-        claim_until: e.claim_until.clone(), claim_token: e.claim_token, attempted: e.attempted,
-        prepared_owner: e.prepared_owner.clone(), prepared_until: e.prepared_until.clone(), prepared_token: e.prepared_token,
-        payload_missing: e.payload_missing,
-    }
-}
 
-priv fn rt_parse_metadata(cursor: std.json.Cursor) -> Vec<MetaPair> {
-    let out: Vec<MetaPair> = Vec.new<MetaPair>()
-    let field: Option<std.json.Cursor> = try { cursor.opt_field("metadata")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
-    match field {
-        .None => {},
-        .Some(start_cursor) => {
-            let arr: std.json.Cursor = start_cursor
-            loop {
-                let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
-                match next {
-                    .None => break,
-                    .Some(item) => {
-                        let k: str = rt_cstr_or(item, "key", "")
-                        let v: str = rt_cstr_or(item, "value", "")
-                        if k != "" { out.push(MetaPair { key: k, value: v }) }
-                    },
-                }
-            }
-        },
-    }
-    out
-}
-
-priv fn rt_parse_outbox_entry(cursor: std.json.Cursor, fallback_id: str) -> Option<OutboxEntry> {
-    let mut_id: str = rt_cstr_or(cursor, "id", "")
-    if mut_id == "" { mut_id = fallback_id.clone() }
-    if mut_id == "" { return Option<OutboxEntry>.None }
-    Option<OutboxEntry>.Some(OutboxEntry {
-        id: mut_id.clone(),
-        operation: rt_cstr_or(cursor, "operation", ""),
-        bucket: rt_cstr_or(cursor, "bucket", ""),
-        key: rt_cstr_or(cursor, "key", ""),
-        source_bucket: rt_cstr_or(cursor, "source_bucket", ""),
-        source_key: rt_cstr_or(cursor, "source_key", ""),
-        version: rt_cstr_or(cursor, "version", ""),
-        previous_version: rt_cstr_or(cursor, "previous_version", ""),
-        content_type: rt_cstr_or(cursor, "content_type", ""),
-        metadata: rt_parse_metadata(cursor),
-        data: rt_cstr_or(cursor, "data", ""),
-        if_match: rt_cstr_or(cursor, "if_match", ""),
-        if_none_match: rt_cstr_or(cursor, "if_none_match", ""),
-        prepared: rt_cbool(cursor, "prepared") ?? false,
-        created_at: rt_cstr_or(cursor, "created_at", ""),
-        attempts: rt_cu64(cursor, "attempts") ?? 0u64,
-        next_attempt: rt_cstr_or(cursor, "next_attempt", ""),
-        terminal: rt_cbool(cursor, "terminal") ?? false,
-        last_error: rt_cstr_or(cursor, "last_error", ""),
-        claim_owner: rt_cstr_or(cursor, "claim_owner", ""),
-        claim_until: rt_cstr_or(cursor, "claim_until", ""),
-        claim_token: rt_cu64(cursor, "claim_token") ?? 0u64,
-        attempted: rt_cbool(cursor, "attempted") ?? false,
-        prepared_owner: rt_cstr_or(cursor, "prepared_owner", ""),
-        prepared_until: rt_cstr_or(cursor, "prepared_until", ""),
-        prepared_token: rt_cu64(cursor, "prepared_token") ?? 0u64,
-        payload_missing: false,
-    })
-}
-
-priv fn rt_parse_provenance_json(root: std.json.Cursor) -> Vec<(str, str, bool, bool)> {
-    let out: Vec<(str, str, bool, bool)> = Vec.new<(str, str, bool, bool)>()
-    let field: Option<std.json.Cursor> = try { root.opt_field("provenance")? } catch { std.json.Bad { .. } => return out }
-    let cursor: std.json.Cursor = match field { .Some(v) => v, .None => return out }
-    loop {
-        let next: Option<std.json.Field> = try { cursor.next_field()? } catch { std.json.Bad { .. } => break }
-        match next {
-            .None => break,
-            .Some(item) => {
-                let key: str = match rt_key_str(item) { .Some(v) => v.clone(), .None => "" }
-                if key == "" { continue }
-                let etag: str = rt_cstr_or(item.value, "etag", "")
-                let absent: bool = rt_cbool(item.value, "absent") ?? false
-                let unknown: bool = rt_cbool(item.value, "unknown") ?? false
-                out.push((key, etag, absent, unknown))
-            },
-        }
-    }
-    out
-}
-
-priv fn rt_load_outbox(path: str) -> (Vec<OutboxEntry>, u64, u64, Vec<(str, str, bool, bool)>) needs { std.sys.Fs } {
-    let raw: Option<Vec<u8>> = ws_read_bytes(path.clone())
-    let data: Vec<u8> = match raw { .Some(v) => v, .None => return (Vec.new<OutboxEntry>(), 0u64, 0u64, Vec.new<(str, str, bool, bool)>()) }
-    if op_is_proto(data.view_of()) {
-        let decoded: (Vec<OutboxEntry>, u64, u64, Vec<(str, str, bool, bool)>) = op_decode_proto(data.view_of())
-        let entries: Vec<OutboxEntry> = op_overlay_extras(path, decoded.0)
-        return (entries, decoded.1, decoded.2, decoded.3)
-    }
-    let text: str = std.text.from_utf8_lossy(data.view_of())
-    rt_load_outbox_json(text)
-}
-
-priv fn rt_load_outbox_json(raw: str) -> (Vec<OutboxEntry>, u64, u64, Vec<(str, str, bool, bool)>) {
-    let loaded: Vec<OutboxEntry> = Vec.new<OutboxEntry>()
-    let bytes: Vec<u8> = std.bytes.of_str(raw)
-    let root: std.json.Cursor = std.json.Cursor.new(bytes)
-    let provenance: Vec<(str, str, bool, bool)> = rt_parse_provenance_json(root)
-    let seq: u64 = rt_cu64(root, "seq") ?? 0u64
-    let next_token: u64 = rt_cu64(root, "next_token") ?? 0u64
-    let entries_field: Option<std.json.Cursor> = try { root.opt_field("entries")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
-    match entries_field {
-        .None => {
-            // Legacy Blood array root (no wrapper) or corrupt; leave empty.
-        },
-        .Some(entries_cursor) => {
-            let kind: Option<std.json.Kind> = try { Option<std.json.Kind>.Some(entries_cursor.kind()?) } catch { std.json.Bad { .. } => Option<std.json.Kind>.None }
-            match kind {
-                .Some(std.json.Kind.Object) => {
-                    let obj: std.json.Cursor = entries_cursor
-                    loop {
-                        let next: Option<std.json.Field> = try { obj.next_field()? } catch { std.json.Bad { .. } => Option<std.json.Field>.None }
-                        match next {
-                            .None => break,
-                            .Some(field) => {
-                                let key_opt: Option<str> = rt_key_str(field)
-                                let key: str = match key_opt { .Some(v) => v, .None => "" }
-                                match rt_parse_outbox_entry(field.value, key) {
-                                    .Some(entry) => loaded.push(entry),
-                                    .None => {},
-                                }
-                            },
-                        }
-                    }
-                },
-                .Some(std.json.Kind.Array) => {
-                    let arr: std.json.Cursor = entries_cursor
-                    loop {
-                        let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
-                        match next {
-                            .None => break,
-                            .Some(item) => match rt_parse_outbox_entry(item, "") {
-                                .Some(entry) => loaded.push(entry),
-                                .None => {},
-                            },
-                        }
-                    }
-                },
-                _ => {},
-            }
-        },
-    }
-    let max_seq: u64 = seq
-    let max_token: u64 = next_token
-    for e in loaded.clone() {
-        let parsed: u64 = rt_parse_seq(e.id.clone())
-        if parsed > max_seq { max_seq = parsed }
-        if e.claim_token > max_token { max_token = e.claim_token }
-        if e.prepared_token > max_token { max_token = e.prepared_token }
-    }
-    (loaded, max_seq, max_token, provenance)
-}
-
-pub fn RunthroughRuntime.open(config: UpstreamConfig, cache_dir: str, max_bytes: u64, max_objects: u64, ttl_ns: i64, offline: bool, revalidate: bool) -> Result<RunthroughRuntime, StoreError> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+pub fn RunthroughRuntime.open(config: UpstreamConfig, cache_dir: str, max_bytes: u64, max_objects: u64, ttl_ns: i64, offline: bool, revalidate: bool) -> Result<RunthroughRuntime, StoreError> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } {
     let cache: Store = match Store.open_filesystem(cache_dir) {
         .Ok(value) => value,
         .Err(e) => return Result<RunthroughRuntime, StoreError>.Err(e),
@@ -317,19 +145,20 @@ pub fn RunthroughRuntime.open(config: UpstreamConfig, cache_dir: str, max_bytes:
         virtual_hosted: config.virtual_hosted, allow_insecure_http: config.allow_insecure_http,
     }
     let outbox_path: str = std.path.join(cache_dir, "outbox.json")
-    let loaded: (Vec<OutboxEntry>, u64, u64, Vec<(str, str, bool, bool)>) = rt_load_outbox(outbox_path.clone())
+    let .Some(bytes) = op_locked_read(outbox_path) else { return .Err(StoreError { code: "IoError", message: "unreadable or empty outbox journal" }) }
+    let .Some(loaded) = op_decode(bytes) else { return .Err(StoreError { code: "IoError", message: "invalid outbox journal" }) }
     let mut_rt: RunthroughRuntime = RunthroughRuntime {
-        enabled: true, offline, revalidate, allow_live_writes: false, policy: "readThroughCache", outbox_path, local_dir: "",
-        outbox: loaded.0, outbox_seq: loaded.1, outbox_next_token: loaded.2, outbox_attempts: 0u64, outbox_last_error: "",
+        enabled: true, offline, revalidate, allow_live_writes: false, policy: "readThroughCache", outbox_path, outbox_bytes: bytes, outbox_owner: rt_owner(),
+        outbox: loaded.entries, outbox_seq: loaded.seq, outbox_next_token: loaded.next_token, outbox_attempts: 0u64, outbox_last_error: "",
         upstream: upstream_copy, cache, cache_dir: cache_dir.clone(), max_bytes, max_objects, ttl_ns,
         entries: Vec.new<CacheEntry>(), hits: 0u64, misses: 0u64, evictions: 0u64, evictions_held: 0u64,
-        provenance: loaded.3,
+        provenance: loaded.provenance,
         watch_enabled: false, watch_interval_ns: 0i64, watch_trust_ns: 0i64, watch_prefixes: Vec.new<str>(), watch_prefetch: false,
         watch_scopes: Vec.new<WatchScope>(), watch_cursor: 0u64, watch_prefetch_queue: Vec.new<(str, str)>(),
         watch_scans: 0u64, watch_scanned: 0u64, watch_changed: 0u64, watch_deleted: 0u64,
         watch_prefetch_ok: 0u64, watch_prefetch_failed: 0u64, watch_trust_hits: 0u64, watch_last_ok_ns: 0i64, watch_last_error: "",
     }
-    runthrough_reconcile_cache(mut mut_rt)
+    runthrough_reconcile_cache(mut mut_rt)?
     runthrough_watch_load(mut mut_rt)
     Result<RunthroughRuntime, StoreError>.Ok(mut_rt)
 }
@@ -342,15 +171,47 @@ priv fn rt_entry_index(rt: RunthroughRuntime, bucket: str, key: str) -> Option<u
     Option<u64>.None
 }
 
-priv fn rt_remove_entry(mut rt: RunthroughRuntime, bucket: str, key: str) needs { std.sys.Fs } {
-    let kept: Vec<CacheEntry> = Vec.new<CacheEntry>()
-    for e in rt.entries {
-        if e.bucket != bucket || e.key != key {
-            kept.push(CacheEntry { bucket: e.bucket.clone(), key: e.key.clone(), meta: clone_meta(e.meta), accessed_ns: e.accessed_ns, expires_ns: e.expires_ns })
+/// Forget a key only after its durable record is gone. Otherwise a restart
+/// could bring back a value which an acknowledged delete had invalidated.
+priv fn rt_delete_cached(mut rt: RunthroughRuntime, index: u64) -> Result<(), StoreError> needs { std.sys.Fs } {
+    let entry = rt.entries[index]
+    if rt.cache.delete_object(entry.bucket, entry.key) is .Err(e) {
+        if e.code != "ObjectNotFound" && e.code != "BucketNotFound" {
+            return .Err(StoreError { code: "InternalError", message: "could not invalidate the stored cache entry" })
         }
     }
-    rt.entries = kept
-    let _ = rt.cache.delete_object(bucket, key)
+    let _ = rt.entries.swap_remove(index) ?? return .Err(StoreError { code: "InternalError", message: "missing cache entry" })
+    .Ok(())
+}
+
+priv fn rt_remove_entry(mut rt: RunthroughRuntime, bucket: str, key: str) -> Result<(), StoreError> needs { std.sys.Fs } {
+    let _ = rt_take_prefetch(mut rt, bucket, key)
+    let .Some(index) = rt_entry_index(rt, bucket, key) else { return .Ok(()) }
+    rt_delete_cached(mut rt, index)
+}
+
+/// Publish a batch invalidation in one cache snapshot. Do not drop the
+/// in-memory entries if the snapshot cannot be replaced.
+priv fn rt_invalidate_deletes(mut rt: RunthroughRuntime, bucket: str, keys: Vec<str>) -> Result<(), StoreError> needs { std.sys.Fs } {
+    if keys.len() == 1 { return rt_remove_entry(mut rt, bucket, keys[0]) }
+    let targets = Set.new<str>()
+    for key in keys {
+        let _ = rt_take_prefetch(mut rt, bucket, key)
+        let _ = targets.insert(key.clone())
+    }
+    let indexes: Vec<u64> = []
+    for i in 0..rt.entries.len() {
+        if rt.entries[i].bucket == bucket && targets.contains(rt.entries[i].key) { indexes.push(i) }
+    }
+    if indexes.is_empty() { return .Ok(()) }
+    if rt.cache.delete_objects(bucket, keys).error.is_some() {
+        return .Err(StoreError { code: "InternalError", message: "could not invalidate stored cache entries" })
+    }
+    while !indexes.is_empty() {
+        let index = indexes.pop() ?? break
+        let _ = rt.entries.swap_remove(index) ?? return .Err(StoreError { code: "InternalError", message: "missing cache entry" })
+    }
+    .Ok(())
 }
 
 priv fn rt_bucket_allowed(rt: RunthroughRuntime, bucket: str) -> bool {
@@ -360,9 +221,15 @@ priv fn rt_bucket_allowed(rt: RunthroughRuntime, bucket: str) -> bool {
     UpstreamConfig.configured(rt.upstream)
 }
 
-pub fn runthrough_upstream_write_refused(rt: RunthroughRuntime, bucket: str) -> bool {
-    if rt.offline || !rt_bucket_allowed(rt, bucket) { return false }
-    rt.policy == "mirrorWrites" && !rt.allow_live_writes
+priv enum UpstreamWrite { Local, Refuse, Propagate }
+
+/// Apply scope and consent before probing provenance or queuing an intent.
+/// A local write made offline must not escape on a subsequent online reopen.
+priv fn upstream_write(rt: RunthroughRuntime, bucket: str) -> UpstreamWrite {
+    if rt.offline || !rt_bucket_allowed(rt, bucket) { return .Local }
+    if rt.allow_live_writes { return .Propagate }
+    if rt.policy == "mirrorWrites" { return .Refuse }
+    .Local
 }
 
 priv fn rt_provenance_identity(bucket: str, key: str) -> str {
@@ -393,38 +260,27 @@ priv fn rt_provenance_save(mut rt: RunthroughRuntime, bucket: str, key: str, eta
 }
 
 priv fn rt_record_upstream_state(mut rt: RunthroughRuntime, bucket: str, key: str) -> (str, bool, bool) needs { http.Client, std.sys.Clock } {
-    match rt_provenance_state(rt, bucket.clone(), key.clone()) {
-        .Some(value) => return value,
-        .None => {},
-    }
-    let etag: str = ""
-    let absent: bool = false
-    let unknown: bool = false
-    match upstream_head(rt.upstream, bucket.clone(), key.clone()) {
-        .Ok(meta) => {
-            if meta.etag == "" { unknown = true } else { etag = meta.etag.clone() }
-        },
-        .Err(e) => {
-            if e.code == "ObjectNotFound" { absent = true } else { unknown = true }
-        },
-    }
-    rt_provenance_save(mut rt, bucket, key, etag.clone(), absent, unknown)
-    (etag, absent, unknown)
+    if rt_provenance_state(rt, bucket, key) is .Some(value) { return value }
+    rt_refresh_upstream_state(mut rt, bucket, key)
 }
 
-priv fn rt_refresh_upstream_state(mut rt: RunthroughRuntime, bucket: str, key: str) -> () needs { http.Client, std.sys.Clock } {
-    let etag: str = ""
-    let absent: bool = false
-    let unknown: bool = false
-    match upstream_head(rt.upstream, bucket.clone(), key.clone()) {
-        .Ok(meta) => {
-            if meta.etag == "" { unknown = true } else { etag = meta.etag.clone() }
-        },
-        .Err(e) => {
-            if e.code == "ObjectNotFound" { absent = true } else { unknown = true }
-        },
+priv fn rt_refresh_upstream_state(mut rt: RunthroughRuntime, bucket: str, key: str) -> (str, bool, bool) needs { http.Client, std.sys.Clock } {
+    let observed: (str, bool, bool) = match upstream_head(rt.upstream, bucket, key) {
+        .Ok(meta) => (meta.etag.clone(), false, meta.etag == ""),
+        .Err(e) => ("", e.code == "ObjectNotFound", e.code != "ObjectNotFound"),
     }
-    rt_provenance_save(mut rt, bucket, key, etag, absent, unknown)
+    rt_provenance_save(mut rt, bucket, key, observed.0, observed.1, observed.2)
+    observed
+}
+
+priv fn rt_observe_read(mut rt: RunthroughRuntime, bucket: str, key: str, etag: str, absent: bool, prefetch: bool = false) -> Result<(), StoreError> needs { std.sys.Fs } {
+    if !op_reload(mut rt) { return .Err(journal_error()) }
+    // An unsolicited refresh must not advance a caller's earlier baseline.
+    // A trusted foreground read can accept the refreshed validator below.
+    if prefetch && rt_provenance_state(rt, bucket, key).is_some() { return .Ok(()) }
+    rt_provenance_save(mut rt, bucket, key, etag, absent, !absent && etag == "")
+    if !outbox_persist(mut rt) { return .Err(journal_error()) }
+    .Ok(())
 }
 
 priv fn rt_upstream_changed(up: ObjectMeta, local: ObjectMeta) -> bool {
@@ -438,110 +294,71 @@ priv fn rt_upstream_changed(up: ObjectMeta, local: ObjectMeta) -> bool {
     }
 }
 
-pub fn runthrough_reconcile_cache(mut rt: RunthroughRuntime) -> () needs { std.sys.Fs, std.sys.Clock } {
-    let found: Vec<(str, ObjectMeta)> = Vec.new<(str, ObjectMeta)>()
-    let buckets: Vec<(str, str)> = Store.list_buckets(rt.cache)
-    for pair in buckets {
-        let bucket: str = pair.0.clone()
-        let token: str = ""
+/// Reconstruct the in-memory index once, from the durable cache. A failed
+/// eviction must stop startup before announcing a quota we cannot enforce.
+priv fn runthrough_reconcile_cache(mut rt: RunthroughRuntime) -> Result<(), StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.time.wall_ns()
+    for pair in rt.cache.list_buckets() {
+        let opts = ListOptions.default()
+        opts.max_keys = 1000
         loop {
-            let opts: ListOptions = ListOptions {
-                prefix: "", delimiter: "", continuation_token: token.clone(), max_keys: 1000u64, start_after: "",
-            }
-            let page: ListResult = match Store.list_objects(rt.cache, bucket, opts) {
-                .Ok(value) => value,
-                .Err(_) => break,
-            }
+            let page = rt.cache.list_objects(pair.0, opts)?
             for obj in page.objects {
-                found.push((bucket.clone(), clone_meta(obj)))
+                let accessed = rt_parse_timestamp_ns(obj.last_modified).unwrap_or(if rt.ttl_ns > 0 { 0i64 } else { now })
+                let expires = if rt.ttl_ns > 0 { std.i64.saturating_add(accessed, rt.ttl_ns) } else { 0i64 }
+                rt.entries.push(CacheEntry {
+                    bucket: pair.0.clone(), key: obj.key.clone(), meta: clone_meta(obj), accessed_ns: accessed, expires_ns: expires,
+                })
             }
             if !page.is_truncated || page.next_continuation_token == "" { break }
-            token = page.next_continuation_token.clone()
+            opts.continuation_token = page.next_continuation_token.clone()
         }
     }
-    let kept: Vec<CacheEntry> = Vec.new<CacheEntry>()
-    for e in rt.entries {
-        let present: bool = false
-        for pair in found {
-            if pair.0 == e.bucket && pair.1.key == e.key { present = true; break }
-        }
-        if present {
-            kept.push(CacheEntry { bucket: e.bucket.clone(), key: e.key.clone(), meta: clone_meta(e.meta), accessed_ns: e.accessed_ns, expires_ns: e.expires_ns })
-        }
-    }
-    let now_ns: i64 = std.time.wall_ns()
-    for pair in found {
-        let exists: bool = false
-        for e in kept {
-            if e.bucket == pair.0 && e.key == pair.1.key { exists = true; break }
-        }
-        if exists { continue }
-        let accessed_ns: i64 = match rt_parse_timestamp_ns(pair.1.last_modified.clone()) {
-            .Some(value) => value,
-            .None => now_ns,
-        }
-        let expires_ns: i64 = if rt.ttl_ns > 0i64 { accessed_ns + rt.ttl_ns } else { 0i64 }
-        kept.push(CacheEntry {
-            bucket: pair.0.clone(), key: pair.1.key.clone(), meta: clone_meta(pair.1), accessed_ns, expires_ns,
-        })
-    }
-    rt.entries = kept
     rt_evict(mut rt)
 }
 
-priv fn rt_purge_expired(mut rt: RunthroughRuntime) needs { std.sys.Fs, std.sys.Clock } {
-    let now_ns: i64 = std.time.wall_ns()
-    let kept: Vec<CacheEntry> = Vec.new<CacheEntry>()
-    for e in rt.entries {
-        if e.expires_ns > 0i64 && e.expires_ns <= now_ns {
-            let _ = rt.cache.delete_object(e.bucket.clone(), e.key.clone())
-            rt.evictions += 1u64
-        } else {
-            kept.push(CacheEntry { bucket: e.bucket.clone(), key: e.key.clone(), meta: clone_meta(e.meta), accessed_ns: e.accessed_ns, expires_ns: e.expires_ns })
+priv fn rt_evict(mut rt: RunthroughRuntime) -> Result<(), StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    if rt.ttl_ns == 0 && rt.max_bytes == 0 && rt.max_objects == 0 { return .Ok(()) }
+    let now = std.time.wall_ns()
+    let bytes: u64 = 0
+    let i: u64 = 0
+    while i < rt.entries.len() {
+        if rt.entries[i].expires_ns > 0 && rt.entries[i].expires_ns <= now {
+            rt_delete_cached(mut rt, i)?
+            rt.evictions += 1
+            continue
         }
+        bytes = std.u64.saturating_add(bytes, rt.entries[i].meta.size)
+        i += 1
     }
-    rt.entries = kept
+    while (rt.max_bytes > 0 && bytes > rt.max_bytes) || (rt.max_objects > 0 && rt.entries.len() > rt.max_objects) {
+        let oldest: u64 = 0
+        for j in 1..rt.entries.len() {
+            if rt.entries[j].accessed_ns < rt.entries[oldest].accessed_ns { oldest = j }
+        }
+        bytes -= rt.entries[oldest].meta.size
+        rt_delete_cached(mut rt, oldest)?
+        rt.evictions += 1
+    }
+    .Ok(())
 }
 
-priv fn rt_evict(mut rt: RunthroughRuntime) needs { std.sys.Fs, std.sys.Clock } {
-    rt_purge_expired(mut rt)
-    loop {
-        let bytes: u64 = 0u64
-        for e in rt.entries { bytes += e.meta.size }
-        let over_bytes: bool = rt.max_bytes > 0u64 && bytes > rt.max_bytes
-        let over_objects: bool = rt.max_objects > 0u64 && rt.entries.len() > rt.max_objects
-        if !over_bytes && !over_objects {
-            break
-        }
-        if rt.entries.len() == 0u64 {
-            break
-        }
-        let oldest: u64 = 0u64
-        for i in 1..rt.entries.len() {
-            if rt.entries[i].accessed_ns < rt.entries[oldest].accessed_ns {
-                oldest = i
-            }
-        }
-        let victim: CacheEntry = CacheEntry { bucket: rt.entries[oldest].bucket.clone(), key: rt.entries[oldest].key.clone(), meta: clone_meta(rt.entries[oldest].meta), accessed_ns: rt.entries[oldest].accessed_ns, expires_ns: rt.entries[oldest].expires_ns }
-        let _ = try { rt.entries.swap_remove(oldest)? } catch { std.NotFound { .. } => CacheEntry { bucket: "", key: "", meta: empty_meta(), accessed_ns: 0i64, expires_ns: 0i64 } }
-        let _ = rt.cache.delete_object(victim.bucket, victim.key)
-        rt.evictions += 1u64
+pub fn runthrough_cache_put(mut rt: RunthroughRuntime, bucket: str, key: str, entry: ObjectEntry, prefetch: bool = false) -> Result<(), StoreError> needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    if !prefetch { let _ = rt_take_prefetch(mut rt, bucket, key) }
+    rt_observe_read(mut rt, bucket, key, entry.meta.etag, false, prefetch)?
+    if rt.max_bytes > 0 && entry.meta.size > rt.max_bytes {
+        rt_remove_entry(mut rt, bucket, key)?
+        return .Ok(())
     }
-}
-
-pub fn runthrough_cache_put(mut rt: RunthroughRuntime, bucket: str, key: str, entry: ObjectEntry) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let now_ns: i64 = std.time.wall_ns()
-    let expires: i64 = if rt.ttl_ns > 0i64 { now_ns + rt.ttl_ns } else { 0i64 }
-    match rt.cache.create_bucket(bucket) {
-        .Ok(_) => {},
-        .Err(_) => {},
-    }
+    let expires: i64 = if rt.ttl_ns > 0i64 { std.i64.saturating_add(now_ns, rt.ttl_ns) } else { 0i64 }
+    if rt.cache.create_bucket(bucket) is .Err(e) && e.code != "BucketExists" { return .Err(e) }
     let opts: PutOptions = PutOptions.default()
     opts.content_type = entry.meta.content_type.clone()
     opts.metadata = clone_pairs(entry.meta.metadata)
     opts.checksum_algorithm = entry.meta.checksum_algorithm.clone()
     opts.checksum_value = entry.meta.checksum_value.clone()
-    let _ = rt.cache.put_object(bucket, key, entry.data.clone(), opts)
+    let _ = rt.cache.put_object(bucket, key, entry.data, opts)?
     match rt_entry_index(rt, bucket, key) {
         .Some(i) => {
             rt.entries[i].meta = clone_meta(entry.meta)
@@ -552,16 +369,18 @@ pub fn runthrough_cache_put(mut rt: RunthroughRuntime, bucket: str, key: str, en
             rt.entries.push(CacheEntry { bucket: bucket.clone(), key: key.clone(), meta: clone_meta(entry.meta), accessed_ns: now_ns, expires_ns: expires })
         },
     }
-    if rt.evictions_held == 0u64 { rt_evict(mut rt) }
+    if rt.evictions_held == 0u64 { rt_evict(mut rt)? }
+    .Ok(())
 }
 
 pub fn runthrough_hold_evictions(mut rt: RunthroughRuntime) -> () {
     rt.evictions_held += 1u64
 }
 
-pub fn runthrough_release_evictions(mut rt: RunthroughRuntime) -> () needs { std.sys.Fs, std.sys.Clock } {
+pub fn runthrough_release_evictions(mut rt: RunthroughRuntime) -> Result<(), StoreError> needs { std.sys.Fs, std.sys.Clock } {
     if rt.evictions_held > 0u64 { rt.evictions_held -= 1u64 }
-    if rt.evictions_held == 0u64 { rt_evict(mut rt) }
+    if rt.evictions_held == 0u64 { rt_evict(mut rt)? }
+    .Ok(())
 }
 
 priv fn rt_load_cached(mut rt: RunthroughRuntime, index: u64, need_body: bool) -> Result<ObjectEntry, StoreError> needs { std.sys.Clock, std.sys.Fs } {
@@ -575,7 +394,7 @@ priv fn rt_load_cached(mut rt: RunthroughRuntime, index: u64, need_body: bool) -
         match rt.cache.get_object(bucket, key) {
             .Ok(stored) => data = stored.data,
             .Err(_) => {
-                rt_remove_entry(mut rt, bucket, key)
+                rt_remove_entry(mut rt, bucket, key)?
                 return Result<ObjectEntry, StoreError>.Err(StoreError { code: "ObjectNotFound", message: "object not found" })
             },
         }
@@ -584,79 +403,82 @@ priv fn rt_load_cached(mut rt: RunthroughRuntime, index: u64, need_body: bool) -
 }
 
 pub fn runthrough_resolve(mut rt: RunthroughRuntime, bucket: str, key: str, need_body: bool) -> Result<ObjectEntry, StoreError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
-    if !rt.enabled {
-        return Result<ObjectEntry, StoreError>.Err(StoreError { code: "ObjectNotFound", message: "object not found" })
-    }
-    let now_ns: i64 = std.time.wall_ns()
-    let existing: Option<u64> = rt_entry_index(rt, bucket, key)
-    if existing is .Some(index) {
-        let expired: bool = rt.entries[index].expires_ns > 0i64 && rt.entries[index].expires_ns <= now_ns
-        if expired {
-            rt_remove_entry(mut rt, bucket, key)
-            rt.evictions += 1u64
+    let missing = StoreError { code: "ObjectNotFound", message: "object not found" }
+    if !rt_bucket_allowed(rt, bucket) { return .Err(missing) }
+    let now = std.time.wall_ns()
+    let checked_size = false
+    if rt_entry_index(rt, bucket, key) is .Some(index) {
+        if rt.entries[index].expires_ns > 0 && rt.entries[index].expires_ns <= now {
+            rt_remove_entry(mut rt, bucket, key)?
+            rt.evictions += 1
         } else {
-            if rt.offline || !rt.revalidate || !rt_bucket_allowed(rt, bucket) {
-                rt.hits += 1u64
-                match rt_load_cached(mut rt, index, need_body) {
-                    .Ok(value) => return Result<ObjectEntry, StoreError>.Ok(value),
-                    .Err(e) => return Result<ObjectEntry, StoreError>.Err(e),
-                }
+            let cached = rt.offline || !rt.revalidate
+            if !cached && rt_watch_cached_trusted(rt, bucket, key, rt.entries[index].meta, now) {
+                cached = true
+                let validator = rt.entries[index].meta.etag.clone()
+                rt_observe_read(mut rt, bucket, key, validator, false)?
+                rt.watch_trust_hits += 1
             }
-            if rt_watch_cached_trusted(rt, bucket, key, clone_meta(rt.entries[index].meta), now_ns) {
-                rt.hits += 1u64
-                rt.watch_trust_hits += 1u64
-                match rt_load_cached(mut rt, index, need_body) {
-                    .Ok(value) => return Result<ObjectEntry, StoreError>.Ok(value),
-                    .Err(e) => return Result<ObjectEntry, StoreError>.Err(e),
-                }
-            }
-            match upstream_head(rt.upstream, bucket, key) {
-                .Ok(up_meta) => {
-                    if !rt_upstream_changed(up_meta, clone_meta(rt.entries[index].meta)) {
-                        rt.hits += 1u64
-                        match rt_load_cached(mut rt, index, need_body) {
-                            .Ok(value) => return Result<ObjectEntry, StoreError>.Ok(value),
-                            .Err(e) => return Result<ObjectEntry, StoreError>.Err(e),
+            if !cached {
+                match upstream_head(rt.upstream, bucket, key) {
+                    .Ok(meta) => {
+                        checked_size = true
+                        cached = !rt_upstream_changed(meta, rt.entries[index].meta)
+                        if cached { rt_observe_read(mut rt, bucket, key, meta.etag, false)? }
+                        else {
+                            rt_remove_entry(mut rt, bucket, key)?
+                            if !need_body && rt.max_bytes > 0 && meta.size > rt.max_bytes {
+                                return rt_bypass_cache(mut rt, bucket, key, move meta)
+                            }
                         }
-                    }
-                },
-                .Err(e) => {
-                    if e.code == "ObjectNotFound" {
-                        rt_remove_entry(mut rt, bucket, key)
-                        rt.misses += 1u64
-                        return Result<ObjectEntry, StoreError>.Err(e)
-                    }
-                    // Stale-if-error fallback keeps cached bytes readable while the upstream is down.
-                    rt.hits += 1u64
-                    return rt_load_cached(mut rt, index, need_body)
-                },
+                    },
+                    .Err(e) => {
+                        if e.code == "ObjectNotFound" {
+                            rt_remove_entry(mut rt, bucket, key)?
+                            rt_observe_read(mut rt, bucket, key, "", true)?
+                            rt.misses += 1
+                            return .Err(e)
+                        }
+                        // Stale-if-error applies only to unexpired retained data.
+                        cached = true
+                    },
+                }
+            }
+            if cached {
+                rt.hits += 1
+                return rt_load_cached(mut rt, index, need_body)
             }
         }
     }
-    rt.misses += 1u64
-    if rt.offline || !rt_bucket_allowed(rt, bucket) {
-        return Result<ObjectEntry, StoreError>.Err(StoreError { code: "ObjectNotFound", message: "object not found" })
+    if rt.offline { return .Err(missing) }
+    if !need_body && !checked_size && rt.max_bytes > 0 {
+        match upstream_head(rt.upstream, bucket, key) {
+            .Ok(meta) => if meta.size > rt.max_bytes { return rt_bypass_cache(mut rt, bucket, key, move meta) },
+            .Err(e) => {
+                if e.code == "ObjectNotFound" { rt_observe_read(mut rt, bucket, key, "", true)? }
+                return .Err(e)
+            },
+        }
     }
-    match upstream_get(rt.upstream, bucket, key) {
-        .Err(e) => Result<ObjectEntry, StoreError>.Err(e),
-        .Ok(entry) => {
-            let meta: ObjectMeta = clone_meta(entry.meta)
-            let data: Vec<u8> = entry.data.clone()
-            if rt.max_bytes > 0u64 && entry.meta.size > rt.max_bytes {
-                rt_remove_entry(mut rt, bucket, key)
-                return Result<ObjectEntry, StoreError>.Ok(ObjectEntry { data, meta })
-            }
-            runthrough_cache_put(mut rt, bucket, key, entry)
-            let result_data: Vec<u8> = if need_body { data } else { Vec.new<u8>() }
-            Result<ObjectEntry, StoreError>.Ok(ObjectEntry { data: result_data, meta })
+    rt.misses += 1
+    let entry = match upstream_get(rt.upstream, bucket, key) {
+        .Err(e) => {
+            if e.code == "ObjectNotFound" { rt_observe_read(mut rt, bucket, key, "", true)? }
+            return .Err(e)
         },
+        .Ok(value) => value,
     }
+    if runthrough_cache_put(mut rt, bucket, key, entry) is .Err(e) {
+        return .Err(StoreError { code: "InternalError", message: e.message })
+    }
+    if !need_body { entry.data.clear() }
+    .Ok(move entry)
 }
 
-
-pub fn runthrough_invalidate(mut rt: RunthroughRuntime, bucket: str, key: str) needs { std.sys.Fs } {
-    if !rt.enabled { return }
-    rt_remove_entry(mut rt, bucket, key)
+priv fn rt_bypass_cache(mut rt: RunthroughRuntime, bucket: str, key: str, move meta: ObjectMeta) -> Result<ObjectEntry, StoreError> needs { std.sys.Fs } {
+    rt.misses += 1
+    rt_observe_read(mut rt, bucket, key, meta.etag, false)?
+    .Ok(ObjectEntry { meta, data: [] })
 }
 
 
@@ -720,8 +542,7 @@ pub fn runthrough_snapshot(rt: RunthroughRuntime) -> CacheSnapshot needs { std.s
     for e in rt.outbox {
         if e.prepared { prepared_count += 1u64 } else if e.terminal { terminal += 1u64 } else { pending += 1u64 }
     }
-    let out_entries: Vec<OutboxEntry> = Vec.new<OutboxEntry>()
-    for e in rt.outbox { out_entries.push(rt_outbox_copy(e)) }
+    let out_entries = rt.outbox.clone()
     let watch_entries: u64 = runthrough_watch_entry_count(rt)
     let watch_scanning: bool = runthrough_watch_scanning(rt)
     CacheSnapshot { hits: rt.hits, misses: rt.misses, evictions: rt.evictions, entries, outbox_pending: pending, outbox_terminal: terminal, outbox_prepared: prepared_count, outbox_attempts: rt.outbox_attempts, outbox_last_error: rt.outbox_last_error.clone(), outbox_entries: out_entries, watch_enabled: rt.watch_enabled, watch_scanning, watch_scans: rt.watch_scans, watch_entries, watch_scanned: rt.watch_scanned, watch_changed: rt.watch_changed, watch_deleted: rt.watch_deleted, watch_prefetch_ok: rt.watch_prefetch_ok, watch_prefetch_failed: rt.watch_prefetch_failed, watch_prefetch_pending: rt.watch_prefetch_queue.len(), watch_trust_hits: rt.watch_trust_hits, watch_last_ok_ns: rt.watch_last_ok_ns, watch_last_error: rt.watch_last_error.clone() }
@@ -730,138 +551,67 @@ pub fn runthrough_snapshot(rt: RunthroughRuntime) -> CacheSnapshot needs { std.s
 
 /// Returns object metadata for a run-through list: upstream objects when online
 /// and permitted, otherwise the readable cached entries.
-pub fn runthrough_list_metas(rt: RunthroughRuntime, bucket: str, prefix: str) -> Vec<ObjectMeta> needs { std.sys.Clock, http.Client } {
-    let cache_items: Vec<ObjectMeta> = Vec.new<ObjectMeta>()
-    let now_ns: i64 = std.time.wall_ns()
+/// Merge one sorted window from each source. A prefix is represented by its
+/// own key so core pagination collapses it alongside matching local keys.
+/// The first page owns the metadata of every duplicate.
+priv fn rt_merge_pages(move first: ListResult, move second: ListResult, opts: ListOptions) -> ListResult {
+    let more = first.is_truncated || second.is_truncated
+    let items: Vec<ObjectMeta> = []
+    let seen: Set<str> = Set.new()
+    for page in [first, second] {
+        for item in page.objects {
+            if seen.insert(item.key.clone()) { items.push(clone_meta(item)) }
+        }
+        for prefix in page.common_prefixes {
+            if !seen.insert(prefix.clone()) { continue }
+            let item = empty_meta()
+            item.key = prefix.clone()
+            items.push(move item)
+        }
+    }
+    paginate_objects(items, opts, more)
+}
+
+priv fn rt_cached_page(rt: RunthroughRuntime, bucket: str, opts: ListOptions) -> ListResult needs { std.sys.Clock } {
+    let items: Vec<ObjectMeta> = []
+    let now = std.time.wall_ns()
     for e in rt.entries {
-        if e.bucket != bucket { continue }
-        if prefix != "" && !e.key.starts_with(prefix) { continue }
-        if e.expires_ns > 0i64 && e.expires_ns <= now_ns { continue }
-        cache_items.push(clone_meta(e.meta))
+        if e.bucket != bucket || !e.key.starts_with(opts.prefix) { continue }
+        if e.expires_ns > 0 && e.expires_ns <= now { continue }
+        items.push(clone_meta(e.meta))
     }
-    let watched: Option<Vec<ObjectMeta>> = runthrough_watch_list_metas(rt, bucket, prefix)
-    if rt.offline || !rt_bucket_allowed(rt, bucket) {
-        match watched {
-            .Some(items) => {
-                let merged: Vec<ObjectMeta> = Vec.new<ObjectMeta>()
-                for item in items { merged.push(clone_meta(item)) }
-                for item in cache_items {
-                    let seen: bool = false
-                    for existing in merged { if existing.key == item.key { seen = true; break } }
-                    if !seen { merged.push(clone_meta(item)) }
-                }
-                return merged
-            },
-            .None => return cache_items,
-        }
+    paginate_objects(items, opts)
+}
+
+/// Our continuation is the last merged key. It may exist only locally, so
+/// pass it upstream as StartAfter and keep provider tokens within this call.
+priv fn runthrough_list_page(rt: RunthroughRuntime, bucket: str, opts: ListOptions) -> ListResult needs { std.sys.Clock, http.Client } {
+    if !rt_bucket_allowed(rt, bucket) { return paginate_objects([], opts) }
+    if runthrough_watch_list_metas(rt, bucket, opts.prefix) is .Some(watched) {
+        return rt_merge_pages(paginate_objects(watched, opts), rt_cached_page(rt, bucket, opts), opts)
     }
-    match watched {
-        .Some(items) => {
-            let merged: Vec<ObjectMeta> = Vec.new<ObjectMeta>()
-            for item in items { merged.push(clone_meta(item)) }
-            for item in cache_items {
-                let seen: bool = false
-                for existing in merged { if existing.key == item.key { seen = true; break } }
-                if !seen { merged.push(clone_meta(item)) }
-            }
-            return merged
-        },
-        .None => {},
-    }
-    let out: Vec<ObjectMeta> = Vec.new<ObjectMeta>()
-    let token: str = ""
+    if rt.offline { return rt_cached_page(rt, bucket, opts) }
+    let after = if opts.continuation_token != "" { opts.continuation_token.clone() } else { opts.start_after.clone() }
+    let page = paginate_objects([], opts)
+    let token = ""
     loop {
-        let opts: UpstreamListOptions = UpstreamListOptions { prefix: prefix.clone(), delimiter: "", continuation_token: token.clone(), max_keys: 1000u64, start_after: "" }
-        match upstream_list(rt.upstream, bucket, opts) {
-            .Ok(result) => {
-                for obj in result.objects { out.push(clone_meta(obj)) }
-                if !result.is_truncated || result.next_continuation_token == "" { break }
-                token = result.next_continuation_token.clone()
-            },
-            .Err(_) => return cache_items,
+        let request = UpstreamListOptions {
+            prefix: opts.prefix.clone(), delimiter: opts.delimiter.clone(),
+            continuation_token: token.clone(), max_keys: opts.max_keys - page.key_count,
+            start_after: if token == "" { after.clone() } else { "" },
         }
+        let .Ok(next) = upstream_list(rt.upstream, bucket, request) else { return rt_cached_page(rt, bucket, opts) }
+        for item in next.objects { page.objects.push(clone_meta(item)) }
+        for prefix in next.common_prefixes { page.common_prefixes.push(prefix.clone()) }
+        page.key_count = page.objects.len() + page.common_prefixes.len()
+        page.is_truncated = next.is_truncated
+        if !next.is_truncated || page.key_count >= opts.max_keys { break }
+        if next.key_count == 0 || next.next_continuation_token == "" || next.next_continuation_token == token {
+            return rt_cached_page(rt, bucket, opts)
+        }
+        token = next.next_continuation_token.clone()
     }
-    out
-}
-
-
-priv fn rt_key_str(f: std.json.Field) -> Option<str> {
-    try { Option<str>.Some(f.key_str()?) } catch { std.json.Bad { .. } => Option<str>.None }
-}
-
-priv fn rt_meta_json(metadata: Vec<MetaPair>) -> str {
-    let out: str = "["
-    for i in 0..metadata.len() {
-        if i > 0u64 { out.push(",") }
-        out.push("{\"key\":")
-        out.push(json_string(metadata[i].key))
-        out.push(",\"value\":")
-        out.push(json_string(metadata[i].value))
-        out.push("}")
-    }
-    out.push("]")
-    out
-}
-
-priv fn outbox_entry_json(e: OutboxEntry) -> str {
-    let out: str = "{\"id\":"
-    out.push(json_string(e.id))
-    out.push(",\"operation\":")
-    out.push(json_string(e.operation))
-    out.push(",\"bucket\":")
-    out.push(json_string(e.bucket))
-    out.push(",\"key\":")
-    out.push(json_string(e.key))
-    out.push(",\"source_bucket\":")
-    out.push(json_string(e.source_bucket))
-    out.push(",\"source_key\":")
-    out.push(json_string(e.source_key))
-    out.push(",\"version\":")
-    out.push(json_string(e.version))
-    out.push(",\"previous_version\":")
-    out.push(json_string(e.previous_version))
-    out.push(",\"upstream_version\":")
-    out.push(json_string(e.if_match))
-    out.push(",\"upstream_absent\":")
-    out.push(if e.if_none_match == "*" { "true" } else { "false" })
-    out.push(",\"prepared\":")
-    out.push(if e.prepared { "true" } else { "false" })
-    out.push(",\"created_at\":")
-    out.push(json_string(e.created_at))
-    out.push(",\"attempts\":${e.attempts},\"next_attempt\":")
-    let next_attempt: str = if e.next_attempt == "" { "0001-01-01T00:00:00Z" } else { e.next_attempt.clone() }
-    out.push(json_string(next_attempt))
-    out.push(",\"last_error\":")
-    out.push(json_string(e.last_error))
-    out.push(",\"terminal\":")
-    out.push(if e.terminal { "true" } else { "false" })
-    out.push(",\"claim_owner\":")
-    out.push(json_string(e.claim_owner))
-    out.push(",\"claim_until\":")
-    let claim_until: str = if e.claim_until == "" { "0001-01-01T00:00:00Z" } else { e.claim_until.clone() }
-    out.push(json_string(claim_until))
-    out.push(",\"attempted\":")
-    out.push(if e.attempted { "true" } else { "false" })
-    out.push(",\"content_type\":")
-    out.push(json_string(e.content_type))
-    out.push(",\"metadata\":")
-    out.push(rt_meta_json(e.metadata))
-    out.push(",\"data\":")
-    out.push(json_string(e.data))
-    out.push(",\"if_match\":")
-    out.push(json_string(e.if_match))
-    out.push(",\"if_none_match\":")
-    out.push(json_string(e.if_none_match))
-    out.push("}")
-    out
-}
-
-priv fn outbox_persist(rt: RunthroughRuntime) needs { std.sys.Fs } {
-    if rt.outbox_path == "" { return }
-    let encoded: Vec<u8> = op_encode_proto(rt.outbox, rt.outbox_seq, rt.outbox_next_token, rt.provenance)
-    let _ = try { std.sys.Fs.write_atomic(rt.outbox_path, encoded.view_of())?; true }
-        catch { std.sys.IoError { .. } => false }
-    op_persist_extras(rt.outbox_path, rt.outbox)
+    page
 }
 
 priv fn outbox_find(rt: RunthroughRuntime, id: str) -> Option<u64> {
@@ -871,29 +621,27 @@ priv fn outbox_find(rt: RunthroughRuntime, id: str) -> Option<u64> {
     Option<u64>.None
 }
 
-pub fn runthrough_condition_etag(rt: RunthroughRuntime, bucket: str, key: str) -> str {
-    match rt_entry_index(rt, bucket, key) {
-        .Some(i) => rt.entries[i].meta.etag.clone(),
-        .None => "",
-    }
+priv fn rt_effective_ct(value: str) -> str {
+    if value == "" { DEFAULT_CONTENT_TYPE } else { value.clone() }
 }
 
-priv fn rt_effective_ct(value: str) -> str {
-    let trimmed: str = std.text.trim(value)
-    if trimmed == "" { return "application/octet-stream" }
-    std.text.lower(trimmed)
+priv fn rt_metadata(pairs: Vec<MetaPair>) -> Option<Map<str, str>> {
+    let values: Map<str, str> = Map.new()
+    for pair in pairs {
+        let key = stored_metadata_key(std.text.ascii_lower_str(pair.key))
+        if key == "" || pair.value.contains("\r") || pair.value.contains("\n") { return .None }
+        if values.lookup(key) is .Some(value) && value != pair.value { return .None }
+        values.insert(key, pair.value.clone())
+    }
+    .Some(move values)
 }
 
 priv fn rt_meta_equal(a: Vec<MetaPair>, b: Vec<MetaPair>) -> bool {
-    if a.len() != b.len() { return false }
-    for left in a {
-        let lk: str = std.text.lower(left.key)
-        let found: bool = false
-        for right in b {
-            let rk: str = std.text.lower(right.key)
-            if lk == rk && left.value == right.value { found = true; break }
-        }
-        if !found { return false }
+    let .Some(left) = rt_metadata(a) else { return false }
+    let .Some(right) = rt_metadata(b) else { return false }
+    if left.len() != right.len() { return false }
+    for name in left.keys_view() {
+        if left.lookup(name) != right.lookup(name) { return false }
     }
     true
 }
@@ -911,14 +659,6 @@ priv fn rt_parse_timestamp_ns(text: str) -> Option<i64> {
 priv fn rt_outbox_due(e: OutboxEntry, now_ns: i64) -> bool {
     match rt_parse_timestamp_ns(e.next_attempt.clone()) {
         .Some(ts_ns) => now_ns >= ts_ns,
-        .None => true,
-    }
-}
-
-priv fn rt_outbox_claim_held(e: OutboxEntry, now_ns: i64) -> bool {
-    if e.claim_owner == "" { return false }
-    match rt_parse_timestamp_ns(e.claim_until.clone()) {
-        .Some(ts_ns) => ts_ns > now_ns,
         .None => true,
     }
 }
@@ -971,44 +711,6 @@ priv fn rt_outbox_error_terminal(e: StoreError) -> bool {
     }
     false
 }
-priv fn rt_outbox_reconcile(mut rt: RunthroughRuntime, index: u64) -> bool needs { http.Client, std.sys.Clock } {
-    let entry: OutboxEntry = rt.outbox[index]
-    if entry.operation != "delete" {
-        let decoded: Result<Vec<u8>, std.Malformed> = try { Result<Vec<u8>, std.Malformed>.Ok(std.enc.base64_decode_vec(std.bytes.of_str(entry.data), std.enc.Base64.Standard)?) }
-            catch { e => Result<Vec<u8>, std.Malformed>.Err(e) }
-        let wanted_len: u64 = match decoded { .Ok(v) => v.len(), .Err(_) => return false }
-        match upstream_head(rt.upstream, entry.bucket.clone(), entry.key.clone()) {
-            .Ok(remote) => {
-                if remote.size != wanted_len { return false }
-                if rt_effective_ct(remote.content_type) != rt_effective_ct(entry.content_type) { return false }
-                if !rt_meta_equal(remote.metadata, entry.metadata) { return false }
-                rt_provenance_save(mut rt, entry.bucket.clone(), entry.key.clone(), remote.etag.clone(), false, false)
-                return true
-            },
-            .Err(_) => return false,
-        }
-    }
-    match upstream_head(rt.upstream, entry.bucket.clone(), entry.key.clone()) {
-        .Ok(_) => false,
-        .Err(e) => if e.code == "ObjectNotFound" {
-            rt_provenance_save(mut rt, entry.bucket.clone(), entry.key.clone(), "", true, false)
-            true
-        } else { false },
-    }
-}
-
-priv fn rt_outbox_drop(mut rt: RunthroughRuntime, index: u64) needs { std.sys.Fs } {
-    let removed: Result<OutboxEntry, std.NotFound> = try { Result<OutboxEntry, std.NotFound>.Ok(rt.outbox.remove(index)?) }
-        catch { e => Result<OutboxEntry, std.NotFound>.Err(e) }
-    match removed {
-        .Ok(_) => {
-            rt.outbox_last_error = ""
-            outbox_persist(rt)
-        },
-        .Err(_) => {},
-    }
-}
-
 priv fn rt_owner_alive(owner: str) -> bool needs { std.sys.Process } {
     let parts: Vec<str> = owner.split("-")
     if parts.len() < 2u64 { return false }
@@ -1016,316 +718,266 @@ priv fn rt_owner_alive(owner: str) -> bool needs { std.sys.Process } {
         catch { std.Malformed { .. } => Option<u64>.None, std.Overflow { .. } => Option<u64>.None }
     match pid {
         .Some(value) => {
-            if value == 0u64 { return false }
+            if value == 0u64 || value > std.i32.MAX.to_u64() { return false }
             try { std.sys.Process.kill(value, 0)?; true } catch { std.os.Errno { .. } => false }
         },
         .None => false,
     }
 }
 
-priv fn rt_prepared_lease_held(e: OutboxEntry, now_ns: i64) -> bool needs { std.sys.Process } {
-    if e.prepared_owner == "" { return false }
-    match rt_parse_timestamp_ns(e.prepared_until.clone()) {
-        .Some(ts_ns) => if ts_ns > now_ns { return true },
-        .None => {},
-    }
-    rt_owner_alive(e.prepared_owner.clone())
+/// This runtime serializes sends and recovery under its mutex. A claim left
+/// behind by our own failed acknowledgement is safe to reconcile immediately.
+/// Another handle's claim stays fenced while its lease or process is live.
+priv fn rt_lease_held(rt: RunthroughRuntime, owner: str, until: str, now: i64) -> bool needs { std.sys.Process } {
+    owner != "" && owner != rt.outbox_owner && (rt_parse_timestamp_ns(until).unwrap_or(0) > now || rt_owner_alive(owner))
 }
 
-pub fn runthrough_recover_prepared(mut rt: RunthroughRuntime) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
-    let has_prepared: bool = false
-    for e in rt.outbox {
-        if e.prepared { has_prepared = true; break }
-    }
-    if !has_prepared { return }
-    if rt.local_dir == "" { return }
-    let local: Store = match Store.open_filesystem(rt.local_dir.clone()) {
-        .Ok(value) => value,
-        .Err(_) => return,
-    }
-    let now_ns: i64 = std.time.wall_ns()
-    let next: Vec<OutboxEntry> = Vec.new<OutboxEntry>()
-    let changed: bool = false
-    for e in rt.outbox {
-        if !e.prepared {
-            next.push(rt_outbox_copy(e))
+priv fn rt_local_version(state: std.sync.Shared<std.sync.Mutex<StoreState>>, bucket: str, key: str) -> Result<str, StoreError> {
+    state.with_mutex(|mut local: StoreState| -> Result<str, StoreError> {
+        match head_object(local, bucket, key) {
+            .Ok(meta) => .Ok(if meta.version_id != "" { meta.version_id } else { meta.etag }),
+            .Err(e) => if e.code == "ObjectNotFound" { .Ok("") } else { .Err(e) },
+        }
+    })
+}
+
+priv fn rt_commit_entry(mut e: OutboxEntry, version: str) {
+    e.version = if e.operation == "delete" { e.previous_version.clone() } else { version.clone() }
+    e.prepared = false
+    e.prepared_owner = ""
+    e.prepared_until = ""
+    e.prepared_token = 0
+}
+
+priv fn runthrough_recover_prepared(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mutex<StoreState>>) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let pending = false
+    for e in rt.outbox { if e.prepared { pending = true; break } }
+    if !pending { return true }
+    if !state.with_mutex(|mut local: StoreState| -> bool { local.kind == "filesystem" }) { return true }
+    let now_ns = std.time.wall_ns()
+    let changed = false
+    let i: u64 = 0
+    while i < rt.outbox.len() {
+        if !rt.outbox[i].prepared || rt_lease_held(rt, rt.outbox[i].prepared_owner, rt.outbox[i].prepared_until, now_ns) { i += 1; continue }
+        let e = rt.outbox[i].clone()
+        let .Ok(version) = rt_local_version(state, e.bucket, e.key) else { i += 1; continue }
+        if e.operation == "delete" {
+            if e.previous_version == "" { rt.outbox[i].previous_version = e.version.clone() }
+            if version != "" && version != rt.outbox[i].previous_version { i += 1; continue }
+        } else if e.operation != "put" && e.operation != "copy" && e.operation != "multipart_complete" {
+            i += 1
             continue
         }
-        if rt_prepared_lease_held(e, now_ns) {
-            next.push(rt_outbox_copy(e))
-            continue
-        }
-        let operation: str = e.operation.clone()
-        let mut_handled: bool = false
-        let mut_committed: bool = false
-        let mut_version: str = ""
-        if operation == "put" || operation == "copy" || operation == "multipart_complete" {
-            match Store.head_object(local, e.bucket.clone(), e.key.clone()) {
-                .Ok(meta) => {
-                    if !(e.previous_version != "" && meta.version_id == e.previous_version) {
-                        mut_committed = true
-                        mut_version = meta.version_id.clone()
-                    }
-                    mut_handled = true
-                },
-                .Err(err) => if err.code == "ObjectNotFound" { mut_handled = true },
-            }
-        } else if operation == "delete" {
-            let previous: str = if e.previous_version != "" { e.previous_version.clone() } else { e.version.clone() }
-            match Store.head_object(local, e.bucket.clone(), e.key.clone()) {
-                .Ok(meta) => if previous != "" && meta.version_id == previous { mut_handled = true },
-                .Err(err) => if err.code == "ObjectNotFound" {
-                    mut_handled = true
-                    mut_committed = true
-                    mut_version = previous.clone()
-                },
-            }
-        }
-        if !mut_handled {
-            next.push(rt_outbox_copy(e))
-            continue
+        let committed = if e.operation == "delete" { version == "" } else { version != "" && version != e.previous_version }
+        if committed {
+            rt_commit_entry(mut rt.outbox[i], version)
+            i += 1
+        } else {
+            let _ = rt.outbox.remove(i) ?? return false
         }
         changed = true
-        if mut_committed {
-            let committed: OutboxEntry = rt_outbox_copy(e)
-            committed.prepared = false
-            committed.version = mut_version
-            committed.prepared_owner = ""
-            committed.prepared_until = ""
-            committed.prepared_token = 0u64
-            next.push(committed)
-        }
     }
-    if changed {
-        rt.outbox = next
-        outbox_persist(rt)
-    }
+    !changed || outbox_persist(mut rt)
 }
 
-pub fn runthrough_outbox_process(mut rt: RunthroughRuntime, id: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
-    let index: u64 = match outbox_find(rt, id) {
-        .Some(value) => value,
-        .None => return,
-    }
-    if rt.outbox[index].prepared { return }
-    let now_ns: i64 = std.time.wall_ns()
-    if !rt_outbox_due(rt.outbox[index], now_ns) { return }
-    if rt_outbox_claim_held(rt.outbox[index], now_ns) { return }
-    if rt.outbox[index].claim_owner != "" {
-        rt.outbox[index].claim_owner = ""
-        rt.outbox[index].claim_until = ""
-        rt.outbox[index].claim_token = 0u64
-    }
-    let operation: str = rt.outbox[index].operation.clone()
-    let put_like: bool = operation == "put" || operation == "copy" || operation == "multipart_complete"
-    let bucket: str = rt.outbox[index].bucket.clone()
-    let key: str = rt.outbox[index].key.clone()
-    if rt.offline || !rt.allow_live_writes || !rt_bucket_allowed(rt, bucket) { return }
-    for i in 0..index {
-        if !rt.outbox[i].terminal && !rt.outbox[i].prepared && rt.outbox[i].bucket == bucket && rt.outbox[i].key == key {
-            return
-        }
-    }
-    for i in 0..rt.outbox.len() {
-        if rt.outbox[i].prepared && rt.outbox[i].bucket == bucket && rt.outbox[i].key == key { return }
-    }
-    if put_like && rt.outbox[index].payload_missing && rt.local_dir != "" {
-        match Store.open_filesystem(rt.local_dir.clone()) {
-            .Ok(local_store) => match local_store.get_object(bucket.clone(), key.clone()) {
-                .Ok(entry) => {
-                    rt.outbox[index].data = std.enc.base64_str(entry.data.view_of(), std.enc.Base64.Standard)
-                    rt.outbox[index].content_type = entry.meta.content_type.clone()
-                    rt.outbox[index].metadata = clone_pairs(entry.meta.metadata)
-                    rt.outbox[index].payload_missing = false
-                    outbox_persist(rt)
-                },
-                .Err(_) => {},
-            },
-            .Err(_) => {},
-        }
-    }
-    let prior_attempts: u64 = rt.outbox[index].attempts
-    let attempted_before: bool = rt.outbox[index].attempted
-    if attempted_before {
-        if rt_outbox_reconcile(mut rt, index) {
-            rt_outbox_drop(mut rt, index)
-            return
-        }
-    }
-    let content_type: str = rt.outbox[index].content_type.clone()
-    let metadata: Vec<MetaPair> = clone_pairs(rt.outbox[index].metadata)
-    let encoded: str = rt.outbox[index].data.clone()
-    let if_match: str = rt.outbox[index].if_match.clone()
-    let if_none_match: str = rt.outbox[index].if_none_match.clone()
-    rt.outbox[index].attempts += 1u64
-    rt.outbox[index].attempted = true
-    rt.outbox_attempts += 1u64
-    outbox_persist(rt)
-    let known_condition: bool = rt.outbox[index].if_match != "" || rt.outbox[index].if_none_match == "*"
-    if (put_like || operation == "delete") && !known_condition {
-        rt.outbox[index].last_error = "upstream state unknown"
-        rt.outbox[index].terminal = true
-        rt.outbox[index].next_attempt = ""
-        rt.outbox_last_error = "upstream state unknown"
-        outbox_persist(rt)
-        return
-    }
-    let result: Result<str, StoreError> = if put_like {
-        if rt.outbox[index].payload_missing {
-            rt.outbox[index].last_error = "payload_unavailable"
-            outbox_persist(rt)
-            return
-        }
-        let decoded: Result<Vec<u8>, std.Malformed> = try { Result<Vec<u8>, std.Malformed>.Ok(std.enc.base64_decode_vec(std.bytes.of_str(encoded), std.enc.Base64.Standard)?) }
-            catch { e => Result<Vec<u8>, std.Malformed>.Err(e) }
-        let data: Vec<u8> = match decoded { .Ok(v) => v, .Err(_) => { rt.outbox[index].last_error = "invalid_payload"; outbox_persist(rt); return } }
-        upstream_put(rt.upstream, bucket.clone(), key.clone(), data, content_type, metadata, if_match, if_none_match)
-    } else if operation == "delete" {
-        if if_none_match == "*" {
-            Result<str, StoreError>.Ok("")
-        } else {
-            match upstream_delete(rt.upstream, bucket.clone(), key.clone(), if_match) {
-                .Ok(_) => Result<str, StoreError>.Ok(""),
-                .Err(e) => Result<str, StoreError>.Err(e),
+priv fn rt_owner() -> str needs { std.sys.Process, std.sys.Random } {
+    let suffix = std.sys.Random.bytes(8) ?? Vec.new<u8>()
+    "stow-${std.sys.Process.pid()}-${std.enc.hex_str(suffix)}"
+}
+
+priv fn rt_lease(now: i64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: now + 30_000_000_000 })
+}
+
+priv fn journal_error() -> StoreError {
+    StoreError { code: "InternalError", message: "could not durably record the upstream write" }
+}
+
+/// Prepare the whole batch before changing the local store. The runtime mutex
+/// serializes publication and retry; the store mutex is never held over HTTP.
+priv fn rt_prepare(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mutex<StoreState>>, operation: str, bucket: str, targets: Vec<str>, source: str) -> Result<Vec<str>, StoreError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client } {
+    if !op_reload(mut rt) { return .Err(journal_error()) }
+    let keys: Set<str> = Set.new()
+    let versions: Vec<str> = []
+    for key in targets {
+        if !keys.insert(key.clone()) { continue }
+        for e in rt.outbox {
+            if e.prepared && e.bucket == bucket && e.key == key {
+                return .Err(StoreError { code: "OperationAborted", message: "a previous write is still prepared for this key" })
             }
         }
-    } else {
-        Result<str, StoreError>.Err(StoreError { code: "InvalidRequest", message: "unsupported outbox operation" })
+        versions.push(rt_local_version(state, bucket, key)?)
     }
-    match result {
+    if keys.len() > std.u64.MAX - rt.outbox_seq || keys.len() > std.u64.MAX - rt.outbox_next_token {
+        return .Err(journal_error())
+    }
+    let (src_bucket, src_key) = parse_copy_source(source)
+    let ids: Vec<str> = []
+    for key in keys.items_view() {
+        let baseline = rt_record_upstream_state(mut rt, bucket, key)
+        rt.outbox_seq += 1
+        rt.outbox_next_token += 1
+        let id = "outbox-${rt.outbox_seq}"
+        let now = std.time.wall_ns()
+        rt.outbox.push(OutboxEntry {
+            id: id.clone(), operation: operation.clone(), bucket: bucket.clone(), key: key.clone(),
+            source_bucket: src_bucket.clone(), source_key: src_key.clone(), version: "", previous_version: versions[ids.len()].clone(),
+            upstream_version: if baseline.2 { "" } else { baseline.0.clone() }, upstream_absent: !baseline.2 && baseline.1,
+            prepared: true, created_at: std.time.format_rfc3339(std.time.Timestamp { ns: now }),
+            attempts: 0, next_attempt: "", terminal: false, last_error: "", claim_owner: "", claim_until: "",
+            claim_token: 0, attempted: false, prepared_owner: rt.outbox_owner.clone(), prepared_until: rt_lease(now), prepared_token: rt.outbox_next_token,
+        })
+        ids.push(id)
+    }
+    if !outbox_persist(mut rt) { return .Err(journal_error()) }
+    .Ok(move ids)
+}
+
+priv fn rt_finish(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mutex<StoreState>>, ids: Vec<str>, committed: bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client } {
+    for id in ids {
+        let .Some(i) = outbox_find(rt, id) else { return false }
+        if !committed {
+            let _ = rt.outbox.remove(i) ?? return false
+            continue
+        }
+        let .Ok(version) = rt_local_version(state, rt.outbox[i].bucket, rt.outbox[i].key) else { return false }
+        if (version == "") != (rt.outbox[i].operation == "delete") { return false }
+        rt_commit_entry(mut rt.outbox[i], version)
+    }
+    if !outbox_persist(mut rt) { return false }
+    let ok = true
+    if committed {
+        for id in ids {
+            if !rt_process(mut rt, state, id, false) { ok = false }
+        }
+    }
+    ok
+}
+
+priv fn rt_same_object(remote: ObjectMeta, local: ObjectMeta) -> bool {
+    remote.etag != "" && etag_equal(remote.etag, local.etag) &&
+        rt_effective_ct(remote.content_type) == rt_effective_ct(local.content_type) &&
+        rt_meta_equal(remote.metadata, local.metadata) &&
+        (local.checksum_value == "" || (remote.checksum_algorithm == local.checksum_algorithm && remote.checksum_value == local.checksum_value))
+}
+
+priv fn rt_send(upstream: UpstreamConfig, state: std.sync.Shared<std.sync.Mutex<StoreState>>, e: OutboxEntry) -> Result<str, StoreError> needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    if e.upstream_version == "" && !e.upstream_absent {
+        return .Err(StoreError { code: "InvalidRequest", message: "upstream state unknown" })
+    }
+    let conflict = StoreError { code: "PreconditionFailed", message: "local version changed before propagation" }
+    if e.operation == "delete" {
+        let current = rt_local_version(state, e.bucket, e.key)?
+        if current != "" && current != e.version { return .Err(conflict) }
+        if e.attempted && upstream_head(upstream, e.bucket, e.key) is .Err(err) {
+            if err.code == "ObjectNotFound" { return .Ok("") }
+            return .Err(err)
+        }
+        if !e.upstream_absent { upstream_delete(upstream, e.bucket, e.key, e.upstream_version)? }
+        return .Ok("")
+    }
+    if e.operation != "put" && e.operation != "copy" && e.operation != "multipart_complete" {
+        return .Err(StoreError { code: "InvalidRequest", message: "unsupported outbox operation" })
+    }
+    let object = state.with_mutex(|mut local: StoreState| -> Result<ObjectEntry, StoreError> {
+        get_object(local, e.bucket, e.key)
+    })?
+    let version = if object.meta.version_id != "" { object.meta.version_id.clone() } else { object.meta.etag.clone() }
+    if e.version != "" && version != e.version { return .Err(conflict) }
+    if e.attempted {
+        match upstream_head(upstream, e.bucket, e.key) {
+            .Ok(remote) => if rt_same_object(remote, object.meta) { return .Ok(remote.etag) },
+            .Err(err) => if err.code != "ObjectNotFound" { return .Err(err) },
+        }
+    }
+    upstream_put(upstream, move object, e.upstream_version, if e.upstream_absent { "*" } else { "" })
+}
+
+priv fn rt_process(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mutex<StoreState>>, id: str, retry: bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client } {
+    let .Some(i) = outbox_find(rt, id) else { return true }
+    let e = rt.outbox[i].clone()
+    let now = std.time.wall_ns()
+    if e.terminal || e.prepared || !rt_outbox_due(e, now) || rt_lease_held(rt, e.claim_owner, e.claim_until, now) { return true }
+    if !(upstream_write(rt, e.bucket) is .Propagate) { return true }
+    for j in 0..i {
+        if !rt.outbox[j].terminal && rt.outbox[j].bucket == e.bucket && rt.outbox[j].key == e.key { return true }
+    }
+    // Persist the claim and attempted bit before I/O. An interrupted send
+    // must reconcile against the remote validators on its next attempt.
+    if rt.outbox_next_token == std.u64.MAX || e.attempts >= std.i64.MAX.to_u64() { return false }
+    if retry && rt_remove_entry(mut rt, e.bucket, e.key).is_err() { return false }
+    rt.outbox_next_token += 1
+    let owner = rt.outbox_owner.clone()
+    let token = rt.outbox_next_token
+    rt.outbox[i].claim_token = token
+    rt.outbox[i].claim_owner = owner.clone()
+    rt.outbox[i].claim_until = rt_lease(now)
+    rt.outbox[i].attempted = true
+    if !outbox_persist(mut rt) { return false }
+    rt.outbox_attempts += 1
+    let sent = rt_send(rt.upstream, state, e)
+    // The Go adapter can append or acknowledge unrelated keys while this
+    // request is in flight. Only finish the lease we actually acquired.
+    if !op_reload(mut rt) { return false }
+    let .Some(index) = outbox_find(rt, id) else { return false }
+    if rt.outbox[index].claim_owner != owner || rt.outbox[index].claim_token != token { return false }
+    let report_failure = false
+    match sent {
         .Ok(etag) => {
-            if put_like {
-                if etag != "" { rt_provenance_save(mut rt, bucket, key, etag, false, false) }
-                else { rt_provenance_save(mut rt, bucket, key, "", false, true) }
-            } else {
-                rt_provenance_save(mut rt, bucket, key, "", true, false)
-            }
-            rt_outbox_drop(mut rt, index)
+            let deleted = e.operation == "delete"
+            rt_provenance_save(mut rt, e.bucket, e.key, etag, deleted, !deleted && etag == "")
+            let _ = rt.outbox.remove(index) ?? return false
+            rt.outbox_last_error = ""
         },
-        .Err(e) => {
-            let terminal: bool = rt_outbox_error_terminal(e)
-            if terminal { rt_refresh_upstream_state(mut rt, bucket.clone(), key.clone()) }
-            rt.outbox[index].last_error = e.message.clone()
+        .Err(err) => {
+            let terminal = rt_outbox_error_terminal(err) || err.code == "ObjectNotFound" || err.code == "BucketNotFound"
+            // Mirror callerFacingPropagationError: a client can act on a
+            // conflict or transient failure. An operator retry reports all errors.
+            report_failure = retry || !terminal || err.code == "PreconditionFailed"
+            if terminal { let _ = rt_refresh_upstream_state(mut rt, e.bucket, e.key) }
+            rt.outbox[index].claim_owner = ""
+            rt.outbox[index].claim_until = ""
+            rt.outbox[index].claim_token = 0
+            rt.outbox[index].attempts += 1
+            rt.outbox[index].last_error = err.message.clone()
             rt.outbox[index].terminal = terminal
-            if terminal {
-                rt.outbox[index].next_attempt = ""
-            } else {
-                let retry_ns: i64 = std.time.wall_ns() + rt_outbox_delay_ns(prior_attempts)
-                rt.outbox[index].next_attempt = std.time.format_rfc3339(std.time.Timestamp { ns: retry_ns })
+            rt.outbox[index].next_attempt = if terminal { "" } else {
+                std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() + rt_outbox_delay_ns(e.attempts) })
             }
-            rt.outbox_last_error = e.message.clone()
-            outbox_persist(rt)
+            rt.outbox_last_error = err.message.clone()
         },
     }
+    outbox_persist(mut rt) && !report_failure
 }
 
-pub fn runthrough_outbox_prepare(mut rt: RunthroughRuntime, operation: str, bucket: str, key: str, previous_version: str, data: Vec<u8>, content_type: str, metadata: Vec<MetaPair>) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, http.Client } {
+priv fn runthrough_retry_outbox(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mutex<StoreState>>) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.sys.Process } {
+    if !op_reload(mut rt) || !runthrough_recover_prepared(mut rt, state) { return false }
+    let ids: Vec<str> = []
+    let now = std.time.wall_ns()
     for e in rt.outbox {
-        if e.prepared && e.bucket == bucket && e.key == key { return "" }
+        if !e.terminal && !e.prepared && rt_outbox_due(e, now) { ids.push(e.id.clone()) }
     }
-    let next_seq: u64 = rt.outbox_seq + 1u64
-    let id: str = "outbox-${next_seq}"
-    rt.outbox_seq = next_seq
-    let token: u64 = rt.outbox_next_token + 1u64
-    rt.outbox_next_token = token
-    let pid: u32 = std.sys.Process.pid()
-    let suffix: Vec<u8> = std.sys.Random.bytes(8u64) ?? Vec.new<u8>()
-    let owner: str = "stow-${pid}-${std.enc.hex_str(suffix)}"
-    let now_ns: i64 = std.time.wall_ns()
-    let created_at: str = std.time.format_rfc3339(std.time.Timestamp { ns: now_ns })
-    let prepared_until: str = std.time.format_rfc3339(std.time.Timestamp { ns: now_ns + 30000000000i64 })
-    let encoded: str = if data.len() > 0u64 { std.enc.base64_str(data, std.enc.Base64.Standard) } else { "" }
-    let state: (str, bool, bool) = rt_record_upstream_state(mut rt, bucket.clone(), key.clone())
-    let upstream_etag: str = if state.2 { "" } else { state.0.clone() }
-    let upstream_absent: bool = if state.2 { false } else { state.1 }
-    rt.outbox.push(OutboxEntry {
-        id: id.clone(), operation: operation.clone(), bucket: bucket.clone(), key: key.clone(),
-        source_bucket: "", source_key: "", version: "", previous_version: previous_version.clone(),
-        content_type: content_type.clone(), metadata: clone_pairs(metadata), data: encoded,
-        if_match: upstream_etag, if_none_match: if upstream_absent { "*" } else { "" }, prepared: true,
-        created_at, attempts: 0u64, next_attempt: "", terminal: false, last_error: "",
-        claim_owner: "", claim_until: "", claim_token: 0u64, attempted: false,
-        prepared_owner: owner, prepared_until, prepared_token: token, payload_missing: false,
-    })
-    outbox_persist(rt)
-    id
+    let blocked: Set<str> = Set.new()
+    let ok = true
+    for id in ids {
+        let .Some(i) = outbox_find(rt, id) else { continue }
+        let target = rt_provenance_identity(rt.outbox[i].bucket, rt.outbox[i].key)
+        if blocked.contains(target) { continue }
+        if !rt_process(mut rt, state, id, true) {
+            let _ = blocked.insert(target)
+            ok = false
+        }
+    }
+    ok
 }
 
-pub fn runthrough_outbox_commit_prepared(mut rt: RunthroughRuntime, id: str, version: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
-    let index: u64 = match outbox_find(rt, id.clone()) {
-        .Some(value) => value,
-        .None => return false,
-    }
-    if !rt.outbox[index].prepared { return false }
-    rt.outbox[index].prepared = false
-    rt.outbox[index].version = version.clone()
-    rt.outbox[index].prepared_owner = ""
-    rt.outbox[index].prepared_until = ""
-    rt.outbox[index].prepared_token = 0u64
-    outbox_persist(rt)
-    runthrough_outbox_process(mut rt, id)
-    true
-}
+priv enum DiscardResult { Missing, Removed, Claimed, Failed }
 
-pub fn runthrough_outbox_discard_prepared(mut rt: RunthroughRuntime, id: str) -> () needs { std.sys.Fs } {
-    let index: u64 = match outbox_find(rt, id) {
-        .Some(value) => value,
-        .None => return,
-    }
-    if !rt.outbox[index].prepared { return }
-    let removed: Result<OutboxEntry, std.NotFound> = try { Result<OutboxEntry, std.NotFound>.Ok(rt.outbox.remove(index)?) }
-        catch { e => Result<OutboxEntry, std.NotFound>.Err(e) }
-    match removed {
-        .Ok(_) => outbox_persist(rt),
-        .Err(_) => {},
-    }
-}
-
-pub fn runthrough_outbox_enqueue(mut rt: RunthroughRuntime, operation: str, bucket: str, key: str, data: Vec<u8>, content_type: str, metadata: Vec<MetaPair>, if_match: str, if_none_match: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
-    let next_seq: u64 = rt.outbox_seq + 1u64
-    let id: str = "outbox-${next_seq}"
-    rt.outbox_seq = next_seq
-    let encoded: str = if data.len() > 0u64 { std.enc.base64_str(data, std.enc.Base64.Standard) } else { "" }
-    let created_at: str = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
-    rt.outbox.push(OutboxEntry {
-        id: id.clone(), operation: operation.clone(), bucket: bucket.clone(), key: key.clone(),
-        source_bucket: "", source_key: "", version: "", previous_version: "", content_type: content_type.clone(),
-        metadata: clone_pairs(metadata), data: encoded, if_match: if_match.clone(), if_none_match: if_none_match.clone(),
-        prepared: false, created_at, attempts: 0u64, next_attempt: "", terminal: false, last_error: "",
-        claim_owner: "", claim_until: "", claim_token: 0u64, attempted: false,
-        prepared_owner: "", prepared_until: "", prepared_token: 0u64, payload_missing: false,
-    })
-    outbox_persist(rt)
-    runthrough_outbox_process(mut rt, id)
-}
-
-pub fn runthrough_retry_outbox(mut rt: RunthroughRuntime) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.sys.Process } {
-    runthrough_recover_prepared(mut rt)
-    let ids: Vec<str> = Vec.new<str>()
-    let now_ns: i64 = std.time.wall_ns()
-    for e in rt.outbox {
-        if !e.terminal && !e.prepared && rt_outbox_due(e, now_ns) && !rt_outbox_claim_held(e, now_ns) { ids.push(e.id.clone()) }
-    }
-    for id in ids { runthrough_outbox_process(mut rt, id) }
-    true
-}
-
-/// Returns 0 when not found, 1 when discarded, and 2 when claimed.
-pub fn runthrough_discard_outbox(mut rt: RunthroughRuntime, id: str) -> u64 needs { std.sys.Fs } {
-    match outbox_find(rt, id) {
-        .Some(index) => {
-            if rt.outbox[index].prepared { return 0u64 }
-            if rt.outbox[index].claim_owner != "" { return 2u64 }
-            let removed: Result<OutboxEntry, std.NotFound> = try { Result<OutboxEntry, std.NotFound>.Ok(rt.outbox.remove(index)?) }
-                catch { e => Result<OutboxEntry, std.NotFound>.Err(e) }
-            match removed {
-                .Ok(_) => {
-                    outbox_persist(rt)
-                    1u64
-                },
-                .Err(_) => 0u64,
-            }
-        },
-        .None => 0u64,
-    }
+priv fn runthrough_discard_outbox(mut rt: RunthroughRuntime, id: str) -> DiscardResult needs { std.sys.Fs } {
+    if !op_reload(mut rt) { return .Failed }
+    let .Some(i) = outbox_find(rt, id) else { return .Missing }
+    if rt.outbox[i].prepared { return .Missing }
+    if rt.outbox[i].claim_owner != "" { return .Claimed }
+    let _ = rt.outbox.remove(i) ?? return .Missing
+    if outbox_persist(mut rt) { .Removed } else { .Failed }
 }

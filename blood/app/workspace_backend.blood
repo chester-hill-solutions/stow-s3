@@ -64,35 +64,26 @@ priv fn ws_u64(text: str, name: str) -> u64 {
 }
 
 priv fn ws_flag(args: Vec<str>, start: u64, name: str) -> str {
-    let i: u64 = start
-    while i < args.len() {
-        if args[i] == "--${name}" && i + 1u64 < args.len() { return args[i + 1u64].clone() }
-        let prefix: str = "--${name}="
-        if args[i].starts_with(prefix) { return args[i][prefix.len..args[i].len].clone() }
-        i += 1u64
+    let prefix: str = "--${name}="
+    let i = args.len()
+    while i > start {
+        i -= 1u64
+        if args[i].starts_with(prefix) { return args[i][prefix.len()..args[i].len()].clone() }
+        if args[i] == "--${name}" {
+            if cli_flag_is_bool(name) { return "true" }
+            if i + 1u64 < args.len() { return args[i + 1u64].clone() }
+        }
     }
     ""
 }
 
 priv fn ws_flag_i64(args: Vec<str>, start: u64, name: str, fallback: i64) -> i64 {
     let raw: str = ws_flag(args, start, name)
-    if raw == "" { return fallback }
-    try { std.num.parse_i64(raw)? } catch { std.Malformed { .. } => fallback, std.Overflow { .. } => fallback }
+    parse_i64_arg(raw, fallback)
 }
 
 priv fn ws_flag_bool(args: Vec<str>, start: u64, name: str) -> bool {
-    let i: u64 = start
-    while i < args.len() {
-        let arg: str = args[i]
-        if arg == "--${name}" { return true }
-        let prefix: str = "--${name}="
-        if arg.starts_with(prefix) {
-            let value: str = std.text.lower(arg[prefix.len..arg.len()])
-            return value == "true" || value == "1" || value == "yes" || value == "t"
-        }
-        i += 1u64
-    }
-    false
+    cli_bool_value(ws_flag(args, start, name)) ?? false
 }
 
 priv fn ws_default_registry() -> str needs { std.sys.Env } {
@@ -180,7 +171,38 @@ priv fn ws_authority_json(authority_mask: u64) -> str {
     out
 }
 
-priv fn ws_record_json_full(id: str, root: str, working: str, bucket: str, registry: str, created: str, last_used: str, ttl_seconds: u64, max_bytes: u64, max_objects: u64, max_ckpt_bytes: u64, max_ckpt_count: u64, owned: bool, authority_mask: u64) -> str {
+priv const WS_DEFAULT_BYTES: u64 = 64 * 1024 * 1024
+priv const WS_DEFAULT_OBJECTS: u64 = 10_000
+
+priv struct WsLimits {
+    bytes: u64,
+    objects: u64,
+    multipart: u64,
+    checkpoint_bytes: u64,
+    checkpoints: u64,
+}
+
+/// Go persists signed 64-bit limits. Missing and zero storage limits take
+/// the embedded runtime defaults; malformed values must never lift a cap.
+priv fn ws_limit(c: std.json.Cursor, field: str, fallback: u64 = 0) -> Result<u64, str> {
+    let .Some(n) = ws_cursor_u64(c, field) else { return Result.Err("workspace: invalid ${field}") }
+    if n > std.i64.MAX.to_u64() { return Result.Err("workspace: invalid ${field}") }
+    Result.Ok(if n == 0 { fallback } else { n })
+}
+
+priv fn ws_limits(record: str) -> Result<WsLimits, str> {
+    let data = std.bytes.of_str(record)
+    let c = std.json.Cursor.new(data)
+    Result.Ok(WsLimits {
+        bytes: ws_limit(c, "max_bytes", WS_DEFAULT_BYTES)?,
+        objects: ws_limit(c, "max_objects", WS_DEFAULT_OBJECTS)?,
+        multipart: ws_limit(c, "max_multipart_uploads", DEFAULT_MAX_MULTIPART_UPLOADS)?,
+        checkpoint_bytes: ws_limit(c, "max_checkpoint_bytes")?,
+        checkpoints: ws_limit(c, "max_checkpoints")?,
+    })
+}
+
+priv fn ws_record_json_full(id: str, root: str, working: str, bucket: str, registry: str, created: str, last_used: str, ttl_seconds: u64, max_bytes: u64, max_objects: u64, max_ckpt_bytes: u64, max_ckpt_count: u64, owned: bool, authority_mask: u64, max_multipart: u64 = DEFAULT_MAX_MULTIPART_UPLOADS) -> str {
     let out: str = "{\"id\":"
     out.push(json_string(id))
     out.push(",\"dir\":")
@@ -194,15 +216,11 @@ priv fn ws_record_json_full(id: str, root: str, working: str, bucket: str, regis
     out.push(",\"last_used\":")
     out.push(json_string(last_used))
     out.push(",\"ttl_seconds\":${ttl_seconds},\"policy_version\":1,\"authority_mask\":${authority_mask}")
-    out.push(",\"max_bytes\":${max_bytes},\"max_objects\":${max_objects},\"max_multipart_uploads\":1")
+    out.push(",\"max_bytes\":${max_bytes},\"max_objects\":${max_objects},\"max_multipart_uploads\":${max_multipart}")
     out.push(",\"max_checkpoint_bytes\":${max_ckpt_bytes},\"max_checkpoints\":${max_ckpt_count},\"owned\":")
     out.push(if owned { "true" } else { "false" })
     out.push("}")
     out
-}
-
-priv fn ws_record_json(id: str, root: str, working: str, bucket: str, registry: str, created: str) -> str {
-    ws_record_json_full(id, root, working, bucket, registry, created, created, 0u64, 67108864u64, 10000u64, 0u64, 0u64, true, 1279u64)
 }
 
 priv fn ws_write_stow_identity(root: str, id: str, bucket: str, created: str, ttl_seconds: u64, owned: bool) -> bool needs { std.sys.Fs } {
@@ -221,7 +239,7 @@ priv fn ws_write_stow_identity(root: str, id: str, bucket: str, created: str, tt
     manifest.push("}")
     let index: str = "{\"version\":3,\"buckets\":{}}"
     let ok1: bool = ws_write(std.path.join(meta, "manifest.json"), std.bytes.of_str(manifest))
-    let ok2: bool = ws_write(std.path.join(meta, "index.json"), std.bytes.of_str(index))
+    let ok2: bool = ws_write(ws_index_path(root), std.bytes.of_str(index))
     ok1 && ok2
 }
 
@@ -282,11 +300,11 @@ priv fn ws_result_full(id: str, root: str, working: str, bucket: str, checkpoint
 }
 
 priv fn ws_result_json(id: str, root: str, working: str, bucket: str) -> str {
-    ws_result_full(id, root, working, bucket, "", "", "", 67108864u64, 10000u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, Vec.new<str>())
+    ws_result_full(id, root, working, bucket, "", "", "", WS_DEFAULT_BYTES, WS_DEFAULT_OBJECTS, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, Vec.new<str>())
 }
 
 priv fn ws_result_extra(id: str, root: str, working: str, bucket: str, checkpoint_id: str, registry: str, team: str) -> str {
-    ws_result_full(id, root, working, bucket, checkpoint_id, registry, team, 67108864u64, 10000u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, Vec.new<str>())
+    ws_result_full(id, root, working, bucket, checkpoint_id, registry, team, WS_DEFAULT_BYTES, WS_DEFAULT_OBJECTS, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, Vec.new<str>())
 }
 
 priv struct WsSeedCtx {
@@ -568,12 +586,14 @@ pub fn ws_prepare(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sy
         return false
     }
     let ttl_seconds: u64 = ws_u64(text, "ttl_seconds")
-    let max_bytes_raw: u64 = ws_u64(text, "max_bytes")
-    let max_objects_raw: u64 = ws_u64(text, "max_objects")
-    let max_ckpt_bytes: u64 = ws_u64(text, "max_checkpoint_bytes")
-    let max_ckpt_count: u64 = ws_u64(text, "max_checkpoints")
-    let max_bytes: u64 = if max_bytes_raw == 0u64 { 67108864u64 } else { max_bytes_raw }
-    let max_objects: u64 = if max_objects_raw == 0u64 { 10000u64 } else { max_objects_raw }
+    let limits = match ws_limits(text) {
+        .Ok(v) => v,
+        .Err(message) => { std.sys.Stdio.eprintln(message); return false },
+    }
+    let max_bytes = limits.bytes
+    let max_objects = limits.objects
+    let max_ckpt_bytes = limits.checkpoint_bytes
+    let max_ckpt_count = limits.checkpoints
     let include_flag: bool = ws_bool_field(text, "include_sensitive_inputs")
     let sensitive_policy: str = ws_lower(std.text.trim(ws_field(text, "sensitive_paths")))
     let include_sensitive: bool = include_flag
@@ -725,7 +745,7 @@ pub fn ws_list(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.E
     true
 }
 
-pub fn ws_resume(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+pub fn ws_resume(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
     let id_flag: str = ws_flag(args, start, "id")
     let handoff_path: str = ws_flag(args, start, "handoff")
     let registry_flag: str = ws_flag(args, start, "registry-dir")
@@ -757,6 +777,10 @@ pub fn ws_resume(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys
         std.sys.Stdio.eprintln("stow: workspace ${id} has no supported persisted access policy; reopen it explicitly with OpenWorkspace or recreate it before resuming")
         return false
     }
+    let limits = match ws_limits(text) {
+        .Ok(v) => v,
+        .Err(message) => { std.sys.Stdio.eprintln(message); return false },
+    }
     let authority_mask: u64 = ws_u64(text.clone(), "authority_mask")
     if checkpoint_id != "" {
         match wc_load_manifest(registry.clone(), checkpoint_id.clone()) {
@@ -770,31 +794,25 @@ pub fn ws_resume(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys
         }
     }
     let root: str = ws_field(text, "root")
-    let root_present: bool = try { let st: std.sys.Stat = std.sys.Fs.stat(root.clone())?; st.kind is std.sys.FileKind.Dir }
-        catch { std.sys.IoError { .. } => false }
-    if root_present {
-        let session_lock: i32 = ws_lock_session(root.clone())
-        if session_lock < 0i32 {
-            std.sys.Stdio.eprintln("workspace is in use by a live session: ${root}")
-            return false
-        }
-        unlock_dir(session_lock)
+    if ws_root_id(root).is_none() { std.sys.Stdio.eprintln("workspace: invalid root"); return false }
+    let session_lock = ws_lock_session(root)
+    if session_lock < 0 {
+        std.sys.Stdio.eprintln("workspace is in use by a live session: ${root}")
+        return false
     }
+    defer unlock_dir(session_lock)
+    let bucket = ws_field(text, "bucket")
+    if !ws_s3_check_open(root, id, bucket, limits.bytes, limits.objects, limits.multipart) { return false }
     let working: str = ws_field(text, "working_directory")
     if working == "" { working = root.clone() }
-    let bucket: str = ws_field(text, "bucket")
     let created: str = ws_field(text, "created")
     let ttl: u64 = ws_u64(text, "ttl_seconds")
-    let max_bytes: u64 = ws_u64(text, "max_bytes")
-    let max_objects: u64 = ws_u64(text, "max_objects")
-    let max_ckpt_bytes: u64 = ws_u64(text, "max_checkpoint_bytes")
-    let max_ckpt_count: u64 = ws_u64(text, "max_checkpoints")
     let owned: bool = ws_bool_field(text, "owned")
     let now: str = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
-    let updated: str = ws_record_json_full(id.clone(), root.clone(), working.clone(), bucket.clone(), registry.clone(), created, now, ttl, max_bytes, max_objects, max_ckpt_bytes, max_ckpt_count, owned, authority_mask)
-    let _ = ws_write(path, std.bytes.of_str(updated))
+    let updated: str = ws_record_json_full(id.clone(), root.clone(), working.clone(), bucket.clone(), registry.clone(), created, now, ttl, limits.bytes, limits.objects, limits.checkpoint_bytes, limits.checkpoints, owned, authority_mask, limits.multipart)
+    if !ws_write(path, std.bytes.of_str(updated)) { std.sys.Stdio.eprintln("workspace: failed to update registry"); return false }
     let max_workspaces: u64 = ws_u64(text, "max_workspaces")
-    let result: str = ws_result_full_mask(id, root, working, bucket, checkpoint_id, registry, team, max_bytes, max_objects, max_ckpt_bytes, max_ckpt_count, max_workspaces, 0u64, 0u64, 0u64, Vec.new<str>(), authority_mask)
+    let result: str = ws_result_full_mask(id, root, working, bucket, checkpoint_id, registry, team, limits.bytes, limits.objects, limits.checkpoint_bytes, limits.checkpoints, max_workspaces, 0u64, 0u64, 0u64, Vec.new<str>(), authority_mask)
     print_out("${result}\n")
     true
 }

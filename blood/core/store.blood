@@ -100,6 +100,9 @@ pub fn new_state(kind: str, dir: str) -> StoreState needs { std.sys.Random } {
         store_id: "",
         lock_fd: -1i32,
         pending_unknown: false,
+        persisted: "",
+        reopen_required: false,
+        retired_uploads: [],
         buckets: Vec.new<BucketEntry>(),
         saves: Vec.new<SaveEntry>(),
         revision: 0u64,
@@ -109,7 +112,12 @@ pub fn new_state(kind: str, dir: str) -> StoreState needs { std.sys.Random } {
     }
 }
 
+priv fn reopen_error() -> StoreError {
+    fail_code("IoError", "local publication requires recovery; reopen the store and verify the outcome before retrying")
+}
+
 pub fn check_mutable(s: StoreState) -> Result<(), StoreError> {
+    if s.reopen_required { return .Err(reopen_error()) }
     if s.pending_unknown {
         return Result<(), StoreError>.Err(StoreError { code: "SaveRequestUnknown", message: "save request effect is unknown" })
     }
@@ -193,6 +201,7 @@ priv fn remove_upload_at(mut s: StoreState, bi: u64, ui: u64) {
         return
     }
     let removed_id: str = s.buckets[bi].uploads[ui].upload_id.clone()
+    if s.kind == "filesystem" { s.retired_uploads.push(removed_id.clone()) }
     let _ = try { s.buckets[bi].uploads.swap_remove(ui)? } catch { std.NotFound { .. } => return }
     let _ = std.SecureMap.remove(mut s.buckets[bi].upload_index, removed_id.clone())
     let _ = std.SecureMap.remove(mut s.upload_bucket, removed_id)
@@ -284,83 +293,59 @@ priv fn month_number(name: str) -> Option<u8> {
     Option<u8>.None
 }
 
-/// Parses Go's http.TimeFormat ("Mon, 02 Jan 2006 15:04:05 GMT") into epoch nanos.
-pub fn parse_http_date_ns(raw: str) -> Option<i64> {
-    let parts: Vec<str> = raw.split(" ")
-    if parts.len() != 6u64 || parts[5] != "GMT" {
-        return Option<i64>.None
+/// HTTP validators compare whole seconds. Keep this in seconds so a valid
+/// four-digit year need not fit in the nanosecond range of a Timestamp.
+priv fn http_date_seconds(raw: str) -> Option<i64> {
+    let parts = raw.split(" ")
+    if parts.len() != 6 || parts[5] != "GMT" || parts[1].len() != 2 || parts[3].len() != 4 { return .None }
+    match parts[0] {
+        "Mon," | "Tue," | "Wed," | "Thu," | "Fri," | "Sat," | "Sun," => {},
+        _ => return .None,
     }
-    let day: u64 = try { std.num.parse_u64(parts[1])? } catch { std.Malformed { .. } => return Option<i64>.None, std.Overflow { .. } => return Option<i64>.None }
-    let month_opt: Option<u8> = month_number(parts[2])
-    if month_opt is .None {
-        return Option<i64>.None
-    }
-    let month_u8: u8 = month_opt ?? 1u8
-    if month_u8 < 1u8 || month_u8 > 12u8 {
-        return Option<i64>.None
-    }
-    let year: u64 = try { std.num.parse_u64(parts[3])? } catch { std.Malformed { .. } => return Option<i64>.None, std.Overflow { .. } => return Option<i64>.None }
-    if year < 1970u64 || year > 2262u64 || day < 1u64 || day > 31u64 {
-        return Option<i64>.None
-    }
-    let hms: Vec<str> = parts[4].split(":")
-    if hms.len() != 3u64 {
-        return Option<i64>.None
-    }
-    let hh: u64 = try { std.num.parse_u64(hms[0])? } catch { std.Malformed { .. } => return Option<i64>.None, std.Overflow { .. } => return Option<i64>.None }
-    let mm: u64 = try { std.num.parse_u64(hms[1])? } catch { std.Malformed { .. } => return Option<i64>.None, std.Overflow { .. } => return Option<i64>.None }
-    let ss: u64 = try { std.num.parse_u64(hms[2])? } catch { std.Malformed { .. } => return Option<i64>.None, std.Overflow { .. } => return Option<i64>.None }
-    if hh > 23u64 || mm > 59u64 || ss > 60u64 {
-        return Option<i64>.None
-    }
-    let month: std.time.Month = std.time.Month(month_u8)
-    let day_typed: std.time.Day = std.time.Day(day.to_u8())
-    let date: std.time.Date = try { std.time.date(year.to_i32(), month, day_typed)? } catch { std.Malformed { .. } => return Option<i64>.None }
-    let days: i64 = std.time.days_from_civil(date)
-    let secs: i64 = hh.to_i64() * 3600i64 + mm.to_i64() * 60i64 + ss.to_i64()
-    let ns: i64 = days * 86_400_000_000_000i64 + secs * 1_000_000_000i64
-    Option<i64>.Some(ns)
+    let day = std.num.parse_u64(parts[1]) ?? return .None
+    let month = month_number(parts[2]) ?? return .None
+    let year = std.num.parse_u64(parts[3]) ?? return .None
+    if day < 1 || day > 31 { return .None }
+    let date = std.time.date(year.to_i32(), std.time.Month(month), std.time.Day(day.to_u8())) ?? return .None
+    let hms = parts[4].split(":")
+    if hms.len() != 3 || hms[0].len() != 2 || hms[1].len() != 2 || hms[2].len() != 2 { return .None }
+    let hour = std.num.parse_u64(hms[0]) ?? return .None
+    let minute = std.num.parse_u64(hms[1]) ?? return .None
+    let second = std.num.parse_u64(hms[2]) ?? return .None
+    if hour > 23 || minute > 59 || second > 59 { return .None }
+    .Some(std.time.days_from_civil(date) * 86400 + (hour * 3600 + minute * 60 + second).to_i64())
 }
 
-/// Mirrors storage.CheckCopySourceConditions.
-pub fn check_copy_source_conditions(opts: CopyOptions, etag: str, last_modified: str) -> Result<(), StoreError> {
-    let parsed: std.time.Timestamp = try { std.time.parse_rfc3339(last_modified)? } catch { std.Malformed { .. } => std.time.Timestamp { ns: 0i64 } }
-    let modified_ns: i64 = parsed.ns
+pub fn parse_http_date_ns(raw: str) -> Option<i64> {
+    let seconds = http_date_seconds(raw) ?? return .None
+    if seconds < 0 || seconds > std.i64.MAX / 1_000_000_000 { return .None }
+    .Some(seconds * 1_000_000_000)
+}
+
+pub enum ObjectCondition { Satisfied, Failed, NotModified }
+
+/// Reads and copies have identical validator precedence. Only GET and HEAD
+/// can turn an unchanged representation into a successful bodyless response.
+pub fn object_condition(opts: CopyOptions, etag: str, last_modified: str) -> ObjectCondition {
+    let modified = (std.time.parse_rfc3339(last_modified) ?? std.time.Timestamp { ns: 0 }).ns / 1_000_000_000
     if opts.source_if_match != "" {
-        if !etag_header_matches(opts.source_if_match, etag, false) {
-            return Result<(), StoreError>.Err(StoreError { code: "PreconditionFailed", message: "precondition failed" })
-        }
-    } else {
-        if opts.source_if_unmodified_since != "" {
-            let when: Option<i64> = parse_http_date_ns(opts.source_if_unmodified_since)
-            if when is .None {
-                return Result<(), StoreError>.Err(StoreError { code: "PreconditionFailed", message: "precondition failed" })
-            }
-            let limit: i64 = when ?? 0i64
-            let truncated: i64 = (modified_ns / 1_000_000_000i64) * 1_000_000_000i64
-            if truncated > limit {
-                return Result<(), StoreError>.Err(StoreError { code: "PreconditionFailed", message: "precondition failed" })
-            }
-        }
+        if !etag_header_matches(opts.source_if_match, etag, false) { return .Failed }
+    } else if opts.source_if_unmodified_since != "" {
+        let limit = http_date_seconds(opts.source_if_unmodified_since) ?? return .Failed
+        if modified > limit { return .Failed }
     }
     if opts.source_if_none_match != "" {
-        if etag_header_matches(opts.source_if_none_match, etag, true) {
-            return Result<(), StoreError>.Err(StoreError { code: "PreconditionFailed", message: "precondition failed" })
-        }
-        return Result<(), StoreError>.Ok(())
+        if etag_header_matches(opts.source_if_none_match, etag, true) { return .NotModified }
+    } else if opts.source_if_modified_since != "" {
+        let limit = http_date_seconds(opts.source_if_modified_since) ?? return .Failed
+        if modified <= limit { return .NotModified }
     }
-    if opts.source_if_modified_since != "" {
-        let when: Option<i64> = parse_http_date_ns(opts.source_if_modified_since)
-        if when is .None {
-            return Result<(), StoreError>.Err(StoreError { code: "PreconditionFailed", message: "precondition failed" })
-        }
-        let limit: i64 = when ?? 0i64
-        let truncated: i64 = (modified_ns / 1_000_000_000i64) * 1_000_000_000i64
-        if !(truncated > limit) {
-            return Result<(), StoreError>.Err(StoreError { code: "PreconditionFailed", message: "precondition failed" })
-        }
-    }
-    Result<(), StoreError>.Ok(())
+    .Satisfied
+}
+
+pub fn check_copy_source_conditions(opts: CopyOptions, etag: str, last_modified: str) -> Result<(), StoreError> {
+    if object_condition(opts, etag, last_modified) is .Satisfied { return .Ok(()) }
+    .Err(StoreError { code: "PreconditionFailed", message: "precondition failed" })
 }
 
 /// Resolves a bucket name already validated by the caller.
@@ -535,6 +520,7 @@ pub fn put_object(mut s: StoreState, bucket: str, key: str, data: Vec<u8>, opts:
 }
 
 pub fn get_object(s: StoreState, bucket: str, key: str) -> Result<ObjectEntry, StoreError> needs { std.sys.Fs } {
+    if s.reopen_required { return .Err(reopen_error()) }
     validate_bucket_name(bucket)?
     validate_key(key)?
     let bi: u64 = bucket_index_or_fail(s, bucket)?
@@ -554,6 +540,7 @@ pub fn get_object(s: StoreState, bucket: str, key: str) -> Result<ObjectEntry, S
 /// Reads one byte range of an object, using `read_at` on filesystem bodies so
 /// a range request never loads the whole object.
 pub fn get_object_range(s: StoreState, bucket: str, key: str, offset: u64, length: u64) -> Result<ObjectEntry, StoreError> needs { std.sys.Fs } {
+    if s.reopen_required { return .Err(reopen_error()) }
     validate_bucket_name(bucket)?
     validate_key(key)?
     let bi: u64 = bucket_index_or_fail(s, bucket)?
@@ -574,6 +561,7 @@ pub fn get_object_range(s: StoreState, bucket: str, key: str, offset: u64, lengt
 }
 
 pub fn head_object(s: StoreState, bucket: str, key: str) -> Result<ObjectMeta, StoreError> {
+    if s.reopen_required { return .Err(reopen_error()) }
     validate_bucket_name(bucket)?
     validate_key(key)?
     let bi: u64 = bucket_index_or_fail(s, bucket)?
@@ -614,6 +602,8 @@ pub fn delete_objects(mut s: StoreState, bucket: str, keys: Vec<str>) -> DeleteM
         if validate_key(key) is .Err(e) {
             return DeleteManyResult { deleted, error: Option<StoreError>.Some(e) }
         }
+    }
+    for key in keys {
         if find_object(s.buckets[bi], key) is .Some(oi) {
             remove_object_at(mut s.buckets[bi], oi)
         }
@@ -690,7 +680,6 @@ pub fn list_objects(s: StoreState, bucket: str, opts: ListOptions) -> Result<Lis
         }
         items.push(clone_meta(o.meta))
     }
-    items.sort_by(|a: ObjectMeta, b: ObjectMeta| -> std.Ordering { a.key.cmp(b.key) })
     Result<ListResult, StoreError>.Ok(paginate_objects(items, opts))
 }
 
@@ -700,17 +689,16 @@ pub struct LogicalEntry {
     pub meta: Option<ObjectMeta>,
 }
 
-pub fn paginate_objects(items: Vec<ObjectMeta>, opts: ListOptions) -> ListResult {
+pub fn paginate_objects(items: Vec<ObjectMeta>, opts: ListOptions, more: bool = false) -> ListResult {
     let max_keys: u64 = if opts.max_keys == 0u64 || opts.max_keys > 1000u64 { 1000u64 } else { opts.max_keys }
     let start_after: str = if opts.continuation_token != "" { opts.continuation_token.clone() } else { opts.start_after.clone() }
     let entries: Vec<LogicalEntry> = Vec.new<LogicalEntry>()
-    let seen_prefixes: Vec<str> = Vec.new<str>()
+    let seen_prefixes: Set<str> = Set.new()
     for i in 0..items.len() {
         let item: ObjectMeta = clone_meta(items[i])
         let cp: str = common_prefix_for(item.key, opts.prefix, opts.delimiter)
         if cp != "" {
-            if !seen_prefixes.contains(cp) {
-                seen_prefixes.push(cp.clone())
+            if seen_prefixes.insert(cp.clone()) {
                 entries.push(LogicalEntry { value: cp.clone(), prefix: true, meta: Option<ObjectMeta>.None })
             }
             continue
@@ -754,6 +742,10 @@ pub fn paginate_objects(items: Vec<ObjectMeta>, opts: ListOptions) -> ListResult
         last_value = entry.value.clone()
     }
     result.key_count = result.objects.len() + result.common_prefixes.len()
+    if more && !result.is_truncated && result.key_count == max_keys {
+        result.is_truncated = true
+        result.next_continuation_token = last_value
+    }
     result
 }
 pub fn composite_etag(part_etags: Vec<str>) -> str {
@@ -957,76 +949,77 @@ pub fn list_parts_page(s: StoreState, upload_id: str, marker: u64, max_parts: u6
     Result<ListPartsResult, StoreError>.Ok(result)
 }
 
-pub fn complete_multipart(mut s: StoreState, upload_id: str, parts: Vec<PartRef>, claim_alg: str, claim_val: str, claim_type: str) -> Result<ObjectMeta, StoreError> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+/// Validated parts in request order. Each backend supplies its own reader;
+/// descriptor selection, integrity checks and completion rules stay identical.
+pub struct MultipartBody {
+    pub data: Vec<u8>,
+    pub etag: str,
+    pub checksum_algorithm: str,
+    pub checksum_value: str,
+}
+
+pub fn assemble_multipart(upload: UploadEntry, parts: Vec<PartRef>, claim_alg: str, claim_val: str, claim_type: str, read_part: PartEntry -> Result<Vec<u8>, StoreError>) -> Result<MultipartBody, StoreError> {
     validate_part_numbers(parts)?
+    let (algorithm, value) = apply_checksum_claim(ChecksumClaim {
+        upload_alg: upload.checksum_algorithm.clone(), upload_val: upload.checksum_value.clone(),
+        claim_alg: claim_alg.clone(), claim_val: claim_val.clone(), claim_type: claim_type.clone(),
+    })?
+    let by_number = Map.new<u64, u64>()
+    for i in 0..upload.parts.len() { by_number.insert(upload.parts[i].part_number, i) }
+    let data: Vec<u8> = []
+    let etags: Vec<str> = []
+    for i in 0..parts.len() {
+        let requested = parts[i]
+        let idx = by_number.get(requested.part_number) ?? return Result.Err(StoreError { code: "InvalidPart", message: "invalid multipart part" })
+        let part = upload.parts[idx]
+        if requested.etag == "" || !etag_equal(requested.etag, part.etag) {
+            return Result.Err(StoreError { code: "InvalidPart", message: "invalid multipart part" })
+        }
+        if i + 1 < parts.len() && part.size < 5_242_880u64 {
+            return Result.Err(StoreError { code: "EntityTooSmall", message: "a non-final multipart part is smaller than the minimum allowed size" })
+        }
+        let bytes = read_part(part)?
+        if bytes.len() != part.size || etag_for(bytes) != part.etag {
+            return Result.Err(StoreError { code: "InvalidPart", message: "stored multipart part does not match its descriptor" })
+        }
+        data.push_bytes(bytes)
+        etags.push(part.etag.clone())
+    }
+    let (checksum_algorithm, checksum_value) = resolve_multipart_checksum(algorithm, value, data)?
+    Result.Ok(MultipartBody { data, etag: completion_etag(etags), checksum_algorithm, checksum_value })
+}
+
+pub fn complete_multipart(mut s: StoreState, upload_id: str, parts: Vec<PartRef>, claim_alg: str, claim_val: str, claim_type: str) -> Result<ObjectMeta, StoreError> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
     validate_upload_id(upload_id)?
     check_mutable(s)?
     let (bi, ui) = match find_upload_loc(s, upload_id) {
         .Some(loc) => loc,
         .None => return Result<ObjectMeta, StoreError>.Err(StoreError { code: "UploadNotFound", message: "multipart upload not found" }),
     }
-    let upload: UploadEntry = clone_upload(s.buckets[bi].uploads[ui])
-    let claimed: (str, str) = apply_checksum_claim(ChecksumClaim { upload_alg: upload.checksum_algorithm.clone(), upload_val: upload.checksum_value.clone(), claim_alg: claim_alg.clone(), claim_val: claim_val.clone(), claim_type: claim_type.clone() })?
-    let (upload_alg, upload_val) = claimed
-    let sizes: Vec<u64> = Vec.new<u64>()
-    let part_etags: Vec<str> = Vec.new<str>()
-    let selected: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
-    let total: u64 = 0u64
-    for req in parts {
-        let found: bool = false
-        for pi in 0..upload.parts.len() {
-            if upload.parts[pi].part_number == req.part_number {
-                found = true
-                if req.etag == "" || !etag_equal(req.etag, upload.parts[pi].etag) {
-                    return Result<ObjectMeta, StoreError>.Err(StoreError { code: "InvalidPart", message: "invalid multipart part" })
-                }
-                sizes.push(upload.parts[pi].size)
-                part_etags.push(upload.parts[pi].etag.clone())
-                let part_body: Vec<u8> = if s.kind == "filesystem" && upload.parts[pi].data.len() < upload.parts[pi].size {
-                    read_part_body(s.dir, upload_id, upload.parts[pi].part_number, upload.parts[pi].size)?
-                } else {
-                    upload.parts[pi].data.clone()
-                }
-                selected.push(part_body)
-                total += upload.parts[pi].size
-                break
-            }
+    let upload = s.buckets[bi].uploads[ui]
+    let assembled = assemble_multipart(upload, parts, claim_alg, claim_val, claim_type) { part =>
+        if s.kind == "filesystem" && part.data.len() < part.size {
+            read_part_body(s.dir, upload_id, part.part_number, part.size)
+        } else {
+            Result.Ok(part.data.clone())
         }
-        if !found {
-            return Result<ObjectMeta, StoreError>.Err(StoreError { code: "InvalidPart", message: "invalid multipart part" })
-        }
-    }
-    for i in 0..sizes.len() {
-        if i == sizes.len() - 1u64 {
-            break
-        }
-        if sizes[i] < 5_242_880u64 {
-            return Result<ObjectMeta, StoreError>.Err(StoreError { code: "EntityTooSmall", message: "a non-final multipart part is smaller than the minimum allowed size" })
-        }
-    }
-    let combined: Vec<u8> = Vec.with_capacity<u8>(total)
-    for chunk in selected {
-        combined.push_bytes(chunk)
-    }
-    let resolved: (str, str) = resolve_multipart_checksum(upload_alg, upload_val, combined)?
-    let (final_alg, final_val) = resolved
-    let etag: str = completion_etag(part_etags)
+    }?
     let version_id: str = random_hex_32()
     let now: str = now_rfc3339()
     let meta: ObjectMeta = ObjectMeta {
         bucket: upload.bucket.clone(),
         key: upload.key.clone(),
         version_id: version_id,
-        size: total,
-        etag: etag,
+        size: assembled.data.len(),
+        etag: assembled.etag,
         content_type: upload.content_type.clone(),
         last_modified: now,
         metadata: clone_pairs(upload.metadata),
-        checksum_algorithm: final_alg,
-        checksum_value: final_val,
+        checksum_algorithm: assembled.checksum_algorithm,
+        checksum_value: assembled.checksum_value,
     }
     let existing_idx: Option<u64> = find_object(s.buckets[bi], upload.key)
-    let entry: ObjectEntry = ObjectEntry { data: combined.clone(), meta: clone_meta(meta) }
+    let entry: ObjectEntry = ObjectEntry { data: move assembled.data, meta: clone_meta(meta) }
     put_object_entry(mut s.buckets[bi], existing_idx, move entry)
     remove_upload_at(mut s, bi, ui)
     s.revision += 1u64

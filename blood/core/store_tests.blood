@@ -120,6 +120,20 @@ test "multipart lifecycle" {
     }
 }
 
+test "invalid batch delete leaves every target unchanged" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let s = new_state("memory", "")
+        assert create_bucket(mut s, "alpha").is_ok()
+        assert put_object(mut s, "alpha", "first", std.bytes.of_str("body"), put_opt()).is_ok()
+        let before = s.revision
+        let result = delete_objects(mut s, "alpha", ["first", ""])
+        assert result.error.is_some()
+        assert result.deleted.is_empty()
+        assert s.revision == before
+        assert head_object(s, "alpha", "first").is_ok()
+    }
+}
+
 test "hash indexes survive swap removal and reindexing" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.MemFs } {
         let s: StoreState = new_state("memory", "")
