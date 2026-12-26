@@ -10,6 +10,7 @@ for verification and remaining publishing automation work.
 
 | Version | Notes |
 | --- | --- |
+| 0.5.0-rc.4 | [Blood release candidate (GitHub downloads only)](v0.5.0-rc.4.md) |
 | 0.4.4 | [Current native, Go and npm release](v0.4.4.md) |
 | 0.4.3 | [Previous native and Go release](v0.4.3.md) |
 | 0.4.2 | [Previous release](v0.4.2.md) |

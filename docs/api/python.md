@@ -56,7 +56,7 @@ with with_session() as session:
 
 
 ```python
-__version__ = '0.4.4'
+__version__ = '0.5.0-rc.4'
 ```
 
 ## adopt_workspace_handoff

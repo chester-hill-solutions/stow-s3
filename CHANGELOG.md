@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 0.5.0-rc.4 — 2026-12-26
+
+- Complete the standalone Blood server, CLI and MCP implementation, and
+  move the embedded WebAssembly runtime to Blood. Keep `pkg/stow` for Go.
+- Share request limits across HTTP shards, drain active requests on shutdown
+  and recover interrupted multipart writes and upstream changes.
+- Accept directory inputs for workspaces and preserve permissions across
+  workspace operations. See the [release notes](docs/releases/v0.5.0-rc.4.md)
+  for native downloads, benchmark results and the late-chunk HTTP `413` limit.
+
 ## 0.4.4 — 2026-11-23
 
 - Keep IndexedDB listings within the requested prefix, including Unicode and
