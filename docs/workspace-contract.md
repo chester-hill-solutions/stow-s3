@@ -166,6 +166,58 @@ saying which member lands in which phase is more useful than a promise:
 | TypeScript and Python workspace lifecycle objects | Not yet. `workspace` CLI wrappers are shipped, but they return JSON command results rather than in-process `openWorkspace` handles | Future API phase |
 | A workspace on a host with no filesystem | **Not possible, and not planned.** This contract describes a real directory; a host without one cannot provide it | — |
 
+### Recover an RC4 checkpoint
+
+Back up the stopped workspace and registry together. Use a copy for recovery.
+These steps apply to workspace checkpoints. For an object store, use the
+[filesystem migration guide](guides/filesystem-store.md#move-a-044-store-to-blood).
+
+Published RC4 can leave checkpoint payloads and manifests at `0644`. Direct
+0.4.4 restore can fail with `invalid mode`. Current Blood builds use `0700`
+directories, `0400` for private workspace files and `0600` for portable
+object payloads, manifests and receipts. The manifest records the original
+workspace permissions, such as `0640`. These modes apply to CLI and MCP
+captures, archive imports and delta application. Blood can read an existing
+RC4 checkpoint without rewriting it.
+
+Current Blood builds stage each checkpoint in a private `.stow-checkpoint-*`
+directory under `checkpoints/`. They verify the payloads before publishing
+the directory under the checkpoint ID. A competing writer cannot replace
+an existing checkpoint. Keep the registry private and avoid manual changes
+while a writer is active. If Stow cannot confirm the published directory's
+identity or sync it, verify the checkpoint before retrying. After a crash, stop all
+writers and identify any abandoned staging directory before removing it.
+
+1. Restore the checkpoint with a Blood build into a new root. Verify the
+   files and modes. Keep sensitive files excluded.
+
+   ```sh
+   stow-s3 workspace restore --registry-dir "$REGISTRY" \
+     --checkpoint-id "$CHECKPOINT" --root "$NEW_ROOT"
+   ```
+
+2. To recover a portable checkpoint with 0.4.4, use Blood to write a
+   handoff and archive. Use new paths in a private directory.
+
+   ```sh
+   stow-s3 workspace handoff --id "$WORKSPACE" --registry-dir "$REGISTRY" \
+     --checkpoint-id "$CHECKPOINT" --archive "$ARCHIVE" --output "$HANDOFF"
+   shasum -a 256 "$ARCHIVE"
+   ```
+
+3. Send the SHA-256 digest through a trusted channel. Preserve the archive
+   path in the handoff. Use the 0.4.4 executable with a separate registry
+   and another new root:
+
+   ```sh
+   "$STOW_044" workspace adopt --registry-dir "$EMPTY_REGISTRY" \
+     --root "$LEGACY_ROOT" --handoff "$HANDOFF" --expect-sha256 "$DIGEST"
+   ```
+
+Use `--team` for a team registry. Verify contents, permissions and excluded
+paths such as `.env` before resuming work. A handoff transfers the selected
+checkpoint. Later edits and unrelated registry entries stay in the source.
+
 ### Where the workspace is not the answer
 
 A workspace is the agent surface, and it is built on a real directory: every

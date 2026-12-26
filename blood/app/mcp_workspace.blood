@@ -124,7 +124,7 @@ priv fn mcpw_error_result(code: str, message: str) -> str {
     out
 }
 
-priv fn mcpw_tool_call(registry: str, wid: str, export_root: str, adopt_root: str, browser: bool, edit: bool, files: bool, max_bytes_cfg: i64, max_files_cfg: i64, max_file_bytes_cfg: i64, timeout_ns: u64, read_roots: Vec<str>, write_roots: Vec<str>, name: str, args: std.json.Cursor) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+priv fn mcpw_tool_call(registry: str, wid: str, export_root: str, adopt_root: str, browser: bool, edit: bool, files: bool, max_bytes_cfg: i64, max_files_cfg: i64, max_file_bytes_cfg: i64, timeout_ns: u64, read_roots: Vec<str>, write_roots: Vec<str>, name: str, args: std.json.Cursor) -> str needs { ExclusiveRename, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let requested_id: str = mcp_arg_str(args, "workspace_id")
     if requested_id != "" && requested_id != wid {
         return mcpw_error_result("invalid_request", "workspace is outside the configured scope")
@@ -187,7 +187,7 @@ priv fn mcpw_line_admission_kind(method: str, params_field: Option<std.json.Curs
     0u64
 }
 
-priv fn mcpw_handle_line(registry: str, wid: str, edit: bool, files: bool, browser: bool, export_root: str, adopt_root: str, resources_only: bool, max_bytes_cfg: i64, max_files_cfg: i64, max_file_bytes_cfg: i64, timeout_ns: u64, read_roots: Vec<str>, write_roots: Vec<str>, cp: McpCheckpointConfig, line: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+priv fn mcpw_handle_line(registry: str, wid: str, edit: bool, files: bool, browser: bool, export_root: str, adopt_root: str, resources_only: bool, max_bytes_cfg: i64, max_files_cfg: i64, max_file_bytes_cfg: i64, timeout_ns: u64, read_roots: Vec<str>, write_roots: Vec<str>, cp: McpCheckpointConfig, line: [u8]) -> Option<str> needs { ExclusiveRename, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let root: std.json.Cursor = std.json.Cursor.new(line)
     let id_field: Option<std.json.Cursor> = try { root.opt_field("id")? } catch { std.json.Bad { .. } => return Option<str>.Some(mcp_json_error_response("null", -32700i64, "parse error")) }
     let id_raw: str = match id_field {
@@ -361,11 +361,11 @@ pub struct McpWorkspaceProfileConfig {
     cp: McpCheckpointConfig,
 }
 
-pub fn mcpw_handle_body(registry: str, wid: str, cfg: McpWorkspaceProfileConfig, body: [u8]) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+pub fn mcpw_handle_body(registry: str, wid: str, cfg: McpWorkspaceProfileConfig, body: [u8]) -> Option<str> needs { ExclusiveRename, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
     mcpw_handle_line(registry, wid, cfg.edit, cfg.files, cfg.browser, cfg.export_root, cfg.adopt_root, cfg.resources_only, cfg.max_bytes, cfg.max_files, cfg.max_file_bytes, cfg.timeout_ns, cfg.read_roots, cfg.write_roots, cfg.cp, body)
 }
 
-pub fn run_mcp_workspace(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Poll, std.os.Libc } {
+pub fn run_mcp_workspace(args: Vec<str>, start: u64) -> u8 needs { ExclusiveRename, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let flags: McpWorkspaceFlags = mcpw_parse_flags(args, start)
     if flags.version { print_out("stow-s3 ${STOW_VERSION}\n"); return 0u8 }
     if flags.help {

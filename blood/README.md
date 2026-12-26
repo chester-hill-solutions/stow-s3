@@ -31,7 +31,8 @@ Everything below is implemented in Blood, under `namespace stow_blood`:
 | `core/wire.blood` | The JSON request/response protocol and operation dispatcher, including raw base64 key decoding, raw object/range reads and JSON encoding of metadata, objects, parts and uploads. |
 | `core/api.blood` | Public Blood embedding API (`stow_blood.Store`). |
 | `core/lock.blood` | Advisory exclusive directory lock for filesystem stores. |
-| `cabi/abi.blood` | The exported C ABI: `stow_blood_abi_version`, `stow_blood_open`, `stow_blood_call`, `stow_blood_call_body`, `stow_blood_get_object`, `stow_blood_get_object_range`, `stow_blood_close`. |
+| `app/migrate.blood`, `app/migrate_record.blood` | [Offline 0.4.4 migration](../docs/guides/filesystem-store.md#move-a-044-store-to-blood), including legacy object records and pending uploads. Linux `renameat2` and macOS `renameatx_np` publish the new directory without replacing an existing entry. |
+| `cabi/abi.blood` | The exported C ABI: `stow_blood_abi_version`, `stow_blood_open`, `stow_blood_open_with_error`, `stow_blood_call`, `stow_blood_call_body`, `stow_blood_get_object`, `stow_blood_get_object_range`, `stow_blood_close`. |
 | `app/admission.blood` | Admission before body buffering, request-size checks and permit release on disconnect. |
 | `app/storage_quota.blood` | Shared byte, object and multipart reservation accounting for both S3 backends. |
 | `app/s3.blood` | The Blood-native S3 HTTP application: routing, SigV4-authenticated request handling, bucket/object/multipart/delete/copy/list handlers, range reads, XML responses and header/metadata mapping. Uses Blood's `pkg/http` server. |
@@ -324,7 +325,11 @@ minimum needed to expose the library to Stow's existing Go API and test harness:
 - `internal/storage/blood/blood.go` is the C ABI shim. It declares the cgo
   functions, serializes calls onto the single-writer Blood hot box, encodes Go
   values as JSON, decodes Blood's answers, and maps Blood error codes to the
-  exported Go sentinels from `internal/storage`. It makes no storage decisions:
+  exported Go sentinels from `internal/storage`. On open, the adapter uses
+  `stow_blood_open_with_error` to return Blood's recovery guidance in a
+  caller-owned buffer. It captures any thread-local trap before returning
+  to Go. The original `stow_blood_open` still returns zero on failure.
+  The adapter makes no storage decisions:
   bucket/key validation, checksums, preconditions, guarded-write fingerprints,
   save-request meaning, multipart assembly, listing and persistence are all in
   Blood.

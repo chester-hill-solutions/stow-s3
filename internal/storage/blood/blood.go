@@ -8,11 +8,25 @@ package blood
 #cgo linux LDFLAGS: ${SRCDIR}/../../../blood/target/libstow_blood.a -lpthread -ldl -lm
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>
 #include "stow_blood.h"
 
-static uint64_t stow_go_open(const uint8_t *kind, size_t kind_len, const uint8_t *dir, size_t dir_len) {
+typedef struct {
+	uint64_t handle;
+	char detail[512];
+} stow_open_result;
+
+static stow_open_result stow_go_open(const uint8_t *kind, size_t kind_len, const uint8_t *dir, size_t dir_len) {
+	stow_open_result result = {0};
 	blood_thread_enter();
-	return stow_blood_open(kind, kind_len, dir, dir_len);
+	result.handle = stow_blood_open_with_error(kind, kind_len, dir, dir_len, (uint8_t *)result.detail, sizeof result.detail);
+	if (!result.handle && !result.detail[0]) {
+		int code = blood_cdylib_last_trap();
+		if (code) {
+			snprintf(result.detail, sizeof result.detail, "trap %d: %s", code, blood_last_trap_msg());
+		}
+	}
+	return result;
 }
 
 static int64_t stow_go_call(uint64_t handle, const uint8_t *req, size_t req_len, uint8_t *out, size_t out_len) {
@@ -100,11 +114,11 @@ func New(kind, dir string) (*Store, error) {
 	if len(dirBytes) > 0 {
 		dirPtr = (*C.uint8_t)(unsafe.Pointer(&dirBytes[0]))
 	}
-	handle := uint64(C.stow_go_open(kindPtr, C.size_t(len(kindBytes)), dirPtr, C.size_t(len(dirBytes))))
-	if handle == 0 {
-		return nil, fmt.Errorf("blood: open %s store failed: %s", kind, lastTrap())
+	result := C.stow_go_open(kindPtr, C.size_t(len(kindBytes)), dirPtr, C.size_t(len(dirBytes)))
+	if result.handle == 0 {
+		return nil, fmt.Errorf("blood: open %s store failed: %s", kind, C.GoString(&result.detail[0]))
 	}
-	return &Store{handle: handle, durableSaves: kind == "filesystem"}, nil
+	return &Store{handle: uint64(result.handle), durableSaves: kind == "filesystem"}, nil
 }
 
 func lastTrap() string {

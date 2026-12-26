@@ -3,7 +3,8 @@ Package {
     name: "stow_app"
     entry: "stow_blood.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
-    ffi: Ffi {}
+    // Exclusive directory publication on Linux and macOS.
+    ffi: Ffi { symbols: ["renameat2", "renameatx_np"] }
     deps: [
         Dep { name: "stow_core", caps: [.Clock, .Fs, .Random] }
         Dep {

@@ -179,7 +179,7 @@ pub fn wd_delta_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.
     true
 }
 
-pub fn wd_apply_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc } {
+pub fn wd_apply_cmd(args: Vec<str>, start: u64) -> bool needs { ExclusiveRename, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let path: str = ws_flag(args, start, "delta")
     let base_id: str = ws_flag(args, start, "base")
     if path == "" || base_id == "" {
@@ -388,21 +388,23 @@ pub fn wd_apply_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.
     out_files.sort_by { a, b => a.path.cmp(b.path) }
     let hexid = random_hex_32()
     let new_id = "cp_${hexid[0..24]}"
-    match wd_publish(registry, base, new_id, out_files, contents) {
+    let dest = wc_stage_checkpoint(registry, new_id) ?? {
+        std.sys.Stdio.eprintln("stow: checkpoint destination already exists or cannot be reserved")
+        return false
+    }
+    defer wc_finish(move dest)
+    match wd_publish(registry, base, dest, out_files, contents) {
         .Ok(manifest) => { print_out("${wca_result_json(manifest)}\n"); true },
         .Err(message) => {
-            wc_remove_checkpoint_dir(registry, new_id)
             std.sys.Stdio.eprintln(message)
             false
         },
     }
 }
 
-priv fn wd_publish(registry: str, base: WcManifest, new_id: str, files: Vec<WcFile>, contents: Vec<WdContent>) -> Result<WcManifest, str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+priv fn wd_publish(registry: str, base: WcManifest, dest: WcDestination, files: Vec<WcFile>, contents: Vec<WdContent>) -> Result<WcManifest, str> needs { ExclusiveRename, std.sys.Fs, std.sys.Clock, std.os.Libc } {
     let dir = wc_open_checkpoint(registry, base.id) ?? return Result.Err("stow: base checkpoint unavailable")
     defer std.os.DirFd.close_quiet(move dir)
-    let new_dir = wc_cp_files_dir(registry, new_id)
-    wc_make_dir(new_dir)
     let total: u64 = 0
     for f in files {
         if f.size > std.i64.MAX.to_u64() - total { return Result.Err("stow: checkpoint size overflow") }
@@ -412,13 +414,13 @@ priv fn wd_publish(registry: str, base: WcManifest, new_id: str, files: Vec<WcFi
             .Some(v) => v,
             .None => wc_read_payload(dir, "files/${f.path}", f.size, f.sha256)?,
         }
-        if !ws_write(std.path.join(new_dir, f.path), bytes) { return Result.Err("stow: stage delta files failed") }
+        if !wc_write_checkpoint(dest, "files/${f.path}", bytes) { return Result.Err("stow: stage delta files failed") }
     }
     let manifest = WcManifest {
-        version: 1, id: new_id.clone(), workspace_id: base.workspace_id.clone(), parent_id: base.id.clone(),
+        version: 1, id: dest.name.clone(), workspace_id: base.workspace_id.clone(), parent_id: base.id.clone(),
         created: wc_now(), files: files.clone(), excluded: [], bytes: total, primary_bucket: "", buckets: [],
         objects: [], payloads: [], working_directory: "", provenance_json: "",
     }
-    if !wc_publish_capture(registry, manifest, "", "") { return Result.Err("write checkpoint manifest: failed") }
+    wc_publish_capture(dest, manifest, "", "")?
     Result.Ok(move manifest)
 }

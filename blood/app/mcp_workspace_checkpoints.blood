@@ -119,8 +119,8 @@ priv fn mcpwc_entries_json(entries: Vec<str>) -> str {
     out
 }
 
-priv fn mcpwc_capture_failure(code: str, message: str) -> str {
-    let out: str = "{\"version\":1,\"outcome\":\"not_committed\",\"capture\":{\"checkpoint\":"
+priv fn mcpwc_capture_failure(code: str, message: str, outcome: str = "not_committed") -> str {
+    let out: str = "{\"version\":1,\"outcome\":\"${outcome}\",\"capture\":{\"checkpoint\":"
     out.push(mcpwc_zero_checkpoint_json())
     out.push(",\"replayed\":false,\"outcome\":\"\"},\"error\":{\"code\":")
     out.push(json_string(code))
@@ -134,7 +134,7 @@ priv fn mcpwc_cancel_response() -> str {
     mcpwc_capture_failure("cancelled", "stow: checkpoint cancelled (capture): context deadline exceeded")
 }
 
-priv fn mcpwc_create_or_resolve(registry: str, wid: str, max_bytes_cfg: i64, max_files_cfg: i64, timeout_ns: u64, args: std.json.Cursor, resolve_only: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+priv fn mcpwc_create_or_resolve(registry: str, wid: str, max_bytes_cfg: i64, max_files_cfg: i64, timeout_ns: u64, args: std.json.Cursor, resolve_only: bool) -> str needs { ExclusiveRename, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let requested: str = mcp_arg_str(args, "workspace_id")
     if requested != "" && requested != wid {
         return mcpw_error_result("invalid_request", "workspace is outside the configured scope")
@@ -250,8 +250,11 @@ priv fn mcpwc_create_or_resolve(registry: str, wid: str, max_bytes_cfg: i64, max
         .Some(message) => return mcpw_error_result("capacity_exceeded", message),
         .None => {},
     }
-    if wc_copy_inputs(working, dir, cp_dir, files, payloads, captured.payload_sources, deadline_ns) is .Some(code) {
-        wc_remove_checkpoint_dir(registry, cp_id)
+    let dest = wc_stage_checkpoint(registry, cp_id) ?? {
+        return mcpwc_capture_failure("io_failure", "checkpoint destination already exists or cannot be reserved")
+    }
+    defer wc_finish(move dest)
+    if wc_copy_inputs(working, dir, dest, files, payloads, captured.payload_sources, deadline_ns) is .Some(code) {
         if code == "cancelled" { return mcpwc_cancel_response() }
         return mcpwc_capture_failure(code, "stow: checkpoint ${code} (copy): could not copy the measured workspace inputs")
     }
@@ -263,14 +266,14 @@ priv fn mcpwc_create_or_resolve(registry: str, wid: str, max_bytes_cfg: i64, max
         objects: captured.objects.clone(), payloads: payloads.clone(),
         working_directory: captured.working_directory.clone(), provenance_json: captured.provenance_json.clone(),
     }
-    if !wc_publish_capture(registry, manifest, digest_hex, options_hex) {
-        wc_remove_checkpoint_dir(registry, cp_id)
-        return mcpwc_capture_failure("io_failure", "write checkpoint manifest or receipt failed")
+    if wc_publish_capture(dest, manifest, digest_hex, options_hex) is .Err(message) {
+        let outcome = if message == WC_PUBLICATION_UNKNOWN { "unknown" } else { "not_committed" }
+        return mcpwc_capture_failure("io_failure", message, outcome)
     }
     mcpwc_capture_result(manifest, false, "committed")
 }
 
-pub fn mcpwc_tool_call(registry: str, wid: str, max_bytes_cfg: i64, max_files_cfg: i64, max_file_bytes_cfg: i64, timeout_ns: u64, name: str, args: std.json.Cursor) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+pub fn mcpwc_tool_call(registry: str, wid: str, max_bytes_cfg: i64, max_files_cfg: i64, max_file_bytes_cfg: i64, timeout_ns: u64, name: str, args: std.json.Cursor) -> Option<str> needs { ExclusiveRename, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
     if name == "stow_checkpoint_create" {
         return Option<str>.Some(mcpwc_create_or_resolve(registry, wid, max_bytes_cfg, max_files_cfg, timeout_ns, args, false))
     }

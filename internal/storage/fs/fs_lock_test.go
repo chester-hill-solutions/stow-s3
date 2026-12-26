@@ -4,10 +4,25 @@ import (
 	"bufio"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 
 	"github.com/chester-hill-solutions/stow-s3/internal/storage/fs"
 )
+
+func TestLegacyStoreRefusesBloodStateBeforeCreatingDirectories(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte(`{"version":3}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if s, err := fs.NewFilesystemStore(dir); err == nil {
+		_ = s.Close()
+		t.Fatal("legacy store exposed a second namespace")
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+		t.Fatalf("opening a Blood store changed it: %v %v", entries, err)
+	}
+}
 
 // The store lock is the process's ownership of its directory, and exactly one
 // process may own it at a time. Before the OS lock this could be violated: a

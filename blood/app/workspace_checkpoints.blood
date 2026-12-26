@@ -11,10 +11,6 @@ priv fn wc_now() -> str needs { std.sys.Clock } {
 
 priv fn wc_cp_dir(registry: str, id: str) -> str { std.path.join(std.path.join(registry, "checkpoints"), id) }
 
-priv fn wc_cp_files_dir(registry: str, id: str) -> str { std.path.join(wc_cp_dir(registry, id), "files") }
-
-priv fn wc_cp_manifest(registry: str, id: str) -> str { std.path.join(wc_cp_dir(registry, id), "manifest.json") }
-
 priv const MAX_CHECKPOINT_MANIFEST: u64 = 16 * 1024 * 1024
 
 priv fn wc_read_document(registry: str, id: str, name: str, maximum: u64) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
@@ -126,15 +122,10 @@ priv fn wc_capture_cancelled() -> bool needs { std.sys.Stdio } {
     false
 }
 
-priv fn wc_remove_checkpoint_dir(registry: str, cp_id: str) needs { std.os.Libc } {
-    let _ = try { std.os.remove_all(wc_cp_dir(registry, cp_id))?; true } catch { std.os.Errno { .. } => false }
-}
-
 /// The CLI and MCP copy the same measured inputs. A changed file must not
 /// produce a checkpoint whose manifest describes different bytes.
-priv fn wc_copy_inputs(root: str, dir: std.os.DirFd, dest: str, files: Vec<WcFile>, payloads: Vec<WcFile>, sources: Vec<str>, deadline: u64) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.os.Libc } {
+priv fn wc_copy_inputs(root: str, dir: std.os.DirFd, dest: WcDestination, files: Vec<WcFile>, payloads: Vec<WcFile>, sources: Vec<str>, deadline: u64) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.os.Libc } {
     if payloads.len() != sources.len() { return Option.Some("io_failure") }
-    wc_make_dir(std.path.join(dest, "files"))
     for i in 0..(files.len() + payloads.len()) {
         if wc_deadline_expired(deadline) { return Option.Some("cancelled") }
         let plain = i < files.len()
@@ -144,7 +135,7 @@ priv fn wc_copy_inputs(root: str, dir: std.os.DirFd, dest: str, files: Vec<WcFil
         let (data, _) = input
         if file.size != data.len() || file.sha256 != wca_sha256(data) { return Option.Some("workspace_changed") }
         let folder = if plain { "files" } else { "objects" }
-        if !ws_write("${dest}/${folder}/${file.path}", data) { return Option.Some("io_failure") }
+        if !wc_write_checkpoint(dest, "${folder}/${file.path}", data) { return Option.Some("io_failure") }
     }
     if !ws_same_root(dir, root) { return Option.Some("workspace_changed") }
     if wc_deadline_expired(deadline) { return Option.Some("cancelled") }
@@ -154,6 +145,10 @@ priv fn wc_copy_inputs(root: str, dir: std.os.DirFd, dest: str, files: Vec<WcFil
 priv fn wc_verify_payload(registry: str, manifest: WcManifest) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
     let dir = wc_open_checkpoint(registry, manifest.id) ?? return Option.Some("checkpoint directory unavailable")
     defer std.os.DirFd.close_quiet(move dir)
+    wc_verify_payload_at(dir, manifest)
+}
+
+priv fn wc_verify_payload_at(dir: std.os.DirFd, manifest: WcManifest) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
     for file in manifest.files {
         if wc_read_payload(dir, "files/${file.path}", file.size, file.sha256) is .Err(e) { return Option.Some(e) }
     }
@@ -187,17 +182,15 @@ priv struct WcReceipt {
 }
 
 /// Publish the manifest last, only after the request receipt is durable.
-priv fn wc_publish_capture(registry: str, manifest: WcManifest, request_digest: str, options_digest: str) -> bool needs { std.sys.Fs } {
+priv fn wc_publish_capture(dest: WcDestination, manifest: WcManifest, request_digest: str, options_digest: str) -> Result<(), str> needs { ExclusiveRename, std.sys.Fs, std.os.Libc } {
     if request_digest != "" {
         let receipt = WcReceipt {
             version: 1, checkpoint_id: manifest.id.clone(), workspace_id: manifest.workspace_id.clone(),
             request_digest: request_digest.clone(), options_digest: options_digest.clone(),
         }
-        let path = std.path.join(wc_cp_dir(registry, manifest.id), "receipt.json")
-        if !ws_write(path, std.bytes.of_str(std.json.encode(receipt))) { return false }
+        if !wc_write_checkpoint(dest, "receipt.json", std.bytes.of_str(std.json.encode(receipt))) { return .Err("write checkpoint receipt failed") }
     }
-    let text = wca_manifest_json(manifest)
-    text.len() <= MAX_CHECKPOINT_MANIFEST && ws_write(wc_cp_manifest(registry, manifest.id), std.bytes.of_str(text))
+    wc_commit_checkpoint(dest, manifest, wca_manifest_json(manifest))
 }
 
 priv fn wc_request_result(manifest: WcManifest, replayed: bool) -> str {
@@ -274,7 +267,7 @@ priv fn wc_retention_violation(registry: str, workspace_id: str, record: str, ne
     Option<str>.None
 }
 
-pub fn ws_checkpoint_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+pub fn ws_checkpoint_cmd(args: Vec<str>, start: u64) -> bool needs { ExclusiveRename, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.os.Libc } {
     let id: str = ws_flag(args, start, "id")
     if id == "" { std.sys.Stdio.eprintln("workspace checkpoint requires --id"); return false }
     let policy_path: str = ws_flag(args, start, "policy")
@@ -478,8 +471,13 @@ pub fn ws_checkpoint_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs,
         let short: str = hexid[0u64..24u64].clone()
         "cp_${short}"
     }
-    if wc_copy_inputs(working, dir, wc_cp_dir(registry, cp_id), files, mut_payloads, sources, request_deadline_ns) is .Some(code) {
-        wc_remove_checkpoint_dir(registry, cp_id)
+    let dest = wc_stage_checkpoint(registry, cp_id) ?? {
+        std.sys.Stdio.eprintln("stow: checkpoint destination already exists or cannot be reserved")
+        if request_key != "" { print_out("${wc_request_error("io_failure", "reserve", "not_committed")}\n") }
+        return false
+    }
+    defer wc_finish(move dest)
+    if wc_copy_inputs(working, dir, dest, files, mut_payloads, sources, request_deadline_ns) is .Some(code) {
         if code == "cancelled" { return wc_capture_cancelled() }
         std.sys.Stdio.eprintln("stow: checkpoint ${code} (copy): could not copy the measured workspace inputs")
         if request_key != "" { print_out("${wc_request_error(code, "copy", "not_committed")}\n") }
@@ -496,10 +494,10 @@ pub fn ws_checkpoint_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs,
         working_directory: if portable { mut_working_directory.clone() } else { "" },
         provenance_json: if portable { mut_provenance.clone() } else { "" },
     }
-    if !wc_publish_capture(registry, manifest, mut_request_digest, mut_options_digest) {
-        wc_remove_checkpoint_dir(registry, cp_id)
-        std.sys.Stdio.eprintln("write checkpoint manifest or receipt: failed")
-        if request_key != "" { print_out("${wc_request_error("io_failure", "capture", "not_committed")}\n") }
+    if wc_publish_capture(dest, manifest, mut_request_digest, mut_options_digest) is .Err(message) {
+        std.sys.Stdio.eprintln(message)
+        let outcome = if message == WC_PUBLICATION_UNKNOWN { "unknown" } else { "not_committed" }
+        if request_key != "" { print_out("${wc_request_error("io_failure", "capture", outcome)}\n") }
         return false
     }
     if mut_request_cp_id != "" {
@@ -650,7 +648,7 @@ pub fn ws_export_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std
     }
 }
 
-pub fn ws_import_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+pub fn ws_import_cmd(args: Vec<str>, start: u64) -> bool needs { ExclusiveRename, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
     let input: str = if ws_flag(args, start, "archive") != "" { ws_flag(args, start, "archive") } else { ws_flag(args, start, "input") }
     if input == "" { std.sys.Stdio.eprintln("workspace import requires --archive"); return false }
     let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), ws_flag(args, start, "team"))
@@ -755,7 +753,7 @@ pub fn ws_handoff_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, st
     true
 }
 
-pub fn ws_adopt_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+pub fn ws_adopt_cmd(args: Vec<str>, start: u64) -> bool needs { ExclusiveRename, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.os.Libc } {
     let input: str = if ws_flag(args, start, "handoff") != "" { ws_flag(args, start, "handoff") } else { ws_flag(args, start, "input") }
     let root: str = ws_flag(args, start, "root")
     if input == "" || root == "" { std.sys.Stdio.eprintln("workspace adopt requires --handoff and --root"); return false }

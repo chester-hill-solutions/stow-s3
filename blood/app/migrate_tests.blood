@@ -1,0 +1,30 @@
+namespace stow_blood;
+
+test "migration decodes only exact legacy paths and header identities" {
+    assert legacy_key("612f62", "") == .Some("a/b")
+    assert legacy_key("612F62", "").is_none()
+    assert legacy_key("612f62", "other").is_none()
+    assert legacy_key("_long/00/not-a-digest", "a/b").is_none()
+    assert legacy_key("_61/62", "").is_none()
+    assert legacy_key("ff", "").is_none()
+    assert legacy_header(b"\x08\x01").is_none()
+    assert legacy_header(b"\x08\x02\x08\x02").is_none()
+    assert legacy_header(b"\x08\x02\x1a\x01x").is_none()
+    assert legacy_header(b"\x08\x02\x42\x09x").is_none()
+    assert legacy_header(b"\x08\x02\x68\x01").is_none()
+    assert legacy_header(b"\x08\x02\x60\x80").is_none()
+    assert legacy_pair(b"\x0a\x01a\x12\x00").is_some()
+    assert legacy_pair(b"\x0a\x01a\x12\x00\x00").is_none()
+}
+
+test "migration rejects ambiguous JSON and validates legacy bytes" {
+    let .Some(entry) = legacy_json_object(r#"{"version":1,"data":"YQ==","etag":"\"0cc175b9c0f1b6a831c399e269772661\"","last_modified":"2025-01-02T00:00:00Z","metadata":{"X-Amz-Meta-A":"b"}}"#) else { assert false; return }
+    let result = legacy_object_meta(entry.meta.clone(), "bucket", "61", entry.data)
+    let .Ok(meta) = result else { assert false; return }
+    assert meta.metadata[0].key == "a" && meta.metadata[0].value == "b"
+    assert legacy_object_meta(move entry.meta, "bucket", "61", b"b").is_err()
+    assert legacy_json_object(r#"{"version":1,"version":1,"data":"","etag":"","last_modified":""}"#).is_none()
+    assert legacy_json_object(r#"{"version":1,"etag":"","last_modified":""}"#).is_none()
+    assert legacy_json_object(r#"{"version":1,"data":"!","etag":"","last_modified":""}"#).is_none()
+    assert legacy_json_object(r#"{"version":1,"save_request":"x","data":"","etag":"","last_modified":""}"#).is_none()
+}

@@ -938,36 +938,29 @@ priv fn wca_result_json(manifest: WcManifest) -> str {
     out
 }
 
-priv fn wca_import_archive(registry: str, path: str, max_bytes: i64, max_files: i64, include_sensitive: bool) -> Result<WcManifest, str> needs { std.sys.Fs } {
+priv fn wca_import_archive(registry: str, path: str, max_bytes: i64, max_files: i64, include_sensitive: bool) -> Result<WcManifest, str> needs { ExclusiveRename, std.sys.Random, std.sys.Fs, std.os.Libc } {
     let archive: WcArchive = match wca_read_archive(path, max_bytes, max_files, include_sensitive) {
         .Ok(v) => v,
         .Err(e) => return Result<WcManifest, str>.Err(e),
     }
     let manifest: WcManifest = archive.manifest
-    let cp_dir: str = wc_cp_dir(registry, manifest.id)
-    let manifest_path: str = std.path.join(cp_dir, "manifest.json")
-    let exists: bool = try { std.sys.Fs.exists(manifest_path.clone())? } catch { std.sys.IoError { .. } => false }
-    if exists {
-        match ws_read_text(manifest_path) {
-            .Some(existing) => {
-                if std.text.trim(existing) == std.text.trim(archive.manifest_text) || std.text.trim(existing) == std.text.trim(wca_manifest_json(manifest)) {
-                    return Result<WcManifest, str>.Ok(manifest)
-                }
-                return Result<WcManifest, str>.Err("stow: checkpoint ${manifest.id} already exists with different content")
-            },
-            .None => return Result<WcManifest, str>.Err("stow: checkpoint destination is unreadable"),
+    if wc_read_document(registry, manifest.id, "manifest.json", MAX_CHECKPOINT_MANIFEST) is .Some(existing) {
+        if existing.trim() != archive.manifest_text.trim() && existing.trim() != wca_manifest_json(manifest).trim() {
+            return .Err("stow: checkpoint ${manifest.id} already exists with different content")
         }
+        if wc_verify_payload(registry, manifest) is .Some(message) { return .Err(message) }
+        return .Ok(manifest)
     }
-    let files_dir: str = std.path.join(cp_dir, "files")
-    wc_make_dir(files_dir)
+    std.sys.Fs.make_dir_all(registry) ?? return .Err("stow: cannot create checkpoint registry")
+    let dest = wc_stage_checkpoint(registry, manifest.id) ?? {
+        return .Err("stow: checkpoint destination already exists or cannot be reserved")
+    }
+    defer wc_finish(move dest)
     for file in archive.files {
-        let full: str = "${cp_dir}/${file.path}"
-        if !ws_write(full, file.data) {
-            return Result<WcManifest, str>.Err("stow: extract checkpoint file ${file.path} failed")
+        if !wc_write_checkpoint(dest, file.path, file.data) {
+            return .Err("stow: extract checkpoint file ${file.path} failed")
         }
     }
-    if !ws_write(manifest_path, std.bytes.of_str(archive.manifest_text)) {
-        return Result<WcManifest, str>.Err("stow: write checkpoint manifest failed")
-    }
-    Result<WcManifest, str>.Ok(manifest)
+    wc_commit_checkpoint(dest, manifest, archive.manifest_text)?
+    .Ok(manifest)
 }
