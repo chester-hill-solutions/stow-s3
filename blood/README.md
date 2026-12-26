@@ -121,6 +121,12 @@ before buffering or authentication. Closing an incomplete upload releases
 the permit. `SIGINT` and `SIGTERM` drain all shards. Run-through mode checks
 for due outbox entries at startup and every second.
 
+For a native single-part `PutObject`, the worker authenticates the request,
+then computes the ETag digest and any requested S3 checksum before taking the
+store mutex. `PreparedPut` owns the bytes and options that produced those
+digests. Quota checks, write conditions, publication and persistence share
+one critical section. See the [concurrent PUT measurements](../docs/benchmarks/2026-12-26-blood-put/README.md).
+
 The default request-body limit is 8 MiB. Declared lengths and buffered
 overflows return S3 `EntityTooLarge`. Blood 0.0.22 handles one case inside
 its HTTP parser: an oversized chunk declaration received after the headers
