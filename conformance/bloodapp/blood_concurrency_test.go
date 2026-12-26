@@ -166,10 +166,15 @@ func assertBloodSlowDown(t *testing.T, endpoint, method, path string) {
 	conn, resp := bloodRequestHead(t, endpoint, method, path)
 	defer conn.Close()
 	defer resp.Body.Close()
+	bloodCheckSlowDown(t, resp)
+}
+
+func bloodCheckSlowDown(t *testing.T, resp *http.Response) {
+	t.Helper()
 	body, err := io.ReadAll(resp.Body)
 	bloodMust(t, err, "read body")
 	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") != "1" || !strings.Contains(string(body), "<Code>SlowDown</Code>") {
-		t.Fatalf("%s %s: status=%d retry=%q body=%s", method, path, resp.StatusCode, resp.Header.Get("Retry-After"), body)
+		t.Fatalf("%s %s: status=%d retry=%q body=%s", resp.Request.Method, resp.Request.URL.Path, resp.StatusCode, resp.Header.Get("Retry-After"), body)
 	}
 }
 
@@ -207,9 +212,13 @@ func bloodCheckListeners(t *testing.T, extra []string, check func(*testing.T, st
 
 func TestBloodServeRequestSizeBeforeAuth(t *testing.T) {
 	bloodCheckListeners(t, []string{"--max-request-bytes", "4"}, func(t *testing.T, endpoint string) {
-		// Send only the declared length. Even a large client must get S3 XML
-		// immediately, and a refusal must give the one permit back.
-		conn, resp := bloodRequestHead(t, endpoint, http.MethodPut, "/workspace/key")
+		// Reject a declaration one byte over the limit without waiting for a body.
+		conn, resp := bloodRequestWire(t, http.MethodPut, endpoint+"/workspace/key",
+			"Content-Length: 5\r\n", "")
+		bloodCheckSizeError(t, resp)
+		_ = conn.Close()
+		// A larger declaration with Expect must get XML before any 100 Continue.
+		conn, resp = bloodRequestHead(t, endpoint, http.MethodPut, "/workspace/key")
 		bloodCheckSizeError(t, resp)
 		_ = conn.Close()
 		conn, resp = bloodRequestWire(t, http.MethodPut, endpoint+"/workspace/key",
@@ -229,11 +238,11 @@ func TestBloodServeRequestSizeBeforeAuth(t *testing.T) {
 		bloodMust(t, err, "write chunk declaration")
 		resp, err = http.ReadResponse(bufio.NewReader(conn), resp.Request)
 		bloodMust(t, err, "read split chunk response")
-		// Blood v0.0.22 closes on a late parser refusal before invoking
-		// Exchange. Ensure this path rejects before auth and frees the slot.
+		// The parser closes after a late refusal; peer EOF releases the permit.
 		bloodCheck(t, resp.StatusCode == http.StatusRequestEntityTooLarge && resp.Close, "late chunk refusal: %s", resp.Status)
 		_ = resp.Body.Close()
 		_ = conn.Close()
+		bloodAwaitAdmission(t, endpoint)
 		conn, resp = bloodRequestWire(t, http.MethodPut, endpoint+"/workspace/key", "Content-Length: 4\r\n", "abcd")
 		defer conn.Close()
 		defer resp.Body.Close()
@@ -262,21 +271,23 @@ func bloodCheckAbandonedUpload(t *testing.T, endpoint string) {
 		assertBloodSlowDown(t, endpoint, http.MethodGet, "/_stow/health")
 		_ = conn.Close()
 
-		// A different shard may receive the probe before the first observes EOF.
-		deadline := time.Now().Add(3 * time.Second)
-		for {
-			probe, result := bloodRequestHead(t, endpoint, http.MethodGet, "/_stow/health")
-			_ = result.Body.Close()
-			_ = probe.Close()
-			if result.StatusCode == http.StatusOK {
-				break
-			}
-			if result.StatusCode != http.StatusServiceUnavailable || time.Now().After(deadline) {
-				t.Fatalf("health after abandoned PUT: %s", result.Status)
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
+		bloodAwaitAdmission(t, endpoint)
 	}
+}
+
+// Another shard can accept a request before the first observes EOF and releases the slot.
+func bloodAwaitAdmission(t *testing.T, endpoint string) {
+	t.Helper()
+	bloodWaitUntil(t, 3*time.Second, func() bool {
+		probe, result := bloodRequestHead(t, endpoint, http.MethodGet, "/_stow/health")
+		defer probe.Close()
+		defer result.Body.Close()
+		if result.StatusCode == http.StatusOK {
+			return true
+		}
+		bloodCheckSlowDown(t, result)
+		return false
+	})
 }
 
 func TestBloodWorkspaceServeConcurrentRequests(t *testing.T) {
