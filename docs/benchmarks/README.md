@@ -23,6 +23,7 @@ the [evidence archive](../evidence-archive.md); they are not current performance
 
 | Date | Report |
 | --- | --- |
+| 2026-12-26 | [Concurrent PUTs: moving body checks outside the store lock](2026-12-26-blood-put/README.md) |
 | 2026-12-26 | [RC4 vs. the last standalone Go server: signed S3 requests and concurrent transfers](2026-12-26-blood-rc4/README.md) |
 | 2026-12-25 | [StoreState lock contention — concurrent read scaling](2026-12-25-store-state-contention/README.md) |
 | 2026-12-25 | [Upstream watcher trust window — cached GET/HEAD latency and upstream HEAD requests](2026-12-25-upstream-watch-trust/README.md) |

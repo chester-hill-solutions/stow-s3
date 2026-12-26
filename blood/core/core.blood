@@ -181,7 +181,10 @@ pub fn random_hex_32() -> str needs { std.sys.Random } {
 }
 
 pub fn etag_for(data: [u8]) -> str {
-    let digest: [u8; 16] = std.crypto.md5(data)
+    etag_from_md5(std.crypto.md5(data))
+}
+
+priv fn etag_from_md5(digest: [u8; 16]) -> str {
     "\"${std.enc.hex_str(digest)}\""
 }
 

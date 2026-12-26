@@ -144,6 +144,7 @@ from about 11.3k to 24.6k req/s at 8 workers (2.1x), with 25% lower single-worke
 throughput from worker/queue overhead. Multi-reactor sharding then lifts GET
 1 MiB from about 3.0k to 4.2k req/s at 8 workers and health from 40k to 51k
 req/s; small GET throughput is already client/loopback bound near 25k req/s.
-`StoreState` mutex contention is not the limiting factor in any server shape,
-and the RwLock prototype gave no gain in every A/B test, so the store keeps
-`Shared<Mutex<StoreState>>`.
+`StoreState` mutex contention did not limit the read workloads tested here.
+The RwLock prototype gave no gain in the A/B tests, so the store keeps
+`Shared<Mutex<StoreState>>`. The [concurrent PUT investigation](../2026-12-26-blood-put/README.md)
+covers the cost of hashing uploads under this lock.
