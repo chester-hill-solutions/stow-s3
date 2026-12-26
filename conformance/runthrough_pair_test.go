@@ -6,6 +6,7 @@ import (
 	"io"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -40,6 +41,7 @@ type pair struct {
 	upstreamServer *s3api.Server
 	subjectServer  *s3api.Server
 	adapter        *runthrough.Adapter
+	bucketCreates  *atomic.Int32
 	upstreamCreds  auth.Credentials
 	subjectCreds   auth.Credentials
 }
@@ -60,7 +62,8 @@ func startPair(t *testing.T, cfg runthrough.Config) *pair {
 		t.Fatalf("upstream store: %v", err)
 	}
 	upstreamCreds := auth.Credentials{AccessKeyID: pairAccessKey, SecretAccessKey: pairSecretKey}
-	upstreamServer := startPairServer(t, upstreamStore, upstreamCreds)
+	bucketCreates := &atomic.Int32{}
+	upstreamServer := startPairServer(t, &countingCreateStore{FilesystemStore: upstreamStore, calls: bucketCreates}, upstreamCreds)
 
 	// The adapter is built the way the CLI builds it: a local store, a separate
 	// cache store, a real upstream client, and a durable outbox. Using a
@@ -110,9 +113,20 @@ func startPair(t *testing.T, cfg runthrough.Config) *pair {
 		upstreamServer: upstreamServer,
 		subjectServer:  subjectServer,
 		adapter:        adapter,
+		bucketCreates:  bucketCreates,
 		upstreamCreds:  upstreamCreds,
 		subjectCreds:   subjectCreds,
 	}
+}
+
+type countingCreateStore struct {
+	*fs.FilesystemStore
+	calls *atomic.Int32
+}
+
+func (s *countingCreateStore) CreateBucket(ctx context.Context, name string) error {
+	s.calls.Add(1)
+	return s.FilesystemStore.CreateBucket(ctx, name)
 }
 
 func startPairServer(t *testing.T, store storage.Store, creds auth.Credentials) *s3api.Server {
@@ -280,22 +294,10 @@ func TestMirrorWritesDoesNotTellTheCallerTheObjectIsMissing(t *testing.T) {
 	}
 }
 
-// TestMirrorWritesCreatesTheBucketUpstream is the other half, and it is skipped
-// rather than asserted because the fix is a public API decision.
-//
-// CreateBucket routes to the local store and nowhere else, so a bucket made through
-// a run-through client never exists upstream and every write to it goes terminal
-// with a not-found. Propagating it means either reusing UpstreamWrite — which
-// contradicts the model's own rule that creating a namespace does not inherit object
-// permissions (internal/authority/authority.go) — or adding an operation to a
-// deliberately closed set.
-//
-// To enable it: propagate CreateBucket under whichever grant the decision names, add
-// that operation to authority.Operation, remove the skip.
-func TestMirrorWritesCreatesTheBucketUpstream(t *testing.T) {
-	t.Skip("needs an authority decision: bucket-creation consent is not derivable from UpstreamWrite (see the comment above)")
-
-	ctx := context.Background()
+// The mirror grant covers object writes. A caller must provision the upstream
+// bucket separately before Stow can mirror objects into it.
+func TestMirrorWritesKeepsBucketCreationLocal(t *testing.T) {
+	ctx := t.Context()
 	p := startPair(t, runthrough.Config{
 		Policy:          runthrough.PolicyMirrorWrites,
 		Revalidate:      true,
@@ -303,37 +305,31 @@ func TestMirrorWritesCreatesTheBucketUpstream(t *testing.T) {
 	})
 
 	if _, err := p.Subject.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("made-here")}); err != nil {
-		t.Fatalf("create the bucket through the subject: %v", err)
+		t.Fatalf("create the bucket locally with mirrorWrites permission: %v", err)
 	}
-	if _, err := p.Subject.PutObject(ctx, &s3.PutObjectInput{
-		Bucket: aws.String("made-here"),
-		Key:    aws.String("note.txt"),
-		Body:   stringsReader("written through\n"),
-	}); err != nil {
-		t.Fatalf("put through the subject: %v", err)
+	if _, err := p.Subject.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String("made-here")}); err != nil {
+		t.Fatalf("head local bucket: %v", err)
 	}
-
-	// Propagation runs on the retry worker, so the assertion waits for it rather
-	// than reading the upstream on the next line. Polling a deadline is the honest
-	// form: a sleep long enough for a slow machine is short enough to be flaky on a
-	// loaded one.
-	deadline := time.Now().Add(5 * time.Second)
-	var lastErr error
-	for time.Now().Before(deadline) {
-		_, lastErr = p.Upstream.HeadObject(ctx, &s3.HeadObjectInput{
-			Bucket: aws.String("made-here"),
-			Key:    aws.String("note.txt"),
-		})
-		if lastErr == nil {
-			return
+	if got := p.bucketCreates.Load(); got != 0 {
+		t.Errorf("upstream CreateBucket calls = %d, want 0", got)
+	}
+	if pending, terminal := p.adapter.OutboxStats(); pending != 0 || terminal != 0 ||
+		p.adapter.OutboxPreparedStats() != 0 || len(p.adapter.OutboxEntries()) != 0 {
+		t.Errorf("bucket creation queued an upstream mutation: pending=%d terminal=%d prepared=%d entries=%+v",
+			pending, terminal, p.adapter.OutboxPreparedStats(), p.adapter.OutboxEntries())
+	}
+	buckets, err := p.Upstream.ListBuckets(ctx, &s3.ListBucketsInput{})
+	if err != nil {
+		t.Fatalf("list upstream buckets: %v", err)
+	}
+	for _, bucket := range buckets.Buckets {
+		if aws.ToString(bucket.Name) == "made-here" {
+			t.Fatal("local bucket creation appeared in upstream inventory")
 		}
-		time.Sleep(50 * time.Millisecond)
 	}
-	t.Fatalf("the object never reached the upstream: %v", lastErr)
 }
 
-// TestLocalOnlyWritesNeverReachTheUpstream is the boundary the two fixes above
-// must not move.
+// TestLocalOnlyWritesNeverReachTheUpstream enforces the object-write boundary.
 //
 // Read-through and mirror-writes both decide whether a write may leave the
 // machine, and the default is that it may not. If fixing B2 had been done by
