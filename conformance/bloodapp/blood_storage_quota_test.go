@@ -15,6 +15,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/chester-hill-solutions/stow-s3/internal/storage"
 	"github.com/chester-hill-solutions/stow-s3/internal/storage/blood"
 )
 
@@ -272,9 +273,11 @@ func TestBloodNativePartPublication(t *testing.T) {
 	store, err := blood.NewFilesystemStore(dir)
 	bloodMust(t, err, "recover staged bytes via the Go binding")
 	defer store.Close()
-	stored, err := store.ListParts(ctx, *u.UploadId)
+	multi, ok := storage.Store(store).(storage.MultipartStore)
+	bloodCheck(t, ok, "Go binding does not support multipart uploads")
+	stored, err := multi.ListParts(ctx, *u.UploadId)
 	bloodMust(t, err, "list recovered parts")
-	_, err = store.CompleteMultipartUpload(ctx, *u.UploadId, stored)
+	_, err = multi.CompleteMultipartUpload(ctx, *u.UploadId, stored)
 	bloodMust(t, err, "complete recovered upload")
 	bloodMust(t, store.Close(), "close recovered store")
 	ready, _ = startTestBlood(t, nil, args...)

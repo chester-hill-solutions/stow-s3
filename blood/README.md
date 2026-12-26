@@ -298,8 +298,15 @@ with the single reactor and with the worker pool and gave no throughput gain
 
 #2280 (`http` HEAD `Content-Length`) is addressed in Blood 0.0.22 by
 `Body.SizedEmpty(u64)`, which lets `app/s3.blood` declare a HEAD representation
-length without allocating a placeholder body. The pinned Blood toolchain is
-0.0.22.
+length without allocating a placeholder body.
+
+Release builds use Blood 0.0.22 except for Intel macOS. The 0.0.22 compiler
+reads the wrong `stat` layout on that target and rejects valid data directories
+([Blood #2386](https://github.com/anomalyco/blood/issues/2386)). Cross-compile
+on Apple Silicon with Blood 0.0.23 and `BLOOD_TARGET=x86_64-apple-darwin`.
+The application pins `http`, `tls` and `tar` explicitly so both compilers
+use the same five packages from `package.lock`. On Linux the release uses
+`BLOOD_CPU=generic` to avoid requiring optional processor features.
 
 ## Why any code is not Blood
 

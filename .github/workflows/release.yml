@@ -4,11 +4,8 @@ on:
   push:
     tags:
       - "v*"
-  # A rehearsal runs the whole pipeline and stops before anything is published.
-  # The release job below executes only for a tag, and a tag publishes to npm
-  # before a human gets to look at it, so the alternative to rehearsing is
-  # discovering the problem at the publish step. The version is an explicit
-  # input because a branch name is not a version.
+  # Rehearse on a branch with an explicit version. Publication requires a tag;
+  # registry publication also requires the distribution plan to opt in.
   workflow_dispatch:
     inputs:
       version:
@@ -101,6 +98,7 @@ jobs:
             runner: macos-15
             platform_tag: macosx_15_0_x86_64
             blood_target: x86_64-apple-darwin
+            blood_version: "0.0.23"
           - os: darwin
             arch: arm64
             runner: macos-15
@@ -109,17 +107,17 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: .go-version
-          cache: true
       - name: Set up Blood
         uses: ./.github/actions/setup-blood
+        with:
+          # Only Intel macOS needs the stat ABI fix in anomalyco/blood#4582.
+          version: ${{ matrix.blood_version || '0.0.22' }}
 
       - name: Build
         env:
           BLOOD_TARGET: ${{ matrix.blood_target }}
+          # Avoid requiring x86-64-v3 or Armv8.2 dot-product support on Linux.
+          BLOOD_CPU: ${{ matrix.os == 'linux' && 'generic' || '' }}
         run: |
           make build
           cp bin/stow-s3 stow-s3
@@ -233,6 +231,23 @@ jobs:
         with:
           name: npm-package
           path: dist/npm
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: .go-version
+          cache: true
+      - name: Test the downloaded native archive
+        env:
+          CGO_ENABLED: "0"
+          STOW_CONFORMANCE_EXTERNAL: blood
+          STOW_BLOOD_APP: ${{ runner.temp }}/stow-s3
+          STOW_CONTRACT_BINARY: ${{ runner.temp }}/stow-s3
+        run: |
+          tar -xzf "dist/native/stow-${{ matrix.target }}.tar.gz" -C "$RUNNER_TEMP" stow-s3
+          test "$("$STOW_BLOOD_APP" --version)" = "stow-s3 ${RELEASE_VERSION#v}"
+          "$STOW_BLOOD_APP" doctor --json
+          go test -count=1 -v ./conformance -run '^(TestSharedCorpus|TestWorkspaceContractHoldsInTheCLI)$'
+          go test -count=1 -v ./conformance/bloodapp -run '^TestBloodServe(GlobalConcurrencyLimitAcrossShards|AdmissionWhileReadingBody|RequestSizeBeforeAuth)$'
       # Intel macOS is cross-built on Apple Silicon. Install every wheel on
       # the same architecture that runs the corresponding native npm package.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
