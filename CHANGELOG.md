@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Add [offline migration](docs/guides/filesystem-store.md#move-a-044-store-to-blood)
+  from a stopped 0.4.4 filesystem store. Blood refuses mixed layouts and
+  protects its directories against an accidental start with 0.4.4.
+- Restore 0.4.4-compatible permissions for newly captured workspace checkpoints.
+  See [RC4 checkpoint recovery](docs/workspace-contract.md#recover-an-rc4-checkpoint).
+
+## 0.5.0-rc.4 — 2026-12-26
+
+- Complete the standalone Blood server, CLI and MCP implementation, and
+  move the embedded WebAssembly runtime to Blood. Keep `pkg/stow` for Go.
+- Share request limits across HTTP shards, drain active requests on shutdown
+  and recover interrupted multipart writes and upstream changes.
+- Accept directory inputs for workspaces and preserve permissions across
+  workspace operations. See the [release notes](docs/releases/v0.5.0-rc.4.md)
+  for native downloads, benchmark results and the late-chunk HTTP `413` limit.
+
 ## 0.4.4 — 2026-11-23
 
 - Keep IndexedDB listings within the requested prefix, including Unicode and

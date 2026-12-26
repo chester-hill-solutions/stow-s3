@@ -56,6 +56,11 @@ func startTestBlood(t *testing.T, extraEnv []string, args ...string) (map[string
 	if binary == "" {
 		t.Skip("STOW_BLOOD_APP not set")
 	}
+	return startTestBinary(t, binary, extraEnv, args...)
+}
+
+func startTestBinary(t *testing.T, binary string, extraEnv []string, args ...string) (map[string]string, *exec.Cmd) {
+	t.Helper()
 	cmd := exec.Command(binary, args...)
 	cmd.Env = append(envWithout("STOW_"), extraEnv...)
 	stdout, err := cmd.StdoutPipe()
@@ -81,12 +86,12 @@ func startTestBlood(t *testing.T, extraEnv []string, args ...string) (map[string
 	select {
 	case line, ok := <-ready:
 		if !ok {
-			t.Fatal("blood exited before ready")
+			t.Fatalf("%s exited before ready", binary)
 		}
 		fields := parseReadyFields(line)
 		return fields, cmd
 	case <-time.After(10 * time.Second):
-		t.Fatal("blood did not report ready")
+		t.Fatalf("%s did not report ready", binary)
 		return nil, nil
 	}
 }
@@ -319,7 +324,7 @@ func bloodGoLocalStoreObject(t *testing.T, dataDir string) {
 	_ = reopenedStore.Close()
 }
 
-func bloodCheckLocalBody(t *testing.T, localStore *blood.Store, ctx context.Context) {
+func bloodCheckLocalBody(t *testing.T, localStore storage.Store, ctx context.Context) {
 	t.Helper()
 	rc, _, err := localStore.GetObject(ctx, "bucket", "key")
 	bloodMust(t, err, "local get")

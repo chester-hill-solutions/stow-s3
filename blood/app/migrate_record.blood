@@ -1,0 +1,168 @@
+/// Read the 0.4.4 records defined by internal/storage/fs/{paths,record_codec}.go.
+/// Keys determine the destination hash, never a path supplied by a record.
+namespace stow_blood;
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct LegacyObject {
+    version: u64,
+    @std.Json(default: true) record_version: str,
+    @std.Json(default: true) key: str,
+    data: std.json.Value,
+    @std.Json(default: true) content_type: str,
+    metadata: Option<std.json.Value>,
+    etag: str,
+    @std.Json(default: true) checksum_algorithm: str,
+    @std.Json(default: true) checksum_value: str,
+    last_modified: str,
+}
+
+priv fn legacy_metadata(fields: Option<std.json.Value>) -> Option<Vec<MetaPair>> {
+    let .Some(raw) = fields else { return .Some([]) }
+    let .Object { keys, values } = raw else { return .None }
+    let pairs: Vec<MetaPair> = []
+    for i in 0..keys.len() {
+        let .Str { value } = values[i] else { return .None }
+        pairs.push(MetaPair { key: keys[i].clone(), value: value.clone() })
+    }
+    .Some(move pairs)
+}
+
+priv fn legacy_headers(content_type: str, mut pairs: Vec<MetaPair>) -> bool {
+    if !http.is_valid_header("Content-Type", content_type) { return false }
+    let seen = Set.new<str>()
+    let total: u64 = 0
+    for pair in mut pairs {
+        let key = stored_metadata_key(std.text.lower(pair.key))
+        if key == "" || !http.is_valid_header(key, pair.value) || !seen.insert(key.clone()) { return false }
+        total += metadata_header(key).len() + pair.value.len()
+        if total > 2048 { return false }
+        pair.key = move key
+    }
+    true
+}
+
+// The Go deterministic encoder writes both fields of a map entry, in order.
+priv fn legacy_pair(data: [u8]) -> Option<MetaPair> {
+    if data.len() < 4 || data[0] != 10 { return .None }
+    let .Some((start, end)) = op_read_len(data, 1) else { return .None }
+    if end >= data.len() || data[end] != 18 { return .None }
+    let .Some((lo, hi)) = op_read_len(data, end + 1) else { return .None }
+    if hi != data.len() { return .None }
+    let key = std.text.from_utf8_slice(data[start..end]) ?? return .None
+    let value = std.text.from_utf8_slice(data[lo..hi]) ?? return .None
+    .Some(MetaPair { key, value })
+}
+
+/// ObjectHeader, internal/storage/fs/recordpb/record.proto. Refuse new fields,
+/// duplicate scalars, and guarded saves (fields 3 and 4) instead of dropping them.
+priv fn legacy_header(data: [u8]) -> Option<ObjectMeta> {
+    let meta = empty_meta()
+    let at: u64 = 0
+    let seen = Set.new<u64>()
+    while at < data.len() {
+        let .Some((tag, next)) = op_read_varint(data, at) else { return .None }
+        let field = tag >> 3
+        if field != 7 && !seen.insert(field) { return .None }
+        if tag == 8 || tag == 96 {
+            let .Some((number, end)) = op_read_varint(data, next) else { return .None }
+            if field == 1 {
+                if number != 2 { return .None }
+            } else { meta.size = number }
+            at = end
+            continue
+        }
+        if tag & 7 != 2 { return .None }
+        let .Some((lo, hi)) = op_read_len(data, next) else { return .None }
+        at = hi
+        if field == 7 {
+            let .Some(pair) = legacy_pair(data[lo..hi]) else { return .None }
+            meta.metadata.push(move pair)
+            continue
+        }
+        let text = std.text.from_utf8_slice(data[lo..hi]) ?? return .None
+        match field {
+            2 => meta.version_id = text,
+            5 => meta.key = text,
+            6 => meta.content_type = text,
+            8 => meta.etag = text,
+            9 => meta.checksum_algorithm = text,
+            10 => meta.checksum_value = text,
+            11 => meta.last_modified = text,
+            _ => return .None,
+        }
+    }
+    if !seen.contains(1) { return .None }
+    .Some(move meta)
+}
+
+// 0.4.4 can still have v1 JSON beside v2 records. The previous Go writer
+// encoded an empty byte slice as "" or null; neither permits a missing field.
+priv fn legacy_json_object(data: [u8]) -> Option<ObjectEntry> {
+    let record = std.json.decode_bytes<LegacyObject>(data) ?? return .None
+    if record.version != 1 { return .None }
+    let body: Vec<u8> = match record.data {
+        .Null => [],
+        .Str { value } => std.enc.base64_decode_vec(value, .Standard) ?? return .None,
+        _ => return .None,
+    }
+    let .Some(metadata) = legacy_metadata(record.metadata) else { return .None }
+    let meta = ObjectMeta {
+        bucket: "", key: move record.key, version_id: move record.record_version,
+        size: body.len(), etag: move record.etag, content_type: move record.content_type,
+        last_modified: move record.last_modified, metadata,
+        checksum_algorithm: move record.checksum_algorithm, checksum_value: move record.checksum_value,
+    }
+    .Some(ObjectEntry { meta, data: move body })
+}
+
+priv fn legacy_key(path: str, stored: str) -> Option<str> {
+    if path.starts_with("_long/") {
+        let digest = sha256_hex(stored)
+        if path != "_long/${digest[0..2]}/${digest}" { return .None }
+        return .Some(stored.clone())
+    }
+    if stored != "" { return .None }
+    let segments = path.split("/")
+    let hex = ""
+    for i in 0..segments.len() {
+        let name = segments[i]
+        if i + 1 == segments.len() {
+            if name == "" || (i > 0 && name.len() > 200) || !wfsb_lower_hex(name, name.len()) { return .None }
+            hex.push(name)
+        } else {
+            if !name.starts_with("_") || !wfsb_lower_hex(name[1..name.len()], 200) { return .None }
+            hex.push(name[1..name.len()])
+        }
+    }
+    if (hex.len() > 255) != (segments.len() > 1) { return .None }
+    let bytes = std.enc.hex_decode_vec(hex) ?? return .None
+    .Some(std.text.from_utf8(bytes) ?? return .None)
+}
+
+priv fn legacy_etag_valid(tag: str, data: [u8]) -> bool {
+    if wfsb_valid_etag(tag) { return tag == etag_for(data) }
+    // Composite ETags hash part digests. A completed record no longer has
+    // its part boundaries; verify the whole-object checksum when available.
+    if !tag.starts_with("\"") || !tag.ends_with("\"") || tag.len() < 36 || tag.len() > 40 { return false }
+    let pieces = tag[1..tag.len() - 1].clone().split("-")
+    if pieces.len() != 2 || !wfsb_lower_hex(pieces[0], 32) { return false }
+    let count = std.num.parse_u64(pieces[1]) ?? return false
+    count >= 2 && count <= 10000 && pieces[1] == "${count}" && data.len() >= (count - 1) * 5242880
+}
+
+priv fn legacy_object_meta(move meta: ObjectMeta, bucket: str, path: str, body: [u8]) -> Result<ObjectMeta, StoreError> {
+    let error = fail_code("CorruptState", "invalid 0.4.4 object path, metadata or body")
+    let .Some(key) = legacy_key(path, meta.key) else { return .Err(error) }
+    validate_key(key)?
+    if meta.version_id != "" && !wfsb_lower_hex(meta.version_id, 32) { return .Err(error) }
+    let _ = std.time.parse_rfc3339(meta.last_modified) ?? return .Err(error)
+    if meta.size != body.len() || !legacy_etag_valid(meta.etag, body) || !legacy_headers(meta.content_type, mut meta.metadata) {
+        return .Err(error)
+    }
+    let (algorithm, _) = resolve_put_checksum(false, meta.checksum_algorithm, meta.checksum_value, body)?
+    meta.checksum_algorithm = algorithm
+    meta.key = key
+    meta.bucket = bucket.clone()
+    .Ok(move meta)
+}

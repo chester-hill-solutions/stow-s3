@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -15,8 +16,79 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/chester-hill-solutions/stow-s3/internal/storage"
 	"github.com/chester-hill-solutions/stow-s3/internal/storage/blood"
 )
+
+// Each request prepares a distinct body. A competing commit can consume the
+// last byte of quota or create the target before this request publishes.
+func TestBloodNativeConcurrentConditionalPut(t *testing.T) {
+	if os.Getenv("STOW_BLOOD_APP") == "" {
+		t.Skip("STOW_BLOOD_APP not set")
+	}
+	for _, tc := range []struct {
+		name, refusal string
+		distinctKeys  bool
+	}{
+		{name: "same-key", refusal: "PreconditionFailed"},
+		{name: "different-keys", refusal: "InsufficientStorage", distinctKeys: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const size = 1 << 20
+			fields, _ := startTestBlood(t, nil, "serve", "--memory", "--port", "0", "--max-bytes", fmt.Sprint(size))
+			client := s3TestClient(fields["endpoint"], fields["access_key"], fields["secret_key"])
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+			bloodClientCreateBucket(t, ctx, client, "bucket")
+			var writes [4]struct {
+				key, body string
+				out       *s3.PutObjectOutput
+				err       error
+			}
+			var ready, done sync.WaitGroup
+			ready.Add(len(writes))
+			start := make(chan struct{})
+			for i := range writes {
+				w := &writes[i]
+				w.key = "contended"
+				if tc.distinctKeys {
+					w.key = fmt.Sprintf("key-%d", i)
+				}
+				w.body = strings.Repeat(string(rune('A'+i)), size)
+				done.Go(func() {
+					ready.Done()
+					<-start
+					w.out, w.err = client.PutObject(ctx, &s3.PutObjectInput{
+						Bucket: aws.String("bucket"), Key: &w.key, Body: strings.NewReader(w.body), IfNoneMatch: aws.String("*"),
+					}, func(o *s3.Options) { o.RetryMaxAttempts = 1 })
+				})
+			}
+			ready.Wait()
+			close(start)
+			done.Wait()
+
+			winner := -1
+			for i, w := range writes {
+				if w.err != nil {
+					bloodCheck(t, bloodAPIErrorCode(t, w.err) == tc.refusal, "PUT %d: %v", i, w.err)
+					continue
+				}
+				bloodCheck(t, winner < 0, "PUTs %d and %d both succeeded", winner, i)
+				winner = i
+			}
+			bloodCheck(t, winner >= 0, "all PUTs failed")
+			w := writes[winner]
+			etag := storage.ETagForBytes([]byte(w.body))
+			bloodCheck(t, aws.ToString(w.out.ETag) == etag, "PUT %d returned the wrong ETag", winner)
+			list, err := client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: aws.String("bucket")})
+			bloodMust(t, err, "list committed objects")
+			bloodCheck(t, len(list.Contents) == 1, "listed %d committed objects, want 1", len(list.Contents))
+			obj := list.Contents[0]
+			bloodCheck(t, aws.ToString(obj.Key) == w.key && aws.ToString(obj.ETag) == etag, "list differs from PUT %d", winner)
+			bloodCheck(t, bloodClientBody(t, ctx, client, "bucket", w.key) == w.body, "stored body differs from PUT %d", winner)
+		})
+	}
+}
 
 // A missing target costs one object slot regardless of the number of uploads.
 // Each upload still consumes an independent upload slot and its own staged bytes.
@@ -272,9 +344,11 @@ func TestBloodNativePartPublication(t *testing.T) {
 	store, err := blood.NewFilesystemStore(dir)
 	bloodMust(t, err, "recover staged bytes via the Go binding")
 	defer store.Close()
-	stored, err := store.ListParts(ctx, *u.UploadId)
+	multi, ok := storage.Store(store).(storage.MultipartStore)
+	bloodCheck(t, ok, "Go binding does not support multipart uploads")
+	stored, err := multi.ListParts(ctx, *u.UploadId)
 	bloodMust(t, err, "list recovered parts")
-	_, err = store.CompleteMultipartUpload(ctx, *u.UploadId, stored)
+	_, err = multi.CompleteMultipartUpload(ctx, *u.UploadId, stored)
 	bloodMust(t, err, "complete recovered upload")
 	bloodMust(t, store.Close(), "close recovered store")
 	ready, _ = startTestBlood(t, nil, args...)

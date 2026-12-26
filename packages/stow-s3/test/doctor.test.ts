@@ -11,6 +11,7 @@ import {
 } from "../dist/doctor.js";
 import { resolveStowBinaryDetailed, stowBinaryAvailable } from "../dist/bin.js";
 import { READY_PROTOCOL_VERSION } from "../dist/ready.js";
+import manifest from "../package.json" with { type: "json" };
 
 const hasBinary = stowBinaryAvailable();
 
@@ -63,7 +64,7 @@ describe("stow doctor", () => {
       assert.ok(checkNamed(report, name), `the binary check ${name} must be merged in`);
     }
     assert.equal(report.protocolVersion, READY_PROTOCOL_VERSION);
-    assert.match(report.binaryVersion, /^\d+\.\d+\.\d+$/);
+    assert.equal(report.binaryVersion, manifest.version);
   });
 
   it("succeeds on a machine that can run a session", { skip: !hasBinary }, async () => {

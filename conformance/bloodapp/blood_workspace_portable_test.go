@@ -119,7 +119,10 @@ func TestBloodWorkspacePortableCheckpointRoundTrip(t *testing.T) {
 	bloodCheck(t, strings.Contains(previewOutput, `"primary_bucket":"primary"`), "Blood preview=%s", previewOutput)
 
 	remote := filepath.Join(base, "remote-registry")
-	bloodRunWorkspaceOK(t, "workspace", "import", "--archive", archive, "--registry-dir", remote)
+	importArgs := []string{"workspace", "import", "--archive", archive, "--registry-dir", remote}
+	bloodRunWorkspaceOK(t, importArgs...)
+	bloodCheckCheckpointModes(t, remote, captured.CheckpointID)
+	bloodRunWorkspaceOK(t, importArgs...)
 	destination := filepath.Join(base, "restored")
 	restoredOutput := bloodRunWorkspaceOK(t, "workspace", "restore", "--checkpoint-id", captured.CheckpointID, "--root", destination, "--registry-dir", remote)
 	var restored struct {
@@ -141,6 +144,30 @@ func TestBloodWorkspacePortableCheckpointRoundTrip(t *testing.T) {
 	info, err := os.Stat(filepath.Join(destination, "normal.txt"))
 	bloodMust(t, err, "stat restored mode")
 	bloodCheck(t, info.Mode().Perm() == 0o660, "restored mode=%v", info.Mode())
+}
+
+func TestBloodWorkspaceImportPreservesExistingDestination(t *testing.T) {
+	registry, wid := prepareBloodWorkspaceFiles(t, map[string]string{"note.txt": "original"})
+	id := bloodCheckpointID(t, registry, wid)
+	archive := filepath.Join(t.TempDir(), "checkpoint.tar.gz")
+	bloodRunWorkspaceOK(t, "workspace", "export", "--checkpoint-id", id, "--registry-dir", registry, "--output", archive)
+	remote := t.TempDir()
+	dir := filepath.Join(remote, "checkpoints", id)
+	args := []string{"workspace", "import", "--archive", archive, "--registry-dir", remote}
+	bloodMust(t, os.MkdirAll(dir, 0o700), "reserve another writer's checkpoint")
+	bloodMust(t, os.WriteFile(filepath.Join(dir, "marker"), []byte("keep"), 0o600), "write marker")
+	before := migrationSnapshot(t, dir)
+	bloodRunWorkspaceFail(t, args...)
+	bloodCheck(t, reflect.DeepEqual(before, migrationSnapshot(t, dir)), "import modified an incomplete checkpoint")
+
+	remote = t.TempDir()
+	dir = filepath.Join(remote, "checkpoints", id)
+	args[len(args)-1] = remote
+	bloodRunWorkspaceOK(t, args...)
+	bloodReplaceWithLink(t, filepath.Join(dir, "files", "note.txt"))
+	before = migrationSnapshot(t, dir)
+	bloodRunWorkspaceFail(t, args...)
+	bloodCheck(t, reflect.DeepEqual(before, migrationSnapshot(t, dir)), "import rewrote a corrupt checkpoint")
 }
 
 func bloodCheckPortableChecksumObject(t *testing.T, objects []stow.CheckpointObject) {
@@ -332,6 +359,7 @@ func TestBloodWorkspaceCheckpointDeltaIntegrity(t *testing.T) {
 		ID string `json:"checkpoint_id"`
 	}
 	bloodDecodeJSONLine(t, bloodRunWorkspaceOK(t, apply...), &result)
+	bloodCheckCheckpointModes(t, registry, result.ID)
 	remaining, err := stow.CompareCheckpoints(registry, result.ID, target)
 	bloodMust(t, err, "compare applied checkpoint")
 	bloodCheck(t, len(remaining) == 0, "delta missed changes: %v", remaining)

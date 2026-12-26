@@ -1,0 +1,150 @@
+/// Checkpoints become visible as a unit. Keep the private staging name separate
+/// from the durable ID so cleanup never has to remove a caller's destination.
+namespace stow_blood;
+
+priv linear struct WcDestination {
+    parent: std.os.DirFd,
+    dir: std.os.DirFd,
+    name: str,
+    stage: str,
+    path: str,
+}
+
+priv fn wc_owned(dest: WcDestination) -> bool needs { std.sys.Fs, std.os.Libc } {
+    directory_matches(dest.parent, dest.dir, dest.stage, dest.path)
+}
+
+priv fn wc_finish(move dest: WcDestination) needs { std.sys.Fs, std.os.Libc } {
+    if wc_owned(dest) {
+        // Best effort: keep the original failure and leave any unremovable
+        // staging data private. Never unlink the public checkpoint ID.
+        for name in ["files", "objects"] {
+            dest.dir.remove_tree_at_bytes(std.bytes.of_str(name)) ?? ()
+        }
+        for name in ["receipt.json", "manifest.json"] {
+            dest.dir.unlink_at(name, 0) ?? ()
+        }
+        if wc_owned(dest) {
+            dest.parent.unlink_at(dest.stage, std.os.AT_REMOVEDIR) ?? ()
+        }
+    }
+    match dest {
+        WcDestination { parent, dir, .. } => {
+            std.os.DirFd.close_quiet(move dir)
+            std.os.DirFd.close_quiet(move parent)
+        },
+    }
+}
+
+/// Every component is a single validated name under a pinned parent. Newly
+/// created ancestors must be durable before the whole tree can be published.
+priv fn wc_child_dir(parent: std.os.DirFd, name: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    let created = try {
+        parent.mkdir_at_bytes(std.bytes.of_str(name), 0o700)?
+        true
+    } catch {
+        std.os.Errno { code } => {
+            if code != std.os.EEXIST { fail std.os.Errno { code } }
+            false
+        },
+    }
+    let dir = parent.open_dir_at_nofollow(name)?
+    errdefer std.os.DirFd.close_quiet(move dir)
+    if created {
+        std.os.fchmod(dir.raw_fd(), 0o700)?
+        parent.sync()?
+    }
+    move dir
+}
+
+priv fn wc_create_destination(registry: str, cp_id: str) -> WcDestination needs { std.sys.Random, std.os.Libc } fails { std.os.Errno } {
+    let nonce = random_hex_32()
+    if !wca_valid_id(cp_id) || nonce.len() != 32 { fail std.os.Errno { code: std.os.EINVAL } }
+    let root = std.os.DirFd.open_dir_nofollow(registry)?
+    defer std.os.DirFd.close_quiet(move root)
+    let parent = wc_child_dir(root, "checkpoints")?
+    errdefer std.os.DirFd.close_quiet(move parent)
+    std.os.fchmod(parent.raw_fd(), 0o700)?
+    let exists = try {
+        let _ = parent.fstatat(cp_id, std.os.AT_SYMLINK_NOFOLLOW)?
+        true
+    } catch {
+        std.os.Errno { code } => {
+            if code != std.os.ENOENT { fail std.os.Errno { code } }
+            false
+        },
+    }
+    if exists { fail std.os.Errno { code: std.os.EEXIST } }
+    let stage = ".stow-checkpoint-${nonce}"
+    parent.mkdir_at_bytes(std.bytes.of_str(stage), 0o700)?
+    let dir = parent.open_dir_at_nofollow(stage)?
+    let path = wc_cp_dir(registry, stage)
+    WcDestination { parent: move parent, dir: move dir, name: cp_id.clone(), stage, path }
+}
+
+priv fn wc_stage_checkpoint(registry: str, cp_id: str) -> WcDestination needs { std.sys.Random, std.sys.Fs, std.os.Libc } fails { std.os.Errno } {
+    let dest = wc_create_destination(registry, cp_id)?
+    errdefer wc_finish(move dest)
+    std.os.fchmod(dest.dir.raw_fd(), 0o700)?
+    let files = wc_child_dir(dest.dir, "files")?
+    std.os.DirFd.close_quiet(move files)
+    move dest
+}
+
+/// Write directly inside the unpublished tree. Exclusive creation refuses
+/// existing leaves (including links), even if an entry appeared during copy.
+priv fn wc_write_at(dir: std.os.DirFd, parts: Vec<str>, i: u64, mode: u32, data: [u8]) -> bool needs { std.os.Libc } {
+    let name = parts[i]
+    if i + 1 < parts.len() {
+        let child = wc_child_dir(dir, name) ?? return false
+        defer std.os.DirFd.close_quiet(move child)
+        if !wc_write_at(child, parts, i + 1, mode, data) { return false }
+        let current = dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) ?? return false
+        let .Some(id) = std.sys.stat_meta(current).file_id() else { return false }
+        return ws_dir_matches(child, id)
+    }
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow()
+    let fd = dir.open_at_bytes(std.bytes.of_str(name), flags, mode) ?? return false
+    let ready = try {
+        std.os.write_all(fd, data)?
+        std.os.fchmod(fd.borrow().raw_fd(), mode)?
+        std.os.sync(fd)?
+        let file = std.sys.stat_meta(fd.borrow().fstat()?)
+        let entry = std.sys.stat_meta(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?)
+        file.nlink == 1 && file.file_id().is_some() && file.file_id() == entry.file_id()
+    } catch { std.os.Errno { .. } => false }
+    std.os.close(move fd) ?? return false
+    if !ready { return false }
+    dir.sync() ?? return false
+    true
+}
+
+priv fn wc_write_checkpoint(dest: WcDestination, relative: str, data: [u8]) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if !wc_owned(dest) || !wca_valid_path(relative) { return false }
+    let mode: u32 = if relative.starts_with("files/") { 0o400 } else { 0o600 }
+    wc_write_at(dest.dir, relative.split("/"), 0, mode, data) && wc_owned(dest)
+}
+
+priv const WC_PUBLICATION_UNKNOWN: str = "checkpoint publication could not be confirmed; preserve the registry and verify the checkpoint before retrying"
+
+priv fn wc_confirm_publication(dest: WcDestination) -> Result<(), str> needs { std.sys.Fs, std.os.Libc } {
+    let root = std.path.parent(dest.path) ?? return .Err(WC_PUBLICATION_UNKNOWN)
+    dest.parent.sync() ?? return .Err(WC_PUBLICATION_UNKNOWN)
+    if !directory_matches(dest.parent, dest.dir, dest.name, std.path.join(root, dest.name)) {
+        return .Err(WC_PUBLICATION_UNKNOWN)
+    }
+    .Ok(())
+}
+
+/// All writers use the same no-replace rename. Re-read through the original
+/// descriptor so a replaced payload directory cannot be accepted as a capture.
+priv fn wc_commit_checkpoint(dest: WcDestination, manifest: WcManifest, text: str) -> Result<(), str> needs { ExclusiveRename, std.sys.Fs, std.os.Libc } {
+    if manifest.id != dest.name || text.len() > MAX_CHECKPOINT_MANIFEST || !wc_write_checkpoint(dest, "manifest.json", std.bytes.of_str(text)) {
+        return .Err("write checkpoint manifest failed")
+    }
+    if wc_verify_payload_at(dest.dir, manifest) is .Some(message) { return .Err(message) }
+    if !wc_owned(dest) || !publish_directory(dest.parent, dest.stage, dest.name) {
+        return .Err("checkpoint destination already exists or cannot be published")
+    }
+    wc_confirm_publication(dest)
+}

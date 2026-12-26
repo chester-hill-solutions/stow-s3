@@ -94,6 +94,44 @@ func TestBloodMultipartSmoke(t *testing.T) {
 		t.Fatalf("body = %q", body)
 	}
 }
+
+func TestBloodFilesystemOpenExplainsLayoutRefusals(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "buckets"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".stow.lock"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checkRefusal := func(want string, count int) {
+		t.Helper()
+		store, err := NewFilesystemStore(dir)
+		if err == nil {
+			_ = store.Close()
+			t.Fatal("opened a conflicting layout")
+		}
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("open: %v, want %q", err, want)
+		}
+		if entries, err := os.ReadDir(dir); err != nil || len(entries) != count {
+			t.Fatalf("refusal changed directory entries: %v %v", entries, err)
+		}
+		if info, err := os.Stat(filepath.Join(dir, "buckets")); err != nil || !info.IsDir() {
+			t.Fatalf("refusal replaced the legacy directory: %v", err)
+		}
+	}
+	checkRefusal("stow-s3 migrate --from COPY --to NEW", 2)
+	// A leaked lock or stale diagnostic would hide the mixed layout.
+	path := filepath.Join(dir, "state.json")
+	if err := os.WriteFile(path, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checkRefusal("recover from separate backups", 3)
+	if data, err := os.ReadFile(path); err != nil || string(data) != "{}" {
+		t.Fatalf("refusal changed state.json: %q %v", data, err)
+	}
+}
+
 func TestBloodFilesystemStorePersistsAcrossReopen(t *testing.T) {
 	dir := t.TempDir()
 	store, err := NewFilesystemStore(dir)
