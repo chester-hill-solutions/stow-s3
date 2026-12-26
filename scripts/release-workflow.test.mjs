@@ -92,6 +92,18 @@ test("packed native consumer exercises installed-carrier MCP resources, editing,
   assert.match(workflow, /consumer:\n[\s\S]*matrix:[\s\S]*runner: ubuntu-24\.04[\s\S]*runner: ubuntu-24\.04-arm[\s\S]*runner: macos-15-intel[\s\S]*runner: macos-15/);
 });
 
+test("cross-built wheels are installed on the matching consumer host", () => {
+  const build = workflow.slice(workflow.indexOf("\n  build:"), workflow.indexOf("\n  consumer:"));
+  const consumer = workflow.slice(workflow.indexOf("\n  consumer:"), workflow.indexOf("\n  live_gate:"));
+  assert.match(build, /arch: amd64\n +runner: macos-15\n +platform_tag: macosx_15_0_x86_64\n +blood_target: x86_64-apple-darwin/);
+  assert.match(build, /platform_tag: macosx_15_0_arm64/);
+  assert.doesNotMatch(build, /smoke-python-consumer/);
+  assert.match(consumer, /target: darwin-amd64\n +runner: macos-15-intel/);
+  assert.match(consumer, /name: wheel-\$\{\{ matrix\.target \}\}\n +path: \$\{\{ runner\.temp \}\}\/wheel/);
+  assert.match(consumer, /--no-index "\$RUNNER_TEMP"\/wheel\/\*\.whl/);
+  assert.match(consumer, /env -u STOW_BIN -u PYTHONPATH .*smoke-python-consumer\.py/);
+});
+
 test("release test job checks committed generated output before any regeneration", () => {
   const testJob = workflow.slice(workflow.indexOf("  test:"), workflow.indexOf("  build:"));
   const generatedCheck = testJob.indexOf("- name: Verify generated output");

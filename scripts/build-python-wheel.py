@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Build the stow-s3 wheel for a specific target platform.
 
-The wheel force-includes the Go binary, so it is only valid for the platform it
+The wheel force-includes the Blood binary, so it is only valid for the platform it
 was built against. Hatchling has no way to say that: with no compiled extension
 it tags the result ``py3-none-any``, which tells pip the wheel is portable. It
 is not. A ``py3-none-any`` wheel carrying a Linux binary would install happily on
 an Apple Silicon Mac and then fail with an exec format error at run time, which
 is a far worse failure than being unable to install at all.
 
-The release matrix runs on each target platform and smoke-tests its wheel. This
+The release matrix smoke-tests each wheel on its target platform. This
 builds the wheel and applies the explicit platform tag for its bundled binary.
 
 The archive is rewritten rather than renamed, because the tag is recorded in two
@@ -40,8 +40,8 @@ BINARY_MEMBER = "stow_s3/_bin/stow-s3"
 PLATFORM_TAGS = {
     "linux-amd64": "manylinux_2_17_x86_64",
     "linux-arm64": "manylinux_2_17_aarch64",
-    "darwin-amd64": "macosx_11_0_x86_64",
-    "darwin-arm64": "macosx_11_0_arm64",
+    "darwin-amd64": "macosx_15_0_x86_64",
+    "darwin-arm64": "macosx_15_0_arm64",
 }
 
 

@@ -99,12 +99,12 @@ jobs:
           - os: darwin
             arch: amd64
             runner: macos-15
-            platform_tag: macosx_11_0_x86_64
+            platform_tag: macosx_15_0_x86_64
             blood_target: x86_64-apple-darwin
           - os: darwin
             arch: arm64
             runner: macos-15
-            platform_tag: macosx_11_0_arm64
+            platform_tag: macosx_15_0_arm64
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -190,14 +190,6 @@ jobs:
           print(f"wheel carries {binaries[0]} at {oct(mode)}")
           PY
 
-      - name: Run clean wheel consumer on native host
-        run: |
-          python -m venv "$RUNNER_TEMP/wheel-consumer"
-          "$RUNNER_TEMP/wheel-consumer/bin/python" -m pip install --no-index "$RUNNER_TEMP"/wheel/*.whl
-          cp scripts/smoke-python-consumer.py "$RUNNER_TEMP/smoke-python-consumer.py"
-          cd "$RUNNER_TEMP"
-          env -u STOW_BIN -u PYTHONPATH "$RUNNER_TEMP/wheel-consumer/bin/python" smoke-python-consumer.py
-
       - name: Upload wheel
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -213,7 +205,7 @@ jobs:
           if-no-files-found: error
 
   consumer:
-    name: Packed npm consumer (${{ matrix.target }})
+    name: Packed consumers (${{ matrix.target }})
     needs: [build, test]
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -241,6 +233,25 @@ jobs:
         with:
           name: npm-package
           path: dist/npm
+      # Intel macOS is cross-built on Apple Silicon. Install every wheel on
+      # the same architecture that runs the corresponding native npm package.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wheel-${{ matrix.target }}
+          path: ${{ runner.temp }}/wheel
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Run clean wheel consumer on native host
+        run: |
+          python -m venv "$RUNNER_TEMP/wheel-consumer"
+          "$RUNNER_TEMP/wheel-consumer/bin/python" -m pip install --no-index "$RUNNER_TEMP"/wheel/*.whl
+          cp scripts/smoke-python-consumer.py "$RUNNER_TEMP/smoke-python-consumer.py"
+          cd "$RUNNER_TEMP"
+          env -u STOW_BIN -u PYTHONPATH "$RUNNER_TEMP/wheel-consumer/bin/python" smoke-python-consumer.py
+
       - name: Install packed packages outside the checkout
         run: |
           node scripts/pack-platform-package.mjs "dist/native/stow-${{ matrix.target }}.tar.gz" dist/platform
@@ -413,7 +424,7 @@ jobs:
             printf 'Expected four platform wheels, found %d\n' "${#wheels[@]}" >&2
             exit 1
           fi
-          for tag in manylinux_2_17_x86_64 manylinux_2_17_aarch64 macosx_11_0_x86_64 macosx_11_0_arm64; do
+          for tag in manylinux_2_17_x86_64 manylinux_2_17_aarch64 macosx_15_0_x86_64 macosx_15_0_arm64; do
             found=0
             for wheel in "${wheels[@]}"; do
               [[ "$(basename "$wheel")" == *-"$tag".whl ]] && found=1
