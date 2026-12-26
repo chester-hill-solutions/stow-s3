@@ -72,6 +72,8 @@ priv fn storage_quota_error(bucket: str, key: str) -> http.Response {
 }
 
 priv fn native_over_quota(s: StoreState, move usage: QuotaUsage, max_bytes: u64, max_objects: u64) -> bool {
+    // Startup calls this directly, without the request-level quota check.
+    if max_bytes == 0 && max_objects == 0 { return false }
     for bucket in s.buckets {
         quota_stage(mut usage, bucket.uploads)
         for object in bucket.objects {

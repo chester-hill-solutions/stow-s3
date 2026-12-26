@@ -243,6 +243,23 @@ test "PUT preserves quota, digest, bucket and precondition error order" {
     }
 }
 
+// Visiting even one pending upload allocates a key in the reservation set.
+// Both startup and ordinary PUTs should skip that work without quotas.
+@budget(max_heap_allocs: 0)
+priv fn unlimited_quota_allows_put(s: StoreState, config: StowAppConfig) -> bool {
+    !native_over_quota(s, new_quota_usage(), config.max_bytes, config.max_objects) &&
+        quota_violation(config, s, "quota-bucket", "new", 1) is .None
+}
+
+test "disabled quotas skip pending upload accounting" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let s = new_state("memory", "")
+        assert create_bucket(mut s, "quota-bucket").is_ok()
+        assert create_multipart(mut s, "quota-bucket", "pending", "", [], "", "").is_ok()
+        assert unlimited_quota_allows_put(s, StowAppConfig.default())
+    }
+}
+
 test "quota limits refuse writes" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
         let s: StoreState = new_state("memory", "")
