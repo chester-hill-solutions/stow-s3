@@ -92,6 +92,51 @@ test("packed native consumer exercises installed-carrier MCP resources, editing,
   assert.match(workflow, /consumer:\n[\s\S]*matrix:[\s\S]*runner: ubuntu-24\.04[\s\S]*runner: ubuntu-24\.04-arm[\s\S]*runner: macos-15-intel[\s\S]*runner: macos-15/);
 });
 
+test("the native consumer tests the downloaded server without a local Blood build", () => {
+  const check = step("Test the downloaded native archive");
+  assert.match(check, /tar -xzf "dist\/native\/stow-\$\{\{ matrix.target \}\}.tar.gz" -C "\$RUNNER_TEMP" stow-s3/);
+  for (const variable of ["STOW_BLOOD_APP", "STOW_CONTRACT_BINARY"]) {
+    assert.ok(check.includes(`${variable}: \${{ runner.temp }}/stow-s3`));
+  }
+  assert.match(check, /STOW_CONFORMANCE_EXTERNAL: blood/);
+  assert.match(check, /"\$STOW_BLOOD_APP" doctor --json/);
+  assert.match(check, /TestSharedCorpus\|TestWorkspaceContractHoldsInTheCLI/);
+  assert.match(check, /GlobalConcurrencyLimitAcrossShards\|AdmissionWhileReadingBody\|RequestSizeBeforeAuth/);
+});
+
+test("Linux archives and wheels target glibc 2.34 without packed relocations", () => {
+  const build = workflow.slice(workflow.indexOf("\n  build:"), workflow.indexOf("\n  consumer:"));
+  assert.match(build, /BLOOD_CPU: .*'generic'/);
+  assert.match(build, /BLOOD_NO_RELR: .*'1'/);
+  for (const arch of ["aarch64", "x86_64"]) {
+    const tag = `manylinux_2_34_${arch}`;
+    assert.ok(build.includes(`platform_tag: ${tag}`));
+    assert.ok(step("Verify wheel set").includes(tag));
+  }
+});
+
+test("Intel macOS uses the fixed stat ABI with the same locked packages", () => {
+  const build = workflow.slice(workflow.indexOf("\n  build:"), workflow.indexOf("\n  consumer:"));
+  assert.match(build, /blood_target: x86_64-apple-darwin\n +blood_version: "0\.0\.23"/);
+  assert.match(build, /version: \$\{\{ matrix\.blood_version \|\| '0\.0\.22' \}\}/);
+  const manifest = readFileSync(new URL("../blood/app/package.blood", import.meta.url), "utf8");
+  for (const name of ["http", "tar", "tls"]) {
+    assert.ok(manifest.includes(`tag: "v0.0.22", path: "pkg/${name}"`));
+  }
+});
+
+test("cross-built wheels are installed on the matching consumer host", () => {
+  const build = workflow.slice(workflow.indexOf("\n  build:"), workflow.indexOf("\n  consumer:"));
+  const consumer = workflow.slice(workflow.indexOf("\n  consumer:"), workflow.indexOf("\n  live_gate:"));
+  assert.match(build, /arch: amd64\n +runner: macos-15\n +platform_tag: macosx_15_0_x86_64\n +blood_target: x86_64-apple-darwin/);
+  assert.match(build, /platform_tag: macosx_15_0_arm64/);
+  assert.doesNotMatch(build, /smoke-python-consumer/);
+  assert.match(consumer, /target: darwin-amd64\n +runner: macos-15-intel/);
+  assert.match(consumer, /name: wheel-\$\{\{ matrix\.target \}\}\n +path: \$\{\{ runner\.temp \}\}\/wheel/);
+  assert.match(consumer, /--no-index "\$RUNNER_TEMP"\/wheel\/\*\.whl/);
+  assert.match(consumer, /env -u STOW_BIN -u PYTHONPATH .*smoke-python-consumer\.py/);
+});
+
 test("release test job checks committed generated output before any regeneration", () => {
   const testJob = workflow.slice(workflow.indexOf("  test:"), workflow.indexOf("  build:"));
   const generatedCheck = testJob.indexOf("- name: Verify generated output");
