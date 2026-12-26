@@ -145,6 +145,7 @@ func TestBloodMCPWorkspacePortableCheckpointObjectsAndDiff(t *testing.T) {
 	fixture := startBloodWorkspaceMCPFixture(t, "--workspace-files", "--workspace-edit", "--read-root", "docs", "--write-root", "docs", "--coordination", "host_quiesced")
 	defer fixture.process.close(t)
 	first := bloodMCPCreateCheckpoint(t, fixture.process, fixture.wid, "mcp-portable-one")
+	bloodCheckCheckpointModes(t, fixture.registry, first)
 	observed := bloodMCPCallTool(t, fixture.process, "stow_workspace_file_read_for_save", map[string]any{"path": "docs/note.txt"})
 	token, _ := observed["observation_token"].(string)
 	saved := bloodMCPCallTool(t, fixture.process, "stow_workspace_file_save", map[string]any{"path": "docs/note.txt", "text": "later", "request_key": "mcp-portable-save", "observation_token": token})
