@@ -24,6 +24,7 @@ import base64
 import csv
 import hashlib
 import io
+import re
 import shutil
 import stat
 import subprocess
@@ -38,11 +39,25 @@ BINARY_MEMBER = "stow_s3/_bin/stow-s3"
 # Wheel tags per release matrix entry. These are the oldest platform each build
 # actually runs on, so a wheel is never offered to a machine it cannot run on.
 PLATFORM_TAGS = {
-    "linux-amd64": "manylinux_2_17_x86_64",
-    "linux-arm64": "manylinux_2_17_aarch64",
+    "linux-amd64": "manylinux_2_34_x86_64",
+    "linux-arm64": "manylinux_2_34_aarch64",
     "darwin-amd64": "macosx_15_0_x86_64",
     "darwin-arm64": "macosx_15_0_arm64",
 }
+
+
+def check_linux_abi(tag: str, readelf: str) -> None:
+    """Reject a Linux binary whose libc or loader requires more than its wheel tag."""
+    _, major, minor, _ = tag.split("_", 3)
+    versions = re.findall(r"\bGLIBC_(\d+(?:\.\d+)+)\b", readelf)
+    if not versions:
+        raise SystemExit("No GLIBC version requirements found in the Linux executable")
+    required = max(tuple(map(int, v.split("."))) for v in versions)
+    # Packed relative relocations need glibc 2.36 even with older symbol versions.
+    if "GLIBC_ABI_DT_RELR" in readelf or "(RELR)" in readelf:
+        required = max(required, (2, 36))
+    if required > (int(major), int(minor), 0):
+        raise SystemExit(f"stow-s3 requires glibc {'.'.join(map(str, required))}, too new for {tag}")
 
 
 def record_hash(data: bytes) -> str:
@@ -218,6 +233,13 @@ def main() -> int:
             "binary for this target before building the wheel"
         )
 
+    tag = PLATFORM_TAGS[args.target]
+    if tag.startswith("manylinux_"):
+        info = subprocess.check_output(
+            ["readelf", "--wide", "--version-info", "--dynamic", binary], text=True
+        )
+        check_linux_abi(tag, info)
+
     out_dir = Path(args.out).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     # A stale wheel from a previous run would otherwise be picked up as "the one
@@ -226,7 +248,7 @@ def main() -> int:
         stale.unlink()
 
     wheel = build_wheel(project, out_dir)
-    tagged = retag(wheel, PLATFORM_TAGS[args.target])
+    tagged = retag(wheel, tag)
     wheel.unlink()
 
     with zipfile.ZipFile(tagged) as archive:

@@ -88,11 +88,11 @@ jobs:
           - os: linux
             arch: amd64
             runner: ubuntu-24.04
-            platform_tag: manylinux_2_17_x86_64
+            platform_tag: manylinux_2_34_x86_64
           - os: linux
             arch: arm64
             runner: ubuntu-24.04-arm
-            platform_tag: manylinux_2_17_aarch64
+            platform_tag: manylinux_2_34_aarch64
           - os: darwin
             arch: amd64
             runner: macos-15
@@ -118,6 +118,8 @@ jobs:
           BLOOD_TARGET: ${{ matrix.blood_target }}
           # Avoid requiring x86-64-v3 or Armv8.2 dot-product support on Linux.
           BLOOD_CPU: ${{ matrix.os == 'linux' && 'generic' || '' }}
+          # DT_RELR would raise the loader requirement from glibc 2.34 to 2.36.
+          BLOOD_NO_RELR: ${{ matrix.os == 'linux' && '1' || '' }}
         run: |
           make build
           cp bin/stow-s3 stow-s3
@@ -439,7 +441,7 @@ jobs:
             printf 'Expected four platform wheels, found %d\n' "${#wheels[@]}" >&2
             exit 1
           fi
-          for tag in manylinux_2_17_x86_64 manylinux_2_17_aarch64 macosx_15_0_x86_64 macosx_15_0_arm64; do
+          for tag in manylinux_2_34_x86_64 manylinux_2_34_aarch64 macosx_15_0_x86_64 macosx_15_0_arm64; do
             found=0
             for wheel in "${wheels[@]}"; do
               [[ "$(basename "$wheel")" == *-"$tag".whl ]] && found=1

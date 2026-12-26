@@ -305,8 +305,10 @@ reads the wrong `stat` layout on that target and rejects valid data directories
 ([Blood #2386](https://github.com/anomalyco/blood/issues/2386)). Cross-compile
 on Apple Silicon with Blood 0.0.23 and `BLOOD_TARGET=x86_64-apple-darwin`.
 The application pins `http`, `tls` and `tar` explicitly so both compilers
-use the same five packages from `package.lock`. On Linux the release uses
-`BLOOD_CPU=generic` to avoid requiring optional processor features.
+use the same five packages from `package.lock`. Linux builds use
+`BLOOD_CPU=generic` to avoid requiring optional processor features and
+`BLOOD_NO_RELR=1` to keep the glibc minimum at 2.34. The wheel builder
+checks the binary's required symbols and loader features with `readelf`.
 
 ## Why any code is not Blood
 

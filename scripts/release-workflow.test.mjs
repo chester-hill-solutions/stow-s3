@@ -104,6 +104,17 @@ test("the native consumer tests the downloaded server without a local Blood buil
   assert.match(check, /GlobalConcurrencyLimitAcrossShards\|AdmissionWhileReadingBody\|RequestSizeBeforeAuth/);
 });
 
+test("Linux archives and wheels target glibc 2.34 without packed relocations", () => {
+  const build = workflow.slice(workflow.indexOf("\n  build:"), workflow.indexOf("\n  consumer:"));
+  assert.match(build, /BLOOD_CPU: .*'generic'/);
+  assert.match(build, /BLOOD_NO_RELR: .*'1'/);
+  for (const arch of ["aarch64", "x86_64"]) {
+    const tag = `manylinux_2_34_${arch}`;
+    assert.ok(build.includes(`platform_tag: ${tag}`));
+    assert.ok(step("Verify wheel set").includes(tag));
+  }
+});
+
 test("Intel macOS uses the fixed stat ABI with the same locked packages", () => {
   const build = workflow.slice(workflow.indexOf("\n  build:"), workflow.indexOf("\n  consumer:"));
   assert.match(build, /blood_target: x86_64-apple-darwin\n +blood_version: "0\.0\.23"/);
