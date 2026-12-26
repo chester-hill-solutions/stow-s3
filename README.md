@@ -37,10 +37,11 @@ native binaries from GitHub. Python remains source-only. PyPI and automated
 registry publication are disabled.
 
 <!-- repo-only:start -->
-**Upgrading a filesystem store?** Keep 0.4.4 and Blood data in separate
-directories. Use [RC4](docs/releases/v0.5.0-rc.4.md) only with fresh,
-disposable data. The [migration and rollback guide](docs/guides/filesystem-store.md#move-a-044-store-to-blood)
-covers the new `migrate` command in source builds.
+**Testing an upgrade from 0.4.4?** [RC5](docs/releases/v0.5.0-rc.5.md)
+adds `stow-s3 migrate` for standalone local filesystem stores. Stop 0.4.4,
+keep an untouched backup and [convert a separate copy](docs/guides/filesystem-store.md#move-a-044-store-to-blood)
+into a new directory. Never roll back in place. Use [RC4](docs/releases/v0.5.0-rc.4.md)
+only with fresh, disposable data.
 <!-- repo-only:end -->
 
 The TypeScript package includes its native binary for Linux and macOS on x64 and ARM64.

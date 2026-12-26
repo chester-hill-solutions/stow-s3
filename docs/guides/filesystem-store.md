@@ -21,8 +21,9 @@ Workspaces have a [separate contract](../workspace-contract.md).
 
 ## Move a 0.4.4 store to Blood
 
-Use a build that lists `migrate` in `stow-s3 --help`. Neither published
-0.4.4 nor RC4 includes this command. Use a local filesystem on Linux or macOS.
+Use [RC5](../releases/v0.5.0-rc.5.md) or a later build that lists `migrate`
+in `stow-s3 --help`. Neither 0.4.4 nor RC4 includes this command. Use a
+local filesystem on Linux or macOS.
 
 1. Stop every writer and reader, including embedded clients and MCP sessions.
    Record the bucket list, object counts, metadata, ETags, checksums and pending uploads.
