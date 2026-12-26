@@ -100,17 +100,12 @@ func parseReadyFields(line string) map[string]string {
 	return fields
 }
 
-// envWithout drops the named variables, so a developer's own STOW_* settings
+// envWithout drops the given prefix, so a developer's own STOW_* settings
 // cannot stand in for the provisioning a test is asserting is missing.
-func envWithout(keys ...string) []string {
-	drop := map[string]bool{}
-	for _, key := range keys {
-		drop[key] = true
-	}
+func envWithout(prefix string) []string {
 	env := make([]string, 0, len(os.Environ()))
 	for _, entry := range os.Environ() {
-		name, _, _ := strings.Cut(entry, "=")
-		if drop[name] {
+		if strings.HasPrefix(entry, prefix) {
 			continue
 		}
 		env = append(env, entry)

@@ -51,6 +51,11 @@ func NewFilesystemStoreWithNamespace(dataDir string, namespace *capacity.Namespa
 }
 
 func newFilesystemStore(dataDir string, namespace *capacity.Namespace) (*FilesystemStore, error) {
+	if _, err := os.Lstat(filepath.Join(dataDir, "state.json")); err == nil {
+		return nil, fmt.Errorf("cannot open a Blood store as a legacy filesystem store: check state.json and use a separate directory")
+	} else if !os.IsNotExist(err) {
+		return nil, fmt.Errorf("inspect filesystem store layout: %w", err)
+	}
 	if namespace == nil {
 		if _, err := os.Lstat(filepath.Join(dataDir, ".capacity-binding.json")); !os.IsNotExist(err) {
 			return nil, capacity.ErrConflict
