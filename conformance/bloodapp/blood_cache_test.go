@@ -387,6 +387,10 @@ func TestBloodRunThroughBoundedList(t *testing.T) {
 	bloodClientCreateBucket(t, ctx, client, "bucket")
 	bloodClientPut(t, ctx, client, "b", "local")
 	bloodClientPut(t, ctx, client, "g", "local")
+	buckets, err := client.ListBuckets(ctx, &s3.ListBucketsInput{})
+	bloodMust(t, err, "list run-through buckets")
+	bloodCheck(t, len(buckets.Buckets) == 1 && aws.ToString(buckets.Buckets[0].Name) == "bucket" && calls.Load() == 0,
+		"ListBuckets must use only the local store: buckets=%v upstream calls=%d", buckets.Buckets, calls.Load())
 	in := &s3.ListObjectsV2Input{Bucket: aws.String("bucket"), Delimiter: aws.String("/"), MaxKeys: aws.Int32(2)}
 	var keys []string
 	for page := 1; ; page++ {

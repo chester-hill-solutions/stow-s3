@@ -192,10 +192,30 @@ func TestBloodS3MutationInputs(t *testing.T) {
 	for _, backend := range []string{"native", "workspace"} {
 		t.Run(backend, func(t *testing.T) {
 			fields, bucket := bloodS3MutationFixture(t, binary, backend)
+			t.Run("routing", func(t *testing.T) { bloodCheckBucketRouting(t, fields, bucket) })
 			t.Run("delete", func(t *testing.T) { bloodCheckDeleteXML(t, fields, bucket) })
 			t.Run("selectors", func(t *testing.T) { bloodCheckUploadSelectors(t, fields, bucket) })
 			t.Run("multipart", func(t *testing.T) { bloodCheckMultipartXML(t, fields, bucket) })
 		})
+	}
+}
+
+func bloodCheckBucketRouting(t *testing.T, fields map[string]string, bucket string) {
+	t.Helper()
+	for _, tc := range []struct {
+		method, path, code string
+		status             int
+	}{
+		{"GET", "/?acl", "NotImplemented", 501},
+		{"POST", "/", "InvalidRequest", 400},
+		{"POST", bucket, "InvalidRequest", 400},
+		{"POST", bucket + "?unknown", "InvalidRequest", 400},
+		{"POST", bucket + "/key", "MethodNotAllowed", 405},
+	} {
+		resp, body := bloodSignedRequest(t, fields, bloodS3Request{method: tc.method, path: tc.path})
+		if resp.StatusCode != tc.status || !strings.Contains(body, "<Code>"+tc.code+"</Code>") {
+			t.Errorf("%s %s: got %s %s, want %d %s", tc.method, tc.path, resp.Status, body, tc.status, tc.code)
+		}
 	}
 }
 

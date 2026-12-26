@@ -3,7 +3,7 @@
 Stow supports the native S3 operations and limits listed below.
 Unlisted behavior is unsupported unless marked provider-tolerant, such as SDK headers that Stow ignores.
 
-**Scope:** local S3-compatible storage with a Go server and client wrappers.
+**Scope:** local S3-compatible storage served by the standalone Blood application or the Go embedding API, with TypeScript and Python clients.
 
 **Non-goals (v1):** Versioning, Object Lock, ACLs, bucket policies, IAM, KMS/SSE, lifecycle rules, replication, notifications, S3 Select, batch operations.
 
@@ -642,7 +642,10 @@ verification, checksum validation and object/multipart handling. HTTP transfer
 framing is removed by the HTTP server; an AWS signed-chunked encoding inside the
 body counts toward this bound. It is a per-request bound, including each multipart
 part, independent of stored-data quotas. Oversized bodies return the S3
-`EntityTooLarge` error. The limit does not provide process-memory isolation.
+`EntityTooLarge` error. One exception applies to the standalone application:
+when an oversized chunk declaration arrives after the headers, the Blood
+0.0.22 HTTP parser can reject it with a plain `413` before application code
+can produce an XML error. The byte limit still applies.
 
 Upstream endpoints must use HTTPS. HTTP is permitted by default only for literal
 loopback IP addresses (including IPv6 `::1`). DNS names such as `localhost` require
@@ -661,14 +664,16 @@ prevents a redirect from forwarding authorization or session-token headers to
 another origin. Existing write consent, bucket scope and offline rules still
 apply independently.
 
-Native `serve` and `workspace serve` also bound active HTTP handlers to **16** by
-default, configurable with positive `--max-concurrent-requests`. The Go server
-config and workspace facade options expose `MaxConcurrentRequests` (zero selects
-16). Admission precedes body buffering and authentication; excess requests fail
+Native `serve` and `workspace serve` admit **16** concurrent HTTP requests by
+default. Set a positive `--max-concurrent-requests` to change this process-wide
+limit across all shards. The Go embedding API and workspace facade options
+expose `MaxConcurrentRequests` (zero selects 16). Admission precedes body
+buffering and authentication; excess requests fail
 with S3 `SlowDown`, HTTP 503, and `Retry-After: 1`. Native readiness reports
 `maxConcurrentRequests`; workspace facade readiness reports
-`max_concurrent_requests`. Clients should retry with backoff. This bounds active
-handlers, not accepted TCP connections or total process memory.
+`max_concurrent_requests`. Clients should retry with backoff. Requests reading
+a body and requests waiting for a worker count against the limit. Accepted TCP
+connections and total process memory have separate constraints.
 
 For workspace runtime sessions, staged multipart part bytes share `MaxBytes`
 accounting with committed objects, including reconciliation on reopen. Upload

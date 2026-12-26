@@ -165,21 +165,19 @@ priv fn ws_s3_dispatch(session: WsServeCtx, req: http.Request) -> http.Response 
     let path_text: str = std.text.from_utf8_lossy(http.Request.path(req))
     let query_text: str = std.text.from_utf8_lossy(http.Request.query(req))
     let method_id: u32 = method_id_of(method)
-    if path_text == "/" {
-        if !(method is http.Method.Get) {
-            return error_response(405u16, "MethodNotAllowed", "The specified method is not allowed against this resource", "/")
-        }
+    let (bucket, key) = match s3_target(path_text, .None) {
+        .Ok(target) => target,
+        .Err(e) => return store_error_response(e, path_text),
+    }
+    if unsupported_semantic_response(req, query_text, method_id, bucket, key) is .Some(resp) { return resp }
+    if bucket == "" {
+        if !(method is http.Method.Get) { return unsupported_route("", "") }
         if (session.authority_mask & 64u64) == 0 { return error_response(403u16, "AccessDenied", "Access Denied", "/") }
         let .Some(names) = ws_bucket_names(session.root, session.primary) else { return ws_s3_index_error() }
         let buckets: Vec<(str, str)> = []
         for name in names { buckets.push((name.clone(), session.created.clone())) }
         return http.Response.text(200u16, list_buckets_xml(buckets)).with_content_type("application/xml")
     }
-    let (bucket, key) = match s3_target(path_text, .None) {
-        .Ok(target) => target,
-        .Err(e) => return store_error_response(e, path_text),
-    }
-    if unsupported_semantic_response(req, query_text, method_id, bucket, key) is .Some(resp) { return resp }
     let required_bit: u64 = if key == "" {
         if method is http.Method.Head || (method is http.Method.Get && query_present(query_text, "location")) { 64u64 }
         else if method is http.Method.Get { 8u64 }
@@ -235,7 +233,7 @@ priv fn ws_s3_dispatch(session: WsServeCtx, req: http.Request) -> http.Response 
             let reported: Vec<str> = if doc.quiet { [] } else { doc.keys }
             return http.Response.text(200u16, delete_result_xml(reported)).with_content_type("application/xml")
         }
-        return error_response(501u16, "NotImplemented", "The requested operation is not implemented", "/${bucket}")
+        return unsupported_route(bucket, "")
     }
 
     if method is http.Method.Put {
@@ -302,9 +300,8 @@ priv fn ws_s3_dispatch(session: WsServeCtx, req: http.Request) -> http.Response 
             if !ws_s3_finish_upload(ctx.root, upload_id) { return committed_error(resource_of(bucket, key)) }
             return multipart_response(ctx.bucket, key, meta)
         }
-        return error_response(501u16, "NotImplemented", "The requested operation is not implemented", "/${bucket}/${key}")
     }
-    error_response(501u16, "NotImplemented", "The requested operation is not implemented", "/${bucket}/${key}")
+    unsupported_route(bucket, key)
 }
 
 priv fn ws_s3_synthetic_state(ctx: WsServeCtx, index: WsIndex, include_uploads: bool) -> Option<StoreState> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {

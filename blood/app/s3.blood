@@ -624,6 +624,13 @@ priv fn valid_s3_query(query: str) -> bool {
     std.bytes.is_valid_utf8(bytes)
 }
 
+/// The Go dispatcher treats an unrecognized root or bucket POST as a bad
+/// request, and an unsupported object method as MethodNotAllowed.
+priv fn unsupported_route(bucket: str, key: str) -> http.Response {
+    if key == "" { return error_response(400, "InvalidRequest", "Invalid request", resource_of(bucket, key)) }
+    error_response(405, "MethodNotAllowed", "Method not allowed", resource_of(bucket, key))
+}
+
 priv fn unsupported_marker_present(query: str) -> bool {
     if query == "" {
         return false
@@ -1067,7 +1074,7 @@ priv fn op_post_object(mut s: StoreState, info: S3Request) -> http.Response need
     if query_present(info.query, "uploads") {
         return op_create_multipart(mut s, info)
     }
-    error_response(400u16, "InvalidRequest", "unsupported POST operation", resource_of(info.bucket, info.key))
+    unsupported_route(info.bucket, info.key)
 }
 
 priv fn handle_s3(mut s: StoreState, move info: S3Request) -> http.Response needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
@@ -1078,7 +1085,7 @@ priv fn handle_s3(mut s: StoreState, move info: S3Request) -> http.Response need
         if info.method == METHOD_GET {
             return op_list_buckets(s)
         }
-        return error_response(405u16, "MethodNotAllowed", "method not allowed", "/")
+        return unsupported_route("", "")
     }
     if info.key == "" {
         if info.method == METHOD_GET {
@@ -1102,7 +1109,7 @@ priv fn handle_s3(mut s: StoreState, move info: S3Request) -> http.Response need
         if info.method == METHOD_POST && query_present(info.query, "delete") {
             return op_delete_objects(mut s, info)
         }
-        return error_response(405u16, "MethodNotAllowed", "method not allowed", resource_of(info.bucket, ""))
+        return unsupported_route(info.bucket, "")
     }
     let upload_id: str = query_str(info.query, "uploadId")
     if info.method == METHOD_GET {
@@ -1126,7 +1133,7 @@ priv fn handle_s3(mut s: StoreState, move info: S3Request) -> http.Response need
         }
         return op_delete_object(mut s, info)
     }
-    error_response(405u16, "MethodNotAllowed", "method not allowed", resource_of(info.bucket, info.key))
+    unsupported_route(info.bucket, info.key)
 }
 
 pub fn stow_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -1284,14 +1291,15 @@ pub fn handle_stow_http(state: std.sync.Shared<std.sync.Mutex<StoreState>>, cred
         .None => {},
     }
     let upload_id_query: str = query_str(query_text, "uploadId")
-    if method_id == METHOD_GET && key == "" && query_present(query_text, "location") {
+    let bucket_get = method_id == METHOD_GET && bucket != "" && key == ""
+    if bucket_get && query_present(query_text, "location") {
         let location_response: http.Response = std.sync.Shared.with_mutex<StoreState, http.Response>(state, |mut state_view: StoreState| -> http.Response {
             op_get_bucket_location(state_view, bucket)
         })
         return with_cors(location_response, config, origin)
     }
-    // Run-through listing merges local objects with upstream (or cache) objects.
-    if config.mode == "run-through" && method_id == METHOD_GET && key == "" && !query_present(query_text, "uploads") {
+    // Only a bucket listing can merge objects. GET / lists local buckets.
+    if config.mode == "run-through" && bucket_get && !query_present(query_text, "uploads") {
         let opts = match list_options(bucket, query_text) {
             .Ok(v) => v,
             .Err(resp) => return with_cors(resp, config, origin),
@@ -1352,7 +1360,7 @@ pub fn handle_stow_http(state: std.sync.Shared<std.sync.Mutex<StoreState>>, cred
     }
     let checksums: (str, str) = checksum_pair(req)
     let (checksum_algorithm, checksum_value) = checksums
-    let batch = if method_id == METHOD_POST && key == "" && query_present(query_text, "delete") {
+    let batch = if method_id == METHOD_POST && bucket != "" && key == "" && query_present(query_text, "delete") {
         match delete_request(body, bucket) {
             .Ok(doc) => doc,
             .Err(resp) => return with_cors(resp, config, origin),
