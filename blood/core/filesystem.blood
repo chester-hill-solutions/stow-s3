@@ -5,6 +5,8 @@
 ///   <data-dir>/state.json
 ///   <data-dir>/bodies/<sha256(bucket|key)>
 ///   <data-dir>/parts/<upload-id>/<part-number>.bin
+/// `buckets` is a regular file that prevents a 0.4.4 reader from silently
+/// creating its own empty namespace. Never replace a legacy directory.
 /// Version 2 snapshots with inline base64 bodies remain readable and migrate
 /// to version 3 on the next write. Bodies are loaded lazily on read.
 namespace stow_blood;
@@ -384,6 +386,43 @@ priv fn write_owner_marker(dir: str) needs { std.sys.Fs } {
         catch { std.sys.IoError { .. } => false }
 }
 
+priv const BLOOD_STORE_GUARD: str = "Stow Blood filesystem store. Use the original backup to roll back to 0.4.4.\n"
+
+/// A dangling symlink is an existing entry, and only ENOENT means absent.
+pub fn store_entry_exists(path: str) -> Result<bool, StoreError> needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.lstat(path)?; .Ok(true) } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .Ok(false),
+        std.sys.IoError { .. } => .Err(fail_code("IoError", "failed to inspect store layout")),
+    }
+}
+
+priv fn check_store_layout(dir: str, snapshot: bool) -> Result<bool, StoreError> needs { std.sys.Fs } {
+    let message = if snapshot {
+        "mixed or ambiguous store layouts; preserve the directory and recover from separate backups"
+    } else {
+        "legacy store markers without state.json; stop 0.4.4 and run stow-s3 migrate --from COPY --to NEW on a backup copy"
+    }
+    for name in [".multipart", ".save-identity.json", ".save-requests", ".capacity-binding.json",
+        ".recovery-holds.json", ".recovery-holds.identity"] {
+        if store_entry_exists(std.path.join(dir, name))? { return .Err(fail_code("CorruptState", message)) }
+    }
+    let path = std.path.join(dir, "buckets")
+    if !store_entry_exists(path)? { return .Ok(false) }
+    let guard = std.sys.Fs.read_regular_bounded_nofollow(path, BLOOD_STORE_GUARD.len()) ?? return .Err(fail_code("CorruptState", message))
+    if !std.bytes.eq(guard.view_of(), BLOOD_STORE_GUARD) { return .Err(fail_code("CorruptState", message)) }
+    if !snapshot { return .Err(fail_code("CorruptState", "missing state.json for a Blood store; restore from backup")) }
+    .Ok(true)
+}
+
+priv fn protect_store(dir: str, guarded: bool) -> Result<(), StoreError> needs { std.sys.Fs } {
+    if !guarded {
+        let error = fail_code("IoError", "failed to protect store against opening with 0.4.4")
+        std.sys.Fs.write_durable(std.path.join(dir, "buckets"), BLOOD_STORE_GUARD, .Stable) ?? return .Err(error)
+    }
+    write_owner_marker(dir)
+    .Ok(())
+}
+
 pub fn load_state(kind: str, dir: str) -> Result<StoreState, StoreError> needs { std.sys.Fs, std.sys.Random } {
     if kind != "filesystem" && kind != "memory" {
         return Result<StoreState, StoreError>.Err(StoreError { code: "InvalidBackend", message: "unknown storage backend kind" })
@@ -399,10 +438,11 @@ pub fn load_state(kind: str, dir: str) -> Result<StoreState, StoreError> needs {
     let has_pending: bool = try { std.sys.Fs.exists(pending_path)? } catch { std.sys.IoError { .. } => false }
     state.pending_unknown = has_pending
     let path: str = state_path(dir)
-    let exists = std.sys.Fs.exists(path) ?? return Result.Err(fail_code("IoError", "failed to inspect store state"))
+    let exists = store_entry_exists(path)?
+    let guarded = check_store_layout(dir, exists)?
     if !exists {
-        for name in [".stow-owner", "bodies", "parts"] {
-            if std.sys.Fs.exists(std.path.join(dir, name)) ?? true {
+        for name in [".stow-owner", "bodies", "parts", ".save-pending.json"] {
+            if store_entry_exists(std.path.join(dir, name))? {
                 return Result.Err(fail_code("CorruptState", "missing state.json for an existing store"))
             }
         }
@@ -410,7 +450,7 @@ pub fn load_state(kind: str, dir: str) -> Result<StoreState, StoreError> needs {
         catch { std.sys.IoError { .. } => return Result<StoreState, StoreError>.Err(StoreError { code: "IoError", message: "failed to create data directory" }) }
         state.store_id = random_hex_32()
         persist_state(mut state)?
-        write_owner_marker(dir)
+        protect_store(dir, guarded)?
         return Result<StoreState, StoreError>.Ok(state)
     }
     let raw = std.sys.Fs.read_regular_bounded_nofollow(path, std.u64.MAX) ?? return Result.Err(fail_code("IoError", "failed to read store state"))
@@ -427,7 +467,7 @@ pub fn load_state(kind: str, dir: str) -> Result<StoreState, StoreError> needs {
     state.persisted = text
     restore_snapshot(mut state, move document, true)?
     if !state.retired_uploads.is_empty() { reclaim_parts(mut state) }
-    write_owner_marker(dir)
+    protect_store(dir, guarded)?
     Result<StoreState, StoreError>.Ok(state)
 }
 

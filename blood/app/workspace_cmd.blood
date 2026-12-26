@@ -105,7 +105,7 @@ priv fn workspace_parse_flags(verb: str, args: Vec<str>, start: u64) -> Vec<str>
     flags
 }
 
-pub fn run_workspace_cmd(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.os.Libc, std.sys.Signals, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
+pub fn run_workspace_cmd(args: Vec<str>, start: u64) -> u8 needs { ExclusiveRename, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.os.Libc, std.sys.Signals, std.sys.Net, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
     if args.len() <= start {
         std.sys.Stdio.eprintln(workspace_usage())
         return 1u8

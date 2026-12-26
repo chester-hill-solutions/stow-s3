@@ -104,6 +104,28 @@ test("the native consumer tests the downloaded server without a local Blood buil
   assert.match(check, /GlobalConcurrencyLimitAcrossShards\|AdmissionWhileReadingBody\|RequestSizeBeforeAuth/);
 });
 
+test("packed migration uses pinned public readers on the native consumer matrix", () => {
+  const check = step("Rehearse migration and rollback with published binaries");
+  assert.match(check, /TARGET: \$\{\{ matrix.target \}\}/);
+  assert.match(check, /STOW_BLOOD_APP: \$\{\{ runner.temp \}\}\/stow-s3/);
+  assert.match(check, /STOW_BLOOD_LEGACY_APP: .*\/v0\.4\.4\/stow-s3/);
+  assert.match(check, /STOW_BLOOD_RC4_APP: .*\/0\.5\.0-rc\.4\/stow-s3/);
+  assert.match(check, /fetch_release v0\.4\.4 [a-f0-9]{64}/);
+  assert.match(check, /fetch_release 0\.5\.0-rc\.4 [a-f0-9]{64}/);
+  assert.equal(check.match(/shasum -a 256 -c -/g)?.length, 2);
+  assert.match(check, /go test .*\.\/conformance\/bloodapp .*Released.*Migration.*WorkspaceCheckpointPermissionsAcross044/);
+  for (const checkName of [
+    "WorkspaceCheckpointReadsRC4",
+    "WorkspaceCheckpointPreservesExistingDestination",
+    "WorkspaceImportPreservesExistingDestination",
+    "WorkspacePortableCheckpointRoundTrip",
+    "WorkspaceCheckpointDeltaIntegrity",
+    "MCPWorkspacePortableCheckpointObjectsAndDiff",
+  ]) {
+    assert.ok(check.includes(checkName), `missing 0.4.4 restore for ${checkName}`);
+  }
+});
+
 test("Linux archives and wheels target glibc 2.34 without packed relocations", () => {
   const build = workflow.slice(workflow.indexOf("\n  build:"), workflow.indexOf("\n  consumer:"));
   assert.match(build, /BLOOD_CPU: .*'generic'/);

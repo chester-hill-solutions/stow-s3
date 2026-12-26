@@ -10,22 +10,45 @@ pub fn stow_blood_abi_version() -> u32 {
 /// directory for the filesystem backend. Returns an opaque handle, or 0.
 @export("stow_blood_open")
 pub fn stow_blood_open(kind: [u8], dir: [u8]) -> u64 {
-    let kind_text: str = try { std.text.from_utf8_slice(kind)? } catch { std.Malformed { .. } => return 0u64 }
-    let dir_text: str = try { std.text.from_utf8_slice(dir)? } catch { std.Malformed { .. } => return 0u64 }
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
-        // Opening a store can finish a publication or reclaim retired parts.
-        // Hold the same directory lock as serve before touching either.
-        let lock = if kind_text == "filesystem" { lock_dir(dir_text) } else { -1i32 }
-        if kind_text == "filesystem" && lock < 0 { return 0u64 }
-        let ready = match load_state(kind_text, dir_text) {
-            .Ok(loaded) => loaded,
-            .Err(_) => { unlock_dir(lock); return 0u64 },
-        }
-        ready.lock_fd = lock
-        match std.hot.try_box_new_shared<StoreState>(ready) {
-            .Ok(handle) => handle,
-            .Err(_) => { unlock_dir(lock); 0u64 },
-        }
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        open_store(kind, dir).ok() ?? 0u64
+    }
+}
+
+/// The same open, with a caller-owned diagnostic. On refusal, write a
+/// NUL-terminated UTF-8 message when space permits. Never retry an open
+/// just to retrieve an error: recovery and locking belong to one attempt.
+@export("stow_blood_open_with_error")
+pub fn stow_blood_open_with_error(kind: [u8], dir: [u8], mut out: [u8]) -> u64 {
+    let result = provide { std.sys.SystemFs, std.sys.Random.Live } { open_store(kind, dir) }
+    match result {
+        .Ok(handle) => handle,
+        .Err(message) => {
+            if out.len() > 0 {
+                let n = message.floor_char_boundary(std.num.min(message.len(), out.len() - 1))
+                for i in 0..n { out[i] = message.byte(i) }
+                out[n] = 0
+            }
+            0u64
+        },
+    }
+}
+
+priv fn open_store(kind: [u8], dir: [u8]) -> Result<u64, str> needs { std.sys.Fs, std.sys.Random } {
+    let kind_text = std.text.from_utf8_slice(kind) ?? return .Err("invalid UTF-8 in store kind")
+    let dir_text = std.text.from_utf8_slice(dir) ?? return .Err("invalid UTF-8 in store path")
+    // Opening a store can finish a publication or reclaim retired parts.
+    // Hold the same directory lock as serve before touching either.
+    let lock = if kind_text == "filesystem" { lock_dir(dir_text) } else { -1i32 }
+    if kind_text == "filesystem" && lock < 0 { return .Err("cannot lock store; check permissions and stop other writers") }
+    let ready = match load_state(kind_text, dir_text) {
+        .Ok(loaded) => loaded,
+        .Err(err) => { unlock_dir(lock); return .Err(move err.message) },
+    }
+    ready.lock_fd = lock
+    match std.hot.try_box_new_shared<StoreState>(ready) {
+        .Ok(handle) => .Ok(handle),
+        .Err(_) => { unlock_dir(lock); .Err("cannot allocate store handle") },
     }
 }
 

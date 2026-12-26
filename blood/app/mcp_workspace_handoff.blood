@@ -29,7 +29,7 @@ priv fn mcpwh_error(code: str) -> str {
     out
 }
 
-pub fn mcpwh_tool_call(registry: str, wid: str, export_root: str, adopt_root: str, name: str, args: std.json.Cursor) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+pub fn mcpwh_tool_call(registry: str, wid: str, export_root: str, adopt_root: str, name: str, args: std.json.Cursor) -> Option<str> needs { ExclusiveRename, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
     if name == "stow_handoff_export" {
         if export_root == "" { return Option<str>.Some(mcpwh_error("invalid_request")) }
         let requested: str = mcp_arg_str(args, "workspace_id")

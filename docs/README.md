@@ -43,8 +43,10 @@ Choose a guide for your application. The [full reference](../README.md) covers t
 <!-- repo-only:start -->
 - [Workspace contract](workspace-contract.md) and [shared conformance vocabulary](contracts/workspace-contract-steps.md).
 <!-- repo-only:end -->
-- [Filesystem store](guides/filesystem-store.md): the data-directory layout, the object-record framing, and
-  the ownership and lock rules.
+- [Filesystem store](guides/filesystem-store.md): layouts, ownership, locking,
+  [0.4.4 migration and rollback](guides/filesystem-store.md#move-a-044-store-to-blood).
+- [Recover an RC4 checkpoint](workspace-contract.md#recover-an-rc4-checkpoint):
+  restore a workspace or hand it off to a separate 0.4.4 registry.
 - [Run-through cache](guides/run-through.md) and [durable outbox](guides/outbox.md): offline
   reads, conditional propagation, retry and recovery.
 - [S3 compatibility contract](contracts/compat-contract.md): supported behavior and refusals.

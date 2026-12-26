@@ -953,7 +953,7 @@ priv fn backend_kind(name: str) -> Option<str> {
 }
 
 priv fn print_help() needs { std.sys.Stdio } {
-    print_out("usage: stow-s3 <command> [flags]\n\ncommands:\n  serve       start the S3-compatible server\n  doctor      report whether this machine can run a stow-s3 session\n  mcp         expose scoped storage tools over stdio and HTTP\n  prewarm     fetch exact keys into the read-through cache\n  workspace   manage workspaces, checkpoints, archives and handoffs\n  site        serve the built marketing site for local preview\n\n")
+    print_out("usage: stow-s3 <command> [flags]\n\ncommands:\n  serve       start the S3-compatible server\n  doctor      report whether this machine can run a stow-s3 session\n  migrate     copy a stopped 0.4.4 filesystem store into a new directory\n  mcp         expose scoped storage tools over stdio and HTTP\n  prewarm     fetch exact keys into the read-through cache\n  workspace   manage workspaces, checkpoints, archives and handoffs\n  site        serve the built marketing site for local preview\n\n")
     print_out("serve flags: [--port N] [--data-dir DIR] [--backend blood|filesystem|memory] [--memory]\n")
     print_out("       [--access-key KEY] [--secret-key SECRET] [--region REGION] [--ready-fd N]\n")
     print_out("       [--tls-cert FILE --tls-key FILE] [--admin-token TOKEN] [--cors-origin ORIGIN]...\n")
@@ -1174,7 +1174,7 @@ priv fn serve_plain(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<Stor
     }
 }
 
-priv fn dispatch_before_serve(args: Vec<str>) -> Option<u8> needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.os.Libc, http.Client, std.sys.Signals, std.tasks.Tasks } {
+priv fn dispatch_before_serve(args: Vec<str>) -> Option<u8> needs { ExclusiveRename, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.os.Libc, http.Client, std.sys.Signals, std.tasks.Tasks } {
     if args.len() > 0u64 {
         let cmd: str = args[0u64]
         if cmd == "--version" || cmd == "-version" || cmd == "-v" || cmd == "version" {
@@ -1183,6 +1183,9 @@ priv fn dispatch_before_serve(args: Vec<str>) -> Option<u8> needs { std.sys.Stdi
         }
         if cmd == "doctor" {
             return Option<u8>.Some(run_doctor(args, 1u64))
+        }
+        if cmd == "migrate" {
+            return .Some(run_migrate(args))
         }
         if cmd == "mcp" {
             if mcp_args_are_workspace(args, 1u64) {
@@ -1208,7 +1211,7 @@ priv fn dispatch_before_serve(args: Vec<str>) -> Option<u8> needs { std.sys.Stdi
 }
 
 @inline
-priv fn run(plain_only: bool, start: (CliOptions, std.sync.Shared<std.sync.Mutex<StoreState>>, Credentials, std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>) -> u8) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.os.Libc, http.Client, std.sys.Signals, std.tasks.Tasks } {
+priv fn run(plain_only: bool, start: (CliOptions, std.sync.Shared<std.sync.Mutex<StoreState>>, Credentials, std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>) -> u8) -> u8 needs { ExclusiveRename, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.os.Libc, http.Client, std.sys.Signals, std.tasks.Tasks } {
     let args = normalize_cli_flags(std.os.args())
     match dispatch_before_serve(args) {
         .Some(code) => return code,
@@ -1280,12 +1283,12 @@ priv fn run(plain_only: bool, start: (CliOptions, std.sync.Shared<std.sync.Mutex
 }
 
 /// Entry for a build without TLS code linked in: same flags and storage, plain HTTP only.
-pub fn run_plain() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.os.Libc, http.Client, std.sys.Signals, std.tasks.Tasks } {
+pub fn run_plain() -> u8 needs { ExclusiveRename, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Process, std.os.Libc, http.Client, std.sys.Signals, std.tasks.Tasks } {
     run(true, serve_plain)
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, ExclusiveRename, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), std.tasks.PoolTasks } {
         run(false, serve_native)
     }
 }

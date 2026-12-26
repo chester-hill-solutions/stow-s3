@@ -36,6 +36,13 @@ npm serves **0.4.4** with its matching native binary. Download the v0.4.4
 native binaries from GitHub. Python remains source-only. PyPI and automated
 registry publication are disabled.
 
+<!-- repo-only:start -->
+**Upgrading a filesystem store?** Keep 0.4.4 and Blood data in separate
+directories. Use [RC4](docs/releases/v0.5.0-rc.4.md) only with fresh,
+disposable data. The [migration and rollback guide](docs/guides/filesystem-store.md#move-a-044-store-to-blood)
+covers the new `migrate` command in source builds.
+<!-- repo-only:end -->
+
 The TypeScript package includes its native binary for Linux and macOS on x64 and ARM64.
 Node.js 20 or newer is required. Python uses a source checkout.
 
