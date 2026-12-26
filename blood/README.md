@@ -31,6 +31,7 @@ Everything below is implemented in Blood, under `namespace stow_blood`:
 | `core/wire.blood` | The JSON request/response protocol and operation dispatcher, including raw base64 key decoding, raw object/range reads and JSON encoding of metadata, objects, parts and uploads. |
 | `core/api.blood` | Public Blood embedding API (`stow_blood.Store`). |
 | `core/lock.blood` | Advisory exclusive directory lock for filesystem stores. |
+| `app/migrate.blood`, `app/migrate_record.blood` | [Offline 0.4.4 migration](../docs/guides/filesystem-store.md#move-a-044-store-to-blood), including legacy object records and pending uploads. Linux `renameat2` and macOS `renameatx_np` publish the new directory without replacing an existing entry. |
 | `cabi/abi.blood` | The exported C ABI: `stow_blood_abi_version`, `stow_blood_open`, `stow_blood_call`, `stow_blood_call_body`, `stow_blood_get_object`, `stow_blood_get_object_range`, `stow_blood_close`. |
 | `app/admission.blood` | Admission before body buffering, request-size checks and permit release on disconnect. |
 | `app/storage_quota.blood` | Shared byte, object and multipart reservation accounting for both S3 backends. |

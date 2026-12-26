@@ -250,6 +250,32 @@ jobs:
           "$STOW_BLOOD_APP" doctor --json
           go test -count=1 -v ./conformance -run '^(TestSharedCorpus|TestWorkspaceContractHoldsInTheCLI)$'
           go test -count=1 -v ./conformance/bloodapp -run '^TestBloodServe(GlobalConcurrencyLimitAcrossShards|AdmissionWhileReadingBody|RequestSizeBeforeAuth)$'
+      - name: Rehearse migration and rollback with published binaries
+        env:
+          CGO_ENABLED: "0"
+          TARGET: ${{ matrix.target }}
+          STOW_BLOOD_APP: ${{ runner.temp }}/stow-s3
+          STOW_BLOOD_LEGACY_APP: ${{ runner.temp }}/v0.4.4/stow-s3
+          STOW_BLOOD_RC4_APP: ${{ runner.temp }}/0.5.0-rc.4/stow-s3
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Pin the published checksum files as well as checking each archive.
+          fetch_release() (
+            local tag="$1" sums="$2" file="stow-$TARGET.tar.gz"
+            local base="https://github.com/chester-hill-solutions/stow-s3/releases/download/$tag"
+            mkdir "$RUNNER_TEMP/$tag"
+            cd "$RUNNER_TEMP/$tag"
+            curl --fail --silent --show-error --location --retry 3 "$base/SHA256SUMS.txt" -o SHA256SUMS.txt
+            echo "$sums  SHA256SUMS.txt" | shasum -a 256 -c -
+            curl --fail --silent --show-error --location --retry 3 "$base/$file" -o "$file"
+            grep -F "  $file" SHA256SUMS.txt | shasum -a 256 -c -
+            tar -xzf "$file" stow-s3
+            test -x stow-s3
+          )
+          fetch_release v0.4.4 421d0b2a108205b80260b283b568d851c91275f273c1b135c4ab03b861d5b9f3
+          fetch_release 0.5.0-rc.4 6090e4a9d4cb213152eef5150228fcbaf7dc99c5ad553e08e4bfb3156179386a
+          go test -count=1 -v ./conformance/bloodapp -run '^TestBlood(Released.*|Migration.*|WorkspaceCheckpointPermissionsAcross044|WorkspaceCheckpointReadsRC4|WorkspaceCheckpointPreservesExistingDestination|WorkspaceImportPreservesExistingDestination|WorkspacePortableCheckpointRoundTrip|WorkspaceCheckpointDeltaIntegrity|MCPWorkspacePortableCheckpointObjectsAndDiff)$'
       # Intel macOS is cross-built on Apple Silicon. Install every wheel on
       # the same architecture that runs the corresponding native npm package.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

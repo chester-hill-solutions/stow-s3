@@ -1,7 +1,7 @@
 ---
 status: accepted
-amended: 2026-10-14
-decision_digest: 025d0e9da06ec082
+amended: 2026-12-26
+decision_digest: 0c0ad8a04e9a863c
 relates_to: 0002, 0003, 0008
 ---
 
@@ -64,6 +64,20 @@ The S3 protocol, workspace layout and journal JSON formats do not change.
 This narrows ADR 0008's statement that the filesystem record format stays unchanged.
 Its separation of object records from editable workspaces remains in force.
 
+## Blood filesystem stores
+
+The binary record above belongs to the Go filesystem backend. Blood uses a
+versioned `state.json` snapshot and separate object and part bodies. Opening
+either format must refuse markers from the other layout. A regular file named
+`buckets` prevents released 0.4.4 from creating its own directory there.
+The ownership marker remains independent of format detection.
+
+The standalone CLI can [migrate a stopped copy](../guides/filesystem-store.md#move-a-044-store-to-blood).
+It reads under the old store lock, checks the records and writes a private
+sibling. It must reopen that snapshot before exclusive publication. Existing
+destinations, outstanding receipts and ambiguous recovery state block migration.
+Rollback uses an isolated pre-upgrade backup.
+
 ## Amendments
 
 2026-10-13: Successful managed filesystem mutations use revision-based accounting.
@@ -75,3 +89,7 @@ parent sync remain mandatory for every publication.
 2026-10-14: Ordinary filesystem streams stage outside the runtime lock.
 Uploads and copies retain atomic record publication with bounded payload scratch.
 Guarded and capacity-bound profiles keep their existing admission and journal paths.
+
+2026-12-26: Released 0.4.4 could open an RC4 directory as an empty legacy
+namespace. Record the format boundary, downgrade protection and offline
+transfer after [issue #210](https://github.com/chester-hill-solutions/stow-s3/issues/210).

@@ -74,6 +74,7 @@ export const DOCS = [
   "docs/contracts/compat-contract.md",
   "docs/guides/browser-persistence.md",
   "docs/guides/portable-workspace-usage.md",
+  "docs/guides/filesystem-store.md",
   "docs/guides/getting-started.md",
   "docs/guides/run-through.md",
   "docs/guides/outbox.md",
