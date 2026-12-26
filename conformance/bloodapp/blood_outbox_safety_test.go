@@ -449,3 +449,41 @@ func TestBloodCacheRetainsRefusedWrites(t *testing.T) {
 	resp, body := bloodSignedRequest(t, ready, bloodS3Request{method: "GET", path: "/bucket/key"})
 	bloodCheck(t, resp.StatusCode == 200 && body == "cached", "offline cache lost on failed write: %s %q", resp.Status, body)
 }
+
+func TestBloodMirrorWritesKeepsBucketCreationLocal(t *testing.T) {
+	upstreamURL, upstreamCreds := startTestUpstream(t)
+	target, err := url.Parse(upstreamURL)
+	bloodMust(t, err, "parse upstream endpoint")
+	backend := httputil.NewSingleHostReverseProxy(target)
+	var createCalls atomic.Int32
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			createCalls.Add(1)
+		}
+		backend.ServeHTTP(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+
+	env := append(bloodRunThroughEnv(proxy.URL), "STOW_POLICY=mirrorWrites")
+	fields, _ := startTestBlood(t, env, "serve", "--port", "0", "--data-dir", t.TempDir(), "--cache-dir", t.TempDir(), "--mode", "run-through", "--allow-live-writes", "--admin-token", "admin-secret")
+	status := bloodHTTPGet(t, fields["endpoint"]+"/_stow/status")
+	bloodCheck(t, bytes.Contains(status, []byte(`"write_policy":"mirrorWrites"`)), "write policy: %s", status)
+	client := s3TestClient(fields["endpoint"], fields["access_key"], fields["secret_key"])
+	ctx := t.Context()
+	bloodClientCreateBucket(t, ctx, client, "made-here")
+	_, err = client.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: aws.String("made-here")})
+	bloodMust(t, err, "head local bucket")
+	bloodCheck(t, createCalls.Load() == 0, "upstream CreateBucket calls=%d", createCalls.Load())
+	pending, entries, prepared := bloodInspectOutbox(t, fields["endpoint"])
+	bloodCheck(t, pending == 0 && len(entries) == 0 && len(prepared) == 0,
+		"bucket creation queued an upstream mutation: pending=%d entries=%v prepared=%v", pending, entries, prepared)
+
+	up := s3TestClient(upstreamURL, upstreamCreds.AccessKeyID, upstreamCreds.SecretAccessKey)
+	buckets, err := up.ListBuckets(ctx, &s3.ListBucketsInput{})
+	bloodMust(t, err, "list upstream buckets")
+	for _, bucket := range buckets.Buckets {
+		if aws.ToString(bucket.Name) == "made-here" {
+			t.Fatal("local bucket creation appeared in upstream inventory")
+		}
+	}
+}
