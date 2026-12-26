@@ -8,17 +8,17 @@ Package {
         Dep { name: "stow_core", caps: [.Clock, .Fs, .Random] }
         Dep {
             name: "http"
-            source: .Blood
+            source: .Git { url: "https://github.com/anomalyco/blood.git", tag: "v0.0.22", path: "pkg/http" }
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
         }
         Dep {
             name: "tls"
-            source: .Blood
+            source: .Git { url: "https://github.com/anomalyco/blood.git", tag: "v0.0.22", path: "pkg/tls" }
             caps: [.Fs]
         }
         Dep {
             name: "tar"
-            source: .Blood
+            source: .Git { url: "https://github.com/anomalyco/blood.git", tag: "v0.0.22", path: "pkg/tar" }
         }
     ]
 }

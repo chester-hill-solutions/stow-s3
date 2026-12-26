@@ -319,7 +319,7 @@ func bloodGoLocalStoreObject(t *testing.T, dataDir string) {
 	_ = reopenedStore.Close()
 }
 
-func bloodCheckLocalBody(t *testing.T, localStore *blood.Store, ctx context.Context) {
+func bloodCheckLocalBody(t *testing.T, localStore storage.Store, ctx context.Context) {
 	t.Helper()
 	rc, _, err := localStore.GetObject(ctx, "bucket", "key")
 	bloodMust(t, err, "local get")

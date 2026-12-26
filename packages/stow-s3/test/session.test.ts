@@ -9,6 +9,7 @@ import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import { openStow, withStow, DEFAULT_SESSION_MAX_BYTES } from "../dist/session.js";
 import { stowBinaryAvailable } from "../dist/bin.js";
 import { buildChildEnv, SESSION_GOGC } from "../dist/start.js";
+import manifest from "../package.json" with { type: "json" };
 
 const session = { skip: !stowBinaryAvailable() };
 
@@ -149,9 +150,7 @@ describe("stow session", session, () => {
       assert.equal(capabilities.persistent, false);
       assert.equal(capabilities.upstream, false);
       assert.equal(capabilities.protocolVersion, 1);
-      // A real binary version, not a placeholder, proves the ready message was
-      // parsed rather than reconstructed.
-      assert.match(capabilities.binaryVersion, /^\d+\.\d+\.\d+$/);
+      assert.equal(capabilities.binaryVersion, manifest.version);
       assert.equal(capabilities.maxBytes, DEFAULT_SESSION_MAX_BYTES);
       assert.equal(capabilities.maxObjects, 1_000);
       assert.ok(capabilities.maxRequestBytes > 0);
