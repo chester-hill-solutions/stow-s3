@@ -12,13 +12,6 @@ Run the agent with the returned `working_directory` as its current directory.
     { "source": "./task-notes.md", "destination": "repo/TASK.md" },
     { "source": "./fixtures", "destination": "repo/testdata" }
   ],
-  "repositories": [
-    {
-      "source": "../../projects/parser",
-      "destination": "repo",
-      "ref": "refs/heads/main"
-    }
-  ],
   "max_bytes": 67108864,
   "max_objects": 10000,
   "max_checkpoint_bytes": 536870912,
@@ -45,7 +38,7 @@ capture recovery, registry policy and MCP tools. Existing v1 file checkpoints re
 
 Relative `root`, `registry_dir` and source paths resolve from the manifest's directory.
 The returned `root` and `working_directory` use that same relative form when the manifest used a relative root; run later commands from the manifest directory or use absolute paths.
-When the manifest sets `registry_dir`, pass the same `--registry-dir` value (and `--team` when set) to later workspace commands. `--team` alone uses the platform default registry and will not find a workspace prepared into a custom registry.
+For CLI commands, use the manifest's registry base and team together. The returned `registry_dir` already includes the team. See [Preparation result and teams](#preparation-result-and-teams) before connecting a host.
 Destinations are relative to the new workspace. Directory inputs copy their contents beneath the destination.
 The root's parent must exist; the root itself must not exist.
 Sources are copied without modification.
@@ -61,6 +54,12 @@ This checks filenames, not file contents; it is not secret scanning.
 
 ## Git inputs
 
+The stable 0.4.4 CLI and Go API support `repositories` entries such as
+`{"source":"./source-repo","destination":"repo","ref":"HEAD"}`.
+The published Blood RC5 CLI can silently omit these entries. This checkout
+rejects a nonempty `repositories` list before creating the workspace.
+Use the [file staging recipe](#from-a-github-url) for a manifest that works on both.
+
 Each repository needs an explicit `ref` resolving to a local commit.
 Preparation creates a detached shallow checkout of that commit inside the workspace.
 It does not modify the source repository or create a linked worktree.
@@ -74,30 +73,27 @@ checkout, so it is not left in the workspace.
 
 ### From a GitHub URL
 
-Use this flow to give a coding agent a disposable checkout. Git fetches the
-repository; Stow prepares a separate task copy from the local source. Repository
-`source` fields currently accept local repositories, rather than remote URLs.
+Use a fresh clone to stage the tracked files without copying `.git`, remotes
+or untracked files into the workspace. The agent receives files, not a Git
+repository. Record the selected commit separately if you need its provenance.
 
 In a fresh working directory, replace the GitHub URL and branch with your own:
 
 ```sh
-mkdir -p tasks
+set -eu
 git clone --depth 1 --branch main https://github.com/your-org/your-repo.git source-repo
+mkdir seed tasks
+git -C source-repo checkout-index --all --prefix="$PWD/seed/"
 ```
 
-Save this as `task.json` beside `source-repo`. The task starts from the source
-clone's `HEAD`, which Stow resolves to a commit and reports in the preparation
-result. Its checkout is detached and has no source remote.
+Save this as `task.json` beside `source-repo` and `seed`:
 
 ```json
 {
   "version": 1,
   "root": "./tasks/task-42",
   "working_directory": "repo",
-  "repositories": [
-    { "source": "./source-repo", "destination": "repo", "ref": "HEAD" }
-  ],
-  "ttl_seconds": 3600,
+  "inputs": [{ "source": "./seed", "destination": "repo" }],
   "registry_dir": "./stow-registry"
 }
 ```
@@ -105,7 +101,8 @@ result. Its checkout is detached and has no source remote.
 Prepare it, then run your agent in the returned `working_directory`:
 
 ```sh
-stow-s3 workspace prepare --manifest task.json
+stow-s3 workspace prepare --manifest "$PWD/task.json" > task-ready.json
+jq -e '.working_directory, .registry_dir, .workspace_id' task-ready.json
 ```
 
 For this manifest, that directory is `tasks/task-42/repo`. Your host chooses the
@@ -116,15 +113,21 @@ the ID returned by preparation, and pause writers before checkpointing:
 stow-s3 workspace checkpoint --id <workspace-id> --registry-dir ./stow-registry
 ```
 
-Export any result you need to keep before disposing of the task. The
-[handoff guide](#transfer-archives) explains portable checkpoint archives.
-Explicit cleanup removes the owned task workspace and its retained checkpoints:
+### Workspace cleanup
+
+Keep the workspace until you have [exported and inspected the archive](#transfer-archives),
+imported it into a separate registry and restored it into a fresh directory.
+Compare the required files with the paused source. If any step fails or a save is
+unresolved, stop and keep the original, its journal and its checkpoints.
+
+Only after verification and explicit approval, confirm the ID and registry.
+This separate command deletes an owned workspace **and its retained checkpoints**:
 
 ```sh
 stow-s3 workspace destroy --id <workspace-id> --registry-dir ./stow-registry
 ```
 
-Alternatively, after the one-hour TTL, run collection to remove eligible expired
+If you configured a TTL, collection can remove eligible expired
 workspaces. Expiry alone does not delete them, and collection preserves active
 or otherwise ineligible workspaces:
 
@@ -142,7 +145,7 @@ The result includes:
 
 - `base_identity`, workspace ID, bucket, root and working directory;
 - effective capabilities and authority;
-- resolved commits in `repositories`;
+- resolved commits when using a build with Git repository support;
 - checkpoint limits and registry headroom.
 
 Prepared tasks default to local `ReadWrite` authority, with no upstream access or S3 credentials.
@@ -150,7 +153,11 @@ Prepared tasks default to local `ReadWrite` authority, with no upstream access o
 `team` selects `<registry_dir>/teams/<team>`. Commands list, resume and collect within that partition.
 It is a directory partition, not an authorization identity.
 Without `team`, records use the registry root.
-Use the same team and `--registry-dir` values on later commands when the manifest set them.
+For a manifest under `/work` with `registry_dir: "./registry"` and `team: "platform"`,
+`workspace list --registry-dir /work/registry --team platform` selects
+`/work/registry/teams/platform`. The returned `registry_dir` already names that
+partition. Pass it directly to MCP and Explorer. Adding `--team` again would
+select a second nested partition. See [agent host setup](../guides/agent-hosts.md#workspace-mode).
 
 Create and resume a same-machine handoff:
 

@@ -18,10 +18,11 @@ Machine-readable instructions: https://stow.chesterhillsolutions.ca/agent.md
 For a coding task, prepare a workspace when the agent needs declared project
 files in its own cwd and its work must survive a process restart. Start with a
 version 1 task manifest and `stow-s3 workspace prepare --manifest task.json`;
-use the returned `working_directory` as the agent process cwd. Manifests accept
-local files/directories and explicit refs from local Git repositories. Git
-inputs stage only the selected commit into a fresh shallow repository; dirty
-files, older history, submodules, and Git LFS payloads are excluded. The
+use the returned `working_directory` as the agent process cwd. Keep the returned
+workspace ID and effective `registry_dir` together; do not append the team twice.
+Use local files/directories in `inputs`. For Git projects, stage tracked files
+from a fresh checkout first. The Blood CLI lacks 0.4.4's `repositories`
+support. Verify the expected inputs before the first turn. The
 workspace CLI also supports resume, handoff, checkpoint, diff, restore, portable
 checkpoint export/import, `list` to find a workspace again without keeping a note of
 its id, `collect` for TTL reclamation, and `prune` to forget entries whose directory is

@@ -17,6 +17,91 @@ attachment requires host support. The [workspace resource guide](../../docs/guid
 documents setup, bounds and qualification. Use `--resources-only` without
 `--browser` when the caller needs resources alone.
 
+## Stow Explorer
+
+For accounts and folder invitations, see the
+[self-hosted Explorer guide](../../docs/guides/self-hosted-explorer.md).
+The instructions below cover the private, read-only viewer.
+
+Explorer runs in your local browser. Build this checkout with `make build`,
+then start one of these profiles from the repository root:
+
+```sh
+# Browse the default registry, or pass --registry-dir /path/to/registry.
+./bin/stow-s3 ui
+
+# Browse one existing bucket in a stopped native object store.
+./bin/stow-s3 ui --object-dir /path/to/store --bucket objects
+```
+
+Open the private link printed in the terminal. The server listens on
+`127.0.0.1:7420`; `--port 0` selects an available port. Keep the link private:
+it grants access to the selected registry or bucket. The page removes the
+token from the address bar and keeps it in tab session storage. Use Ctrl+C
+to stop the server and invalidate the link. No hosted service, external
+assets, upstream credentials or Node runtime are required.
+
+- **Workspace profile:** the selected registry is the trust boundary. Use a
+  registry you control. For a team, point `--registry-dir` directly at its
+  `teams/TEAM` directory. Select a workspace for working files, or a saved
+  checkpoint for immutable files. Compare two checkpoints to see added,
+  deleted and changed entries, with side-by-side text previews for files.
+  Comparisons include portable object and bucket changes. History scans up to
+  1,000 checkpoint manifests per registry and marks incomplete results.
+  Open a saved text file and choose **Compare working file** to check
+  the same path against current contents. **Copy checkpoint ID** preserves
+  the full identity. **Before cleanup** explains the workspace's ownership,
+  expiry, directory status and the consequences for retained checkpoints.
+- **Bucket profile:** stop other processes using the store first. Explorer
+  takes the store lock until shutdown. Search by key prefix. This profile
+  uses the native object store format, separate from a workspace directory
+  and the standalone S3 service's filesystem format.
+- **Read limits:** file and object previews are limited to 64 KiB. Folder
+  filters and sorting apply to the current page. Working files can change
+  between listing and preview. Refresh reconnects to the working view.
+  Copied working references follow the current bytes; checkpoint references
+  identify a saved file. A reference itself grants no access.
+  For saved files over 64 KiB through 4 MiB, **Download saved file**
+  follows verified ranges and checks the final digest before download.
+- **Read-only:** Explorer exposes no edit, capture, restore or delete action.
+  Readers still use Stow's locks and temporary directory observations. See
+  [working files](../../docs/guides/workspace-resources.md) and
+  [checkpoint reads](../../docs/guides/checkpoint-resources.md) for scope
+  and limits.
+
+<!-- repo-only:start -->
+### Rebuilding Explorer
+
+The committed `blood/app/explorer_asset.blood` includes the compressed page,
+its script integrity hash and dependency notices. Native builds use it directly.
+Rebuilding the page uses this extension's existing esbuild, React, Tailwind
+and Playwright dependencies, plus a sibling `chester-hill-solutions` checkout
+beside `stow` (CHS source baseline `84255c49d2a1465b4cc8161628035a5e75f0230a`).
+The paths in `explorer/tsconfig.json` resolve CHS sort, datetime, search-params,
+encoding and datetime's validation import at build time. Only the browser
+codecs are needed from encoding. The UI shares the workspace Button and
+Breadcrumb, and vendors CHS UI Kit 0.9.2 Input, NativeSelect and Table in
+`explorer/ui` alongside Dialog and Textarea for the hosted editor. Imports
+share `cn`, Button and the i18n provider. The same MIT notice
+covers these components. Branding comes from `site/assets`.
+
+From `extensions/stow` with the build dependencies installed:
+
+```sh
+bun run tsc -p explorer/tsconfig.json
+node build.mjs --explorer
+node build.mjs --explorer --check
+node build.mjs --check
+make -C ../.. build
+node --test explorer/test.mjs
+```
+
+Set `CHROME_BIN` if Chrome is outside the standard search paths. The test
+uses a temporary registry, two real checkpoints and an isolated object store.
+Run `bun run uat` for all [Explorer acceptance profiles](explorer/UAT.md)
+or select a subset, for example `bun run uat history keyboard`.
+<!-- repo-only:end -->
+
 ## Run the native server
 
 Build this checkout with `make build`. Supply an existing native Stow object-store

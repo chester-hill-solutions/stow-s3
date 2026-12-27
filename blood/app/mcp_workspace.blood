@@ -478,7 +478,7 @@ pub fn run_mcp_workspace(args: Vec<str>, start: u64) -> u8 needs { ExclusiveRena
         let root: str = ws_field(workspace_record.clone(), "root")
         match ws_file_save_barrier_message(root, flags.workspace_id.clone(), ws_field(workspace_record.clone(), "bucket")) {
             .Some(_) => {
-                std.sys.Stdio.eprintln("workspace editing unavailable")
+                std.sys.Stdio.eprintln("workspace editing unavailable: pending or unverifiable file-save journal; preserve it, stop writers and use --recover-file-saves to resolve the original path and request key before any new save")
                 return 1u8
             },
             .None => {},

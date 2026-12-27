@@ -545,6 +545,17 @@ pub fn ws_prepare(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sy
     if manifest_path == "" { std.sys.Stdio.eprintln("workspace prepare requires --manifest"); return false }
     let text: str = match ws_read_text(manifest_path.clone()) { .Some(v) => v, .None => { std.sys.Stdio.eprintln("read task manifest: failed"); return false } }
     if ws_u64(text, "version") != 1u64 { std.sys.Stdio.eprintln("unsupported task manifest version"); return false }
+    // Never acknowledge a seeded checkout when this backend only copies file inputs.
+    let doc = std.json.Cursor.new(std.bytes.of_str(text))
+    let repositories = try { doc.opt_field("repositories")? } catch { std.json.Bad { .. } => return false }
+    if repositories is .Some(array) {
+        let items = array
+        let empty = try { items.next_elem()?.is_none() } catch { std.json.Bad { .. } => false }
+        if !empty {
+            std.sys.Stdio.eprintln("workspace prepare: repositories are unsupported by this build; stage the selected Git files locally and use inputs")
+            return false
+        }
+    }
     let base: str = ws_parent(manifest_path)
     let root_raw: str = ws_field(text, "root")
     let root: str = ws_resolve_path(base.clone(), root_raw.clone())
@@ -681,6 +692,11 @@ pub fn ws_prepare(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sy
 pub fn ws_list(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
     let team: str = ws_flag(args, start, "team")
     let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), team.clone())
+    print_out("${ws_list_json(registry, team)}\n")
+    true
+}
+
+priv fn ws_list_json(registry: str, team: str) -> str needs { std.sys.Fs, std.sys.Clock } {
     let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(registry.clone())? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
     let now_ns: i64 = std.time.wall_ns()
     let rows: Vec<(i64, str)> = Vec.new<(i64, str)>()
@@ -741,8 +757,7 @@ pub fn ws_list(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.E
         final_out.push(rows[i].1.clone())
     }
     final_out.push("]}")
-    print_out("${final_out}\n")
-    true
+    final_out
 }
 
 pub fn ws_resume(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {

@@ -61,6 +61,32 @@ only; it makes no model/provider calls and does not qualify cross-host behavior.
 The extension's `checkpoint-transfer.test.mjs` invokes the same recipe in the
 existing browser test suite.
 
+### Two-host continuation without a model
+
+Use matching source for the recipe on both machines. The sender needs Node
+and Stow. The receiver also needs the extension's MCP SDK dependencies.
+This synthetic fixture creates a new private output directory on the sender:
+
+```sh
+node examples/workspace-resources/receiver-continuation.mjs --send ./bundle
+```
+
+Transfer only `bundle/handoff.json` and `bundle/checkpoint.tar.gz` together.
+Convey the printed `archive_sha256` independently to the receiver. From
+the receiver's checkout, set `EXPECTED_SHA256` to that value and run:
+
+```sh
+node examples/workspace-resources/receiver-continuation.mjs --receive ./bundle "$EXPECTED_SHA256"
+```
+
+The receiver first checks that a missing archive prevents adoption into
+a new root. It then verifies the complete pair, checks the restored working
+directory, captures its own baseline, changes both live files and reads the
+original bytes through saved MCP resources. Compare the source IDs against
+the sender's output and retain the receiver IDs and file digests as evidence.
+The recipe removes its temporary workspaces. Retain the synthetic bundle
+only until verification is complete.
+
 ## Fresh checkpoint continuation pilot
 
 After building Stow and preparing the same private Free Router profile, the

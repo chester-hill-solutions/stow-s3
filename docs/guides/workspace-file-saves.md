@@ -19,7 +19,7 @@ The advisory writer Session does not fence those other writers.
 
 ## Connect
 
-Use the v0.4.0 native executable or build from source. The workspace must already be
+Use the v0.4.4 native executable or build from source. The workspace must already be
 registered, with the selected directories present.
 
 ```sh
@@ -98,11 +98,17 @@ Results contain the original generation and metadata, not historical bytes.
 After a known not_committed result, a deliberately new save uses a fresh
 observation and new request key; the original key retains its original meaning.
 
-After a lost reply, keep the original request key and stop new writes. On
-restart add --recover-file-saves to the same editing configuration. Every root
-containing save records requires this explicit recovery selection, including a
-terminal-only journal. Ordinary startup refuses it. Then call
-stow_workspace_file_resolve_save:
+After a lost reply, stop new writes and keep the original path and request key.
+If the editor is still connected, resolve there. If it stopped, confirm that the
+old writer is gone and keep the same workspace, roots and coordination settings.
+
+| State on reopen | Next action |
+| --- | --- |
+| Settled journal with matching identity and no pending record | Since [0.4.3](../releases/v0.4.3.md), ordinary editing startup can reopen it. Resolve any reply the caller missed. Earlier versions required explicit recovery even for settled records. |
+| Pending or unverifiable journal | Preserve the workspace and journal. Use the same editing configuration with `--recover-file-saves` to attempt resolution. Keep other writers stopped. |
+| Missing receipt, failed verification or `unknown` | Hold the task for operator review. Do not delete the journal, recapture, switch keys or replay the agent turn. |
+
+For a file save, call `stow_workspace_file_resolve_save`:
 
 ```json
 {"path":"docs/notes.md","request_key":"caller-generated-unique-key"}
@@ -126,7 +132,10 @@ stow_checkpoint_create with its workspace_id and a distinct persisted
 request_key. Wait for a committed checkpoint result and retain its checkpoint
 identity. File saving does not implicitly capture, run an agent or assert task
 success. Interrupted checkpoint capture uses the existing checkpoint resolve
-workflow; it is a separate request from the file save.
+workflow: call `stow_checkpoint_resolve` with the original workspace ID, capture
+key and options. Read `capture.checkpoint.id` only after `outcome: "committed"`.
+For keyed CLI capture use [the same arguments with `--resolve`](portable-workspace-usage.md#portable-capture-and-reconciliation).
+If the receipt is missing, keep the last confirmed ID and pause the next turn.
 
 See the [editing contract](../contracts/workspace-editing-contract.md) for
 operation semantics and refusal rules.

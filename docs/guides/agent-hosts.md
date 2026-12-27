@@ -81,23 +81,54 @@ configuration at all:
 
 ## Workspace mode
 
-Once a workspace exists (`workspace prepare`), an editing server needs its
-registry and write roots:
+Use a [task manifest](../contracts/task-manifest.md) with a new root and the
+files the agent needs. From the manifest directory, save the launch result
+outside the workspace. Pass an absolute manifest path so a host launched
+elsewhere can reuse the paths. The commands below use `jq`:
+
+```sh
+stow-s3 workspace prepare --manifest "$PWD/task.json" > task-ready.json
+WORKSPACE_ID=$(jq -er .workspace_id task-ready.json)
+REGISTRY=$(jq -er .registry_dir task-ready.json)
+WORKDIR=$(jq -er .working_directory task-ready.json)
+stow-s3 workspace list --registry-dir "$REGISTRY"
+```
+
+Check the ID, required files and `excluded_sensitive_paths` before starting
+the agent in `"$WORKDIR"`. For `working_directory: "repo"`, this is the
+`repo` subdirectory of the workspace. The returned registry already includes
+the team. If the ID is absent, check the original registry and team before
+preparing another workspace. A base registry can contain unrelated tasks.
+
+For a read-only host, configure this command with the resolved values:
+
+```sh
+stow-s3 mcp --registry-dir "$REGISTRY" --workspace-id "$WORKSPACE_ID" \
+  --timeout 30s --workspace-files --resources-only --read-root repo
+```
+
+On a checkout with Explorer, run `stow-s3 ui --registry-dir "$REGISTRY"`
+and match the same workspace ID. Explorer can see the whole selected
+registry. Keep its private link out of host settings and chat.
+
+For editing, pause external writers. Set read and write roots relative to
+the workspace root, even when the agent starts in a subdirectory:
 
 ```sh
 claude mcp add stow-workspace -- stow-s3 mcp \
-  --registry-dir "$HOME/.stow-registry" --workspace-id "$WORKSPACE_ID" \
-  --workspace-files --workspace-edit --read-root docs --write-root docs \
+  --registry-dir "$REGISTRY" --workspace-id "$WORKSPACE_ID" --timeout 30s \
+  --workspace-files --workspace-edit --read-root repo --write-root repo \
   --coordination host_quiesced
 ```
 
-This exposes the four guarded file tools. A committed save survives the process
-being killed; `workspace resume` reopens the work and `workspace checkpoint`
-captures it.
+After an interrupted write, [resolve the original request](workspace-file-saves.md#resolve-an-interrupted-reply)
+before continuing. `workspace resume` opens the latest working tree.
+`workspace restore` reconstructs a saved checkpoint in a fresh directory.
 
 ## Version scope
 
 These notes describe the **0.4.4 native build**, available on GitHub and npm.
+The optional `ui` command requires a build with Explorer; check `stow-s3 --help`.
 
 ## Limits to know before promising anything
 

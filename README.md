@@ -90,6 +90,17 @@ Node.js 20 or newer is required. Python uses a source checkout.
   [Workers](docs/guides/browser-worker-runtime.md) support binary transport and bounded streams.
   Your application supplies the sync transport.
 
+<!-- repo-only:start -->
+**[Stow Explorer](extensions/stow/README.md#stow-explorer)** is available from
+this checkout. Run `make build`, then `./bin/stow-s3 ui` and open the private
+link printed in the terminal. Browse working files, inspect saved checkpoints,
+compare changes, or select one native object bucket. Explorer runs locally
+and is read-only. To share individual folders, use the separate
+[self-hosted Explorer](docs/guides/self-hosted-explorer.md). An administrator
+can send one-time invitations, assign reader or editor roles and revoke
+access. Keep the local registry link private.
+<!-- repo-only:end -->
+
 The [MCP bucket browser](extensions/stow/README.md) adds read-only previews and object references.
 
 Stow can keep upstream credentials separate from local credentials.
@@ -202,7 +213,9 @@ stow-s3 workspace prepare --manifest task.json
 }
 ```
 
-Run the agent in `root`. Pause writers before capturing a checkpoint.
+Run the agent in the returned `working_directory` (`root` for this example).
+For nested projects and custom registries, [reuse the preparation result](docs/guides/agent-hosts.md#workspace-mode)
+across CLI, MCP and Explorer. Pause writers before capturing a checkpoint.
 Checkpoints are immutable and content-addressed.
 Use `--team platform` on later commands to select the same registry partition:
 
@@ -312,9 +325,9 @@ an altered document and its replacement digest can still agree.
 See [the task manifest and workspace lifecycle guide](docs/contracts/task-manifest.md)
 for the schema, archive safety rules, and limitations. A workspace is filesystem
 isolation for task editing, not an OS sandbox; direct filesystem writes by the
-agent are not hard-limited by Stow's object API quotas. Task manifests can stage
-explicit refs from local Git repositories; dirty files, older history,
-submodules, and Git LFS payloads are not included.
+agent are not hard-limited by Stow's object API quotas. For a Git project,
+[stage tracked files as inputs](docs/contracts/task-manifest.md#from-a-github-url).
+The 0.4.4 CLI supports `repositories`; the Blood CLI requires file inputs.
 
 ### Finding a workspace again
 

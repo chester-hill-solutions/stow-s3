@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, rmdir, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 
+import { agentBlock, prepareAgent } from "./agent-workspace.mjs";
 import { buildSite, expandHomeIncludes, includeText } from "../build.mjs";
 
 const site = resolve(import.meta.dirname, "..");
@@ -99,3 +100,39 @@ function pythonAvailable() {
     return false;
   }
 }
+
+test("the agent export example stops before cleanup and offers a separate restore", () => {
+  for (const id of ["prepare", "finish", "verify"]) {
+    const script = agentBlock(id);
+    execFileSync("bash", ["-n"], { input: script });
+    assert.doesNotMatch(script, /workspace (destroy|prune|collect)\b/);
+  }
+  assert.match(agentBlock("finish"), /workspace preview/);
+  assert.match(agentBlock("verify"), /workspace restore/);
+});
+
+test("agent export preserves the source on failure and restores the actual result", async t => {
+  const binary = resolve(root, process.env.STOW_BIN ?? "bin/stow-s3");
+  if (!existsSync(binary) && !process.env.STOW_BIN) return t.skip("make build for native export checks");
+  const cwd = await mkdtemp(join(tmpdir(), "stow-site-agent-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const { ready, script } = prepareAgent(cwd, binary);
+  const file = join(ready.working_directory, "README.md");
+  await writeFile(file, "Agent result");
+  const archive = join(cwd, "result.tar.gz");
+  await mkdir(archive);
+  assert.throws(() => script("finish"), error => error.status > 0);
+  const { checkpoint_id } = JSON.parse(await readFile(join(cwd, "checkpoint.json"), "utf8"));
+  assert.ok(checkpoint_id);
+  assert.equal(await readFile(file, "utf8"), "Agent result");
+  const recovery = join(cwd, "recovery");
+  execFileSync(binary, ["workspace", "restore", "--checkpoint-id", checkpoint_id,
+    "--registry-dir", ready.registry_dir, "--root", recovery]);
+  assert.equal(await readFile(join(recovery, "repo", "README.md"), "utf8"), "Agent result");
+  await rmdir(archive);
+  assert.match(script("finish"), /repo\/README\.md/);
+  assert.match(script("verify"), /Verified README.md/);
+  await writeFile(file, "Later edit");
+  assert.throws(() => script("verify"), error => error.status > 0);
+  assert.equal(await readFile(file, "utf8"), "Later edit");
+});

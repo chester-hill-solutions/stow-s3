@@ -2,7 +2,11 @@
 namespace stow_blood;
 
 pub fn mcp_browser_html() -> Option<str> {
-    let compressed: Vec<u8> = try { std.enc.base64_decode_vec(std.bytes.of_str(BROWSER_HTML_GZ_B64), std.enc.Base64.Standard)? }
+    browser_unpack(BROWSER_HTML_GZ_B64)
+}
+
+priv fn browser_unpack(encoded: str) -> Option<str> {
+    let compressed: Vec<u8> = try { std.enc.base64_decode_vec(std.bytes.of_str(encoded), std.enc.Base64.Standard)? }
         catch { std.Malformed { .. } => return Option<str>.None }
     if compressed.len() > 524288u64 { return Option<str>.None }
     let html: Vec<u8> = try { std.compress.gzip.decompress(compressed.view_of(), 2097152u64)? }
