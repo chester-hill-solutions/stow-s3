@@ -201,11 +201,14 @@ priv fn rt_eviction_plan(rt: RunthroughRuntime, fill: Option<(u64, u64)>, now: i
 
 priv fn rt_fill_cache(mut rt: RunthroughRuntime, bucket: str, key: str, entry: ObjectEntry, prefetch: bool = false) -> Result<(), StoreError> needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
     if !prefetch { let _ = rt_take_prefetch(mut rt, bucket, key) }
+    let prior = rt_entry_index(rt, bucket, key)
+    // Refuse a replacement before losing the retained body if the journal
+    // is already unreadable. Observation still rechecks after publication.
+    if prior.is_some() && !op_reload(mut rt) { return .Err(journal_error()) }
     if rt.max_bytes > 0 && entry.meta.size > rt.max_bytes {
         return rt_remove_entry(mut rt, bucket, key)
     }
     let now_ns: i64 = std.time.wall_ns()
-    let prior = rt_entry_index(rt, bucket, key)
     let plan = rt_eviction_plan(rt, .Some((prior.unwrap_or(rt.entries.len()), entry.meta.size)), now_ns)?
     if rt.cache.create_bucket(bucket) is .Err(e) && e.code != "BucketExists" { return .Err(e) }
     let opts: PutOptions = PutOptions.default()

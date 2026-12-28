@@ -69,6 +69,35 @@ test "a journal failure after cache fill discards the unobserved entry" {
     }
 }
 
+test "an unreadable observation journal refuses replacement before losing the cached version" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let rt = offline_fixture()?
+        rt.outbox_path = "/cache/outbox.json"
+        rt_observe_read(mut rt, "bucket", "key", "prior", false)?
+        let prior = std.sys.Fs.read(rt.outbox_path)?
+        let entry = rt.cache.get_object("bucket", "key")?
+        entry.data = std.bytes.of_str("second")
+        entry.meta.etag = "new"
+        let version = rt.entries[0].stored_version.clone()
+        let image = std.sys.Fs.read("/cache/state.json")?
+        std.sys.Fs.make_dir_all("${rt.outbox_path}.blocked")?
+        let path = rt.outbox_path.clone()
+        rt.outbox_path = "${path}.blocked"
+        assert runthrough_cache_put(mut rt, "bucket", "key", entry) is .Err(e) && e.code == "InternalError"
+        assert rt.entries.len() == 1 && rt.entries[0].stored_version == version
+        assert std.bytes.eq(image, std.sys.Fs.read("/cache/state.json")?)
+        let reopened = Store.open_filesystem("/cache")?
+        let kept = reopened.get_object("bucket", "key")?
+        assert kept.meta.version_id == version && std.bytes.eq(kept.data, b"abcdef")
+        rt.outbox_path = path
+        assert std.bytes.eq(prior, std.sys.Fs.read(rt.outbox_path)?)
+        assert rt_provenance_state(rt, "bucket", "key") == .Some(("prior", false, false))
+        runthrough_cache_put(mut rt, "bucket", "key", entry)?
+        assert std.bytes.eq(rt.cache.get_object("bucket", "key")?.data, b"second")
+        assert rt_provenance_state(rt, "bucket", "key") == .Some(("new", false, false))
+    }
+}
+
 test "prefetch and fallback preserve the baseline until a foreground selection succeeds" {
     let stub = http.ClientStubConfig.empty().with_default_reply(http.StubReply.Ok { status: 503, body: [] })
     provide { CallerOwnedReplies, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, http.Client.Stub(move stub) } {
