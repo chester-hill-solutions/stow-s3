@@ -421,7 +421,7 @@ across 30 calls, inspection, 858 CLI records, restarts and both host surfaces.
 Y8 and the successor served byte-identical browser HTML for the same workspace.
 Preparing separate workspaces changed the random ID in the overview URI.
 
-**Next decisions, in safety order:**
+**Earlier findings and decisions (before the P0 repairs below):**
 
 1. **Writes and recovery.** Require an explicit ownership and conversion
    policy for reset and copied stores. Decide how to refuse unsupported
@@ -471,9 +471,15 @@ TLS refusal, offline reads and a pending mirror retry after restart.
   and calls the Blood predicate again at host publication. Older modules
   retain their compatibility path.
 
-These changes leave the removed-marker continuation decision, managed
-reset policy, provider qualification and sustainable-rate gate open.
-The published versions and the RC5 release branch are unchanged.
+**P0 decisions for this checkout.** Restart multipart listing on an
+unprovable key/ID pair. Refuse guarded deletes and completion, existing-path
+SDK reset and implicit adoption. A failed live LIST returns 502; failed
+mirror delivery after commit returns a local commit warning. Prewarm
+release and reopen publish a single eviction plan. Only AWS CLI 2.27.1
+receives a reconnect hint after an empty Expect PUT. Repeat the
+[acceptance checks](blood-release-acceptance.md#client-and-mutation-checks)
+on a future candidate. Managed reset remains synthetic-only. Provider and
+sustainable-rate gates remain open. Published versions and RC5 are unchanged.
 
 #### Parallel assignments
 

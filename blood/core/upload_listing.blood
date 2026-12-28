@@ -74,12 +74,16 @@ priv fn after_live_upload(uploads: Vec<UploadEntry>, order: Vec<UploadPosition>,
 pub fn list_multipart_uploads(s: StoreState, bucket: str, opts: ListUploadsOptions) -> Result<ListUploadsResult, StoreError> {
     validate_bucket_name(bucket)?
     let bi = bucket_index_or_fail(s, bucket)?
-    Result.Ok(upload_page(s.buckets[bi].uploads, bucket, opts))
+    upload_page(s.buckets[bi].uploads, bucket, opts)
 }
 
-pub fn upload_page(uploads: Vec<UploadEntry>, bucket: str, opts: ListUploadsOptions) -> ListUploadsResult {
+pub fn upload_page(uploads: Vec<UploadEntry>, bucket: str, opts: ListUploadsOptions) -> Result<ListUploadsResult, StoreError> {
     let order = ordered_uploads(uploads, bucket, opts.prefix)
     let start = after_live_upload(uploads, order, opts)
+    // IDs carry no initiation time. A lexical fallback can skip or repeat rows.
+    if opts.key_marker != "" && opts.upload_id_marker != "" && start == 0 {
+        return .Err(StoreError { code: "InvalidUploadMarker", message: "Upload marker is no longer available; restart the listing without markers" })
+    }
     let result = ListUploadsResult {
         uploads: [], common_prefixes: [], prefix: opts.prefix.clone(), delimiter: opts.delimiter.clone(),
         key_marker: opts.key_marker.clone(), upload_id_marker: opts.upload_id_marker.clone(),
@@ -96,9 +100,7 @@ pub fn upload_page(uploads: Vec<UploadEntry>, bucket: str, opts: ListUploadsOpti
         } else if uploads[i].key < opts.key_marker {
             continue
         } else if uploads[i].key == opts.key_marker && start == 0 {
-            // A removed marker has no initiation time. Preserve the lexical
-            // lower bound for that key without promising a snapshot.
-            if opts.upload_id_marker == "" || uploads[i].upload_id <= opts.upload_id_marker { continue }
+            continue
         }
         if result.uploads.len() + result.common_prefixes.len() == result.max_uploads {
             result.is_truncated = true
@@ -116,7 +118,7 @@ pub fn upload_page(uploads: Vec<UploadEntry>, bucket: str, opts: ListUploadsOpti
             result.uploads.push(upload_descriptor(uploads[i]))
         }
     }
-    result
+    .Ok(move result)
 }
 
 pub fn json_uploads(r: ListUploadsResult) -> str {

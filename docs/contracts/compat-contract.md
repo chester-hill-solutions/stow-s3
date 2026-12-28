@@ -77,6 +77,14 @@ The SDK profile includes atomic `If-None-Match: *` and `If-Match` conditional PU
 Header names, encodings, response headers, multipart behavior and error codes are normative in the shared corpus.
 <!-- repo-only:end -->
 
+After authentication, DeleteObject, DeleteObjects and CompleteMultipartUpload
+refuse `If-Match`, `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since`,
+`x-amz-if-match-size` and `x-amz-if-match-last-modified-time` with
+`501 NotImplemented`. A batch containing an object with `ETag`, `Size` or
+`LastModifiedTime` is refused as a whole. No local change, cache invalidation,
+part consumption or outbox preparation occurs. Authentication errors take
+precedence, including a signed empty value rejected as a missing header.
+
 COPY supports source conditions. Destination `If-Match` and `If-None-Match`
 conditions return `501 NotImplemented` before mutation; atomic destination
 comparison is not exposed by the current copy-store interface. GET/HEAD apply
@@ -258,10 +266,10 @@ XML date can cause the SDK to reject the entire page.
 - List pending uploads by key, initiation time and upload ID. Pass both returned
   markers unchanged to resume after a live upload. A key marker alone skips
   the entire key. A delimiter group counts as one result.
-- If the marked upload disappears, the same-key filter compares IDs lexically.
-  IDs do not encode initiation order. A walk across concurrent changes can
-  therefore skip or repeat uploads. For a complete inventory, stop mutations
-  and restart the listing from the beginning.
+- If the key and upload ID no longer identify a live upload in scope, return
+  `400 InvalidArgument`. Discard both markers and restart the listing.
+  An upload ID alone cannot establish initiation order. Pause mutations
+  for a complete inventory; pagination does not freeze the store.
 
 ### 1.5 Presigned URLs
 
@@ -545,7 +553,10 @@ GET/HeadObject flow (readThroughCache):
    - 200 → persist to local backend, then serve
 ```
 
-**ListObjectsV2 in run-through:**
+**ListObjects and ListObjectsV2 in run-through:**
+- A failed or incomplete live scan returns `502 BadGateway`. Retry the same
+  page. Explicit offline listings and complete watched scopes remain available.
+  Pending deletes suppress remote rows before grouping.
 - Returns **union** of local keys and upstream keys (deduplicated by key name).
 - For duplicate keys, **local metadata wins** for `ETag`/`Size`/`LastModified` in listing (local is authoritative for dev).
 - The merged result is ordered by key, then `max-keys` and `continuation-token` are applied to the merged set. Continuation tokens are opaque; a client resumes by returning a token it received and MUST NOT construct one.
@@ -556,6 +567,9 @@ GET/HeadObject flow (readThroughCache):
   Confirmed absence becomes an expected-absence condition.
   If upstream changes, the local mutation remains committed and the outbox reports a terminal conflict.
   A precondition failure MUST NOT be retried as a transport failure.
+  A failed delivery after local commit returns `500 InternalError` with
+  a local commit warning, including terminal upstream refusals. Inspect
+  both versions and the outbox before issuing another mutation.
   If observation fails, the local mutation commits but propagation is refused.
   Existing v2 entries without a baseline also fail rather than writing unconditionally.
   Put, copy, multipart completion and delete use the captured condition.
@@ -641,6 +655,7 @@ Unauthorized requests return `404`. Without a configured token, outbox mutations
 | `416` | Invalid range |
 | `500` | InternalError, including an object whose state the store could not determine |
 | `501` | Unsupported S3 API |
+| `502` | BadGateway, including a failed or incomplete live listing |
 
 ---
 

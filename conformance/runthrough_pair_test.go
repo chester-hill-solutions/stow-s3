@@ -256,18 +256,7 @@ func TestReadThroughCachesAKeyInsideALocalBucket(t *testing.T) {
 	}
 }
 
-// TestMirrorWritesDoesNotTellTheCallerTheObjectIsMissing covers the half of the
-// bucket-propagation problem that is a plain error-mapping defect rather than a
-// policy question.
-//
-// The local write is authoritative and it succeeds. The propagation then fails,
-// because the upstream has never heard of the bucket. That failure arrives as
-// storage.CommittedError, whose cause is the upstream's not-found — and the storage error
-// table maps not-found to a 404 NoSuchKey, so the server reported that the object did
-// not exist immediately after writing it.
-//
-// The caller now gets success, the local object is there, and the propagation
-// failure is visible where it can be acted on: the outbox, and /_stow/inspect.
+// A missing upstream bucket must not turn a committed local PUT into a 404.
 func TestMirrorWritesDoesNotTellTheCallerTheObjectIsMissing(t *testing.T) {
 	ctx := context.Background()
 	p := startPair(t, runthrough.Config{
@@ -279,12 +268,14 @@ func TestMirrorWritesDoesNotTellTheCallerTheObjectIsMissing(t *testing.T) {
 	if _, err := p.Subject.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("made-here")}); err != nil {
 		t.Fatalf("create the bucket through the subject: %v", err)
 	}
-	if _, err := p.Subject.PutObject(ctx, &s3.PutObjectInput{
+	_, err := p.Subject.PutObject(ctx, &s3.PutObjectInput{
 		Bucket: aws.String("made-here"),
 		Key:    aws.String("note.txt"),
 		Body:   stringsReader("written through\n"),
-	}); err != nil {
-		t.Fatalf("a committed local write must not be reported as a missing object: %v", err)
+	}, func(o *s3.Options) { o.RetryMaxAttempts = 1 })
+	var api smithy.APIError
+	if !errors.As(err, &api) || api.ErrorCode() != "InternalError" || !strings.Contains(api.ErrorMessage(), "local mutation completed") {
+		t.Fatalf("expected a local commit warning: %v", err)
 	}
 
 	// The object is readable locally, which is what made the old 404 a lie rather

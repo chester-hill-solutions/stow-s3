@@ -208,7 +208,10 @@ type deleteObjectsRequest struct {
 }
 
 type deleteObjectItem struct {
-	Key string `xml:"Key"`
+	ETag             *string
+	LastModifiedTime *string
+	Size             *string
+	Key              string `xml:"Key"`
 }
 
 type completeMultipartUploadRequest struct {

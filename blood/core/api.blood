@@ -74,27 +74,46 @@ pub fn Store.put_cache_object(mut s: Store, bucket: str, key: str, data: Vec<u8>
             return .Err(publication_error())
         }
     }
-    let seen = Set.new<str>()
-    for victim in victims {
-        let obj: view ObjectEntry = lookup_object(s.state, victim.0, victim.1)?
-        if (victim.0 == bucket && victim.1 == key) || obj.meta.version_id != victim.2 ||
-            !seen.insert("${victim.0}/${victim.1}") { return .Err(publication_error()) }
-    }
+    verify_cache_victims(s.state, victims, bucket, key)?
     let stored = stow_blood.put_object(mut s.state, bucket, key, data, opts)?
-    // Distinct validated keys cannot disappear under exclusive access.
-    // Re-resolve each index after swaps. Never publish a partial plan.
-    for victim in victims {
-        if stow_blood.delete_object(mut s.state, victim.0, victim.1) is .Err(_) {
-            s.state.reopen_required = true
-            return .Err(reopen_error())
-        }
-    }
+    retire_cache_victims(mut s.state, victims)?
     if discard && stow_blood.delete_object(mut s.state, bucket, key) is .Err(_) {
         s.state.reopen_required = true
         return .Err(reopen_error())
     }
     persist_state(mut s.state)?
     .Ok(move stored)
+}
+
+/// Publish the entire prewarm/reopen sweep as one snapshot.
+pub fn Store.evict_cache_objects(mut s: Store, victims: Vec<(str, str, str)>) -> Result<(), StoreError> needs { std.sys.Fs } {
+    if victims.is_empty() { return .Ok(()) }
+    check_mutable(s.state)?
+    verify_cache_victims(s.state, victims, "", "")?
+    retire_cache_victims(mut s.state, victims)?
+    persist_state(mut s.state)
+}
+
+priv fn verify_cache_victims(state: StoreState, victims: Vec<(str, str, str)>, bucket: str, key: str) -> Result<(), StoreError> {
+    let seen = Set.new<str>()
+    for victim in victims {
+        let obj: view ObjectEntry = lookup_object(state, victim.0, victim.1)?
+        if (victim.0 == bucket && victim.1 == key) || obj.meta.version_id != victim.2 ||
+            !seen.insert("${victim.0}/${victim.1}") { return .Err(publication_error()) }
+    }
+    .Ok(())
+}
+
+priv fn retire_cache_victims(mut state: StoreState, victims: Vec<(str, str, str)>) -> Result<(), StoreError> {
+    // Distinct validated keys cannot disappear under exclusive access.
+    // Re-resolve each index after swaps. Never publish a partial plan.
+    for victim in victims {
+        if stow_blood.delete_object(mut state, victim.0, victim.1) is .Err(_) {
+            state.reopen_required = true
+            return .Err(reopen_error())
+        }
+    }
+    .Ok(())
 }
 
 pub fn Store.get_object(s: Store, bucket: str, key: str) -> Result<ObjectEntry, StoreError> needs { std.sys.Fs } {

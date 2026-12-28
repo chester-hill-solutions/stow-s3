@@ -234,23 +234,21 @@ func PaginateParts(items []PartInfo, opts ListPartsOptions) *ListPartsResult {
 	return result
 }
 
-func afterLiveUpload(items []MultipartUpload, opts MultipartListOptions) int {
+func afterLiveUpload(items []MultipartUpload, opts MultipartListOptions) (int, error) {
 	if opts.KeyMarker == "" || opts.UploadIDMarker == "" {
-		return 0
+		return 0, nil
 	}
-	return 1 + slices.IndexFunc(items, func(u MultipartUpload) bool {
+	// An opaque ID cannot recover initiation order once its upload is gone.
+	index := slices.IndexFunc(items, func(u MultipartUpload) bool {
 		return u.Key == opts.KeyMarker && u.UploadID == opts.UploadIDMarker
 	})
-}
-
-func afterUploadMarker(u MultipartUpload, opts MultipartListOptions, live bool) bool {
-	if u.Key != opts.KeyMarker {
-		return u.Key > opts.KeyMarker
+	if index < 0 || !strings.HasPrefix(opts.KeyMarker, opts.Prefix) {
+		return 0, ErrInvalidUploadMarker
 	}
-	return live || (opts.UploadIDMarker != "" && u.UploadID > opts.UploadIDMarker)
+	return index + 1, nil
 }
 
-func PaginateMultipartUploads(items []MultipartUpload, opts MultipartListOptions) *MultipartListResult {
+func PaginateMultipartUploads(items []MultipartUpload, opts MultipartListOptions) (*MultipartListResult, error) {
 	maxUploads := maxUploadsOrDefault(opts.MaxUploads)
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].Key != items[j].Key {
@@ -269,7 +267,10 @@ func PaginateMultipartUploads(items []MultipartUpload, opts MultipartListOptions
 		UploadIDMarker: opts.UploadIDMarker,
 		MaxUploads:     maxUploads,
 	}
-	start := afterLiveUpload(items, opts)
+	start, err := afterLiveUpload(items, opts)
+	if err != nil {
+		return nil, err
+	}
 	var lastKey, lastID string
 	for _, upload := range items[start:] {
 		if !strings.HasPrefix(upload.Key, opts.Prefix) {
@@ -280,7 +281,7 @@ func PaginateMultipartUploads(items []MultipartUpload, opts MultipartListOptions
 			if group <= opts.KeyMarker || group == lastKey {
 				continue
 			}
-		} else if !afterUploadMarker(upload, opts, start != 0) {
+		} else if upload.Key < opts.KeyMarker || (upload.Key == opts.KeyMarker && start == 0) {
 			continue
 		}
 		if len(result.Uploads)+len(result.CommonPrefixes) == maxUploads {
@@ -296,7 +297,7 @@ func PaginateMultipartUploads(items []MultipartUpload, opts MultipartListOptions
 			lastKey, lastID = upload.Key, upload.UploadID
 		}
 	}
-	return result
+	return result, nil
 }
 
 // PaginateObjects applies ListObjectsV2 continuation/delimiter/max-keys semantics

@@ -359,6 +359,10 @@ func (s *Server) handleDeleteObjects(ctx context.Context, w http.ResponseWriter,
 	}
 	keys := make([]string, 0, len(req.Objects))
 	for _, o := range req.Objects {
+		if o.ETag != nil || o.LastModifiedTime != nil || o.Size != nil {
+			writeError(w, r, s3Error{Code: "NotImplemented", Message: "Conditional batch deletion is unsupported", Resource: "/" + bucket, StatusCode: http.StatusNotImplemented})
+			return
+		}
 		keys = append(keys, o.Key)
 	}
 	deleted, err := s.store.DeleteObjects(ctx, bucket, keys)

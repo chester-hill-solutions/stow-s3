@@ -131,6 +131,7 @@ var storageErrorCases = []storageErrorCase{
 	{storage.ErrObjectUncertain, "InternalError", "The object could not be read, so its state is unknown; verify the outcome before retrying", http.StatusInternalServerError},
 	{storage.ErrBucketNotEmpty, "BucketNotEmpty", "The bucket you tried to delete is not empty", http.StatusConflict},
 	{storage.ErrInvalidKey, "InvalidArgument", "Invalid object key", http.StatusBadRequest},
+	{storage.ErrInvalidUploadMarker, "InvalidArgument", storage.ErrInvalidUploadMarker.Error(), http.StatusBadRequest},
 	{storage.ErrInvalidPart, "InvalidPart", "One or more of the specified parts could not be found", http.StatusBadRequest},
 	{storage.ErrEntityTooSmall, "EntityTooSmall", "Your proposed upload is smaller than the minimum allowed object size", http.StatusBadRequest},
 	{storage.ErrUploadNotFound, "NoSuchUpload", "The specified multipart upload does not exist", http.StatusNotFound},
@@ -186,6 +187,9 @@ func mapStorageError(err error, resource string) s3Error {
 			Resource:   resource,
 			StatusCode: http.StatusInternalServerError,
 		}
+	}
+	if errors.Is(err, runthrough.ErrUpstreamListing) {
+		return s3Error{Code: "BadGateway", Message: runthrough.ErrUpstreamListing.Error(), Resource: resource, StatusCode: http.StatusBadGateway}
 	}
 	if upstreamErr := upstreamFailure(err, resource); upstreamErr != nil {
 		return *upstreamErr

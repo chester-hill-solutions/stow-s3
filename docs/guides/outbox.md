@@ -36,6 +36,22 @@ If Stow cannot establish a baseline, the local mutation commits but does not pro
 Local data stays available. Resolve a conflict by choosing what to publish;
 retrying the same condition cannot resolve it.
 
+### What the caller knows
+
+If delivery fails after a confirmed local commit, Stow returns
+`500 InternalError` with “local mutation completed”. Embedded Go callers
+can use `errors.Is(err, stow.ErrMutationCommitted)`. Disable automatic client retries
+when investigating: replaying a PUT can create another local version.
+Inspect both copies and `/_stow/inspect` first. A terminal 403 requires
+access repair; a terminal 412 requires reconciling the competing version.
+Resolve the cause before discarding an entry. A 429 or 503 remains pending;
+allow scheduled delivery before requesting a manual retry.
+
+A lost client response or uncertain local publication provides no such
+confirmation. Preserve the journal, reopen the same store, check the
+local version and any prepared intent, and compare the upstream before
+issuing a new mutation. Never discard a prepared intent to force a retry.
+
 ## Retry and lost replies
 
 Filesystem outbox updates return an error if journal replacement cannot complete its durability fence.

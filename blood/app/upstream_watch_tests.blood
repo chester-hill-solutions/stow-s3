@@ -354,7 +354,7 @@ test "overlap omissions evict parent cache rows before offline delimiter walks" 
         assert last.prefix == parent.prefix && last.token == "A"
         runthrough_watch_apply_page(mut rt, "bucket", last.prefix, paginate_objects([], opts), 200)
         assert rt.watch_deleted == 2 && rt.watch_scans == 2
-        assert runthrough_list_page(rt, "bucket", opts).key_count == 2
+        assert runthrough_list_page(rt, "bucket", opts)?.key_count == 2
 
         let loaded = watch_test_scheduler()
         loaded.offline = true
@@ -366,14 +366,14 @@ test "overlap omissions evict parent cache rows before offline delimiter walks" 
         opts.prefix = child.prefix.clone()
         opts.delimiter = "/"
         opts.max_keys = 1
-        let page = runthrough_list_page(loaded, "bucket", opts)
+        let page = runthrough_list_page(loaded, "bucket", opts)?
         assert page.key_count == 1 && !page.is_truncated && page.common_prefixes.is_empty()
         assert page.objects[0].key == "docs/sub/z"
         let local = paginate_objects([watch_test_meta(gone, "local", 1)], opts)
         let merged = rt_merge_pages(move local, move page, opts)
         assert merged.is_truncated && merged.next_continuation_token == "docs/sub/gone/"
         opts.continuation_token = merged.next_continuation_token.clone()
-        let tail = runthrough_list_page(loaded, "bucket", opts)
+        let tail = runthrough_list_page(loaded, "bucket", opts)?
         assert tail.key_count == 1 && tail.objects[0].key == "docs/sub/z" && !tail.is_truncated
     }
 }

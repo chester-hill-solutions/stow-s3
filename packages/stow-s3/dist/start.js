@@ -213,8 +213,7 @@ async function createStartupBuckets(instance, buckets, remainingStartupMs, signa
 export async function startStow(options = {}) {
     return (await startStowWithReady(options)).instance;
 }
-// Both flags request recursive deletion. The marker records initialization
-// only; unrelated files and data in active use can also be removed.
+// A reset flag requests a fresh path. Never remove a caller's directory.
 async function resetDataDirIfRequested(options, dataDir, signal) {
     if (options.resetOwnedData || options.cleanSlate) {
         checkCancellation(signal);

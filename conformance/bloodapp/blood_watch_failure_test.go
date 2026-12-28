@@ -76,7 +76,7 @@ func TestBloodWatchInterruptedXML(t *testing.T) {
 
 func watchDeleteOrigin(t *testing.T, keys ...string) (string, *s3.Client) {
 	t.Helper()
-	endpoint, creds := startTestUpstream(t)
+	endpoint, creds := startDeleteOrigin(t)
 	up := s3TestClient(endpoint, creds.AccessKeyID, creds.SecretAccessKey)
 	bloodClientCreateBucket(t, t.Context(), up, "bucket")
 	for _, key := range keys {

@@ -15,7 +15,7 @@ func (s pagedUploadStore) ListMultipartUploads(_ context.Context, bucket string,
 	return storage.PaginateMultipartUploads([]storage.MultipartUpload{
 		{Bucket: bucket, Key: "same", UploadID: "z"},
 		{Bucket: bucket, Key: "same", UploadID: "a", Initiated: time.Unix(1, 0)},
-	}, opts), nil
+	}, opts)
 }
 
 func (s pagedUploadStore) ListParts(context.Context, string) ([]storage.PartInfo, error) {

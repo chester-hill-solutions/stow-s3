@@ -384,3 +384,101 @@ test "atomic cache admission refused snapshot leaves index and baseline intact" 
         assert std.bytes.eq(rt.cache.get_object("bucket", "key")?.data, "abcdef")
     }
 }
+
+test "prewarm refuses a substituted second victim without retiring the first" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let rt = offline_fixture()?
+        rt.max_objects = 1
+        rt.outbox_path = "/cache/outbox.json"
+        let entry = rt.cache.get_object("bucket", "key")?
+        runthrough_hold_evictions(mut rt)
+        runthrough_cache_put(mut rt, "bucket", "second", entry)?
+        runthrough_cache_put(mut rt, "bucket", "third", entry)?
+        rt.entries[0].accessed_ns = -2
+        rt.entries[1].accessed_ns = -1
+        let image = std.sys.Fs.read("/cache/state.json")?
+        let journal = std.sys.Fs.read(rt.outbox_path)?
+        let path = body_path("/cache", "bucket", "second")
+        std.sys.Fs.rename(path, "/cache/saved")?
+        std.sys.Fs.write(path, entry.data)?
+        assert runthrough_release_evictions(mut rt).is_err()
+        assert rt.evictions == 0 && rt.entries.len() == 3
+        assert std.bytes.eq(image, std.sys.Fs.read("/cache/state.json")?)
+        assert std.bytes.eq(journal, std.sys.Fs.read(rt.outbox_path)?)
+        assert std.bytes.eq(entry.data, std.sys.Fs.read(path)?)
+        assert std.bytes.eq(entry.data, rt.cache.get_object("bucket", "key")?.data)
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.rename("/cache/saved", path)?
+        rt_evict(mut rt)?
+        assert rt.evictions == 2 && rt.entries.len() == 1 && rt.entries[0].key == "third"
+    }
+}
+
+priv layer PrewarmSweepCut: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn setup() fails { std.sys.IoError } {
+        if admission_store().is_err() { fail std.sys.io(.Invalid, "setup") }
+    }
+    fn run() fails { std.sys.IoError } {
+        if reopen_limited_cache().is_err() { fail std.sys.io(.Invalid, "sweep") }
+    }
+    fn verify() -> bool {
+        let .Ok(store) = Store.open_filesystem("cache") else { return false }
+        let rows = store.list_objects("bucket", ListOptions.default())
+        let other = store.list_objects("other", ListOptions.default())
+        let .Ok(a) = rows else { return false }
+        let .Ok(b) = other else { return false }
+        let count = a.key_count + b.key_count
+        if count != 3 && count != 1 { return false }
+        for page in [a, b] {
+            for obj in page.objects {
+                if store.verify_object_body(obj.bucket, obj.key).is_err() { return false }
+            }
+        }
+        reopen_limited_cache().is_ok()
+    }
+}
+
+priv fn reopen_limited_cache() -> Result<(), StoreError> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let rt = rt_new(Store.open_filesystem("cache")?)
+    rt.cache_dir = "cache"
+    rt.max_objects = 1
+    runthrough_reconcile_cache(mut rt)?
+    if rt.entries.len() != 1 { return .Err(rt_unproved_body()) }
+    rt_verify_cached(rt, 0)
+}
+
+test "interrupted prewarm recovery publishes all evictions or none" {
+    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, PrewarmSweepCut } {
+        std.sim.sim_fs_cut_sweep()?
+    }
+    assert sweep.baseline() && sweep.checks() > 2 * sweep.edges() && sweep.edges() > 8
+    assert sweep.passed()
+}
+
+test "interrupted over-budget prewarm is reconciled before offline use" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let rt = rt_new(Store.open_filesystem("/cache")?)
+        rt.cache_dir = "/cache"
+        rt.outbox_path = "/cache/outbox.json"
+        rt.max_bytes = 4096
+        runthrough_hold_evictions(mut rt)
+        let entry = ObjectEntry { data: Vec.filled<u8>(2048, 65), meta: empty_meta() }
+        entry.meta.size = 2048
+        entry.meta.etag = "origin"
+        for key in ["a", "b", "c", "d", "e"] {
+            runthrough_cache_put(mut rt, "bucket", key, entry)?
+        }
+        assert rt.entries.len() == 5
+        let journal = std.sys.Fs.read(rt.outbox_path)?
+        let loaded = rt_new(Store.open_filesystem("/cache")?)
+        loaded.cache_dir = "/cache"
+        loaded.max_bytes = 4096
+        loaded.offline = true
+        runthrough_reconcile_cache(mut loaded)?
+        assert loaded.entries.len() == 2 && loaded.evictions == 3
+        for e in loaded.entries {
+            assert std.bytes.eq(entry.data, loaded.cache.get_object(e.bucket, e.key)?.data)
+        }
+        assert std.bytes.eq(journal, std.sys.Fs.read(rt.outbox_path)?)
+    }
+}

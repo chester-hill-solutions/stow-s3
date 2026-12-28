@@ -254,7 +254,10 @@ priv fn op_list_uploads(uploads: Vec<UploadEntry>, bucket: str, query: str) -> h
         upload_id_marker: query_str(query, "upload-id-marker"),
         max_uploads: query_u64(query, "max-uploads", 0u64),
     }
-    let result = upload_page(uploads, bucket, opts)
+    let result = match upload_page(uploads, bucket, opts) {
+        .Ok(page) => page,
+        .Err(e) => return store_error_response(e, resource_of(bucket, "")),
+    }
     http.Response.text(200, list_uploads_xml(bucket, result)).with_content_type("application/xml")
 }
 

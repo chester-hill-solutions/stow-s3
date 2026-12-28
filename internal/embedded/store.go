@@ -409,7 +409,7 @@ func (a multipartAdapter) ListMultipartUploads(ctx context.Context, bucket strin
 	for _, upload := range uploads {
 		items = append(items, *uploadMetaOf(upload))
 	}
-	return storage.PaginateMultipartUploads(items, opts), nil
+	return storage.PaginateMultipartUploads(items, opts)
 }
 
 func partInfoOf(part Part) *storage.PartInfo {

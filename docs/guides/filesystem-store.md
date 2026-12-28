@@ -116,6 +116,26 @@ or successfully opening an older Blood snapshot. It blocks 0.4.4 from creating
 a `buckets/` directory. Keep this file. Untouched RC4 directories lack it.
 The current Go filesystem backend also refuses `state.json` before initialization.
 
+## Copied Blood stores and ownership
+
+Stop all native and embedded writers before moving or copying data. Use
+one writer version at a time. Preserve the directory lock, publication
+journal, snapshot, bodies, staged parts, receipts and pending operations
+together. Never remove a lock to open a second writer.
+
+A byte-for-byte copy can have different file identities. A verified read
+does not grant permission to replace, retire or delete the file. Stow
+refuses operations that need missing ownership evidence. A pending recovery
+can also prevent open. Preserve the copy and the original, including any
+unexpected files. Restore the exact original files on the stopped source
+when available. Do not edit a snapshot, manufacture a marker or rebind a
+receipt to adopt the copy. There is no supported in-place adoption or
+managed reset. Keep managed reset experiments on synthetic data only.
+
+Use the offline migration above only for a supported 0.4.4 source copy.
+A Blood directory cannot be converted by that command. Reconcile unknown
+outcomes and retained work before moving to any replacement.
+
 ## The 0.4.4 and Go filesystem data directory
 
 `internal/storage/fs` implements `storage.Store` and owns the entire directory.
@@ -168,8 +188,9 @@ directory or whether it contains unrelated data. Check the contents before
 any reset or removal. The legacy startup routine also removes files with
 names that start with `.tmp-` throughout the tree.
 
-The Go backend can start without writing the marker. An absent marker
-blocks automatic cleanup. `scripts/check-version.mjs` checks that Go and
+The Go backend can start without writing the marker. The TypeScript reset
+helper refuses existing paths regardless of the marker.
+`scripts/check-version.mjs` checks that Go and
 `packages/stow-s3/src/ownership.ts` agree on its name.
 
 ## Durability capabilities are platform-gated

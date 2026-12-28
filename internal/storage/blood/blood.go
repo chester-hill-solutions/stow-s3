@@ -245,6 +245,7 @@ var storageSentinels = map[string]error{
 	"BucketExists":             storage.ErrBucketExists,
 	"ObjectNotFound":           storage.ErrObjectNotFound,
 	"InvalidKey":               storage.ErrInvalidKey,
+	"InvalidUploadMarker":      storage.ErrInvalidUploadMarker,
 	"InvalidUpload":            storage.ErrInvalidUpload,
 	"InvalidPart":              storage.ErrInvalidPart,
 	"ObjectUncertain":          storage.ErrObjectUncertain,

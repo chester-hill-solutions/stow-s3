@@ -142,7 +142,7 @@ priv fn rt_process(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mu
     if sent.is_ok() && e.operation == "delete" && !rt_watch_deleted(mut rt, e.bucket, e.key) {
         sent = .Err(StoreError { code: "InternalError", message: rt.watch_last_error.clone() })
     }
-    let report_failure = false
+    let delivered = sent.is_ok()
     match sent {
         .Ok(etag) => {
             let deleted = e.operation == "delete"
@@ -152,9 +152,6 @@ priv fn rt_process(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mu
         },
         .Err(err) => {
             let terminal = rt_outbox_error_terminal(err)
-            // Mirror callerFacingPropagationError: a client can act on a
-            // conflict or transient failure. An operator retry reports all errors.
-            report_failure = retry || !terminal || err.code == "PreconditionFailed"
             if terminal { let _ = rt_refresh_upstream_state(mut rt, e.bucket, e.key) }
             rt.outbox[index].claim_owner = ""
             rt.outbox[index].claim_until = ""
@@ -168,7 +165,7 @@ priv fn rt_process(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mu
             rt.outbox_last_error = err.message.clone()
         },
     }
-    outbox_persist(mut rt) && !report_failure
+    outbox_persist(mut rt) && delivered
 }
 
 priv fn runthrough_retry_outbox(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mutex<StoreState>>) -> bool needs { std.sys.Fs, std.sys.Clock, http.Client, std.sys.Process } {

@@ -270,12 +270,13 @@ priv fn rt_merge_pages(move first: ListResult, move second: ListResult, opts: Li
 
 /// Our continuation is the last merged key. It may exist only locally, so
 /// pass it upstream as StartAfter and keep provider tokens within this call.
-priv fn runthrough_list_page(rt: RunthroughRuntime, bucket: str, opts: ListOptions) -> ListResult needs { std.sys.Clock, http.Client } {
-    if !rt_bucket_allowed(rt, bucket) { return paginate_objects([], opts) }
+priv fn runthrough_list_page(rt: RunthroughRuntime, bucket: str, opts: ListOptions) -> Result<ListResult, StoreError> needs { std.sys.Clock, http.Client } {
+    if !rt_bucket_allowed(rt, bucket) { return .Ok(paginate_objects([], opts)) }
     if runthrough_watch_page(rt, bucket, opts) is .Some(watched) {
-        return rt_merge_pages(move watched, rt_cached_page(rt, bucket, opts, std.time.wall_ns()), opts)
+        return .Ok(rt_merge_pages(move watched, rt_cached_page(rt, bucket, opts, std.time.wall_ns()), opts))
     }
-    if rt.offline { return rt_cached_page(rt, bucket, opts, std.time.wall_ns()) }
+    if rt.offline { return .Ok(rt_cached_page(rt, bucket, opts, std.time.wall_ns())) }
+    let failure = StoreError { code: "BadGateway", message: "Upstream listing failed or made no progress; retry the listing" }
     // A provider group may contain only deleted children. Request raw keys
     // while a matching tombstone exists and project groups after filtering.
     let filter = for e in rt.outbox {
@@ -291,12 +292,24 @@ priv fn runthrough_list_page(rt: RunthroughRuntime, bucket: str, opts: ListOptio
             continuation_token: token.clone(), max_keys: if filter { WATCH_PAGE_KEYS } else { opts.max_keys - page.key_count },
             start_after: if token == "" { after.clone() } else { "" },
         }
-        let .Ok(next) = upstream_list(rt.upstream, bucket, request) else { return rt_cached_page(rt, bucket, opts, std.time.wall_ns()) }
+        let .Ok(next) = upstream_list(rt.upstream, bucket, request) else { return .Err(failure) }
+        if next.is_truncated && (next.next_continuation_token == "" || next.next_continuation_token == token || next.key_count == 0) {
+            return .Err(failure)
+        }
+        // Contents and groups are separately ordered and can interleave.
+        let last = previous.clone()
+        for item in next.objects {
+            if item.key <= last { return .Err(failure) }
+            last = item.key.clone()
+        }
+        for prefix in next.common_prefixes {
+            if prefix <= previous { return .Err(failure) }
+            previous = prefix.clone()
+        }
+        if last > previous { previous = move last }
         if filter {
             let batch: Vec<ObjectMeta> = []
             for item in next.objects {
-                if item.key <= previous { return rt_cached_page(rt, bucket, opts, std.time.wall_ns()) }
-                previous = item.key.clone()
                 if !rt_pending_delete(rt, bucket, item.key) { batch.push(clone_meta(item)) }
             }
             page = rt_fold_window(move page, mut batch, opts)
@@ -308,10 +321,7 @@ priv fn runthrough_list_page(rt: RunthroughRuntime, bucket: str, opts: ListOptio
             page.is_truncated = next.is_truncated
             if !next.is_truncated || page.key_count >= opts.max_keys { break }
         }
-        if next.key_count == 0 || next.next_continuation_token == "" || next.next_continuation_token == token {
-            return rt_cached_page(rt, bucket, opts, std.time.wall_ns())
-        }
         token = next.next_continuation_token.clone()
     }
-    page
+    .Ok(move page)
 }

@@ -462,7 +462,7 @@ func (s *MemoryStore) ListMultipartUploads(_ context.Context, bucket string, opt
 	for _, upload := range b.multipart {
 		uploads = append(uploads, CloneMultipartUpload(upload.upload))
 	}
-	return PaginateMultipartUploads(uploads, opts), nil
+	return PaginateMultipartUploads(uploads, opts)
 }
 
 func (s *MemoryStore) findMultipart(uploadID string) (*memMultipart, *memBucket, bool) {

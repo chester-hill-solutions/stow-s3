@@ -276,6 +276,14 @@ priv fn decode_copy(req: http.Request, headers: Vec<RawHeader>, resource: str) -
 }
 
 priv fn check_s3_headers(req: http.Request, op: S3Op, bucket: str, key: str) -> Option<http.Response> {
+    if op is .DeleteObject || op is .DeleteObjects || op is .CompleteUpload {
+        for name in ["If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since",
+                     "x-amz-if-match-size", "x-amz-if-match-last-modified-time"] {
+            if header_present(req, name) {
+                return .Some(error_response(501, "NotImplemented", "Conditional deletion and multipart completion are unsupported", resource_of(bucket, key)))
+            }
+        }
+    }
     let kms: str = header(req, "X-Amz-Server-Side-Encryption")
     if std.text.eq_ignore_ascii_case(kms, "aws:kms") || std.text.eq_ignore_ascii_case(kms, "aws:kms:dsse") {
         return Option<http.Response>.Some(error_response(400u16, "InvalidArgument", "KMS encryption is not supported", resource_of(bucket, key)))

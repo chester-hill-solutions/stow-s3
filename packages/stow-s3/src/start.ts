@@ -259,8 +259,7 @@ export interface StowStartup {
   ready: StowReady;
 }
 
-// Both flags request recursive deletion. The marker records initialization
-// only; unrelated files and data in active use can also be removed.
+// A reset flag requests a fresh path. Never remove a caller's directory.
 async function resetDataDirIfRequested(options: StartOptions, dataDir: string, signal?: AbortSignal): Promise<void> {
   if (options.resetOwnedData || options.cleanSlate) {
     checkCancellation(signal);

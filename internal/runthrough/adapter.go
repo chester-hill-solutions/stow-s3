@@ -346,7 +346,7 @@ func (a *Adapter) PutObject(ctx context.Context, bucket, key string, body io.Rea
 		if _, err := a.commitPreparedIntent(prepared, objectVersion(meta)); err != nil {
 			return meta, storage.CommittedError(err)
 		}
-		if err := callerFacingPropagationError(a.completeIntentLocked(ctx, prepared)); err != nil {
+		if err := a.completeIntentLocked(ctx, prepared); err != nil {
 			return meta, storage.CommittedError(err)
 		}
 	}
@@ -452,22 +452,28 @@ func (a *Adapter) ListObjectsV2(ctx context.Context, bucket string, opts storage
 	if err != nil {
 		return nil, err
 	}
-	if !a.upstreamEnabled(bucket, opts.Prefix) {
-		cacheItems, cacheErr := a.listCacheItems(ctx, bucket, opts.Prefix)
-		if cacheErr != nil {
-			return nil, cacheErr
+	var remote []storage.ObjectMeta
+	if a.upstreamEnabled(bucket, opts.Prefix) {
+		remote, err = listAllObjects(ctx, a.upstream, bucket, opts.Prefix)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrUpstreamListing, err)
 		}
-		return storage.PaginateObjects(mergeObjectLists(localItems, cacheItems), opts), nil
+	} else {
+		remote, err = a.listCacheItems(ctx, bucket, opts.Prefix)
+		if err != nil {
+			return nil, err
+		}
 	}
-	upItems, upErr := listAllObjects(ctx, a.upstream, bucket, opts.Prefix)
-	if upErr == nil {
-		return storage.PaginateObjects(mergeObjectLists(localItems, upItems), opts), nil
+	var pending []OutboxEntry
+	if snapshot, ok := a.outbox.(SnapshotOutbox); ok {
+		pending, err = snapshot.PendingSnapshot()
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		pending = a.outbox.Pending()
 	}
-	cacheItems, cacheErr := a.listCacheItems(ctx, bucket, opts.Prefix)
-	if cacheErr != nil {
-		return nil, cacheErr
-	}
-	return storage.PaginateObjects(mergeObjectLists(localItems, cacheItems), opts), nil
+	return storage.PaginateObjects(mergeObjectLists(localItems, remote, bucket, pending), opts), nil
 }
 
 func (a *Adapter) listCacheItems(ctx context.Context, bucket, prefix string) ([]storage.ObjectMeta, error) {

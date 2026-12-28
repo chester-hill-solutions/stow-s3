@@ -1,28 +1,10 @@
 package runthrough
 
 import (
-	"errors"
 	"maps"
 
 	"github.com/chester-hill-solutions/stow-s3/internal/storage"
 )
-
-// callerFacingPropagationError decides what a direct mutation call returns when
-// propagation failed deterministically.
-//
-// The local write is authoritative, so a failure the caller cannot act on is
-// recorded on the outbox entry and reported as success: the caller must not be
-// told the object is missing when it was in fact written, and the failed
-// propagation is visible in the outbox and /_stow/inspect. A conflict is the
-// caller's decision to make and is surfaced; a transient failure is retryable
-// and is surfaced too. The retry worker deliberately does not use this — it
-// reports every failure so an operator can see it.
-func callerFacingPropagationError(err error) error {
-	if err == nil || IsTransientRetry(err) || errors.Is(err, ErrUpstreamConflict) {
-		return err
-	}
-	return nil
-}
 
 func isFirstPendingForKey(entries []OutboxEntry, target OutboxEntry) bool {
 	for _, entry := range entries {

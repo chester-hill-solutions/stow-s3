@@ -22,8 +22,7 @@ test "multipart live cursors follow initiation and break ties by ID" {
         opts.key_marker = "same"
         opts.upload_id_marker = "b"
         opts.max_uploads = 100
-        let .Ok(after) = list_multipart_uploads(s, "alpha", opts) else { assert false; return }
-        assert after.uploads.len() == 2 && after.uploads[0].upload_id == "z" && after.uploads[1].upload_id == "c"
+        assert list_multipart_uploads(s, "alpha", opts) is .Err(e) && e.code == "InvalidUploadMarker"
         opts.upload_id_marker = ""
         let .Ok(empty) = list_multipart_uploads(s, "alpha", opts) else { assert false; return }
         assert empty.uploads.is_empty()
@@ -67,7 +66,7 @@ test "multipart cursors compare instants across fractional precision and time zo
     let opts = ListUploadsOptions.default()
     opts.max_uploads = 1
     for index in [3u64, 2, 1, 4, 0] {
-        let page = upload_page(uploads, "", opts)
+        let .Ok(page) = upload_page(uploads, "", opts) else { assert false; return }
         assert page.uploads.len() == 1
         assert page.uploads[0].upload_id == uploads[index].upload_id
         assert page.uploads[0].initiated == uploads[index].initiated
@@ -86,7 +85,7 @@ test "malformed upload times sort after valid instants by raw value then ID" {
         u.initiated = row.1.clone()
         uploads.push(move u)
     }
-    let page = upload_page(uploads, "", ListUploadsOptions.default())
+    let .Ok(page) = upload_page(uploads, "", ListUploadsOptions.default()) else { assert false; return }
     assert page.uploads.len() == 4
     assert page.uploads[0].upload_id == "z" && page.uploads[1].upload_id == "e"
     assert page.uploads[2].upload_id == "c" && page.uploads[3].upload_id == "d"

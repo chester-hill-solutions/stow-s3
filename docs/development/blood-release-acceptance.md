@@ -47,12 +47,17 @@ An independent reviewer repeats the decisive test. Keep changes individually rev
 ## Compatibility decisions
 
 Record the choice, affected readers, supported versions, refusal behavior and rollback before implementing each disputed behavior.
-The following are recommendations. The maintainer decides changes to existing promises.
+The approved policies for this checkout are recorded below. Other recommendations still need a maintainer decision.
+
+- Refuse destructive reset and implicit adoption. Keep legacy migration copy-only and managed reset synthetic-only.
+- Refuse unsupported DELETE and completion conditions before mutation. Fail incomplete live listings with 502.
+- Warn of local commit on mirror failure, including terminal rejection. Keep the durable recovery entry.
+- Permit prewarm overage during a batch. Publish all planned evictions together on outer release or reopen, or refuse safely.
 
 | Decision and owner | Recommendation | If unresolved |
 | --- | --- | --- |
 | Disk identity and downgrade · Storage | Prove ownership in the store that published the file. Require explicit verified conversion when copies lose identity. Test old writers against stopped copies with outstanding work. | Preserve uncertain files and recovery records. Block the affected mutation or conversion. Never silently upgrade or discard retirement state. |
-| Missing multipart marker · Multipart | Preserve public marker fields and existing upload IDs. Reconcile [S3 initiation order and the lexical ID condition](https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListMultipartUploads.html), including ties. Compare retaining ordering evidence with a documented restart response when position is unknowable. | Keep the listing fix blocked. A lexical fallback after abort can skip data; a restart response needs explicit compatibility approval. |
+| Missing multipart marker · Multipart | Approved: preserve IDs and require a restart with `400 InvalidArgument` if the key and ID no longer establish the position. | Reject silent lexical fallback. See the [multipart contract](../contracts/compat-contract.md). |
 | Shared host writes · WASM | First qualify an exclusive owner enforced at the backing store across bridges. Support simultaneous writers only where the store can check current usage, predicates and publication atomically. | Refuse a writable configuration whose ownership cannot be enforced. Describe any narrowed support before release. A JavaScript queue cannot exclude another bridge. |
 | Native TLS · HTTP | Reconcile [ADR 0021](../adr/0021-remote-exposure-requires-consent.md) with the [launcher guide](../running-and-probing.md#serving-beyond-loopback) and `blood/app/main.blood:808–941`. The ADR assigns TLS to the host; Blood exposes TLS flags. | Keep loopback as the default. For every remote bind retain explicit consent, operator credentials and an admin token. Require a documented transport scope before stable promotion. The pinned package warns that TLS and cryptography are unaudited and pre-alpha. |
 | Verified HEAD · Clients and Storage | Review [ADR 0024](../adr/0024-multipart-checksums-are-object-state.md) before adding a checksum type to ordinary responses. Define which immutable versions can prove a full-object checksum. | Retain the verified GET fallback. This optimization can wait. |
@@ -460,7 +465,7 @@ gone and the parent and root still match their pinned identities. Preserve
 caller directories. Require cleanup errors in TypeScript and check Python
 warnings. Keep the temporary parent trusted: comparison and removal are
 separate operations. This protection gives no deletion authority to
-`.stow-owner` and does not repair explicit reset.
+`.stow-owner`. Explicit reset requires an absent path.
 
 #### How to interpret the private checks
 
@@ -726,9 +731,9 @@ journal validators, diagnostics and signed offline GETs after reopen.
 - Force two evictions and obstruct the second with an identical copy on a
   different inode. Test foreground fill and final prewarm release separately.
   For a foreground fill, require an unchanged snapshot and validator on
-  refusal. During prewarm release, record earlier removals, excess bytes,
-  missing JSON, refused startup and recovery after restoring the exact
-  original inode. Check a changed HEAD
+  refusal. On prewarm release, require zero partial removals. Verify refusal
+  on unsafe reopen, then restore the exact original inode and verify recovery.
+  Check a changed HEAD
   followed by a failed GET and by failed eviction. Compare the actual
   offline body with the journal even when the foreground call failed.
 - For `/_stow/inspect`, select by bucket and prefix, then oldest access,
@@ -751,10 +756,11 @@ journal validators, diagnostics and signed offline GETs after reopen.
   `--read-only`. Check reported capabilities against actual upstream
   traffic, local reads and write refusals. For both object LIST versions,
   fail the first and a later upstream page and inject incomplete XML.
-  Compare the complete key set even on a final `200` page.
+  Require `502 BadGateway` on failure and compare the full set after recovery.
 - For a mirrored PUT inject `403`, `412`, `429` and `503`. Compare the
   local reply, both copies and terminal versus pending entries before and
-  after restart. Check automatic delivery before invoking manual retry.
+  after restart. Require a `500` with a local commit warning. Check
+  automatic delivery before invoking manual retry.
 
 ### Client and mutation checks
 
@@ -765,8 +771,8 @@ journal validators, diagnostics and signed offline GETs after reopen.
 - On memory, filesystem and workspace stores test stale and matching
   destination conditions on DELETE and multipart completion. Include
   create-only completion against an existing key. Check bytes and part
-  availability even on success. Require a guarded operation to enforce
-  its condition or refuse it before mutation.
+  availability after refusal. Require `501 NotImplemented` after
+  authentication and before mutation, including guarded batch deletion.
 - Complete two parts with an incorrect full-object CRC64NVME, then retry
   the same upload with the correct value. Check prior bytes, staged parts,
   completion XML and headers, GET and HEAD, including filesystem reopen.
@@ -778,8 +784,9 @@ journal validators, diagnostics and signed offline GETs after reopen.
   Compare separate CLI processes, a fresh client and signed HTTP requests.
   A private change closing after an empty Expect PUT passed mixed CLI
   transfers but lost the second response in a split-write TLS pipeline.
-  Reject that change. Require two ordered responses for coalesced and
-  split requests before accepting a transport workaround.
+  Reject blanket closure. Request a reconnect only from AWS CLI 2.27.1
+  after an empty, nonchunked Expect PUT. Verify two ordered replies for split and
+  coalesced HTTP and TLS pipelines, including a nearby client version.
 - Check the published `finish.sh` example against each intended CLI.
   Pause writers and verify the checkpoint identifier, export, preview
   and restored file bytes. Record each step separately; a checkpoint

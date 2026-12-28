@@ -36,15 +36,11 @@ export interface StartOptions {
   region?: string;
   baseHost?: string;
   allowPublicAdmin?: boolean;
-  /**
-   * Recursively delete the data directory before startup. The marker records
-   * initialization only. Reset can delete unrelated files and active data.
-   * Stop all users and verify the entire directory is disposable first.
-   */
+  /** Require a new data directory. Existing paths are refused and preserved. */
   resetOwnedData?: boolean;
   /**
    * @deprecated Alias for {@link StartOptions.resetOwnedData}, kept because it
-   * shipped in 0.2.x. The same destructive reset warning applies.
+   * shipped in 0.2.x. The same new-directory requirement applies.
    */
   cleanSlate?: boolean;
   accessKey?: string;

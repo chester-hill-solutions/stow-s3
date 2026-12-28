@@ -182,10 +182,10 @@ use the prepared-workspace flow described above.
 Use a trusted temporary parent. In the clients in this checkout, cleanup
 requires confirmed shutdown, unchanged directory identities and an empty
 temporary directory. A supplied directory is preserved. Check TypeScript
-cleanup errors and Python warnings before manual cleanup. Avoid
-`resetOwnedData`, `cleanSlate` and the direct reset helper on data you need:
-ordinary startup can mark a pre-existing directory and reset can delete
-unrelated files, even while another server is running.
+cleanup errors and Python warnings before manual cleanup. Use a fresh path for `resetOwnedData`,
+`cleanSlate` or the direct reset helper. This checkout refuses existing
+paths. Older clients may recursively delete a marked directory even while
+another server is running.
 
 TypeScript:
 
@@ -270,8 +270,11 @@ checkable rather than a side effect of a timeout. `--offline=false` overrides an
 exported `STOW_OFFLINE=true` for one command.
 
 On upstream failure, an unexpired cached copy can still satisfy a read.
-An online LIST can return an incomplete page with status `200`. Check required
-keys individually before disconnecting.
+In this checkout, failed live LIST requests return `502`. Retry the same
+page after recovery. Earlier builds could return incomplete pages with `200`.
+Check required keys individually before disconnecting. A failed mirror
+delivery can return `500` after local commit. Check both copies and the
+outbox before retrying.
 
 ## Other shapes
 
@@ -301,7 +304,9 @@ pagination, range reads, conditional reads and writes, MD5/CRC32/CRC32C/CRC64NVM
 SHA-1/SHA-256 checksums, multipart uploads, presigned requests, SigV4. Direct
 stores support CRC64NVME for single objects and full-object multipart
 completion. Composite checksums and run-through completion checksum claims
-are unsupported.
+are unsupported. Conditional DELETE, batch deletion and multipart
+completion are refused in this checkout. If a multipart marker is gone,
+discard both markers and restart the listing.
 
 ## Reporting problems
 

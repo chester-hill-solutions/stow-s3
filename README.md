@@ -788,15 +788,15 @@ writes. See [offline configuration](docs/guides/run-through.md#working-with-the-
 
 ## Resetting a data directory
 
-**Reset can delete unrelated files or data in use by a running server.**
-Use a fresh, disposable directory for each test. Avoid `resetOwnedData: true`,
-its deprecated alias `cleanSlate`, and the exported `resetOwnedData()` helper
-on any path you need to preserve.
+The TypeScript `resetOwnedData` option, deprecated `cleanSlate` alias and
+direct `resetOwnedData()` helper in this checkout require an absent path.
+They refuse existing stores, empty directories and links without deleting
+anything. Choose a fresh path under a trusted parent. The check does not
+reserve the name.
 
-Ordinary startup can write `.stow-owner` in a pre-existing directory.
-The marker records initialization. It cannot prove who created every file
-or that all writers have stopped. Reset can run before the new server opens
-the store. Cancelling startup cannot undo a reset that has begun.
+Older clients can recursively delete marked directories before the server
+starts, even while another process holds the store lock. Upgrading only the
+binary cannot protect those callers. Avoid reset flags with older clients.
 
 <!-- repo-only:start -->
 See [ADR 0006](docs/adr/0006-owned-data-directory-reset.md).

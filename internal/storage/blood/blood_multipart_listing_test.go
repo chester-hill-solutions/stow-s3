@@ -3,6 +3,7 @@
 package blood
 
 import (
+	"errors"
 	"slices"
 	"testing"
 
@@ -46,5 +47,9 @@ func checkGroupedPages(t *testing.T, store storage.MultipartStore) {
 	}
 	if last.IsTruncated || len(last.CommonPrefixes) != 0 || len(last.Uploads) != 1 || last.Uploads[0].Key != "a/龍" {
 		t.Fatalf("after grouped marker: %+v", last)
+	}
+	opts.KeyMarker, opts.UploadIDMarker = "a/龍", "removed"
+	if page, err := store.ListMultipartUploads(ctx, "uploads", opts); !errors.Is(err, storage.ErrInvalidUploadMarker) || page != nil {
+		t.Fatalf("missing marker: %+v, %v", page, err)
 	}
 }

@@ -25,9 +25,8 @@ Start a private native S3 server, connect to an existing endpoint, or run a scop
 ## Errors
 
 - Startup can fail on cancellation, timeout, missing binaries or invalid readiness.
-- StowProtocolError exposes code; StowOwnershipError reports a failed path or marker check.
-- The marker records initialization only.
-- A reset can delete unrelated files or active data.
+- StowProtocolError exposes code; StowOwnershipError means reset could not verify a fresh data directory.
+- Choose an unused path under a trusted parent.
 - SDK object requests use S3 errors.
 - Workspace helpers reject failed commands.
 - If the callback and cleanup both fail, AggregateError lists the callback first and uses it as the cause.
@@ -1045,7 +1044,7 @@ const READY_PROTOCOL_VERSION: 1;
 
 ## resetOwnedData
 
-Recursively delete the requested directory after path and marker checks.
+Require an absent data directory without deleting any files.
 
 ```ts
 resetOwnedData(dataDir: string): Promise<void>
@@ -1253,8 +1252,8 @@ interface StartOptions {
 | `region` | `string \| undefined` | Yes | Region used for S3 signing; native default is us-east-1. |
 | `baseHost` | `string \| undefined` | Yes | Hostname used for virtual-hosted S3 requests. |
 | `allowPublicAdmin` | `boolean \| undefined` | Yes | Deprecated and ignored; admin-token rules still apply. |
-| `resetOwnedData` | `boolean \| undefined` | Yes | Recursively delete the data directory before startup. Stop all users and verify that every file is disposable. |
-| `cleanSlate` | `boolean \| undefined` | Yes | Deprecated alias for resetOwnedData with the same risk of data loss. |
+| `resetOwnedData` | `boolean \| undefined` | Yes | Require a fresh data directory. Existing paths are refused and preserved. |
+| `cleanSlate` | `boolean \| undefined` | Yes | Deprecated alias for resetOwnedData with the same fresh-path requirement. |
 | `accessKey` | `string \| undefined` | Yes | Configured S3 access key ID. |
 | `secretKey` | `string \| undefined` | Yes | Configured S3 signing secret. |
 | `mode` | `StowMode \| "auto" \| undefined` | Yes | Select local or run-through explicitly. Legacy auto does not select an upstream from credentials alone. |
@@ -1543,7 +1542,7 @@ type StowMode = "local" | "run-through";
 
 ## StowOwnershipError
 
-A reset was refused by the marker or protected-path checks.
+The requested reset could not prove the path was unused.
 
 ```ts
 class StowOwnershipError  extends Error {

@@ -69,6 +69,8 @@ priv fn error_status(code: str) -> u16 {
     if code == "InvalidArgument" || code == "InvalidBucketName" || code == "InvalidKey" || code == "InvalidPart" || code == "EntityTooSmall" || code == "ChecksumMismatch" || code == "InvalidUpload" || code == "InvalidSaveRequest" {
         return 400u16
     }
+    if code == "InvalidUploadMarker" { return 400 }
+    if code == "BadGateway" { return 502 }
     if code == "ChecksumTypeUnsupported" { return 501u16 }
     if code == "ChecksumError" {
         return 400u16
@@ -82,7 +84,7 @@ priv fn s3_error_code(code: str) -> str {
     if code == "ObjectNotFound" { return "NoSuchKey" }
     if code == "BucketExists" { return "BucketAlreadyOwnedByYou" }
     if code == "InvalidBucketName" { return "InvalidBucketName" }
-    if code == "InvalidKey" || code == "ChecksumError" { return "InvalidArgument" }
+    if code == "InvalidKey" || code == "InvalidUploadMarker" || code == "ChecksumError" { return "InvalidArgument" }
     if code == "UploadNotFound" || code == "NoSuchUpload" { return "NoSuchUpload" }
     if code == "EntityTooSmall" { return "EntityTooSmall" }
     if code == "InvalidPart" { return "InvalidPart" }

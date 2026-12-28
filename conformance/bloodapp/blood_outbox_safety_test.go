@@ -123,7 +123,7 @@ func TestBloodOutboxRecordsReadBaselineAcrossRestart(t *testing.T) {
 }
 
 func TestBloodOutboxPropagatesPublishedObjects(t *testing.T) {
-	endpoint, creds := startTestUpstream(t)
+	endpoint, creds := startDeleteOrigin(t)
 	ctx := t.Context()
 	up := s3TestClient(endpoint, creds.AccessKeyID, creds.SecretAccessKey)
 	bucket := aws.String("bucket")

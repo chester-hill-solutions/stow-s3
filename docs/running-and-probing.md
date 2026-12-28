@@ -15,14 +15,15 @@ Choose how to manage the server:
 | `stow-s3 serve --port 0` | A server you start and stop yourself | generated unless you pass them |
 | `stow-s3 serve --port 9000` | A fixed port you need | generated unless you pass them |
 
-**Protect existing data.** In this checkout, avoid the TypeScript
-`resetOwnedData` option, its `cleanSlate` alias and the exported
-`resetOwnedData()` helper on any directory you need. Ordinary startup
-can mark a pre-existing directory. Reset can delete unrelated files
-even while another server holds the lock. The TypeScript client in this
-checkout checks for an already-aborted signal before either reset option.
-Older clients can reset even then, and a later abort cannot undo deletion.
-Use a fresh, disposable directory for each test and stop all users before cleanup.
+The TypeScript `resetOwnedData` option, deprecated `cleanSlate` alias and
+direct `resetOwnedData()` helper in this checkout require an absent path.
+They refuse existing stores, empty directories and links without deleting
+anything. Choose a fresh path under a trusted parent. The check does not
+reserve the name.
+
+Older clients can recursively delete marked directories before the server
+starts, even while another process holds the store lock. Upgrading only the
+binary cannot protect those callers. Avoid reset flags with older clients.
 
 `--port 0` asks the OS for an ephemeral port.
 Read the scheme and bound port from readiness output. A requested fixed port can be unavailable.
@@ -192,18 +193,18 @@ Stow records the upstream condition and local version in the
 [durable outbox](guides/outbox.md) and checks for due retries at startup and
 every second. If an error says to verify the outcome before retrying, inspect
 the local object and `/_stow/inspect`: the local change may already be visible.
-Even a successful mirrored PUT can leave a terminal delivery error. Check
-[remote delivery](guides/run-through.md#check-both-copies-after-a-mirrored-put)
-separately. An [online listing](guides/run-through.md#can-i-rely-on-an-object-listing)
-can silently omit upstream keys.
+In this checkout a failed [mirror delivery](guides/run-through.md#check-both-copies-after-a-mirrored-put)
+after commit returns `500 InternalError` with “local mutation completed”.
+A failed [live listing](guides/run-through.md#can-i-rely-on-an-object-listing)
+returns `502 BadGateway`. Earlier builds could return success in either case.
 
 ## Verify writes and transfers
 
-In this checkout, use conditional PUT for a guarded replacement. Do not
-rely on destination `If-Match` or `If-None-Match` for `DeleteObject` or
-`CompleteMultipartUpload`. A stale condition can allow deletion or
-replacement of a newer object. A separate HEAD leaves a race. If you need
-that protection, exclude competing writers or defer the operation.
+Use conditional PUT for a guarded replacement. This checkout refuses
+conditions on DELETE, batch deletion and multipart completion with
+`501 NotImplemented` before changing objects or parts. Earlier builds
+could ignore the conditions. A separate HEAD leaves a race. Keep the
+condition in place until you can exclude competing writers.
 
 Direct memory, filesystem and workspace stores support `CRC64NVME`
 multipart checksums. Declare the algorithm at initiation and send the
@@ -214,7 +215,11 @@ checksum type, including for a checksummed single PUT. Composite checksums
 and run-through completion checksum claims return `501 NotImplemented`
 when the request otherwise passes admission.
 
-With AWS CLI 2.27.1, `s3 sync` or recursive `s3 cp` mixing empty and
+This checkout asks AWS CLI 2.27.1 to reconnect after an empty,
+nonchunked PUT with `Expect: 100-continue`. Other clients can reuse the
+connection and pipeline requests over HTTP and TLS.
+
+On earlier builds, AWS CLI 2.27.1 `s3 sync` or recursive `s3 cp` mixing empty and
 nonempty files can report a read timeout or an `'ETag'` error. Some or
 all files may already be stored. Serial transfers can also fail. Check
 destination keys, lengths and content against the source and inspect

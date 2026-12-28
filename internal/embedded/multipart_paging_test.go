@@ -29,4 +29,8 @@ func TestMultipartMarkerAdapter(t *testing.T) {
 	if len(page.Uploads) != 1 || page.Uploads[0].UploadID != "a" || !page.IsTruncated || page.NextUploadIDMarker != "a" {
 		t.Fatalf("unexpected page: %+v", page)
 	}
+	page, err = adapter.ListMultipartUploads(t.Context(), "alpha", storage.MultipartListOptions{KeyMarker: "a/key", UploadIDMarker: "removed"})
+	if err != storage.ErrInvalidUploadMarker || page != nil {
+		t.Fatalf("missing marker: %+v, %v", page, err)
+	}
 }

@@ -108,11 +108,8 @@ priv fn runthrough_reconcile_cache(mut rt: RunthroughRuntime) -> Result<(), Stor
 priv fn rt_evict(mut rt: RunthroughRuntime) -> Result<(), StoreError> needs { std.sys.Fs, std.sys.Clock } {
     // Reopen and the outermost prewarm release have no incoming version.
     let plan = rt_eviction_plan(rt, .None, std.time.wall_ns())?
-    for position in plan.swaps {
-        rt_delete_cached(mut rt, position)?
-        rt.evictions += 1
-    }
-    .Ok(())
+    rt.cache.evict_cache_objects(plan.victims)?
+    rt_apply_evictions(mut rt, plan)
 }
 
 pub fn runthrough_cache_put(mut rt: RunthroughRuntime, bucket: str, key: str, entry: ObjectEntry, prefetch: bool = false) -> Result<(), StoreError> needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
@@ -138,8 +135,7 @@ priv struct CacheAdmission {
 
 priv fn rt_plan_victim(rt: RunthroughRuntime, mut plan: CacheAdmission, fill: Option<(u64, u64)>, position: u64, j: u64) -> Result<(), StoreError> needs { std.sys.Fs } {
     plan.swaps.push(position)
-    let .Some((slot, _)) = fill else { return .Ok(()) }
-    if j == slot {
+    if fill is .Some((slot, _)) && j == slot {
         plan.discard = true
     } else {
         rt_verify_cached(rt, j)?
@@ -229,6 +225,10 @@ priv fn rt_fill_cache(mut rt: RunthroughRuntime, bucket: str, key: str, entry: O
         .Some(i) => rt.entries[i] = move item,
         .None => rt.entries.push(move item),
     }
+    rt_apply_evictions(mut rt, plan)
+}
+
+priv fn rt_apply_evictions(mut rt: RunthroughRuntime, plan: CacheAdmission) -> Result<(), StoreError> {
     for position in plan.swaps {
         let _ = rt.entries.swap_remove(position) ?? return .Err(rt_unproved_body())
         rt.evictions += 1

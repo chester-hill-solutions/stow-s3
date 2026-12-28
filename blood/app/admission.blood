@@ -64,6 +64,7 @@ priv struct RequestPermit {
     download: u64 = 0,
     previous: u64 = 0,
     unsent: bool = false,
+    reconnect: bool = false,
 }
 
 priv fn RequestPermit.held(p: RequestPermit) -> u64 { p.download + p.previous }
@@ -86,7 +87,7 @@ priv fn release_requests(admission: std.sync.Shared<HttpCapacity>, count: u64, b
     })
 }
 
-priv fn admit_head(mut state: PendingRequests, id: u64, admission: std.sync.Shared<HttpCapacity>) -> bool {
+priv fn admit_head(mut state: PendingRequests, id: u64, admission: std.sync.Shared<HttpCapacity>, reconnect: bool = false) -> bool {
     let previous = match state.requests.lookup(id) {
         .Some(p) => {
             if !(p.phase is .Writing) { return false }
@@ -99,7 +100,7 @@ priv fn admit_head(mut state: PendingRequests, id: u64, admission: std.sync.Shar
             0u64
         },
     }
-    state.requests.insert(id, RequestPermit { phase: .Reading, previous, unsent: previous != 0 })
+    state.requests.insert(id, RequestPermit { phase: .Reading, previous, reconnect, unsent: previous != 0 })
     true
 }
 
@@ -249,14 +250,23 @@ priv fn declared_too_large(req: http.Request, limit: u64) -> bool {
     }
 }
 
+// AWS CLI 2.27.1 reuses a cached early final response on the next
+// Expect upload. Only this non-pipelining client needs a fresh connection.
+priv fn reconnect_after_put(req: http.Request) -> bool {
+    if !(req.head.method is .Put) || !req.head.expect_continue || req.head.chunked || req.head.content_length != 0 { return false }
+    let agent = header(req, "User-Agent")
+    agent == "aws-cli/2.27.1" || agent.starts_with("aws-cli/2.27.1 ")
+}
+
 priv layer StowExchange(pending: std.sync.Shared<std.sync.Mutex<PendingRequests>>, admission: std.sync.Shared<HttpCapacity>, config: StowAppConfig): http.Exchange needs { http.WorkerHandler } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         stow_routes(mut b)?
     }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        let reconnect = reconnect_after_put(req)
         let accepted = pending.with_mutex(|mut state: PendingRequests| -> bool {
-            admit_head(mut state, meta.conn_id.raw(), admission)
+            admit_head(mut state, meta.conn_id.raw(), admission, reconnect)
         })
         if !accepted {
             let path: str = std.text.from_utf8_lossy(http.Request.path(req))
@@ -268,6 +278,15 @@ priv layer StowExchange(pending: std.sync.Shared<std.sync.Mutex<PendingRequests>
             return http.ExchangeHeadVerdict.Reply(request_too_large(req, config))
         }
         http.ExchangeHeadVerdict.Proceed
+    }
+
+    // The HTTP encoder strips hop-by-hop headers from worker replies.
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        if meta.route_id != METHOD_PUT || head.status < 200 { return }
+        let reconnect = pending.with_mutex(|mut state: PendingRequests| -> bool {
+            state.requests.lookup(meta.conn_id.raw()) is .Some(p) && p.reconnect
+        })
+        if reconnect { head.headers.set("Connection", "close") ?? () }
     }
 
     // Only health, preflight and routing errors run inline.

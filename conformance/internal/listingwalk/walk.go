@@ -1,13 +1,15 @@
 package listingwalk
 
 import (
+	"errors"
 	"net/url"
-	"slices"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 )
 
 type walk struct {
@@ -138,21 +140,17 @@ func (w walk) checkXMLMarkers() {
 func (w walk) checkRemoved(key string, want []string) {
 	removed := want[3]
 	w.abort(key, removed)
-	after := w.list(s3.ListMultipartUploadsInput{KeyMarker: aws.String(key), UploadIdMarker: &removed})
-	var got, filtered []string
-	for _, u := range after.Uploads {
-		got = append(got, aws.ToString(u.UploadId))
+	_, err := w.client.ListMultipartUploads(w.t.Context(), &s3.ListMultipartUploadsInput{
+		Bucket: &w.bucket, KeyMarker: &key, UploadIdMarker: &removed,
+	})
+	var api smithy.APIError
+	if !errors.As(err, &api) || api.ErrorCode() != "InvalidArgument" || !strings.Contains(api.ErrorMessage(), "restart") {
+		w.t.Fatalf("absent marker must require restart: %v", err)
 	}
-	for _, id := range want {
-		if id > removed {
-			filtered = append(filtered, id)
-		}
-		if id != removed {
-			w.abort(key, id)
-		}
-	}
-	if !slices.Equal(got, filtered) {
-		w.t.Fatal("absent marker did not apply lexical ID filter")
+	survivors := append(want[:3:3], want[4:]...)
+	w.checkPages(key, survivors)
+	for _, id := range survivors {
+		w.abort(key, id)
 	}
 }
 

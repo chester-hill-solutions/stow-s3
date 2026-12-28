@@ -190,12 +190,18 @@ where other processes cannot swap directories during cleanup.
 `timeoutMs` covers startup through bucket confirmation. An abort `signal`
 cancels startup, including the initial bucket request and its confirmation.
 It does not stop a running callback. For the
-lower-level `Stow.start()`, an already-aborted signal now rejects with
-`cancelled` before either `resetOwnedData` or its `cleanSlate` alias can
-delete data. Both flags still request a destructive reset on an eligible
-directory. The marker records initialization only. Reset can delete unrelated
-files and active data. Stop all users and verify that every file is disposable.
-Aborting later cannot undo a reset that has already started.
+lower-level `Stow.start()`, an already-aborted signal rejects with
+`cancelled` before checking the directory.
+
+The TypeScript `resetOwnedData` option, deprecated `cleanSlate` alias and
+direct `resetOwnedData()` helper in this checkout require an absent path.
+They refuse existing stores, empty directories and links without deleting
+anything. Choose a fresh path under a trusted parent. The check does not
+reserve the name.
+
+Older clients can recursively delete marked directories before the server
+starts, even while another process holds the store lock. Upgrading only the
+binary cannot protect those callers. Avoid reset flags with older clients.
 
 ### Ready-to-work agent workspaces
 

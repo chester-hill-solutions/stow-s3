@@ -110,8 +110,11 @@ selects the old or new snapshot. A changed upstream HEAD can still remove
 the previous copy before the fetch starts. The validator journal commits
 separately, so verify both stored bytes and validator after an error.
 
-Prewarm defers eviction until the batch ends. A failed final sweep can
-leave earlier removals committed and the cache over budget.
+Prewarm can temporarily exceed the byte and object limits during a batch.
+Each fill commits separately. The outermost release validates every victim
+and publishes the entire eviction plan in one snapshot. If validation fails,
+no planned removal commits. An interruption can leave the pre-sweep snapshot
+over budget. Reopen applies the configured limits before serving any reads.
 
 Stow checks limits on open, even offline. If it cannot safely remove an
 entry, startup can fail. Stop writers and preserve both directories,
@@ -180,7 +183,8 @@ can leave extra committed entries for the next open to prune.
 
 Ordinary key failures allow later attempts. A partial online warm exits
 nonzero. If the final eviction pass fails, the command can exit without
-JSON, leaving some removals committed and observations already journaled.
+JSON. Earlier fills and their journal observations can persist. The final
+sweep publishes all planned removals together or leaves the previous snapshot.
 Follow [eviction recovery](#when-eviction-fails) before retrying.
 
 In this checkout, `cached: true` means the entry survived the final sweep
@@ -327,13 +331,13 @@ Virtual-hosted addressing needs a hostname; for an IP endpoint, Stow's native up
 
 ## Can I rely on an object listing?
 
-Use an independent upstream inventory before deleting, reconciling or
-backing up objects. Online `ListObjects` and `ListObjectsV2` can return
-`200` and `IsTruncated=false` with an incomplete set of keys. If an
-upstream request fails, a page cannot be parsed or pagination stalls,
-Stow can substitute cached listings and merge them with local rows.
-Even upstream rows fetched earlier in the same call can disappear.
-Cached names can be stale and listing them does not check their bodies.
+When an online `ListObjects` or `ListObjectsV2` needs a live scan, a
+failed upstream request, malformed page or stalled cursor returns
+`502 BadGateway`. Discard that attempt and retry the same page once the
+upstream recovers. No partial page is returned. For V2, pass the previous
+continuation token unchanged. A walk has no snapshot across requests.
+Use an independent inventory before deleting or reconciling objects.
+Offline names can be stale and listing them does not check their bodies.
 
 Local objects take precedence. Pending deletes hide upstream keys.
 A complete watched scope can supply a listing without a live request.
@@ -518,7 +522,7 @@ conditional PUT with a durable outbox:
 
 | Upstream reply | Local reply | What to do |
 | --- | --- | --- |
-| `403 AccessDenied` | `200` | Inspect the terminal entry even if the client saw no warning. Resolve access and reconcile the copies. |
+| `403 AccessDenied` | `500 InternalError` | Inspect the terminal entry. Resolve access and reconcile the copies. |
 | `412 PreconditionFailed` | `500 InternalError` | Treat the conflict as terminal. Check the competing version before choosing a new write. |
 | `429` or `503` | `500 InternalError` | Check the pending entry. A due retry can deliver the committed version after restart. |
 
