@@ -1,0 +1,227 @@
+namespace stow_blood;
+
+// A retained index is valid only under the runtime mutex. A fetch owns its
+// bytes even when the response exceeded the cache quota or was evicted.
+priv enum ReadSource {
+    Retained(u64),
+    Ready(ObjectEntry),
+}
+
+priv fn rt_unproved_body() -> StoreError {
+    StoreError { code: "InternalError", message: "cannot verify cached object; preserve the cache for recovery" }
+}
+
+// The origin ETag may differ from the cache's. Check the exact local version
+// before accepting a hit, including HEAD and conditional responses.
+priv fn rt_verify_cached(rt: RunthroughRuntime, i: u64) -> Result<(), StoreError> needs { std.sys.Fs } {
+    let entry: view CacheEntry = rt.entries[i]
+    let .Ok(stored) = rt.cache.head_object(entry.bucket, entry.key) else { return .Err(rt_unproved_body()) }
+    if stored.size != entry.meta.size || stored.version_id != entry.stored_version || stored.etag != entry.stored_etag {
+        return .Err(rt_unproved_body())
+    }
+    if rt.cache_dir != "" && rt.cache.verify_object_body(entry.bucket, entry.key).is_err() {
+        return .Err(rt_unproved_body())
+    }
+    .Ok(())
+}
+
+// Use the same proof as a retained GET. Probe one byte to check that a
+// nonempty body can be opened, without consuming a hit or an observation.
+// Offline prewarm works without credentials but respects the bucket filter.
+priv fn rt_probe_cached(rt: RunthroughRuntime, i: u64) -> Result<(), StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    let e: view CacheEntry = rt.entries[i]
+    let filter: view str = rt.upstream.bucket_filter
+    if (filter != "" && filter != e.bucket) || rt_pending_delete(rt, e.bucket, e.key) ||
+        (e.expires_ns > 0 && e.expires_ns <= std.time.wall_ns()) {
+        return .Err(StoreError { code: "ObjectNotFound", message: "unavailable offline" })
+    }
+    rt_verify_cached(rt, i)?
+    if e.meta.size > 0 {
+        let .Ok(bytes) = rt.cache.verified_window(e.bucket, e.key, 0, 1) else { return .Err(rt_unproved_body()) }
+        if bytes.len() != 1 { return .Err(rt_unproved_body()) }
+    }
+    .Ok(())
+}
+
+priv fn rt_upstream_changed(up: ObjectMeta, local: ObjectMeta) -> bool {
+    // A newly supplied validator cannot identify previously untagged bytes.
+    if up.etag != local.etag { return true }
+    match rt_parse_timestamp_ns(up.last_modified) {
+        .Some(up_ns) => match rt_parse_timestamp_ns(local.last_modified) {
+            .Some(local_ns) => up_ns > local_ns,
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+// Only publish a trusted validator once the caller's read has succeeded.
+// Offline and transient fallback hits cannot establish a new baseline.
+priv enum ReadObservation {
+    Fallback,
+    Validated(str),
+    Filled(str),
+}
+
+priv fn rt_accept_read(mut rt: RunthroughRuntime, bucket: str, key: str, observation: ReadObservation) -> Result<(), StoreError> needs { std.sys.Fs } {
+    match observation {
+        // Without an earlier baseline a later PUT must not HEAD a newer
+        // version and silently adopt it as the one the caller read.
+        .Fallback => if rt.outbox_path == "" { .Ok(()) } else { rt_observe_read(mut rt, bucket, key, "", false, true) },
+        .Validated(etag) => rt_observe_read(mut rt, bucket, key, etag, false),
+        .Filled(etag) => rt_observe_fill(mut rt, bucket, key, etag),
+    }
+}
+
+priv fn rt_cache_hit(mut rt: RunthroughRuntime, i: u64, need_body: bool, move validator: Option<str> = .None) -> Result<(ReadSource, ReadObservation), StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    rt_verify_cached(rt, i)?
+    let observation: ReadObservation = match move validator {
+        .Some(etag) => .Validated(etag),
+        .None => .Fallback,
+    }
+    rt.hits += 1
+    rt.entries[i].accessed_ns = std.time.wall_ns()
+    let source: ReadSource = if !need_body {
+        .Ready(ObjectEntry { meta: clone_meta(rt.entries[i].meta), data: [] })
+    } else {
+        .Retained(i)
+    }
+    .Ok((source, observation))
+}
+
+priv fn rt_resolve_source(mut rt: RunthroughRuntime, bucket: str, key: str, need_body: bool) -> Result<(ReadSource, ReadObservation), StoreError> needs { DownloadWindow, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+    let missing = StoreError { code: "ObjectNotFound", message: "object not found" }
+    if !rt_bucket_allowed(rt, bucket) { return .Err(missing) }
+    // A speculative GET started before this read cannot publish afterwards,
+    // even when the foreground request finds no body to cache.
+    let _ = rt_take_prefetch(mut rt, bucket, key)
+    // The caller has already checked local authority. A Go handle may have
+    // committed or discarded a delete since the last fallback.
+    if rt.outbox_path != "" && !op_reload(mut rt) { return .Err(journal_error()) }
+    if rt_pending_delete(rt, bucket, key) { return .Err(missing) }
+    let now = std.time.wall_ns()
+    let checked_size = false
+    if rt_entry_index(rt, bucket, key) is .Some(index) {
+        let expires = rt.entries[index].expires_ns
+        if expires > 0 && expires <= now {
+            rt_remove_entry(mut rt, bucket, key)?
+            rt.evictions += 1
+        } else if rt.offline {
+            return rt_cache_hit(mut rt, index, need_body)
+        } else if !rt.revalidate {
+            // A legacy entry has only a local checksum, never an origin ETag.
+            let validator: Option<str> = if rt.entries[index].has_origin { Option.Some(rt.entries[index].meta.etag.clone()) } else { .None }
+            return rt_cache_hit(mut rt, index, need_body, move validator)
+        } else if rt_watch_cached_trusted(rt, bucket, key, rt.entries[index].meta, now) {
+            let validator = rt.entries[index].meta.etag.clone()
+            let hit = rt_cache_hit(mut rt, index, need_body, .Some(validator))?
+            rt.watch_trust_hits += 1
+            return .Ok(move hit)
+        } else {
+            match upstream_head(rt.upstream, bucket, key) {
+                .Ok(meta) => {
+                    if !rt_upstream_changed(meta, rt.entries[index].meta) {
+                        return rt_cache_hit(mut rt, index, need_body, .Some(meta.etag))
+                    }
+                    rt_remove_entry(mut rt, bucket, key)?
+                    checked_size = true
+                    if !need_body && rt.max_bytes > 0 && meta.size > rt.max_bytes {
+                        return rt_bypass_cache(mut rt, move meta)
+                    }
+                },
+                .Err(e) => {
+                    // HEAD can outlast the remaining TTL. Only a 404 proves absence.
+                    let absent = e.code == "ObjectNotFound"
+                    if !absent && !(expires > 0 && expires <= std.time.wall_ns()) {
+                        return rt_cache_hit(mut rt, index, need_body)
+                    }
+                    rt_remove_entry(mut rt, bucket, key)?
+                    if absent { rt_observe_read(mut rt, bucket, key, "", true)? }
+                    else { rt.evictions += 1 }
+                    rt.misses += 1
+                    return .Err(e)
+                },
+            }
+        }
+    }
+    if rt.offline { return .Err(missing) }
+    if !need_body && !checked_size && rt.max_bytes > 0 {
+        match upstream_head(rt.upstream, bucket, key) {
+            .Ok(meta) => if meta.size > rt.max_bytes { return rt_bypass_cache(mut rt, move meta) },
+            .Err(e) => {
+                if e.code == "ObjectNotFound" { rt_observe_read(mut rt, bucket, key, "", true)? }
+                return .Err(e)
+            },
+        }
+    }
+    // Cold GETs (including range and conditional requests) first buffer
+    // an entire bounded upstream reply; its final size is not yet known.
+    if !DownloadWindow.reserve(http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES) {
+        return .Err(StoreError { code: "SlowDown", message: "download capacity in use" })
+    }
+    rt.misses += 1
+    let entry = match upstream_get(rt.upstream, bucket, key) {
+        .Err(e) => {
+            if e.code == "ObjectNotFound" { rt_observe_read(mut rt, bucket, key, "", true)? }
+            return .Err(e)
+        },
+        .Ok(value) => value,
+    }
+    if rt_fill_cache(mut rt, bucket, key, entry) is .Err(e) {
+        return .Err(StoreError { code: "InternalError", message: e.message })
+    }
+    if !need_body { entry.data.clear() }
+    let etag = entry.meta.etag.clone()
+    .Ok((.Ready(move entry), .Filled(etag)))
+}
+
+priv fn rt_bypass_cache(mut rt: RunthroughRuntime, move meta: ObjectMeta) -> Result<(ReadSource, ReadObservation), StoreError> {
+    rt.misses += 1
+    let etag = meta.etag.clone()
+    .Ok((.Ready(ObjectEntry { meta, data: [] }), .Validated(etag)))
+}
+
+// Preserve the full-entry API for embedding callers and metadata-only prewarm.
+pub fn runthrough_resolve(mut rt: RunthroughRuntime, bucket: str, key: str, need_body: bool) -> Result<ObjectEntry, StoreError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+    let (source, observation) = provide { CallerOwnedReplies } { rt_resolve_source(mut rt, bucket, key, need_body)? }
+    let result = match move source {
+        .Ready(entry) => entry,
+        .Retained(i) => rt_full_entry(rt, i, bucket, key)?,
+    }
+    rt_accept_read(mut rt, bucket, key, observation)?
+    .Ok(move result)
+}
+
+priv fn rt_full_entry(rt: RunthroughRuntime, i: u64, bucket: str, key: str) -> Result<ObjectEntry, StoreError> needs { std.sys.Fs } {
+    let .Ok(entry) = rt.cache.get_object(bucket, key) else {
+        return .Err(rt_unproved_body())
+    }
+    rt_verify_cached(rt, i)?
+    .Ok(ObjectEntry { meta: clone_meta(rt.entries[i].meta), data: move entry.data })
+}
+
+priv fn rt_http_read(mut rt: RunthroughRuntime, bucket: str, key: str, head: bool, conditions: CopyOptions, range_header: str) -> Result<http.Response, StoreError> needs { DownloadWindow, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+    let resource = resource_of(bucket, key)
+    let (source, observation) = rt_resolve_source(mut rt, bucket, key, !head)?
+    let reply = match move source {
+        .Ready(entry) => {
+            let selection = select_read(entry.meta, conditions, head, range_header, resource)
+            owned_response(move entry, move selection)
+        },
+        .Retained(i) => {
+            let meta = clone_meta(rt.entries[i].meta)
+            let selection = select_read(meta, conditions, false, range_header, resource)
+            let response = selected_response(meta, move selection, false) { start, length =>
+                rt.cache.verified_window(bucket, key, start, length)
+            }
+            let .Ok(resp) = response else {
+                return .Err(rt_unproved_body())
+            }
+            rt_verify_cached(rt, i)?
+            resp
+        },
+    }
+    // A 304 confirms the validator; a refused condition or range does not.
+    if reply.status < 400 { rt_accept_read(mut rt, bucket, key, observation)? }
+    .Ok(move reply)
+}

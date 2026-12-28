@@ -1,0 +1,160 @@
+/// Handoff verification and publication share the archive codec with preview/import.
+namespace stow_blood;
+
+@derive(std.Json)
+priv struct WcaHandoff {
+    version: u64,
+    workspace_id: str,
+    checkpoint_id: str = "",
+    team: str = "",
+    registry_dir: str = "",
+    bucket: str = "",
+    archive: WcaReference,
+}
+
+@derive(std.Json)
+priv struct WcaReference {
+    path: str,
+    sha256: str,
+    bytes: u64 = 0,
+    files: u64 = 0,
+}
+
+// An omitted binding is allowed. An explicit empty identity or zero length
+// must not disable a check that the sender requested.
+priv fn wca_decode_handoff(raw: [u8]) -> Option<WcaHandoff> {
+    let doc = std.json.decode_bytes<WcaHandoff>(raw) ?? return .None
+    let cursor = std.json.Cursor.new(raw)
+    let checkpoint = cursor.get_field("checkpoint_id") ?? return .None
+    if checkpoint.is_some() && !wca_valid_id(doc.checkpoint_id) { return .None }
+    let archive = cursor.field("archive") ?? return .None
+    let size = archive.get_field("bytes") ?? return .None
+    if size.is_some() && doc.archive.bytes == 0 { return .None }
+    if doc.archive.bytes > std.i64.MAX.to_u64() || doc.archive.files > std.i64.MAX.to_u64() { return .None }
+    .Some(move doc)
+}
+
+priv const WCA_PUBLICATION_UNKNOWN: str = "handoff publication unconfirmed; verify the destination before retrying"
+
+priv struct WcaEvidence {
+    sha256: str,
+    bytes: u64,
+    files: u64,
+}
+
+// Same compressed input ceiling as Go validateHandoffArchiveSize.
+priv fn wca_input_limit(max_bytes: i64, max_files: i64) -> Result<u64, str> {
+    if max_bytes < 0 || max_files < 0 { return .Err("stow: checkpoint archive limits must not be negative") }
+    let bytes = wca_archive_limit(max_bytes, 1073741824)
+    let files = wca_archive_limit(max_files, 100000)
+    let room = std.i64.MAX.to_u64() - MAX_CHECKPOINT_MANIFEST - 1048576
+    if files > room / 2048 || bytes > (room - files * 2048) / 2 {
+        return .Err("handoff archive limits exceed supported bounds")
+    }
+    .Ok(bytes * 2 + files * 2048 + MAX_CHECKPOINT_MANIFEST + 1048576)
+}
+
+priv fn wca_read_input(path: str, max_bytes: i64, max_files: i64) -> Result<Vec<u8>, str> needs { std.sys.Fs } {
+    let limit = wca_input_limit(max_bytes, max_files)?
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, limit) ?? return .Err("read checkpoint archive: failed")
+    .Ok(std.bytes.Bytes.into_vec(move raw))
+}
+
+// Callers verify digest and length on this buffer. No pathname reaches publication.
+priv fn wca_decode_handoff_archive(data: [u8], workspace: str, checkpoint: str, max_bytes: i64, max_files: i64, include_sensitive: bool) -> Result<WcArchive, str> {
+    let archive = wca_decode_archive(data, max_bytes, max_files, include_sensitive)?
+    if archive.manifest.workspace_id != workspace || (checkpoint != "" && archive.manifest.id != checkpoint) {
+        return .Err("handoff identity does not match its archive")
+    }
+    .Ok(move archive)
+}
+
+priv fn wca_evidence(data: [u8], manifest: WcManifest) -> WcaEvidence {
+    WcaEvidence { sha256: wca_sha256(data), bytes: data.len(), files: manifest.files.len() + manifest.payloads.len() }
+}
+
+priv fn wca_export_archive(registry: str, cp_id: str, output: str, max_bytes: i64, max_files: i64, include_sensitive: bool, workspace: str = "") -> Result<WcaEvidence, str> needs { std.sys.Fs, std.os.Libc } {
+    if cp_id == "" || output == "" { return .Err("workspace export requires --checkpoint-id and --output") }
+    if max_bytes < 0 || max_files < 0 { return .Err("workspace export limits must not be negative") }
+    let manifest = wc_load_manifest(registry, cp_id)?
+    if workspace != "" && manifest.workspace_id != workspace { return .Err("checkpoint belongs to a different workspace") }
+    if std.sys.Fs.exists(output) ?? true { return .Err("archive destination already exists: ${output}") }
+    let compressed = wca_encode_archive(registry, manifest, max_bytes, max_files, include_sensitive)?
+    ws_ensure_parent(output)
+    let base = std.path.parent(output) ?? "."
+    let parent = if base == "" { "." } else { base }
+    let name = wca_basename(output)
+    let dir = std.os.DirFd.open_dir_nofollow(parent) ?? return .Err("cannot open archive parent")
+    defer std.os.DirFd.close_quiet(move dir)
+    let path = std.os.temp_dir(parent, "stow-archive") ?? return .Err("cannot stage archive")
+    let stage = wca_basename(path)
+    let tmp = dir.open_dir_at_nofollow(stage) ?? return .Err("cannot open archive stage")
+    defer std.os.DirFd.close_quiet(move tmp)
+    defer wc_remove_dir(dir, stage, tmp)
+    if !directory_matches(dir, tmp, stage, path) { return .Err("cannot open archive stage") }
+    let file = "checkpoint.tar.gz"
+    let leaf = wc_create_leaf(tmp, file, 0o600, compressed.view_of()) ?? return .Err("failed to write ${output}")
+    // linkat creates a second name. Only remove the private link, and only
+    // while it still refers to the file opened by this export.
+    let linked = wc_matches_leaf(tmp, file, leaf) && (try {
+        tmp.link_at_bytes(b"checkpoint.tar.gz", dir, std.bytes.of_str(name), 0)?
+        true
+    } catch { std.os.Errno { .. } => false })
+    if !linked {
+        wc_discard_leaf(tmp, file, move leaf)
+        return .Err("failed to publish ${output}")
+    }
+    defer wc_discard_leaf(tmp, file, move leaf, 2)
+    dir.sync() ?? return .Err(WCA_PUBLICATION_UNKNOWN)
+    let actual = std.sys.Fs.lstat(output) ?? return .Err(WCA_PUBLICATION_UNKNOWN)
+    if actual.file_id() != leaf.stat.file_id() || !wc_matches_leaf(dir, name, leaf, 2) { return .Err(WCA_PUBLICATION_UNKNOWN) }
+    .Ok(wca_evidence(compressed.view_of(), manifest))
+}
+
+// Publish both files in one exclusive rename.
+priv fn wca_publish_export(root: str, name: str, compressed: [u8], document: str, deadline: u64 = 0) -> Result<(), str> needs { std.sys.Clock, std.sys.Random, ExclusiveRename, std.os.Libc, std.sys.Fs } {
+    let nonce = random_hex_32()
+    if nonce.len() != 32 || name == "" || name == "." || name == ".." || name.contains("/") { return .Err("unavailable") }
+    let stage = ".stow-handoff-${nonce}"
+    let path = std.path.join(root, stage)
+    std.sys.Fs.make_dir_all(root) ?? return .Err("unavailable")
+    let parent = std.os.DirFd.open_dir_nofollow(root) ?? return .Err("unavailable")
+    defer std.os.DirFd.close_quiet(move parent)
+    parent.mkdir_at_bytes(std.bytes.of_str(stage), 0o700) ?? return .Err("unavailable")
+    let dir = parent.open_dir_at_nofollow(stage) ?? return .Err("unavailable")
+    defer std.os.DirFd.close_quiet(move dir)
+    wca_install_export(parent, dir, stage, path, name, compressed, document) { wc_deadline_expired(deadline) }
+}
+
+priv fn wca_install_export(parent: std.os.DirFd, dir: std.os.DirFd, stage: str, path: str, name: str, compressed: [u8], document: str, cancelled: () -> bool) -> Result<(), str> needs { ExclusiveRename, std.os.Libc, std.sys.Fs } {
+    let archive = wc_create_leaf(dir, "checkpoint.tar.gz", 0o600, compressed) ?? {
+        wc_remove_dir(parent, stage, dir)
+        return .Err("unavailable")
+    }
+    let doc = wc_create_leaf(dir, "handoff.json", 0o600, std.bytes.of_str("${document}\n")) ?? {
+        wc_discard_leaf(dir, "checkpoint.tar.gz", move archive)
+        wc_remove_dir(parent, stage, dir)
+        return .Err("unavailable")
+    }
+    let stopped = cancelled()
+    if stopped || !directory_matches(parent, dir, stage, path) || !wc_exact_count(path, 2) ||
+        !wc_matches_leaf(dir, "checkpoint.tar.gz", archive) || !wc_matches_leaf(dir, "handoff.json", doc) ||
+        !publish_new_entry(parent, stage, parent, name) {
+        wc_discard_leaf(dir, "handoff.json", move doc)
+        wc_discard_leaf(dir, "checkpoint.tar.gz", move archive)
+        wc_remove_dir(parent, stage, dir)
+        return .Err(if stopped { "cancelled" } else { "unavailable" })
+    }
+    let archive_closed = wc_close_leaf(move archive)
+    let doc_closed = wc_close_leaf(move doc)
+    let root = std.path.parent(path) ?? return .Err(WCA_PUBLICATION_UNKNOWN)
+    wca_confirm_export(parent, dir, name, std.path.join(root, name))?
+    if !archive_closed || !doc_closed { return .Err(WCA_PUBLICATION_UNKNOWN) }
+    .Ok(())
+}
+
+priv fn wca_confirm_export(parent: std.os.DirFd, dir: std.os.DirFd, name: str, path: str) -> Result<(), str> needs { std.sys.Fs, std.os.Libc } {
+    parent.sync() ?? return .Err(WCA_PUBLICATION_UNKNOWN)
+    if !directory_matches(parent, dir, name, path) { return .Err(WCA_PUBLICATION_UNKNOWN) }
+    .Ok(())
+}

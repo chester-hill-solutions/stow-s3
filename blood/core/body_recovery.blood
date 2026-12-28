@@ -1,0 +1,198 @@
+/// Recovery is driven by the committed metadata and the one recorded
+/// transaction. No walk of bodies/ or pattern matching against temporary names.
+namespace stow_blood;
+
+pub fn sync_store_dir(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path)) ?? return false
+    true
+}
+
+pub fn matches_body(path: str, size: u64, expected: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return false
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? return false
+    if !(st.kind is .File) || st.len != size { return false }
+    if verified_slice(fd, st, expected, 0, 0).is_none() { return false }
+    let after = std.sys.Fs.lstat(path) ?? return false
+    after == st
+}
+
+/// Verify the entire descriptor in bounded blocks and retain just the
+/// requested bytes. A copy with a different inode may be read, but can
+/// never replace the original file stamp in the ownership map.
+priv fn verified_slice(fd: std.os.Fd, st: std.sys.Stat, expected: str, offset: u64, length: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if !valid_body_name(expected) { return .None }
+    let size = st.len
+    let start = std.num.min(offset, size)
+    let end = start + std.num.min(length, size - start)
+    let out = std.bytes.Bytes.new()
+    let digest = std.crypto.Sha256.new()
+    let block = std.bytes.Bytes.with_capacity(65_536)
+    let pos: u64 = 0
+    while pos < size {
+        block.clear()
+        let n = std.sys.Fs.read_at(fd, pos, std.num.min<u64>(65_536, size - pos), mut block) ?? return .None
+        if n == 0 || n != block.len() || n > size - pos { return .None }
+        let bytes = block.view_of()
+        digest.update(bytes)
+        let first = std.num.max(pos, start)
+        let last = std.num.min(pos + n, end)
+        if first < last { out.push_bytes(bytes[first - pos..last - pos]) }
+        pos += n
+    }
+    let after = std.sys.Fs.stat_fd(fd) ?? return .None
+    if after != st || std.enc.hex_str(digest.finish()) != expected { return .None }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn work_matches(dir: str, plan: BodyPlan) -> bool needs { std.sys.Fs } {
+    plan.workspace != "" && plan.bodies != "" &&
+        dir_identity(stage_dir(dir)) == plan.workspace && dir_identity(bodies_dir(dir)) == plan.bodies &&
+        plan.parts != "" && dir_identity(std.path.join(dir, "parts")) == plan.parts
+}
+
+priv fn valid_plan(s: StoreState, plan: BodyPlan, committed: bool) -> bool needs { std.sys.Fs } {
+    if pending_bytes(plan).is_none() || plan.store_id != s.store_id || !work_matches(s.dir, plan) { return false }
+    let folders = Set.new<str>()
+    for folder in plan.folders {
+        if validate_upload_id(folder.upload).is_err() || !folders.insert(folder.upload.clone()) ||
+            (folder.retiring && folder.identity == "") || !folder_matches(s.dir, folder) { return false }
+        if committed && folder.retiring == find_upload_loc(s, folder.upload).is_some() { return false }
+    }
+    let staged = Set.new<str>()
+    let retiring = Set.new<str>()
+    for file in plan.incoming {
+        if !valid_storage_name(file.name) || !valid_body_name(file.digest) || file.identity == "" ||
+            file.slot > MAX_BODY_RECORDS || !staged.insert(file.name.clone()) { return false }
+        if file.name.len() != 64 && !folders.contains(file.name[0..32]) { return false }
+    }
+    for file in plan.retiring {
+        if !valid_storage_name(file.name) || file.owner == "" || !retiring.insert(file.name.clone()) { return false }
+        if file.name.len() != 64 && !folders.contains(file.name[0..32]) { return false }
+    }
+    if !committed { return true }
+    // A retirement is never authority to drop a currently live version.
+    let found: u64 = 0
+    for b in s.buckets {
+        for obj in b.objects {
+            if obj.meta.size == 0 { continue }
+            let name = body_name(b.name, obj.meta.key)
+            if staged.contains(name) { found += 1 }
+            else if retiring.contains(name) { return false }
+        }
+        for upload in b.uploads {
+            for part in upload.parts {
+                let name = part_name(upload.upload_id, part.part_number)
+                if staged.contains(name) { found += 1 }
+                else if retiring.contains(name) { return false }
+            }
+        }
+    }
+    found == staged.len()
+}
+
+priv fn incoming_file(path: str, file: IncomingBody, links: u64) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) ?? return false
+    st.kind is .File && st.nlink == links && st.len == file.size && body_identity(st) == file.identity
+}
+
+/// Reconcile every descriptor before moving the first predecessor. The
+/// journal and snapshot are produced in the same bucket/object/part order.
+priv fn verify_incoming(dir: str, plan: BodyPlan, rows: Vec<StagedBody>) -> bool needs { std.sys.Fs } {
+    if plan.incoming.len() != rows.len() { return false }
+    for i in 0..rows.len() {
+        let file: view IncomingBody = plan.incoming[i]
+        let row: view StagedBody = rows[i]
+        let path = canonical_path(dir, file.name)
+        if path != row.path || file.size != row.size || file.digest != row.digest || row.owner == "" { return false }
+        let stage = stage_path(dir, file)
+        let staged = store_entry_exists(stage).ok() ?? return false
+        let installed = incoming_file(path, file, if staged { 2 } else { 1 })
+        if !staged && !installed { return false }
+        if staged && !incoming_file(stage, file, if installed { 2 } else { 1 }) { return false }
+        let source = if staged { move stage } else { move path }
+        let st = std.sys.Fs.lstat(source) ?? return false
+        if stamp_with_links(st, if staged && installed { 2 } else { 1 }) != row.owner ||
+            !matches_body(source, file.size, file.digest) { return false }
+    }
+    true
+}
+
+/// A crash can leave exactly one displaced predecessor. The durable
+/// decision must name its original owner; never adopt a file by location.
+priv fn resume_retirement(dir: str, plan: BodyPlan) -> bool needs { std.sys.Fs } {
+    let held = held_path(dir)
+    if !(store_entry_exists(held).ok() ?? return false) { return true }
+    let st = std.sys.Fs.lstat(held) ?? return false
+    let owner = body_stamp(st)
+    if owner == "" { return false }
+    for file in plan.retiring {
+        if file.owner == owner && file.size == st.len {
+            std.sys.Fs.remove(held) ?? return false
+            return true
+        }
+    }
+    false
+}
+
+/// Metadata and all new payloads are already durable. Displace one old
+/// file into private storage and check it against the still-open descriptor
+/// before unlinking. No other canonical file moves until this slot is empty.
+priv fn retire_body(dir: str, file: RetiringBody, installed: Set<str>) -> bool needs { std.sys.Fs } {
+    let path = canonical_path(dir, file.name)
+    if installed.contains(file.name) || !(store_entry_exists(path).ok() ?? return false) { return true }
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return false
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) ?? return false
+    if body_stamp(st) != file.owner || st.len != file.size { return false }
+    let held = held_path(dir)
+    if store_entry_exists(held).ok() ?? return false { return false }
+    std.sys.Fs.rename(path, held) ?? return false
+    if snapshot_stamp(held) != file.owner { return false }
+    std.sys.Fs.remove(held) ?? return false
+    true
+}
+
+priv fn install_bodies(dir: str, plan: BodyPlan) -> bool needs { std.sys.Fs } {
+    if !prepare_folders(dir, plan) || !resume_retirement(dir, plan) { return false }
+    let installed = Set.new<str>()
+    for file in plan.incoming {
+        let path = canonical_path(dir, file.name)
+        let links: u64 = if store_entry_exists(stage_path(dir, file)).ok() ?? return false { 2 } else { 1 }
+        if incoming_file(path, file, links) { let _ = installed.insert(file.name.clone()) }
+    }
+    for file in plan.retiring {
+        if !retire_body(dir, file, installed) { return false }
+    }
+    for file in plan.incoming {
+        if installed.contains(file.name) { continue }
+        let stage = stage_path(dir, file)
+        let path = canonical_path(dir, file.name)
+        if !incoming_file(stage, file, 1) { return false }
+        // Link cannot overwrite a new owner that arrived after the check.
+        std.sys.Fs.link_os(std.path.OsPath.from_str(stage), std.path.OsPath.from_str(path)) ?? return false
+        if !incoming_file(path, file, 2) { return false }
+    }
+    sync_store_dir(bodies_dir(dir)) && finish_folders(dir, plan)
+}
+
+priv fn discard_stages(dir: str, plan: BodyPlan, committed: bool) -> bool needs { std.sys.Fs } {
+    for file in plan.incoming {
+        if file.identity == "" { continue }
+        let stage = stage_path(dir, file)
+        if !(store_entry_exists(stage).ok() ?? return false) { continue }
+        let st = std.sys.Fs.lstat(stage) ?? return false
+        if !(st.kind is .File) || body_identity(st) != file.identity || st.len > file.size { return false }
+        if committed {
+            if st.nlink != 2 || !incoming_file(canonical_path(dir, file.name), file, 2) { return false }
+        } else if st.nlink != 1 { return false }
+        std.sys.Fs.remove(stage) ?? return false
+    }
+    true
+}
+
+priv fn recover_bodies(s: StoreState, plan: BodyPlan, committed: bool, rows: Vec<StagedBody>) -> Result<(), StoreError> needs { std.sys.Fs } {
+    if committed && !verify_incoming(s.dir, plan, rows) { return .Err(reopen_error()) }
+    if !finish_bodies(s.dir, plan, committed) { return .Err(reopen_error()) }
+    .Ok(())
+}

@@ -104,6 +104,30 @@ export interface StowInstanceOptions {
   stopProcess: () => Promise<void>;
 }
 
+export function cleanupFailure(cause: unknown, cleanup: unknown, message: string): AggregateError {
+  return new AggregateError([cause, cleanup], message, { cause });
+}
+
+export async function createBucket(
+  config: S3ClientConfig,
+  name: string,
+  send = async (client: S3Client, command: CreateBucketCommand): Promise<void> => {
+    await client.send(command);
+  },
+): Promise<void> {
+  const client = createStowS3Client(config);
+  try {
+    await send(client, new CreateBucketCommand({ Bucket: name }));
+  } catch (cause) {
+    try { await client.destroy(); }
+    catch (cleanup) {
+      throw cleanupFailure(cause, cleanup, "bucket creation and client cleanup both failed");
+    }
+    throw cause;
+  }
+  await client.destroy();
+}
+
 export function createStowInstance(options: StowInstanceOptions): StowInstance {
   const region = options.region ?? DEFAULT_REGION;
 
@@ -127,14 +151,7 @@ export function createStowInstance(options: StowInstanceOptions): StowInstance {
     dataDir: options.dataDir,
     stop: options.stopProcess,
     awsSdkV3Config: s3Config,
-    createBucket: async (name: string) => {
-      const client = createClient();
-      try {
-        await client.send(new CreateBucketCommand({ Bucket: name }));
-      } finally {
-        client.destroy();
-      }
-    },
+    createBucket: (name: string) => createBucket(s3Config(), name),
     emptyBucket: async (name: string) => {
       const client = createClient();
       try {

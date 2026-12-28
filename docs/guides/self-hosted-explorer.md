@@ -146,6 +146,18 @@ The browser does not persist drafts. Committed edits update working files;
 capture checkpoints separately. Restart without the variable to disable
 editing for all grants.
 
+The host keeps one native editor open for a single granted folder while
+drafts are active. Up to 16 drafts can share that editor. Each draft belongs
+to the login session, path and request key that opened it. If two people
+edit the same version, the first successful save changes the file and the
+other person must reopen it to compare their changes.
+
+Finish drafts in one folder before editing another. The editor closes when
+the last draft is released or after at most five minutes. Opening another
+draft does not extend that deadline. Losing the editor connection invalidates
+its draft tokens. Copy any unsaved text before reconnecting and resolve any
+save whose reply was lost before submitting another edit.
+
 ## Implementation and acceptance
 
 The service uses CHS `auth` roles, capabilities and token helpers,

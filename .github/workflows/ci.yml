@@ -336,7 +336,15 @@ jobs:
             extensions/stow/package-lock.json
             site/package-lock.json
       - name: Run standards gate
-        run: make standards
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [[ -n "$PR_HEAD" ]]; then
+            STOW_BASELINE_REF=$(git merge-base "$PR_BASE" "$PR_HEAD")
+            export STOW_BASELINE_REF
+          fi
+          make standards
       - name: Verify Cloudflare site deployment
         working-directory: site
         run: |

@@ -1,21 +1,61 @@
+import { validateContent } from "./content-store.js";
 import { decodeContent, isRecord } from "./project-format.js";
 import { EmbeddedStowError } from "./embedded.js";
 export class ContentObjectCatalog {
     store;
     headName;
+    writer;
+    pinned;
     constructor(store, headName) {
         this.store = store;
         this.headName = headName;
     }
+    async acquireWriter() {
+        const adapter = this.store.adapter;
+        if (typeof adapter.acquireWriter !== "function")
+            throw new EmbeddedStowError("persistence_unsupported", "adapter cannot exclude concurrent writers");
+        const owner = adapter.acquireWriter(this.headName);
+        const token = owner?.token;
+        if (typeof token !== "symbol" || typeof owner.release !== "function") {
+            if (typeof owner?.release === "function")
+                owner.release();
+            throw new EmbeddedStowError("persistence_unsupported", "adapter did not grant a writer token");
+        }
+        this.writer = token;
+        const opened = () => { if (this.writer === token)
+            this.pinned = undefined; };
+        const release = () => {
+            if (this.writer !== token)
+                return;
+            opened();
+            // Never let a suspended session resume as an unowned direct publisher.
+            this.writer = null;
+            owner.release();
+        };
+        try {
+            this.pinned = await this.load();
+            for (const entry of this.pinned.catalog.objects)
+                await this.content(entry);
+            return { opened, release };
+        }
+        catch (error) {
+            release();
+            throw error;
+        }
+    }
     async load() {
+        if (this.pinned)
+            return this.pinned;
         const head = await this.store.adapter.getHead(this.headName);
-        if (!head.recordId)
+        if (head.name !== this.headName)
+            throw corrupt("object catalogue head differs from requested head");
+        if (head.recordId === null)
             return { head, catalog: { formatVersion: 1, buckets: [], objects: [] } };
         const record = await this.store.adapter.getRecord(head.recordId);
-        if (!record)
+        if (!record || record.id !== head.recordId)
             throw corrupt("object catalogue is missing");
-        const value = JSON.parse(new TextDecoder().decode(record.metadata));
-        if (!isRecord(value) || value.formatVersion !== 1 || !Array.isArray(value.buckets) || !Array.isArray(value.objects))
+        const value = decodeMetadata(record);
+        if (!Array.isArray(value.buckets) || !Array.isArray(value.objects))
             throw corrupt("invalid object catalogue");
         const buckets = value.buckets.map((item) => {
             if (!isRecord(item) || typeof item.name !== "string")
@@ -27,7 +67,8 @@ export class ContentObjectCatalog {
                 throw corrupt("invalid object entry");
             return { id: item.id, object: decodeObject(item.object) };
         });
-        if (new Set(buckets.map((bucket) => bucket.name)).size !== buckets.length ||
+        const names = new Set(buckets.map((bucket) => bucket.name));
+        if (names.size !== buckets.length || objects.some((entry) => !names.has(entry.object.bucket)) ||
             new Set(objects.map((entry) => JSON.stringify([entry.object.bucket, entry.object.key]))).size !== objects.length ||
             JSON.stringify([...record.references].sort()) !== JSON.stringify(objects.map((entry) => entry.id).sort()))
             throw corrupt("object catalogue references are inconsistent");
@@ -46,20 +87,24 @@ export class ContentObjectCatalog {
     }
     async content(entry) {
         const record = await this.store.adapter.getRecord(entry.id);
-        if (!record || record.contents.length !== 1)
+        if (!record || record.id !== entry.id || record.contents.length !== 1)
             throw corrupt("object content record is missing");
         const content = record.contents[0];
         if (!content)
             throw corrupt("object content is missing");
+        validateContent(content);
         if (content.size !== entry.object.size)
             throw corrupt("object size differs from its content");
-        const descriptor = JSON.parse(new TextDecoder().decode(record.metadata));
-        if (!isRecord(descriptor) || descriptor.formatVersion !== 1 || objectIdentity(decodeObject(descriptor.object)) !== objectIdentity(entry.object))
+        const descriptor = decodeMetadata(record);
+        if (objectIdentity(decodeObject(descriptor.object)) !== objectIdentity(entry.object))
             throw corrupt("object metadata differs from its catalogue entry");
         return content;
     }
     async publish(loaded, catalog, stageId = crypto.randomUUID(), records = []) {
+        if (this.writer === null)
+            throw new EmbeddedStowError("closed", "object writer was released");
         await this.store.adapter.publish({
+            writer: this.writer,
             head: this.headName, expectedGeneration: loaded.head.generation, stageId,
             record: { id: crypto.randomUUID(), metadata: new TextEncoder().encode(JSON.stringify(catalog)), contents: [], references: catalog.objects.map((entry) => entry.id) },
             additionalRecords: records,
@@ -69,12 +114,24 @@ export class ContentObjectCatalog {
         return { id: crypto.randomUUID(), metadata: new TextEncoder().encode(JSON.stringify({ formatVersion: 1, object })), contents: [content], references: [] };
     }
 }
+function decodeMetadata(record) {
+    let value;
+    try {
+        value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(record.metadata));
+    }
+    catch {
+        throw corrupt("invalid object metadata encoding");
+    }
+    if (!isRecord(value) || value.formatVersion !== 1)
+        throw corrupt("invalid object metadata format");
+    return value;
+}
 function objectIdentity(object) {
     return JSON.stringify([object.bucket, object.key, object.size, object.etag, object.contentType,
         object.lastModified, Object.entries(object.metadata ?? {}).sort(([a], [b]) => a.localeCompare(b))]);
 }
 function decodeObject(value) {
-    if (!isRecord(value) || typeof value.bucket !== "string" || typeof value.key !== "string" ||
+    if (!isRecord(value) || typeof value.bucket !== "string" || typeof value.key !== "string" || !value.key ||
         typeof value.etag !== "string" || typeof value.size !== "number" || !Number.isSafeInteger(value.size) || value.size < 0)
         throw corrupt("invalid object metadata");
     let metadata;

@@ -160,9 +160,11 @@ Stow implements the common S3 operations needed by application and test workload
 - multipart uploads;
 - presigned requests.
 
-CRC64NVME applies to single objects. Multipart initiation with that algorithm is
-refused. The [S3 compatibility contract](docs/contracts/compat-contract.md) records the
-full detail.
+Direct memory, filesystem and workspace stores support CRC64NVME on single
+objects and full-object multipart completion. Declare the algorithm at
+initiation. A bad completion checksum leaves the upload available for retry.
+Composite checksums and run-through completion checksum claims are unsupported.
+See the [S3 compatibility contract](docs/contracts/compat-contract.md).
 
 Stow implements a subset of Amazon S3. Versioning, ACLs, bucket policies, lifecycle rules, replication, notifications, tagging, object lock, S3 Select, and KMS-backed encryption are not implemented.
 
@@ -437,7 +439,8 @@ pip install -e "packages/stow-s3-py[boto3]"
 ## Quick start: a scoped session
 
 A session starts a private server on an ephemeral port and waits for readiness.
-Closing the session stops the server and removes its data directory.
+Closing the session asks the server to stop. Use the default temporary
+directory for disposable data. Keep files you need elsewhere.
 
 TypeScript:
 
@@ -497,8 +500,12 @@ This keeps `boto3` optional.
 - Readiness reports the server's capabilities and limits.
 - Default limits are 16 MiB, 1,000 objects and 8 MiB per request body.
   The server enforces them on each request.
-- Session servers use a tighter garbage collector target. Set `GOGC` to override it.
-  Independently started servers use their normal collector settings.
+- In the clients in this checkout, cleanup preserves caller-supplied
+  directories. For a temporary session, cleanup requires confirmed shutdown,
+  the original parent and directory, and an empty directory. TypeScript
+  reports a cleanup error; Python warns with the retained path. Verify
+  ownership and child exit before manual cleanup. Use a trusted temporary
+  parent: the identity check and removal are separate operations.
 
 ## Diagnostics: stow doctor
 
@@ -575,7 +582,9 @@ Blood's `pkg/http` and the Blood object store, and all three local backend names
 (`filesystem`, `memory` and `blood`) are served by Blood. The `blood/` workspace
 splits storage (`stow_core`), the HTTP app (`stow_app`), the C ABI library
 (`stow_cabi`) and a TLS-less entry (`stow_plain`); `make blood-app-plain` builds
-`bin/stow-blood-plain` without the TLS stack. The Blood app supports `serve` and
+`bin/stow-blood-plain` for local HTTP and offline cache reads. That build
+has no TLS or outbound HTTP client. Use `bin/stow-s3` for online run-through,
+prewarm or upstream writes. The full Blood app supports `serve` and
 `doctor`, `--port`, `--data-dir`, `--backend`, `--memory`, `--access-key`,
 `--secret-key`, `--region`, `--ready-fd`, `--tls-cert`, `--tls-key`,
 `--admin-token`, `--cors-origin`, `prewarm`, `--mode run-through` read-through
@@ -652,10 +661,8 @@ try {
 creates the requested buckets, and returns an AWS SDK configuration.
 Source builds can select their native binary with `STOW_BIN`.
 
-`Stow.start()` is the long-lived form: the server keeps running until you stop
-it, and it uses the server's default collector settings. For a scoped,
-throwaway bucket that cleans up after itself, use
-[`withStow`](#quick-start-a-scoped-session) instead.
+`Stow.start()` keeps the server running until you stop it. For a scoped,
+throwaway bucket, use [`withStow`](#quick-start-a-scoped-session).
 
 Use `Stow.connect()` when an S3 endpoint is already running:
 
@@ -781,16 +788,15 @@ writes. See [offline configuration](docs/guides/run-through.md#working-with-the-
 
 ## Resetting a data directory
 
-`Stow.start({ resetOwnedData: true })` deletes the data directory before starting.
-It deletes only a directory stow created, identified by a `.stow-owner` marker
-the server writes on startup. A directory without that marker is refused, as are
-the filesystem root, your home directory, the working directory, and any ancestor
-of them — so `dataDir: ".."` cannot reach your home. A directory that does not
-exist is not an error, so resetting before a first run is fine.
+**Reset can delete unrelated files or data in use by a running server.**
+Use a fresh, disposable directory for each test. Avoid `resetOwnedData: true`,
+its deprecated alias `cleanSlate`, and the exported `resetOwnedData()` helper
+on any path you need to preserve.
 
-`cleanSlate` is a deprecated alias with identical checks. A data directory
-created before this check existed has no marker, so its first reset is refused;
-nothing is deleted.
+Ordinary startup can write `.stow-owner` in a pre-existing directory.
+The marker records initialization. It cannot prove who created every file
+or that all writers have stopped. Reset can run before the new server opens
+the store. Cancelling startup cannot undo a reset that has begun.
 
 <!-- repo-only:start -->
 See [ADR 0006](docs/adr/0006-owned-data-directory-reset.md).

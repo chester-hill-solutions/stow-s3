@@ -130,7 +130,7 @@ priv fn doctor_s3_upstream() -> DoctorCheck needs { std.sys.Env } {
     check_ok(check, "configured for ${upstream_redact_endpoint(config.endpoint)}")
 }
 
-priv fn doctor_endpoint() -> Vec<DoctorCheck> needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } {
+priv fn doctor_endpoint() -> Vec<DoctorCheck> needs { std.sys.Clock, std.sys.Random, std.sys.Net } {
     let checks: Vec<DoctorCheck> = Vec.new<DoctorCheck>()
     let bind_check: DoctorCheck = doctor_check("endpoint.bind", true)
     let listener: std.os.Fd = try { http.listen_on(http.LOOPBACK, 0u16)? }
@@ -230,7 +230,7 @@ priv fn doctor_render_json(checks: Vec<DoctorCheck>, ok: bool) -> str {
     out
 }
 
-pub fn run_doctor(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.os.Libc } {
+pub fn run_doctor(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Process, std.os.Libc } {
     let as_json: bool = false
     let i: u64 = start
     while i < args.len() {

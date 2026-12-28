@@ -24,6 +24,7 @@ func (s *validationLookupStore) GetMultipartUpload(context.Context, string) (Mul
 func TestMultipartValidationErrors(t *testing.T) {
 	unknown := errors.New("lookup failed")
 	wrapped := fmt.Errorf("lookup: %w", ErrObjectNotFound)
+	joined := fmt.Errorf("provider: %w", errors.Join(ErrObjectNotFound, unknown))
 	committed := errors.Join(ErrMutationCommitted, ErrObjectNotFound)
 	reversedCommitted := errors.Join(ErrObjectNotFound, ErrMutationCommitted)
 	cases := []struct {
@@ -39,6 +40,7 @@ func TestMultipartValidationErrors(t *testing.T) {
 		{"missing", ErrObjectNotFound, "probe", "target", storage.ErrUploadNotFound},
 		{"wrapped-missing", wrapped, "probe", "target", storage.ErrUploadNotFound},
 		{"internal-missing", storage.ErrUploadNotFound, "probe", "target", storage.ErrUploadNotFound},
+		{"joined-missing", joined, "probe", "target", joined},
 		{"unknown", unknown, "probe", "target", unknown},
 		{"committed-missing", committed, "probe", "target", committed},
 		{"missing-committed", reversedCommitted, "probe", "target", reversedCommitted},
@@ -51,7 +53,15 @@ func TestMultipartValidationErrors(t *testing.T) {
 			if err != item.want {
 				t.Errorf("error=%v want identical %v", err, item.want)
 			}
-			if store.calls != 1 || store.upload.Metadata["state"] != "original" {
+			wantCalls := 1
+			if item.err != nil {
+				_, lookupErr := adapter.GetMultipartUpload(context.Background(), "upload")
+				if lookupErr != item.want {
+					t.Errorf("lookup error=%v want identical %v", lookupErr, item.want)
+				}
+				wantCalls++
+			}
+			if store.calls != wantCalls || store.upload.Metadata["state"] != "original" {
 				t.Fatalf("lookup calls=%d metadata=%v", store.calls, store.upload.Metadata)
 			}
 		})

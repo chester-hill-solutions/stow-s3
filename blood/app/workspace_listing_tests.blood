@@ -1,0 +1,45 @@
+namespace stow_blood;
+
+test "workspace LIST confirms multipart bytes and projects only the requested page" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("stow-list-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.path(temp)
+        assert ws_write_stow_identity(root, "workspace", "workspace", "2026-01-01T00:00:00Z", 0, true)
+        let .Some(root_id) = ws_root_id(root) else { assert false; return }
+        let ctx = WsServeCtx {
+            root: root.clone(), root_id, workspace_id: "workspace", primary: "workspace", bucket: "workspace",
+            authority_mask: 0, max_bytes: 0, max_objects: 0, max_multipart: 0, created: "",
+            creds: Credentials { access_key: "", secret_key: "", signing_region: "" },
+        }
+        let .Some(index) = ws_read_index(root, true) else { assert false; return }
+        assert ws_write("${root}/z", b"")
+        assert ws_write("${root}/dir/note", b"group")
+        let bytes = Vec.filled<u8>(65_537, 65u8)
+        let path = "${root}/a"
+        assert ws_write(path, bytes)
+        let meta = ws_s3_meta_for(index, "workspace", "a", bytes, std.sys.Fs.lstat(path)?.modified.ns)
+        let digest = meta.etag.clone()
+        meta.etag = composite_etag([digest.clone()])
+        ws_index_object(mut index, meta, "a", digest)
+        let query = "list-type=2&max-keys=1"
+        let first = response_text(ws_s3_list(ctx, index, query))
+        assert first.contains(print_meta_fields_xml(meta, false))
+        assert first.contains("<NextContinuationToken>a</NextContinuationToken>")
+        assert !first.contains("<Key>z</Key>")
+        let next = response_text(ws_s3_list(ctx, index, "list-type=2&continuation-token=a&delimiter=%2F"))
+        assert next.contains("<CommonPrefixes><Prefix>dir/</Prefix></CommonPrefixes>")
+        assert next.contains("<Key>z</Key>")
+        assert next.contains(xml_escape(etag_for(b"")))
+        assert next.contains("<IsTruncated>false</IsTruncated>")
+        bytes[65_536] = 66u8
+        assert ws_write(path, bytes)
+        let edited = response_text(ws_s3_list(ctx, index, query))
+        assert edited.contains(xml_escape(etag_for(bytes)))
+        assert !edited.contains(xml_escape(meta.etag))
+        let other = "${root}/.stow"
+        ctx.root = other
+        assert ws_s3_list(ctx, index, query).status == 500
+        assert ws_s3_list(ctx, index, "list-type=2&continuation-token=%00").status == 400
+    }
+}

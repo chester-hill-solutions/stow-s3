@@ -1,42 +1,228 @@
-/// One process-wide semaphore covers body reads, queued work and active handlers.
-/// Each reactor tracks just its own connections (ConnId is local to a reactor).
+/// Count every queued request until its reply has left the HTTP and TLS
+/// writers. ConnId includes a generation, but is local to one reactor.
 namespace stow_blood;
 
-priv struct PendingBodies {
+/// At most 8 MiB of simultaneous object downloads per configured request,
+/// capped at 128 MiB per server. A larger existing object takes the whole
+/// allowance exclusively, so even a one-slot server can return it intact.
+priv struct HttpCapacity {
+    requests: std.sync.Semaphore,
+    downloads: std.sync.Semaphore,
+    limit: u64,
+}
+
+priv fn http_capacity(slots: u64) -> std.sync.Shared<HttpCapacity> {
+    let limit = std.num.min<u64>(slots, 16) * 8_388_608
+    std.sync.Shared.new<HttpCapacity>(HttpCapacity {
+        requests: std.sync.Semaphore.new(slots),
+        downloads: std.sync.Semaphore.new(limit),
+        limit,
+    })
+}
+
+// Only the managed listeners own a completion queue. Other hosts calling
+// the public Blood handler directly retain control of their own transport.
+priv service DownloadWindow {
+    fn reserve(bytes: u64) -> bool;
+}
+
+priv layer CallerOwnedReplies: DownloadWindow {
+    fn reserve(_bytes: u64) -> bool { true }
+}
+
+priv layer ServerReplies(pending: std.sync.Shared<std.sync.Mutex<PendingRequests>>, admission: std.sync.Shared<HttpCapacity>, id: u64): DownloadWindow {
+    fn reserve(bytes: u64) -> bool {
+        pending.with_mutex(|mut state: PendingRequests| -> bool {
+            let .Some(permit) = state.requests.lookup(id) else { return false }
+            let held = permit.download
+            let charge = admission.with(|budget: HttpCapacity| -> Option<u64> {
+                let wanted = std.num.min(budget.limit, bytes)
+                if wanted > held && !budget.downloads.try_acquire(wanted - held) { return .None }
+                .Some(wanted)
+            })
+            let .Some(wanted) = charge else { return false }
+            permit.download = std.num.max(permit.download, wanted)
+            state.requests.insert(id, permit)
+            true
+        })
+    }
+}
+
+priv fn download_busy(resource: str) -> http.Response {
+    error_response(503, "SlowDown", "download capacity in use", resource).with_header("Retry-After", "1")
+}
+
+@derive(Copy)
+priv enum RequestPhase { Reading, Worker, Writing }
+
+// A pipelined head can arrive after the previous HTTP buffer is empty
+// but before the poller reflects its last TLS write. The slot transfers;
+// only the new request's reservation survives the next quiet interest.
+@derive(Copy)
+priv struct RequestPermit {
+    phase: RequestPhase,
+    download: u64 = 0,
+    previous: u64 = 0,
+    unsent: bool = false,
+}
+
+priv fn RequestPermit.held(p: RequestPermit) -> u64 { p.download + p.previous }
+
+priv struct PendingRequests {
     connections: Map<i32, u64>,
-    reading: Set<u64>,
+    writing: Set<u64>,
+    requests: Map<u64, RequestPermit>,
+    completed: Set<u64>,
 }
 
-priv fn new_pending_bodies() -> std.sync.Shared<std.sync.Mutex<PendingBodies>> {
-    std.sync.Shared.new_mutex<PendingBodies>(PendingBodies { connections: Map.new<i32, u64>(), reading: Set.new<u64>() })
+priv fn new_pending_requests() -> PendingRequests {
+    PendingRequests { connections: Map.new(), writing: Set.new(), requests: Map.new(), completed: Set.new() }
 }
 
-priv fn release_request(admission: std.sync.Shared<std.sync.Semaphore>) {
-    admission.with(|sem: std.sync.Semaphore| -> () { sem.release(1u64) })
+priv fn release_requests(admission: std.sync.Shared<HttpCapacity>, count: u64, bytes: u64) {
+    admission.with(|budget: HttpCapacity| {
+        if bytes != 0 { budget.downloads.release(bytes) }
+        if count != 0 { budget.requests.release(count) }
+    })
 }
 
-/// pkg/http skips Exchange.on_close on mid-body EOF, timeout and parser errors.
-/// ConnId.raw() is the documented poll token. The reactor deregisters the socket
-/// on these exits; after dispatch we have already transferred the permit.
-priv layer AdmissionPoll(pending: std.sync.Shared<std.sync.Mutex<PendingBodies>>, admission: std.sync.Shared<std.sync.Semaphore>): std.sys.Poll needs { std.sys.Poll } {
+priv fn admit_head(mut state: PendingRequests, id: u64, admission: std.sync.Shared<HttpCapacity>) -> bool {
+    let previous = match state.requests.lookup(id) {
+        .Some(p) => {
+            if !(p.phase is .Writing) { return false }
+            let _ = state.completed.remove(id)
+            if p.unsent { p.held() }
+            else { release_requests(admission, 0, p.held()); 0u64 }
+        },
+        .None => {
+            if !admission.with(|budget: HttpCapacity| -> bool { budget.requests.try_acquire_one() }) { return false }
+            0u64
+        },
+    }
+    state.requests.insert(id, RequestPermit { phase: .Reading, previous, unsent: previous != 0 })
+    true
+}
+
+priv fn retire_request(mut state: PendingRequests, id: u64, admission: std.sync.Shared<HttpCapacity>) {
+    if state.requests.remove(id) is .Some(p) { release_requests(admission, 1, p.held()) }
+}
+
+// The pinned TLS writer drains a single ciphertext buffer with send_from
+// before sealing the next response. Writable may stay set across both
+// writes, so a poll transition alone cannot retire the older byte charge.
+priv fn observe_send(mut state: PendingRequests, fd: i32, complete: bool, admission: std.sync.Shared<HttpCapacity>) {
+    let .Some(id) = state.connections.lookup(fd) else { return }
+    let .Some(p) = state.requests.lookup(id) else { return }
+    p.unsent = !complete
+    if complete && p.previous != 0 {
+        release_requests(admission, 0, p.previous)
+        p.previous = 0
+    }
+    state.requests.insert(id, p)
+}
+
+priv fn observe_quiet(mut state: PendingRequests, id: u64, admission: std.sync.Shared<HttpCapacity>) {
+    let _ = state.writing.remove(id)
+    let .Some(p) = state.requests.lookup(id) else { return }
+    if p.phase is .Writing {
+        retire_request(mut state, id, admission)
+    } else if p.previous != 0 {
+        release_requests(admission, 0, p.previous)
+        p.previous = 0
+        state.requests.insert(id, p)
+    }
+}
+
+priv fn observe_interest(mut state: PendingRequests, fd: i32, id: u64, writable: bool, admission: std.sync.Shared<HttpCapacity>) {
+    state.connections.insert(fd, id)
+    if writable { let _ = state.writing.insert(id) }
+    else { observe_quiet(mut state, id, admission) }
+}
+
+priv fn close_socket(mut state: PendingRequests, fd: i32, admission: std.sync.Shared<HttpCapacity>) {
+    let .Some(id) = state.connections.remove(fd) else { return }
+    let _ = state.writing.remove(id)
+    // Even after disconnect the worker may still own a request or an
+    // undelivered response. Only the reactor can discard that result.
+    if state.requests.lookup(id) is .Some(p) && p.phase is .Worker { return }
+    retire_request(mut state, id, admission)
+}
+
+priv fn set_phase(mut state: PendingRequests, id: u64, phase: RequestPhase) {
+    let .Some(p) = state.requests.lookup(id) else { return }
+    p.phase = phase
+    state.requests.insert(id, p)
+}
+
+// Inline replies are serialized after the handler returns. Settle them
+// alongside worker replies so the poller sees any blocked writes first.
+priv fn inline_reply(mut state: PendingRequests, id: u64) {
+    set_phase(mut state, id, .Writing)
+    let _ = state.completed.insert(id)
+}
+
+priv fn finish_batch(mut state: PendingRequests, admission: std.sync.Shared<HttpCapacity>) {
+    for id in state.completed.items_view() {
+        if state.writing.contains(id) { set_phase(mut state, id, .Writing) }
+        else { retire_request(mut state, id, admission) }
+    }
+    state.completed.clear()
+}
+
+// The pool is joined before this runs, including when shutdown cancels
+// unstarted jobs or discards a completion queue.
+priv fn finish_admission(move pending: std.sync.Shared<std.sync.Mutex<PendingRequests>>, admission: std.sync.Shared<HttpCapacity>) {
+    let (count, bytes) = pending.with_mutex(|mut state: PendingRequests| -> (u64, u64) {
+        let total: u64 = 0
+        for p in state.requests.values_view() { total += p.held() }
+        (state.requests.len(), total)
+    })
+    std.sync.Shared.release_mutex<PendingRequests>(move pending)
+    release_requests(admission, count, bytes)
+}
+
+// pkg/http 0.0.22 settles keep-alive replies before Exchange.on_close,
+// including replies it still owes. Writable remains set for both queued
+// HTTP bytes and pending TLS ciphertext. A paused pipeline can deregister
+// a live socket: only Net.close is terminal.
+priv layer AdmissionPoll(pending: std.sync.Shared<std.sync.Mutex<PendingRequests>>, admission: std.sync.Shared<HttpCapacity>): std.sys.Poll needs { std.sys.Poll } {
     fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
         std.sys.Poll.register(mut p, fd, token, interest)?
-        pending.with_mutex(|mut state: PendingBodies| { state.connections.insert(fd, token.raw) })
+        pending.with_mutex(|mut state: PendingRequests| { observe_interest(mut state, fd, token.raw, interest.contains(.Writable), admission) })
+    }
+
+    fn modify(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        std.sys.Poll.modify(mut p, fd, token, interest)?
+        pending.with_mutex(|mut state: PendingRequests| { observe_interest(mut state, fd, token.raw, interest.contains(.Writable), admission) })
     }
 
     fn deregister(mut p: std.sys.Poller, fd: i32) fails { std.sys.IoError } {
-        let abandoned: bool = pending.with_mutex(|mut state: PendingBodies| -> bool {
-            let .Some(id) = state.connections.remove(fd) else { return false }
-            state.reading.remove(id)
-        })
-        if abandoned { release_request(admission) }
         std.sys.Poll.deregister(mut p, fd)?
+        // The pinned reactor removes the watch when effective interest is
+        // empty. This can finish a prior write but never abandons a worker.
+        pending.with_mutex(|mut state: PendingRequests| {
+            if state.connections.lookup(fd) is .Some(id) { observe_quiet(mut state, id, admission) }
+        })
     }
     ..
 }
 
-priv fn body_received(pending: std.sync.Shared<std.sync.Mutex<PendingBodies>>, id: http.ConnId) {
-    pending.with_mutex(|mut state: PendingBodies| { let _ = state.reading.remove(id.raw()) })
+priv layer AdmissionNet(pending: std.sync.Shared<std.sync.Mutex<PendingRequests>>, admission: std.sync.Shared<HttpCapacity>): std.sys.Net needs { std.sys.Net } {
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let complete = false
+        let raw = fd.borrow().raw_fd()
+        defer { pending.with_mutex(|mut state: PendingRequests| { observe_send(mut state, raw, complete, admission) }) }
+        let n = std.sys.Net.send_from(fd, tx, from)?
+        complete = n == tx.len() - from
+        n
+    }
+
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        defer { pending.with_mutex(|mut state: PendingRequests| { close_socket(mut state, raw, admission) }) }
+        std.sys.Net.close(move fd)?
+    }
+    ..
 }
 
 priv fn request_too_large(req: http.Request, config: StowAppConfig) -> http.Response {
@@ -63,49 +249,61 @@ priv fn declared_too_large(req: http.Request, limit: u64) -> bool {
     }
 }
 
-priv layer StowExchange(pending: std.sync.Shared<std.sync.Mutex<PendingBodies>>, admission: std.sync.Shared<std.sync.Semaphore>, config: StowAppConfig): http.Exchange needs { http.WorkerHandler } {
+priv layer StowExchange(pending: std.sync.Shared<std.sync.Mutex<PendingRequests>>, admission: std.sync.Shared<HttpCapacity>, config: StowAppConfig): http.Exchange needs { http.WorkerHandler } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         stow_routes(mut b)?
     }
 
     fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
-        if !admission.with(|sem: std.sync.Semaphore| -> bool { sem.try_acquire_one() }) {
+        let accepted = pending.with_mutex(|mut state: PendingRequests| -> bool {
+            admit_head(mut state, meta.conn_id.raw(), admission)
+        })
+        if !accepted {
             let path: str = std.text.from_utf8_lossy(http.Request.path(req))
             let resp: http.Response = error_response(503u16, "SlowDown", "maximum concurrent requests reached", path)
             return http.ExchangeHeadVerdict.Reply(with_cors(resp.with_header("Retry-After", "1"), config, header(req, "Origin")))
         }
         if declared_too_large(req, config.max_request_bytes) {
-            release_request(admission)
+            pending.with_mutex(|mut state: PendingRequests| { inline_reply(mut state, meta.conn_id.raw()) })
             return http.ExchangeHeadVerdict.Reply(request_too_large(req, config))
-        }
-        if req.head.chunked || req.head.content_length > 0u64 {
-            pending.with_mutex(|mut state: PendingBodies| { let _ = state.reading.insert(meta.conn_id.raw()) })
         }
         http.ExchangeHeadVerdict.Proceed
     }
 
-    // Health and OPTIONS run inline with the same release path as pooled work.
+    // Only health, preflight and routing errors run inline.
     fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
-        body_received(pending, meta.conn_id)
+        defer { pending.with_mutex(|mut state: PendingRequests| { inline_reply(mut state, meta.conn_id.raw()) }) }
         http.WorkerHandler.handle(meta, mut req, body)
     }
 }
 
-/// Transfer before enqueueing: the reactor can stop polling a connection while
-/// its worker is queued. A refused submission never reaches AdmittedWorker.
-priv layer AdmissionLane(pending: std.sync.Shared<std.sync.Mutex<PendingBodies>>, admission: std.sync.Shared<std.sync.Semaphore>): http.WorkerLane needs { http.WorkerLane } {
+priv layer AdmissionLane(pending: std.sync.Shared<std.sync.Mutex<PendingRequests>>, admission: std.sync.Shared<HttpCapacity>): http.WorkerLane needs { http.WorkerLane } {
     fn try_submit(reactor_id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
-        body_received(pending, conn)
         let result = http.WorkerLane.try_submit(reactor_id, conn, meta, move req, move body)
-        if result is .Err(_) { release_request(admission) }
+        pending.with_mutex(|mut state: PendingRequests| {
+            if result is .Err(_) { inline_reply(mut state, conn.raw()) }
+            else { set_phase(mut state, conn.raw(), .Worker) }
+        })
         result
     }
-    ..
-}
 
-priv layer AdmittedWorker(admission: std.sync.Shared<std.sync.Semaphore>): http.WorkerHandler needs { http.WorkerHandler } {
-    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
-        defer release_request(admission)
-        http.WorkerHandler.handle(meta, mut req, body)
+    fn drain_into(reactor_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        let first = out.len()
+        let count = http.WorkerLane.drain_into(reactor_id, mut out)
+        if count > 0 {
+            pending.with_mutex(|mut state: PendingRequests| {
+                for i in first..out.len() { let _ = state.completed.insert(out[i].conn.raw()) }
+            })
+        }
+        count
     }
+
+    // In the pinned pump_exchange_workers_core the next is_closed follows
+    // the entire batch: each outcome has been applied or wiped as stale.
+    // A closed lane may skip the callback; finish_admission covers teardown.
+    fn is_closed() -> bool {
+        pending.with_mutex(|mut state: PendingRequests| { finish_batch(mut state, admission) })
+        http.WorkerLane.is_closed()
+    }
+    ..
 }

@@ -13,6 +13,14 @@ default with cgo uses Blood. Without cgo or with a capacity namespace it
 uses the Go filesystem backend. Check the layout before changing build options.
 Workspaces have a [separate contract](../workspace-contract.md).
 
+When updating a cgo build, rebuild the Blood static archive and relink the
+Go application together. The adapter checks for retained replies at open.
+An older archive can report ABI version 1 and still lack
+`stow_blood_open_retaining` or `stow_blood_take_result`. If either symbol
+is unavailable, opening the Blood backend fails before a write. On macOS,
+linker options that hide all exported symbols also prevent this check.
+Keep the original directory intact and fix the linked build before reopening.
+
 > [!WARNING]
 > Use [published RC4](../releases/v0.5.0-rc.4.md) only with fresh, disposable
 > stores. It cannot migrate a 0.4.4 store. Released 0.4.4 can create an empty

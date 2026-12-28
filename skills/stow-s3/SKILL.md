@@ -6,9 +6,9 @@ description: Local S3-compatible endpoint and durable agent workspaces with no d
 # Stow S3
 
 An S3-compatible object store and filesystem workspace that runs on the local
-machine. Real S3 over HTTP with SigV4, so existing SDK code works unchanged. A
-prepared workspace is a persistent isolated copy for a coding task; a scoped
-S3 session is disposable and deletes itself when it closes.
+machine. Use an S3 SDK with HTTP and SigV4 for supported operations. A
+prepared workspace is a persistent isolated copy for a coding task. Use a
+scoped S3 session for disposable objects.
 
 Repository: https://github.com/chester-hill-solutions/stow-s3
 Machine-readable instructions: https://stow.chesterhillsolutions.ca/agent.md
@@ -179,6 +179,14 @@ call, a private server on an ephemeral port, a bucket already created, and
 cleanup on close. For coding tasks whose files must persist or be handed off,
 use the prepared-workspace flow described above.
 
+Use a trusted temporary parent. In the clients in this checkout, cleanup
+requires confirmed shutdown, unchanged directory identities and an empty
+temporary directory. A supplied directory is preserved. Check TypeScript
+cleanup errors and Python warnings before manual cleanup. Avoid
+`resetOwnedData`, `cleanSlate` and the direct reset helper on data you need:
+ordinary startup can mark a pre-existing directory and reset can delete
+unrelated files, even while another server is running.
+
 TypeScript:
 
 ```ts
@@ -198,7 +206,7 @@ const body = await withStow(async ({ s3, bucket }) => {
   }));
   return got.Body?.transformToString();
 });
-// server and data are gone here, even if the callback threw
+// withStow attempts cleanup on both success and failure.
 ```
 
 Python:
@@ -242,26 +250,28 @@ of a real bucket, and a separate cache in front of that:
 # Warm the exact keys the task needs. A prefix or a glob is refused.
 stow-s3 prewarm --bucket models --data-dir /srv/agent --keys bert.bin,bert.config.json
 
-# Ask what you can read with the network gone.
+# Start serve on the same data and cache directories before inspecting.
 curl -s http://127.0.0.1:PORT/_stow/inspect        # loopback needs no token
 ```
 
-`stow-s3 prewarm --offline` runs the same verb as a check: it fetches nothing and
-reports what the cache already holds. `cached: true` means the key is in the cache
-**once the warm finished**, not that it was fetched — a warm larger than the cache
-limit reports what survived it.
+Stop the server before prewarming the same directories. `prewarm --offline`
+makes no upstream requests. It can prune entries and create a local bucket.
+Check every result: unavailable keys count as skipped even on a successful exit.
 
-`readable: false` on a cached key means it is indexed but its lifetime has run. Read
-`has_expiry` beside `expires_at`, because an entry with no lifetime has a zero
-timestamp, and a zero that means both "never expires" and "expired long ago" is not a
-value to branch on.
+In this checkout, native `cached: true` after the final sweep and
+`readable: true` on inspection check bucket scope, pending deletes, expiry,
+version, length and file identity. Nonempty bodies must also yield one byte.
+Check `has_expiry` before interpreting `expires_at`. Older builds can report
+index membership or expiry alone. Verify a full offline GET against a trusted
+copy for each required key. See the [cache guide](../../docs/guides/run-through.md#inspect-cached-keys).
 
 `--offline` (or `STOW_OFFLINE=true`) refuses every upstream call, so the guarantee is
 checkable rather than a side effect of a timeout. `--offline=false` overrides an
 exported `STOW_OFFLINE=true` for one command.
 
-A dead upstream is reported as 503 naming it, not as a 500 blaming this server. A
-read the cache can serve still succeeds.
+On upstream failure, an unexpired cached copy can still satisfy a read.
+An online LIST can return an incomplete page with status `200`. Check required
+keys individually before disconnecting.
 
 ## Other shapes
 
@@ -288,8 +298,10 @@ notifications, object tagging, object lock, S3 Select, KMS-backed encryption.
 
 Implemented: bucket CRUD, object put/get/head/copy/delete, prefix listing with
 pagination, range reads, conditional reads and writes, MD5/CRC32/CRC32C/CRC64NVME/
-SHA-1/SHA-256 checksums, multipart uploads, presigned requests, SigV4. CRC64NVME
-applies to single objects; multipart initiation with it is refused.
+SHA-1/SHA-256 checksums, multipart uploads, presigned requests, SigV4. Direct
+stores support CRC64NVME for single objects and full-object multipart
+completion. Composite checksums and run-through completion checksum claims
+are unsupported.
 
 ## Reporting problems
 

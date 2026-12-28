@@ -23,6 +23,7 @@ func (s *abortResultStore) AbortMultipartUpload(context.Context, string) error {
 func TestAbortMissingTranslation(t *testing.T) {
 	wrapped := fmt.Errorf("abort: %w", ErrObjectNotFound)
 	unknown := errors.New("abort outcome unavailable")
+	joined := fmt.Errorf("provider: %w", errors.Join(ErrObjectNotFound, unknown))
 	committed := errors.Join(ErrMutationCommitted, ErrObjectNotFound)
 	reversed := errors.Join(ErrObjectNotFound, ErrMutationCommitted)
 	for _, item := range []struct {
@@ -33,6 +34,7 @@ func TestAbortMissingTranslation(t *testing.T) {
 		{"missing", ErrObjectNotFound, storage.ErrUploadNotFound},
 		{"wrapped-missing", wrapped, storage.ErrUploadNotFound},
 		{"internal-missing", storage.ErrUploadNotFound, storage.ErrUploadNotFound},
+		{"joined-missing", joined, joined},
 		{"unknown", unknown, unknown},
 		{"refused", ErrPreconditionFailed, ErrPreconditionFailed},
 		{"committed-missing", committed, committed},

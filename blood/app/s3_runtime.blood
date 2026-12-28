@@ -1,0 +1,154 @@
+/// Run-through policy. A local hit never waits for a provider. If a read
+/// misses, recheck it after taking the same runtime lock as publishers.
+/// No caller holds the local store lock while acquiring the runtime lock.
+namespace stow_blood;
+
+priv fn dispatch_s3(state: std.sync.Shared<std.sync.Mutex<StoreState>>, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, config: StowAppConfig, move info: S3Request) -> http.Response needs { DownloadWindow, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.sys.Process } {
+    if config.mode != "run-through" { return dispatch_local(state, config, move info) }
+    match info.route.op {
+        .GetObject | .HeadObject => {
+            if info.route.upload_id != "" { return dispatch_local(state, config, move info) }
+            return runthrough_read(state, runtime, info)
+        },
+        .ListObjects => return runthrough_list(state, runtime, info),
+        .ListBuckets | .HeadBucket | .BucketLocation | .ListUploads | .ListParts | .CreateBucket => {
+            return dispatch_local(state, config, move info)
+        },
+        _ => {},
+    }
+    runtime.with_mutex(|mut rt: RunthroughRuntime| -> http.Response {
+        if info.route.op is .DeleteBucket {
+            return state.with_mutex(|mut s: StoreState| -> http.Response {
+                if deletable_bucket_index(s, info.bucket) is .Err(e) { return store_error_response(e, resource_of(info.bucket, "")) }
+                if rt_forget_bucket(mut rt, info.bucket) is .Err(e) { return store_error_response(e, resource_of(info.bucket, "")) }
+                op_delete_bucket(mut s, info.bucket)
+            })
+        }
+        runthrough_mutation(mut rt, state, config, move info)
+    })
+}
+
+priv fn runthrough_list(state: std.sync.Shared<std.sync.Mutex<StoreState>>, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, info: S3Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    let opts = match list_options(info.bucket, info.query) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+    let page = runtime.with_mutex(|mut rt: RunthroughRuntime| -> Result<ListResult, StoreError> {
+        let local = state.with_mutex(|mut s: StoreState| -> Result<ListResult, StoreError> {
+            list_objects(s, info.bucket, opts)
+        })?
+        if rt_bucket_allowed(rt, info.bucket) && !op_reload(mut rt) { return .Err(journal_error()) }
+        let remote = runthrough_list_page(rt, info.bucket, opts)
+        .Ok(rt_merge_pages(move local, move remote, opts))
+    })
+    match move page {
+        .Ok(result) => list_response(info.bucket, info.query, opts, result),
+        .Err(e) => store_error_response(e, resource_of(info.bucket, "")),
+    }
+}
+
+/// Only a confirmed missing key in a valid local bucket permits fallback.
+priv fn local_hit(state: std.sync.Shared<std.sync.Mutex<StoreState>>, info: S3Request, resource: str) -> Option<http.Response> needs { DownloadWindow, std.sys.Fs } {
+    state.with_mutex(|mut s: StoreState| -> Option<http.Response> {
+        match local_read(s, info, resource) {
+            .Ok(response) => .Some(response),
+            .Err(e) => if e.code == "ObjectNotFound" { .None } else { .Some(read_error(info, e, resource)) },
+        }
+    })
+}
+
+priv fn runthrough_read(state: std.sync.Shared<std.sync.Mutex<StoreState>>, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, info: S3Request) -> http.Response needs { DownloadWindow, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+    let resource = resource_of(info.bucket, info.key)
+    if local_hit(state, info, resource) is .Some(response) { return response }
+    runtime.with_mutex(|mut rt: RunthroughRuntime| -> http.Response {
+        if local_hit(state, info, resource) is .Some(response) { return response }
+        let head = info.route.op is .HeadObject
+        match rt_http_read(mut rt, info.bucket, info.key, head, info.conditions, info.range_header) {
+            .Ok(response) => response,
+            .Err(e) => {
+                if e.code == "ObjectNotFound" { return error_response(404, "NoSuchKey", "The specified key does not exist", resource) }
+                if e.code == "SlowDown" { return download_busy(resource) }
+                if e.code == "InternalError" { return store_error_response(e, resource) }
+                error_response(502, "BadGateway", "upstream read failed", resource)
+            },
+        }
+    })
+}
+
+/// Staging a part or aborting an upload does not publish an object. Only the
+/// completed mutation invalidates its cache entry and can reach the provider.
+priv fn runthrough_mutation(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mutex<StoreState>>, config: StowAppConfig, move info: S3Request) -> http.Response needs { DownloadWindow, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.sys.Process } {
+    let action = upstream_write(rt, info.bucket)
+    let resource = resource_of(info.bucket, info.key)
+    if action is .Refuse {
+        return error_response(403u16, "AccessDenied", "Access Denied: live writes are not permitted by this environment", resource)
+    }
+    let operation = match info.route.op {
+        .DeleteObject | .DeleteObjects => "delete",
+        .CompleteUpload => "multipart_complete",
+        .PutObject => "put",
+        .CopyObject => "copy",
+        _ => return dispatch_local(state, config, move info),
+    }
+    if operation == "multipart_complete" && (info.checksum_value != "" || info.checksum_type != "") {
+        return error_response(501u16, "NotImplemented", "run-through multipart checksum claims are unsupported", resource)
+    }
+    // A prior interrupted commit must not trigger an upstream probe, create
+    // another intent or evict a cached version before recovery.
+    let admission = state.with_mutex(|mut s: StoreState| -> Result<(), StoreError> { check_mutable(s) })
+    if admission is .Err(e) { return store_error_response(e, resource) }
+    let batch = info.route.op is .DeleteObjects
+    let bucket = info.bucket.clone()
+    let targets: Vec<str> = if batch { info.delete_keys.clone() } else { [info.key.clone()] }
+    if targets.is_empty() || !rt.enabled { return dispatch_local(state, config, move info) }
+    if action is .Local {
+        // No new intent protects this publication. Hold the Go journal lock
+        // from admission through local commit so a prepare cannot slip in.
+        let lock = "${rt.outbox_path}.lock"
+        return std.sys.Fs.with_lock(lock, .Exclusive, || -> http.Response {
+            let .Some(raw) = op_read(rt.outbox_path) else { return store_error_response(journal_error(), resource) }
+            if !op_refresh(mut rt, move raw) { return store_error_response(journal_error(), resource) }
+            if rt_admit_targets(rt, bucket, targets, true) is .Err(e) { return store_error_response(e, resource) }
+            rt_publish(mut rt, state, config, move info, operation, targets, [])
+        }) ?? store_error_response(journal_error(), resource)
+    }
+    match rt_prepare(mut rt, state, operation, bucket, targets, info.source) {
+        .Ok(ids) => rt_publish(mut rt, state, config, move info, operation, targets, ids),
+        .Err(err) => store_error_response(err, resource),
+    }
+}
+
+priv fn rt_publish(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mutex<StoreState>>, config: StowAppConfig, move info: S3Request, operation: str, targets: Vec<str>, ids: Vec<str>) -> http.Response needs { DownloadWindow, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.sys.Process } {
+    let resource = resource_of(info.bucket, info.key)
+    let bucket = info.bucket.clone()
+    // A deletion must not reveal a stale cache copy. A replacement is
+    // authoritative once published, so retain cached bytes through all
+    // validation and any failure before the local commit.
+    if operation == "delete" {
+        if rt_invalidate_deletes(mut rt, bucket, targets) is .Err(e) {
+            if !ids.is_empty() && !rt_finish(mut rt, state, ids, false) { return store_error_response(journal_error(), resource) }
+            return store_error_response(e, resource)
+        }
+    }
+    let response = dispatch_local(state, config, move info)
+    let committed = response.status >= 200 && response.status < 300
+    if committed && operation != "delete" && rt_remove_entry(mut rt, bucket, targets[0]).is_err() {
+        // Leave the prepared version for retry, which invalidates again
+        // before sending it. Readers already prefer this local object.
+        return committed_error(resource)
+    }
+    if !committed && !ids.is_empty() && state.with_mutex(|mut local: StoreState| -> bool { local.reopen_required }) {
+        // Metadata may already have been renamed. Startup will reconcile
+        // the prepared record against the version it actually opens.
+        return response
+    }
+    if !ids.is_empty() && !rt_finish(mut rt, state, ids, committed) {
+        if committed { return committed_error(resource) }
+        return store_error_response(journal_error(), resource)
+    }
+    response
+}
+
+priv fn committed_error(resource: str) -> http.Response {
+    error_response(500, "InternalError", "The local mutation completed but a follow-up step failed; verify the outcome before retrying", resource)
+}

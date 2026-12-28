@@ -3,12 +3,13 @@ import { PutObjectCommand } from "@aws-sdk/client-s3";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, it } from "node:test";
+import { describe, it, type TestContext } from "node:test";
 
 import { StowProtocolError } from "../dist/ready.js";
 import { stowBinaryAvailable } from "../dist/bin.js";
 import { openStow } from "../dist/session.js";
-import { startStowWithReady } from "../dist/start.js";
+import { STOW_OWNER_MARKER } from "../dist/ownership.js";
+import { startStow, startStowWithReady } from "../dist/start.js";
 
 /**
  * Asserts a rejection is a cancellation, and returns true so it can be handed
@@ -23,6 +24,30 @@ function assertCancelled(error: unknown): true {
   return true;
 }
 
+describe("pre-cancelled startup", () => {
+  for (const flag of ["resetOwnedData", "cleanSlate"] as const) {
+    it(`preserves a marked directory when ${flag} is requested`, async () => {
+      const dataDir = await mkdtemp(join(tmpdir(), "stow-cancel-reset-"));
+      try {
+        const marker = join(dataDir, STOW_OWNER_MARKER);
+        const sentinel = join(dataDir, "sentinel.txt");
+        await writeFile(marker, '{"owner":"stow"}');
+        await writeFile(sentinel, "keep this file");
+
+        await assert.rejects(
+          startStow({ dataDir, [flag]: true, signal: AbortSignal.abort() })
+            .then((instance) => instance.stop()),
+          assertCancelled,
+        );
+        assert.equal(await readFile(sentinel, "utf8"), "keep this file");
+        assert.equal(await readFile(marker, "utf8"), '{"owner":"stow"}');
+      } finally {
+        await rm(dataDir, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
 /**
  * EphemeralStowOptions declared timeoutMs and signal and neither was ever
  * forwarded to the spawner, so a caller's timeout was replaced by a hardcoded
@@ -31,24 +56,38 @@ function assertCancelled(error: unknown): true {
  */
 const integration = describe;
 integration("startup options", { skip: !stowBinaryAvailable() }, () => {
-  it("honors timeoutMs rather than a built-in default", async () => {
-    const dataDir = await mkdtemp(join(tmpdir(), "stow-timeout-"));
-    // Long enough to fail only if the option is actually read; the default is
-    // 10s, so a 1ms budget can only be honored by the caller.
+  async function stalledServer(t: TestContext) {
+    const directory = await mkdtemp(join(tmpdir(), "stow-stalled-"));
+    const previous = process.env.STOW_BIN;
+    t.after(async () => {
+      if (previous === undefined) delete process.env.STOW_BIN;
+      else process.env.STOW_BIN = previous;
+      await rm(directory, { recursive: true, force: true });
+    });
+    const binary = join(directory, "stow");
+    // Exit before the default deadline: ignoring the explicit timeout must fail the test.
+    await writeFile(binary, "#!/usr/bin/env node\nsetTimeout(() => process.exit(3), 1500);\n", { mode: 0o700 });
+    process.env.STOW_BIN = binary;
+    return directory;
+  }
+
+  it("honors timeoutMs rather than a built-in default", async t => {
+    const dataDir = await stalledServer(t);
     await assert.rejects(
       () =>
         startStowWithReady({
           dataDir,
           backend: "memory",
           timeoutMs: 1,
-        }),
-      /Timed out waiting for STOW_READY|timed out|cancelled/i,
+        }).then(({ instance }) => instance.stop()),
+      /Timed out waiting for STOW_READY/i,
       "a 1ms startup budget should time out, which is only possible if timeoutMs is read",
     );
   });
 
-  it("rejects immediately when the signal is already aborted", async () => {
+  it("rejects immediately when the signal is already aborted", async t => {
     const dataDir = await mkdtemp(join(tmpdir(), "stow-aborted-"));
+    t.after(() => rm(dataDir, { recursive: true, force: true }));
     const controller = new AbortController();
     controller.abort();
     await assert.rejects(
@@ -57,8 +96,8 @@ integration("startup options", { skip: !stowBinaryAvailable() }, () => {
     );
   });
 
-  it("stops the child when aborted during startup", async () => {
-    const dataDir = await mkdtemp(join(tmpdir(), "stow-abort-mid-"));
+  it("stops the child when aborted during startup", async t => {
+    const dataDir = await stalledServer(t);
     const controller = new AbortController();
     const start = startStowWithReady({
       dataDir,
@@ -67,24 +106,13 @@ integration("startup options", { skip: !stowBinaryAvailable() }, () => {
       timeoutMs: 30_000,
       signal: controller.signal,
     });
-    // A macrotask, not 25ms: the child has been spawned but cannot possibly be
-    // ready, because spawning a process takes milliseconds. Timing this against
-    // the real readiness time would be a race.
-    setTimeout(() => controller.abort(), 0);
-    let startup;
-    try {
-      await assert.rejects(start, assertCancelled);
-    } catch (error) {
-      // If the server somehow won the race, stop it rather than leak the child
-      // and hang the suite.
-      startup = await start.catch(() => undefined);
-      await startup?.instance.stop().catch(() => undefined);
-      throw error;
-    }
+    setImmediate(() => controller.abort());
+    await assert.rejects(start.then(({ instance }) => instance.stop()), assertCancelled);
   });
 
-  it("uses the region the server reports", async () => {
+  it("uses the region the server reports", async t => {
     const dataDir = await mkdtemp(join(tmpdir(), "stow-region-"));
+    t.after(() => rm(dataDir, { recursive: true, force: true }));
     // A region other than the default, so the assertion can fail. With the
     // server hardcoded to us-east-1 this test would pass no matter what the
     // client did, which is what made the original version of it worthless.

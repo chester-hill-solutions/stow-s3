@@ -46,18 +46,18 @@ priv fn explorer_bucket(config: McpObjectConfig, op: str, args: std.json.Cursor)
     mcp_http_object_exchange(config, mut observations, std.bytes.of_str(message))
 }
 
-priv fn explorer_query(registry: str, bucket: Option<McpObjectConfig>, body: [u8]) -> Option<str> needs { ExclusiveRename, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
+priv fn explorer_query(registry: str, bucket: Option<McpObjectConfig>, body: [u8]) -> Option<str> needs { ExclusiveRename, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
     let args = std.json.Cursor.new(body)
     let op = mcp_arg_str(args, "op")
     if bucket is .Some(config) { return explorer_bucket(config, op, args) }
     if op == "catalog" { return .Some(ws_list_json(registry, "")) }
     let wid = mcp_arg_str(args, "workspace")
     if !wca_valid_workspace_id(wid) { return .None }
-    let .Some(record) = ws_read_text(ws_record_path(registry, wid)) else { return .None }
-    if ws_field(record, "id") != wid { return .None }
     let reader = ws_lock_reader_shared(registry, wid)
     if reader < 0 { return .None }
     defer unlock_dir(reader)
+    let .Some(record) = ws_read_text(ws_record_path(registry, wid)) else { return .None }
+    if ws_field(record, "id") != wid { return .None }
     if op == "history" { return explorer_history(registry, wid) }
     if op == "diff" {
         return mcpwc_tool_call(registry, wid, 0, 0, 65536, 0, "stow_checkpoint_diff", args)
@@ -75,10 +75,18 @@ priv fn explorer_query(registry: str, bucket: Option<McpObjectConfig>, body: [u8
         cfg
     }
     let message = explorer_read_message(uri)
-    mcpw_handle_line(registry, wid, false, true, false, "", "", true, 0, 0, 65536, 10000000000, [], [], saved, std.bytes.of_str(message))
+    let profile = McpWorkspaceProfileConfig {
+        edit: false, files: true, browser: false, resources_only: true, export_root: "", adopt_root: "",
+        max_bytes: 0, max_files: 0, max_file_bytes: 65536, timeout_ns: 10_000_000_000,
+        read_roots: [], write_roots: [], cp: saved.clone(), owner: .None,
+    }
+    let delivery: Option<McpSavedDelivery> = .None
+    let response = mcpw_handle_body(registry, wid, profile, std.bytes.of_str(message), false, mut delivery)
+    if mcp_reader_late(saved, delivery) is .Some(error) { return .Some(error) }
+    response
 }
 
-priv fn explorer_response(req: http.Request, host: str, token: str, registry: str, bucket: Option<McpObjectConfig>) -> http.Response needs { ExclusiveRename, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
+priv fn explorer_response(req: http.Request, host: str, token: str, registry: str, bucket: Option<McpObjectConfig>) -> http.Response needs { ExclusiveRename, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
     if (http.Request.header(req, "Host") ?? "") != host { return http.Response.status(403) }
     let path = std.text.from_utf8_lossy(http.Request.path(req))
     if path == "/" && req.head.method is .Get {
@@ -91,10 +99,10 @@ priv fn explorer_response(req: http.Request, host: str, token: str, registry: st
         return http.Response.status(403)
     }
     let .Some(result) = explorer_query(registry, bucket, http.Request.body_bytes(req)) else { return http.Response.status(404) }
-    mcp_http_json(200, result)
+    json_response(200, move result)
 }
 
-priv layer ExplorerHttp(host: str, token: str, registry: str, bucket: Option<McpObjectConfig>): http.App needs { ExclusiveRename, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
+priv layer ExplorerHttp(host: str, token: str, registry: str, bucket: Option<McpObjectConfig>): http.App needs { ExclusiveRename, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Get, "/", 1)?
         b.add(http.Method.Post, "/read", 2)?
@@ -113,7 +121,7 @@ priv fn explorer_is_dir(path: str) -> bool needs { std.sys.Fs } {
     info.kind is std.sys.FileKind.Dir
 }
 
-priv fn run_explorer(args: Vec<str>) -> u8 needs { ExclusiveRename, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.os.Libc } {
+priv fn run_explorer(args: Vec<str>) -> u8 needs { ExclusiveRename, std.tasks.Tasks, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.os.Libc } {
     let i: u64 = 1
     let options = Map.new<str, str>()
     while i < args.len() {
@@ -144,8 +152,7 @@ priv fn run_explorer(args: Vec<str>) -> u8 needs { ExclusiveRename, std.sys.Stdi
     defer unlock_dir(lock)
     let bucket: Option<McpObjectConfig> = if dir == "" { .None } else {
         let .Ok(store) = Store.open_filesystem(dir) else { std.sys.Stdio.eprintln("ui: object store unavailable"); return 1 }
-        let found = for b in store.list_buckets() { if b.0 == name { break true } } else { false }
-        if !found { std.sys.Stdio.eprintln("ui: bucket unavailable"); return 1 }
+        if store.head_bucket(name).is_err() { std.sys.Stdio.eprintln("ui: bucket unavailable"); return 1 }
         .Some(McpObjectConfig { dir, bucket: name, max_bytes: 0, max_objects: 0, max_object_bytes: 65536, max_observations: 0, create_bucket: false, read_only: true, browser: true })
     }
     let token = random_credentials_key(32)

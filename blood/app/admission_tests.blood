@@ -1,0 +1,215 @@
+namespace stow_blood;
+
+test "response admission holds generation through flush, stale results and socket reuse" {
+    let admission = http_capacity(0)
+    defer std.sync.Shared.release(move admission)
+    let state = new_pending_requests()
+    observe_interest(mut state, 12, 1, false, admission)
+    state.requests.insert(1, RequestPermit { phase: .Worker })
+    observe_interest(mut state, 12, 1, true, admission)
+    let _ = state.completed.insert(1)
+    finish_batch(mut state, admission)
+    assert !admission.with(|budget: HttpCapacity| -> bool { budget.requests.try_acquire_one() })
+    observe_interest(mut state, 12, 1, false, admission)
+    assert admission.with(|budget: HttpCapacity| -> bool { budget.requests.try_acquire_one() })
+    state.requests.insert(1, RequestPermit { phase: .Worker })
+    close_socket(mut state, 12, admission)
+    assert !admission.with(|budget: HttpCapacity| -> bool { budget.requests.try_acquire_one() })
+    observe_interest(mut state, 12, 2, false, admission)
+    state.requests.insert(2, RequestPermit { phase: .Reading })
+    let _ = state.completed.insert(1)
+    finish_batch(mut state, admission)
+    assert admission.with(|budget: HttpCapacity| -> bool { budget.requests.try_acquire_one() })
+    assert state.requests.contains(2)
+    close_socket(mut state, 12, admission)
+    close_socket(mut state, 12, admission)
+    assert admission.with(|budget: HttpCapacity| -> bool { budget.requests.try_acquire_one() })
+    assert !admission.with(|budget: HttpCapacity| -> bool { budget.requests.try_acquire_one() })
+}
+
+test "response admission recovers cancelled work only after pool shutdown" {
+    let admission = http_capacity(0)
+    defer std.sync.Shared.release(move admission)
+    let state = new_pending_requests()
+    state.requests.insert(1, RequestPermit { phase: .Worker })
+    state.requests.insert(2, RequestPermit { phase: .Writing })
+    state.requests.insert(3, RequestPermit { phase: .Reading })
+    finish_admission(std.sync.Shared.new_mutex<PendingRequests>(move state), admission)
+    assert admission.with(|budget: HttpCapacity| -> bool { budget.requests.try_acquire(3) })
+    assert !admission.with(|budget: HttpCapacity| -> bool { budget.requests.try_acquire_one() })
+}
+
+test "response admission returns a refused submission exactly once" {
+    let admission = http_capacity(1)
+    defer std.sync.Shared.release(move admission)
+    let pending = std.sync.Shared.new_mutex<PendingRequests>(new_pending_requests())
+    defer finish_admission(move pending, admission)
+    let id = http.ConnId { slot: 4, gen: 2 }
+    let meta = http.RequestMeta { conn_id: id }
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("GET /key HTTP/1.1\r\nHost: x\r\n\r\n")
+    let scan: u64 = 0
+    let .Whole { req } = http.next_request(rx.view_of(), mut scan, rx.len()) else { assert false; return }
+    let request = http.Request.from_wire(req, move rx)
+    provide {
+        http.WorkerLane.None, AdmissionLane(pending, admission),
+        http.WorkerHandler.None, StowExchange(pending, admission, StowAppConfig.default()),
+    } {
+        assert http.Exchange.check_head(meta, request) is .Proceed
+        assert http.WorkerLane.try_submit(1, id, meta, move request, .Empty) is .Err(_)
+        assert admission.with(|budget: HttpCapacity| -> bool { budget.requests.available_permits() == 0 })
+        let _ = http.WorkerLane.is_closed()
+    }
+    assert admission.with(|budget: HttpCapacity| -> bool { budget.requests.available_permits() == 1 })
+    assert pending.with_mutex(|mut state: PendingRequests| -> bool { state.requests.len() == 0 })
+}
+
+test "response admission shares byte credit across reactors and recovers it after shutdown" {
+    let budget = http_capacity(2)
+    defer std.sync.Shared.release(move budget)
+    let fst = std.sync.Shared.new_mutex<PendingRequests>(new_pending_requests())
+    let snd = std.sync.Shared.new_mutex<PendingRequests>(new_pending_requests())
+    assert budget.with(|cap: HttpCapacity| -> bool { cap.requests.try_acquire(2) })
+    fst.with_mutex(|mut state: PendingRequests| { state.requests.insert(9, RequestPermit { phase: .Worker }) })
+    snd.with_mutex(|mut state: PendingRequests| { state.requests.insert(9, RequestPermit { phase: .Worker }) })
+    provide { ServerReplies(fst, budget, 9) } {
+        assert DownloadWindow.reserve(12_582_912)
+        assert DownloadWindow.reserve(12_582_912)
+    }
+    provide { ServerReplies(snd, budget, 9) } {
+        assert !DownloadWindow.reserve(4_194_305)
+        assert DownloadWindow.reserve(4_194_304)
+        assert !DownloadWindow.reserve(std.u64.MAX)
+    }
+    finish_admission(move fst, budget)
+    provide { ServerReplies(snd, budget, 9) } {
+        assert DownloadWindow.reserve(std.u64.MAX)
+        assert budget.with(|cap: HttpCapacity| -> bool { cap.downloads.available_permits() == 0 })
+    }
+    finish_admission(move snd, budget)
+    assert budget.with(|cap: HttpCapacity| -> bool {
+        cap.downloads.available_permits() == 16_777_216 && cap.requests.available_permits() == 2
+    })
+}
+
+priv layer RejectDownload: DownloadWindow {
+    fn reserve(_bytes: u64) -> bool { false }
+}
+
+test "response admission rejects a window before reading local, retained or upstream bytes" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()), RejectDownload } {
+        let s = load_state("filesystem", "/data")?
+        assert create_bucket(mut s, "bucket").is_ok()
+        assert put_object(mut s, "bucket", "key", std.bytes.of_str("abcdef"), put_default()).is_ok()
+        assert persist_state(mut s).is_ok()
+        let rt = offline_fixture()?
+        provide { SelectedReads(0, 0, true) } {
+            let req = test_request(.GetObject, "bucket", "key")
+            assert op_get_object(s, req).status == 503
+            req.range_header = "bytes=0-1"
+            assert op_get_object(s, req).status == 503
+            assert op_get_object(s, test_request(.HeadObject, "bucket", "key")).status == 200
+            assert rt_http_read(mut rt, "bucket", "key", false, CopyOptions.default(), "")?.status == 503
+            rt.offline = false
+            assert rt_http_read(mut rt, "bucket", "missing", false, CopyOptions.default(), "") is .Err(e) && e.code == "SlowDown"
+        }
+    }
+}
+
+test "an inline reply transfers only the undrained credit to its pipelined successor" {
+    let budget = http_capacity(2)
+    defer std.sync.Shared.release(move budget)
+    let pending = std.sync.Shared.new_mutex<PendingRequests>(new_pending_requests())
+    defer finish_admission(move pending, budget)
+    pending.with_mutex(|mut state: PendingRequests| {
+        assert admit_head(mut state, 1, budget)
+        observe_interest(mut state, 11, 1, true, budget)
+    })
+    provide { ServerReplies(pending, budget, 1) } { assert DownloadWindow.reserve(12_582_912) }
+    pending.with_mutex(|mut state: PendingRequests| {
+        inline_reply(mut state, 1)
+        observe_send(mut state, 11, false, budget)
+        assert admit_head(mut state, 1, budget)
+        assert !admit_head(mut state, 1, budget)
+        finish_batch(mut state, budget)
+        set_phase(mut state, 1, .Worker)
+    })
+    provide { ServerReplies(pending, budget, 1) } {
+        assert !DownloadWindow.reserve(4_194_305)
+        assert DownloadWindow.reserve(1_048_576)
+    }
+    assert budget.with(|cap: HttpCapacity| -> bool { cap.downloads.available_permits() == 3_145_728 })
+    pending.with_mutex(|mut state: PendingRequests| {
+        observe_send(mut state, 11, false, budget)
+        assert budget.with(|cap: HttpCapacity| -> bool { cap.downloads.available_permits() == 3_145_728 })
+        observe_send(mut state, 11, true, budget)
+        observe_send(mut state, 11, true, budget)
+        assert state.writing.contains(1)
+        close_socket(mut state, 11, budget)
+    })
+    assert budget.with(|cap: HttpCapacity| -> bool { cap.downloads.available_permits() == 15_728_640 && cap.requests.available_permits() == 1 })
+    pending.with_mutex(|mut state: PendingRequests| {
+        let _ = state.completed.insert(1)
+        finish_batch(mut state, budget)
+    })
+    assert budget.with(|cap: HttpCapacity| -> bool { cap.downloads.available_permits() == cap.limit && cap.requests.available_permits() == 2 })
+}
+
+test "serve announcements select the actual IPv4 address and bound port" {
+    for pair in [("localhost", "127.0.0.1"), ("0.0.0.0", "127.0.0.1"), ("127.0.0.2", "127.0.0.2"), ("192.0.2.10", "192.0.2.10")] {
+        provide { std.sys.Env.Test, std.sys.Random.Fixed, std.sys.Stdio.Capture, std.os.Libc } {
+            let options = parse_serve_options(["serve", "--host", pair.0.clone(), "--port=0", "--memory"])?
+            let .Some(addr) = parse_ipv4_bits(options.host) else { assert false; return }
+            let host = std.sys.Ipv4Addr.from_bits(addr).text()
+            assert announce_ready(options, host, 42123, "https")
+            let text = std.sys.Stdio.Capture.stdout_text()?
+            assert text.contains("STOW_READY endpoint=https://${pair.1}:42123 ")
+            assert text.contains("stow listening on https://${host}:42123 ")
+        }
+    }
+}
+
+@derive(Copy)
+priv struct PortProbe {
+    lookups: u64 = 0,
+    closes: u64 = 0,
+}
+
+priv layer ListenerPortFault(probe: std.sync.Shared<std.sync.Mutex<PortProbe>>, failures: u64, zero: bool): std.sys.Net needs { std.sys.Net } {
+    fn local_port(fd: std.os.Fd) -> u16 fails { std.sys.IoError } {
+        let attempt = probe.with_mutex(|mut state: PortProbe| -> u64 {
+            state.lookups += 1
+            state.lookups
+        })
+        if attempt > failures { return std.sys.Net.local_port(fd)? }
+        if zero { return 0 }
+        fail std.sys.io(.Denied, "bound port unavailable")
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        probe.with_mutex(|mut state: PortProbe| { state.closes += 1 })
+        std.sys.Net.close(move fd)?
+    }
+    ..
+}
+
+test "port discovery must succeed before advertising a listener" {
+    for failures in [1u64, 2u64] {
+        for zero in [false, true] {
+            let probe = std.sync.Shared.new_mutex<PortProbe>(PortProbe {})
+            defer std.sync.Shared.release_mutex<PortProbe>(move probe)
+            provide { std.sys.Net.Live, std.os.Libc, ListenerPortFault(probe, failures, zero) } {
+                let bound = bind_servers_with_fallback(http.LOOPBACK, 0, 2, 1024, 8, .None)
+                match move bound {
+                    .Some(pair) => {
+                        let (servers, port) = move pair
+                        let count = servers.len()
+                        for server in move servers { server.close() }
+                        assert failures == 1 && count == 1 && port != 0
+                    },
+                    .None => assert failures == 2,
+                }
+            }
+            assert probe.with_mutex(|mut state: PortProbe| -> bool { state.lookups == 2 && state.closes == 2 })
+        }
+    }
+}

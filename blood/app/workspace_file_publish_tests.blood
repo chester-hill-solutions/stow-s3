@@ -1,0 +1,108 @@
+namespace stow_blood;
+
+test "editor refuses an exclusive staging collision without unlinking the existing file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-save-owner-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.path(temp)
+        let .Some(editor) = wfs_test_editor(root) else { assert false; return }
+        let path = "${root}/.stow/.save-${random_hex_32()}"
+        std.sys.write_text(path, "other")?
+        let original = std.sys.Fs.lstat(path)?
+        let result = wfs_stage(editor, "note", b"data", 0o600, true) { false }
+        assert result.is_err()
+        assert std.sys.Fs.lstat(path)? == original
+        assert std.sys.Fs.read_text(path)? == "other"
+    }
+}
+
+test "editor cancellation and publication both preserve an identical substitute" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.os.Libc, ExclusiveRename } {
+        for cancel in [true, false] {
+            let temp = std.r#test.TempDir.with_prefix("stow-save-swap-")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let root = std.r#test.TempDir.path(temp)
+            let .Some(editor) = wfs_test_editor(root) else { assert false; return }
+            let path = "${root}/.stow/.save-${random_hex_32()}"
+            let other = "${root}/other"
+            std.sys.write_text(other, "data")?
+            let id = std.sys.Fs.lstat(other)?.file_id()
+            std.sys.write_text("${root}/note", "original")?
+            let result = wfs_stage(editor, "note", b"data", 0o600, false) {
+                std.sys.Fs.rename(path, "${root}/saved") ?? return true
+                std.sys.Fs.rename(other, path) ?? return true
+                cancel
+            }
+            let .Err(code) = result else { assert false; return }
+            assert code == (if cancel { "cancelled" } else { "unknown" })
+            assert std.sys.Fs.lstat(path)?.file_id() == id
+            assert std.sys.Fs.read_text("${root}/saved")? == "data"
+            assert std.sys.Fs.read_text("${root}/note")? == "original"
+        }
+    }
+}
+
+test "editor refuses to replace a destination exchanged during cancellation check" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-save-target-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.path(temp)
+        let .Some(editor) = wfs_test_editor(root) else { assert false; return }
+        std.sys.Fs.make_dir_all("${root}/sub")?
+        let target = "${root}/sub/note"
+        std.sys.write_text(target, "old")?
+        std.sys.write_text("${root}/other", "old")?
+        let id = std.sys.Fs.lstat("${root}/other")?.file_id()
+        let result = wfs_stage(editor, "sub/note", b"new", 0o600, false) {
+            std.sys.Fs.rename("${root}/other", target) ?? return true
+            false
+        }
+        assert result is .Err("unknown")
+        assert std.sys.Fs.lstat(target)?.file_id() == id
+        assert std.sys.Fs.read_text(target)? == "old"
+    }
+}
+
+test "editor initialization leaves an existing private journal directory untouched" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-journal-collision-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.path(temp)
+        let stage = "${root}/.stow/.journal-${random_hex_32()}"
+        std.sys.Fs.make_dir_all(stage)?
+        let path = "${stage}/identity.json"
+        std.sys.write_text(path, "other")?
+        let original = std.sys.Fs.lstat(path)?
+        assert !wfs_initialize(root, WFS_TEST_ID, "workspace")
+        assert std.sys.Fs.lstat(path)? == original
+        assert std.sys.Fs.read_text(path)? == "other"
+        assert !std.sys.Fs.exists(wfs_marker(root))?
+    }
+}
+
+test "save callbacks cannot retire or overwrite a substituted pending record" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc, ExclusiveRename } {
+        for phase in ["prepared", "publishing", "published"] {
+            let temp = std.r#test.TempDir.with_prefix("stow-save-intent-")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let root = std.r#test.TempDir.path(temp)
+            let .Some(editor) = wfs_test_editor(root) else { assert false; return }
+            let .Some(j) = wfs_scan(root, WFS_TEST_ID, "workspace", phase) else { assert false; return }
+            let .Ok(current) = wfs_current(editor, "note", 100) else { assert false; return }
+            let .Some(plan) = wfs_plan(j.id, "note", phase, "", b"after", current) else { assert false; return }
+            let pending = "${wfs_marker(root)}/pending.json"
+            let other = "${root}/other"
+            std.sys.write_text(other, "other")?
+            let id = std.sys.Fs.lstat(other)?.file_id()
+            let reply = wfs_publish(editor, j, move plan, current, b"after") {
+                let doc = std.sys.Fs.read_text(pending) ?? ""
+                if !doc.contains("\"phase\":\"${phase}\"") { return false }
+                std.sys.Fs.rename(other, pending) ?? return true
+                phase == "prepared"
+            }
+            assert reply == wfs_unknown("unknown")
+            assert std.sys.Fs.lstat(pending)?.file_id() == id
+            assert std.sys.Fs.exists("${root}/note")? == (phase == "published")
+        }
+    }
+}

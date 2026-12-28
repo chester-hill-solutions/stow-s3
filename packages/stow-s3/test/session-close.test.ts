@@ -1,175 +1,426 @@
 import assert from "node:assert/strict";
-import { access, rm } from "node:fs/promises";
-import { describe, it } from "node:test";
-import { openStow } from "../dist/session.js";
-import type { StowSession } from "../dist/session.js";
+import { ChildProcess } from "node:child_process";
+import { getEventListeners } from "node:events";
+import fs from "node:fs";
+import { access, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
+import { basename, dirname, join } from "node:path";
+import { describe, it, type TestContext } from "node:test";
+import { S3Client } from "@aws-sdk/client-s3";
+import { openStow, withStow, type StowSession } from "../dist/session.js";
 import { stowBinaryAvailable } from "../dist/bin.js";
 
-// Closing a session releases three things: the S3 client, the server process, and
-// the temporary directory. They were released in sequence with no isolation, so a
-// throw from the first abandoned the other two — the server kept running and the
-// directory stayed on disk. The failure that triggers it is rare, which is what
-// makes it a leak rather than a crash: the caller gets an exception, believes the
-// session is closed, and leaves a process and a directory behind.
-//
-// disposeQuietly, a few lines below close() in the same file, already does this
-// correctly for the failed-start path. The discipline existed; it had not been
-// applied where a leak is possible.
-//
-// These tests open a real session and break one step on purpose, because the
-// interesting assertions are about the *other* two still having run.
-//
-// Each provokes the leak deliberately, so each cleans up unconditionally. That is
-// not tidiness: the whole point is that the server is left running, and a leaked
-// server keeps the event loop alive, so without a guaranteed teardown the file
-// hangs and the runner reports the still-pending tests as failed assertions rather
-// than as the hang they are.
-
 const session = { skip: !stowBinaryAvailable() };
-
-async function assertRemoved(directory: string): Promise<void> {
-  // Written as an explicit access rather than assert.rejects, because
-  // assert.rejects reports its own failure as "Missing expected rejection" — which
-  // reads as though the thing under test failed to reject, when in fact the
-  // rejection happened and the leak is what was observed. A leak that reports
-  // itself as a missing rejection sends the next reader to the wrong line.
-  try {
-    await access(directory);
-  } catch {
-    return;
-  }
-  assert.fail(`close() left ${directory} on disk, so a step after the failing one never ran`);
-}
-
-/**
- * The session's compiled class is a plain object, so its private field is reachable
- * at runtime and the tests need it: stopping the server is one of the three
- * releases under test and there is no way to make it fail from the public
- * interface.
- *
- * The cast is to an intersection, which is a subtype of StowSession, so a single
- * downward `as` is legal. The alternative — `as unknown as` — is what the
- * type-escape ratchet exists to keep out of the tree, and rightly so: it silences
- * the compiler instead of satisfying it.
- */
 type WithInstance = StowSession & { instance: { stop: () => Promise<void> } };
 
-interface BrokenOptions {
-  /** Replace the client's destroy with one that throws. */
-  readonly breakClient?: boolean;
-  /** Replace the instance's stop with one that throws. */
-  readonly breakServer?: boolean;
-  /** Counted across calls, so a test can tell one release from two. */
-  readonly clientCalls?: { count: number };
+// Only rename directories inside this test's private tree. Restore TMPDIR even
+// if acquisition fails before there is a session to close.
+async function fixture(t: TestContext) {
+  const base = await realpath(await mkdtemp(join(tmpdir(), "session-close-")));
+  const parent = join(base, "parent");
+  const previous = process.env.TMPDIR;
+  const releases: Array<() => Promise<void>> = [];
+  t.after(async () => {
+    if (previous === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previous;
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    for (const release of releases) await release();
+    await rm(base, { recursive: true, force: true });
+  });
+  await mkdir(parent);
+  process.env.TMPDIR = parent;
+  return { base, parent, releases };
 }
 
-interface BrokenSession {
-  readonly stow: StowSession;
-  readonly cleanup: () => Promise<void>;
+// Capture the real methods before injecting failures. Always reap the child
+// before the fixture tree is removed, even when the substituted stop rejected.
+async function openBroken(t: TestContext, breakClient: boolean, breakServer: boolean) {
+  const { parent, releases } = await fixture(t);
+  const stow = await openStow() as WithInstance;
+  const realStop = stow.instance.stop.bind(stow.instance);
+  const realDestroy = stow.s3.destroy.bind(stow.s3);
+  releases.push(async () => {
+    try { realDestroy(); } finally { await realStop(); }
+  });
+  const destroy = t.mock.method(stow.s3, "destroy", async () => {
+    if (breakClient) throw new Error("client destroy failed");
+    realDestroy();
+  });
+  const stop = t.mock.method(stow.instance, "stop", async () => {
+    if (breakServer) throw new Error("server stop failed");
+    await realStop();
+    await access(stow.dataDir);
+  });
+  assert.equal(dirname(stow.dataDir), parent);
+  return { stow, destroy, stop };
 }
 
-async function openBroken(options: BrokenOptions): Promise<BrokenSession> {
-  const stow = await openStow();
-  const dataDir = stow.dataDir;
-  const internal: WithInstance = stow as WithInstance;
+function errorText(error: unknown): string {
+  if (error instanceof AggregateError) return [error.message, ...error.errors.map(errorText)].join("; ");
+  if (error instanceof Error) return `${error.message} ${errorText(error.cause)}`;
+  return String(error);
+}
 
-  // The originals are captured as values, not as `() => internal.instance.stop()`.
-  // A closure that looks the method up when it runs would, after cleanup put the
-  // wrapper back, call itself — the teardown would recurse until the stack gave
-  // out. Calling through .call keeps `this` without re-reading the property.
-  //
-  // destroy is void, not Promise<void>: in SDK v3 the S3 client is disposed
-  // synchronously. close() awaits it regardless, which is harmless, and the
-  // substitutes below are async because they have to be able to reject.
-  const originalStop = internal.instance.stop;
-  const originalDestroy = stow.s3.destroy;
-  const realStop = (): Promise<void> => originalStop.call(internal.instance);
-  const realDestroy = (): void => originalDestroy.call(stow.s3);
-
-  if (options.breakClient) {
-    stow.s3.destroy = async () => {
-      if (options.clientCalls) {
-        options.clientCalls.count += 1;
-      }
-      throw new Error("client destroy failed");
-    };
-  }
-  if (options.breakServer) {
-    internal.instance.stop = async () => {
-      throw new Error("server stop failed");
-    };
-  }
-
-  const cleanup = async (): Promise<void> => {
-    // Restore first, so the real stop runs even if the test left a substitute in
-    // place. Without this the teardown would call the substitute and throw.
-    internal.instance.stop = realStop;
-    stow.s3.destroy = realDestroy;
-    await realStop().catch(() => undefined);
-    await rm(dataDir, { recursive: true, force: true }).catch(() => undefined);
+function reports(...details: string[]) {
+  return (error: unknown) => {
+    assert.ok(error instanceof Error);
+    const text = errorText(error);
+    for (const detail of details) assert.ok(text.includes(detail), `missing ${detail} in ${text}`);
+    return true;
   };
-  return { stow, cleanup };
 }
 
-describe("session close releases everything even when a step fails", session, () => {
-  it("still stops the server and removes the directory when the client fails to destroy", async () => {
-    const { stow, cleanup } = await openBroken({ breakClient: true });
-    try {
-      await assert.rejects(stow.close(), /client destroy failed/);
-      // The directory is the observable half of the leak. Had the sequence aborted
-      // at the first failure, this is the assertion that fails.
-      await assertRemoved(stow.dataDir);
-    } finally {
-      await cleanup();
+// Observe only the two directory opens within the fixture. Other file activity
+// (including binary resolution) must continue through the real builtins.
+function trackPins(t: TestContext, parent: string, failRoot = false) {
+  const { openSync, closeSync } = fs;
+  const pinned = new Map<number, string>();
+  const closed: string[] = [];
+  let root = "";
+  t.mock.method(fs, "openSync", (...args: Parameters<typeof openSync>) => {
+    const [path, flags] = args;
+    if (typeof path !== "string" || (path !== parent && dirname(path) !== parent)) {
+      return openSync(...args);
+    }
+    assert.equal(typeof flags, "number");
+    assert.ok(Number(flags) & fs.constants.O_NOFOLLOW);
+    assert.ok(Number(flags) & fs.constants.O_DIRECTORY);
+    if (path !== parent) {
+      root = path;
+      if (failRoot) throw new Error("root pin failed");
+    }
+    const fd = openSync(...args);
+    pinned.set(fd, path);
+    return fd;
+  });
+  t.mock.method(fs, "closeSync", (fd: number) => {
+    closeSync(fd);
+    const path = pinned.get(fd);
+    if (path) {
+      closed.push(path);
+      pinned.delete(fd);
     }
   });
+  syncBuiltinESMExports();
+  return { pinned, closed, get root() { return root; } };
+}
 
-  it("still removes the directory when stopping the server fails", async () => {
-    const { stow, cleanup } = await openBroken({ breakServer: true });
-    try {
-      await assert.rejects(stow.close(), /server stop failed/);
-      await assertRemoved(stow.dataDir);
-    } finally {
-      await cleanup();
-    }
+async function assertSessionRemoved(parent: string, pins: ReturnType<typeof trackPins>) {
+  assert.deepEqual(pins.closed.sort(), [parent, pins.root].sort());
+  await assert.rejects(lstat(pins.root), { code: "ENOENT" });
+}
+
+describe("session close", session, () => {
+  it("still stops the server and removes the directory when client destruction fails", async (t) => {
+    const { stow, stop } = await openBroken(t, true, false);
+    await assert.rejects(stow.close(), /client destroy failed/);
+    assert.equal(stop.mock.callCount(), 1);
+    await assert.rejects(lstat(stow.dataDir), { code: "ENOENT" });
   });
 
-  it("reports every failure rather than only the first", async () => {
-    const { stow, cleanup } = await openBroken({ breakClient: true, breakServer: true });
-    try {
-      const error = await stow.close().then(
-        () => undefined,
-        (caught: unknown) => caught,
-      );
+  for (const breakClient of [false, true]) {
+    it(`retains the directory on uncertain stop${breakClient ? " and reports both failures" : ""}`, async (t) => {
+      const { stow } = await openBroken(t, breakClient, true);
+      const failures = ["server stop failed", stow.dataDir];
+      if (breakClient) failures.push("client destroy failed");
+      await assert.rejects(stow.close(), reports(...failures));
+      assert.ok((await lstat(stow.dataDir)).isDirectory());
+    });
+  }
 
-      assert.ok(error instanceof Error, "close() resolved despite two failing steps");
-      // A caller who breaks one step should not lose the information that another
-      // also broke. Reporting only the first is how the second stays unknown.
-      const text =
-        error instanceof AggregateError
-          ? error.errors.map(String).join("; ")
-          : `${(error as Error).message} ${String((error as Error).cause ?? "")}`;
-      assert.match(text, /client destroy failed/, "the client failure was not reported");
-      assert.match(text, /server stop failed/, "the server failure was not reported");
-      await assertRemoved(stow.dataDir);
-    } finally {
-      await cleanup();
-    }
+
+  it("does not treat a fulfilled stop without child exit as proof", async t => {
+    const { stow, stop } = await openBroken(t, false, false);
+    stop.mock.mockImplementation(async () => {});
+    await assert.rejects(stow.close(), reports(stow.dataDir, "shutdown is unconfirmed"));
+    await access(stow.dataDir);
+  });
+});
+
+function primaryFirst(primary: Error, cleanup: Error) {
+  return (error: unknown) => {
+    assert.ok(error instanceof AggregateError);
+    assert.deepEqual(error.errors, [primary, cleanup]);
+    assert.equal(error.cause, primary);
+    return true;
+  };
+}
+
+function stallSend(t: TestContext, stage: number, stall: () => Promise<never>) {
+  const observed: { calls: number; signal?: AbortSignal } = { calls: 0 };
+  t.mock.method(S3Client.prototype, "send", async (_command: unknown, options?: { abortSignal?: AbortSignal }) => {
+    if (++observed.calls !== stage) return {};
+    observed.signal = options?.abortSignal;
+    return stall();
+  });
+  return observed;
+}
+
+describe("session startup", session, () => {
+  it("preserves a failed first send if cancellation arrives during client cleanup", async t => {
+    const { parent } = await fixture(t);
+    const pins = trackPins(t, parent);
+    const primary = new Error("request failed");
+    const controller = new AbortController();
+    t.mock.method(S3Client.prototype, "send", async () => { throw primary; });
+    const { destroy } = S3Client.prototype;
+    t.mock.method(S3Client.prototype, "destroy", function (this: S3Client) {
+      controller.abort();
+      destroy.call(this);
+    });
+    await assert.rejects(openStow({ signal: controller.signal }), error => error === primary);
+    await assertSessionRemoved(parent, pins);
   });
 
-  it("stays closed and does not retry after a failed close", async () => {
-    const clientCalls = { count: 0 };
-    const { stow, cleanup } = await openBroken({ breakClient: true, clientCalls });
-    try {
-      await assert.rejects(stow.close(), /client destroy failed/);
-      // close() memoises its promise, so a second call must return the same settled
-      // promise rather than starting the teardown again. Retrying would double
-      // every release and could remove a directory a later session had adopted.
-      await assert.rejects(stow.close(), /client destroy failed/);
-      assert.equal(clientCalls.count, 1, "close() ran its releases more than once");
-      await assertRemoved(stow.dataDir);
-    } finally {
-      await cleanup();
-    }
+  it("keeps startup as the cause when shutdown also fails", async t => {
+    const { parent } = await fixture(t);
+    const pins = trackPins(t, parent);
+    const primary = new Error("bucket failed");
+    const cleanup = new Error("shutdown failed");
+    t.mock.method(S3Client.prototype, "send", async () => { throw primary; });
+    const { kill } = ChildProcess.prototype;
+    t.mock.method(ChildProcess.prototype, "kill", function (this: ChildProcess) {
+      // Report shutdown failure only once the real child has exited.
+      this.prependOnceListener("exit", () => this.emit("error", cleanup));
+      return kill.call(this);
+    });
+    await assert.rejects(openStow(), primaryFirst(primary, cleanup));
+    await assertSessionRemoved(parent, pins);
   });
+
+  for (const stage of [1, 2]) {
+    it(`aborts bucket send ${stage} when the shared startup deadline expires`, async t => {
+      const { parent } = await fixture(t);
+      const pins = trackPins(t, parent);
+      const now = Date.now();
+      const observed = stallSend(t, stage, () => {
+        // Exhaust the startup budget without depending on child startup speed.
+        t.mock.method(Date, "now", () => now + 60_000);
+        return new Promise(() => {});
+      });
+      const controller = new AbortController();
+      await assert.rejects(openStow({ timeoutMs: 30_000, signal: controller.signal }),
+        stage === 1 ? /Timed out creating/ : /Timed out confirming/);
+      assert.equal(observed.calls, stage);
+      assert.ok(observed.signal?.aborted);
+      assert.equal(controller.signal.aborted, false);
+      assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+      await assertSessionRemoved(parent, pins);
+    });
+
+    it(`reports cancellation and closes pins during bucket setup step ${stage}`, async t => {
+      const { parent } = await fixture(t);
+      const pins = trackPins(t, parent);
+      const controller = new AbortController();
+      let calls = 0;
+      t.mock.method(S3Client.prototype, "send", async () => {
+        if (++calls === stage) {
+          controller.abort();
+          if (stage === 1) throw new Error("request interrupted");
+        }
+        return {};
+      });
+      await assert.rejects(openStow({ signal: controller.signal }).then(s => s.close()), { code: "cancelled" });
+      assert.equal(calls, stage);
+      await assertSessionRemoved(parent, pins);
+    });
+
+    for (const inside of [true, false]) {
+      it(`cancels ${inside ? "inside" : "after"} unresolved bucket send ${stage} and awaits exit`, async t => {
+        const { parent } = await fixture(t);
+        const pins = trackPins(t, parent);
+        const controller = new AbortController();
+        if (!inside && typeof AbortSignal.any === "function") {
+          // A prior listener on the caller's signal must not strand either send.
+          controller.signal.addEventListener("abort", event => event.stopImmediatePropagation(), { once: true });
+        }
+        const kill = t.mock.method(ChildProcess.prototype, "kill");
+        const destroy = t.mock.method(S3Client.prototype, "destroy");
+        let fallback: NodeJS.Timeout | undefined;
+        let released = false;
+        const observed = stallSend(t, stage, () => {
+          if (inside) controller.abort();
+          else setImmediate(() => controller.abort());
+          // Bound a regression without leaving the server or directory behind.
+          return new Promise((_, reject) => {
+            fallback = setTimeout(() => {
+              released = true;
+              reject(new Error("send released by test"));
+            }, 2000);
+          });
+        });
+        try {
+          await assert.rejects(openStow({ signal: controller.signal }).then(s => s.close()), { code: "cancelled" });
+        } finally {
+          clearTimeout(fallback);
+        }
+        assert.equal(released, false, "startup waited for the stalled send");
+        assert.equal(observed.calls, stage);
+        assert.ok(observed.signal?.aborted);
+        assert.equal(getEventListeners(controller.signal, "abort").length, 0);
+        assert.equal(getEventListeners(observed.signal, "abort").length, 0);
+        assert.equal(destroy.mock.callCount(), stage);
+        const child = kill.mock.calls[0]?.this;
+        assert.ok(child instanceof ChildProcess && (child.exitCode !== null || child.signalCode !== null));
+        assert.equal(child.stdout?.listenerCount("data"), 0);
+        assert.equal(child.stderr?.listenerCount("data"), 0);
+        await assertSessionRemoved(parent, pins);
+      });
+    }
+
+    it(`keeps the bucket failure first when client ${stage} destruction fails`, async t => {
+      const { parent } = await fixture(t);
+      const pins = trackPins(t, parent);
+      const primary = new Error("bucket failed");
+      const cleanup = new Error("destroy failed");
+      let calls = 0;
+      t.mock.method(S3Client.prototype, "send", async () => {
+        if (++calls === stage) throw primary;
+        return {};
+      });
+      const { destroy } = S3Client.prototype;
+      t.mock.method(S3Client.prototype, "destroy", function (this: S3Client) {
+        destroy.call(this);
+        if (calls === stage) throw cleanup;
+      });
+      await assert.rejects(openStow(), primaryFirst(primary, cleanup));
+      await assertSessionRemoved(parent, pins);
+    });
+  }
+
+  it("keeps the callback as cause when session cleanup fails", async t => {
+    const { parent } = await fixture(t);
+    const pins = trackPins(t, parent);
+    const primary = new Error("callback failed");
+    await assert.rejects(withStow(() => {
+      fs.writeFileSync(join(pins.root, "keep"), "foreign");
+      throw primary;
+    }), (error: unknown) => {
+      assert.ok(error instanceof AggregateError);
+      assert.equal(error.errors[0], primary);
+      assert.equal(error.cause, primary);
+      return reports("ENOTEMPTY")(error);
+    });
+    assert.equal(pins.pinned.size, 0);
+  });
+});
+
+describe("session directory ownership", session, () => {
+  it("retains an empty directory substituted with a symlink", async t => {
+    const { base } = await fixture(t);
+    const stow = await openStow();
+    const moved = join(base, "moved");
+    try {
+      await rename(stow.dataDir, moved);
+      await symlink(moved, stow.dataDir, "dir");
+    } finally {
+      await assert.rejects(stow.close(), reports(stow.dataDir, "directory identity changed"));
+    }
+    assert.ok((await lstat(stow.dataDir)).isSymbolicLink());
+    assert.ok((await lstat(moved)).isDirectory());
+  });
+  it("stays closed and does not retry after a failed close", async (t) => {
+    const { stow, destroy, stop } = await openBroken(t, true, false);
+    const closing = stow.close();
+    await assert.rejects(closing, /client destroy failed/);
+    await assert.rejects(lstat(stow.dataDir), { code: "ENOENT" });
+    await mkdir(stow.dataDir);
+    assert.equal(stow.close(), closing);
+    await assert.rejects(stow.close(), /client destroy failed/);
+    assert.equal(destroy.mock.callCount(), 1);
+    assert.equal(stop.mock.callCount(), 1);
+    await access(stow.dataDir);
+  });
+
+  for (const callerFirst of [false, true]) {
+    it(`reads dataDir once when the getter first returns ${callerFirst ? "caller storage" : "undefined"}`, async (t) => {
+      const { base, parent } = await fixture(t);
+      const caller = join(base, "caller");
+      await mkdir(caller);
+      const sentinel = join(caller, "keep");
+      await writeFile(sentinel, "caller");
+      let reads = 0;
+      const stow = await openStow({
+        get dataDir() {
+          reads += 1;
+          return (reads % 2 === 1) === callerFirst ? caller : undefined;
+        },
+      });
+      try {
+        assert.equal(stow.capabilities().backend, callerFirst ? "filesystem" : "memory");
+        if (callerFirst) assert.equal(stow.dataDir, caller);
+        else assert.equal(dirname(stow.dataDir), parent);
+      } finally {
+        await stow.close();
+      }
+      assert.equal(await readFile(sentinel, "utf8"), "caller");
+      assert.equal(reads, 1);
+      if (!callerFirst) await assert.rejects(lstat(stow.dataDir), { code: "ENOENT" });
+    });
+  }
+
+  for (const replaceParent of [false, true]) {
+    it(`refuses an empty replacement ${replaceParent ? "parent with the original root" : "root"}`, async (t) => {
+      const { base, parent } = await fixture(t);
+      const stow = await openStow();
+      const root = stow.dataDir;
+      const moved = join(base, "moved");
+      try {
+        assert.equal(dirname(root), parent);
+        await rename(replaceParent ? parent : root, moved);
+        if (replaceParent) {
+          await mkdir(parent);
+          // Keep the root inode identical so a root-only check cannot pass.
+          await rename(join(moved, basename(root)), root);
+        } else {
+          await mkdir(root);
+        }
+      } finally {
+        await assert.rejects(stow.close(), reports(root, "directory identity changed"));
+      }
+      assert.ok((await lstat(root)).isDirectory());
+      assert.ok((await lstat(moved)).isDirectory());
+    });
+  }
+
+  it("reports the nonempty path, preserves foreign contents and releases both pins", async (t) => {
+    const { parent } = await fixture(t);
+    const pins = trackPins(t, parent);
+    const stow = await openStow();
+    const sentinel = join(stow.dataDir, "keep");
+    try {
+      assert.deepEqual([...pins.pinned.values()], [parent, stow.dataDir]);
+      await writeFile(sentinel, "foreign");
+    } finally {
+      await assert.rejects(stow.close(), reports(stow.dataDir, "ENOTEMPTY"));
+    }
+    assert.equal(await readFile(sentinel, "utf8"), "foreign");
+    assert.deepEqual(pins.closed.sort(), [parent, stow.dataDir].sort());
+  });
+
+  it("reports both bucket setup and cleanup errors with the retained path", async (t) => {
+    const { parent } = await fixture(t);
+    const pins = trackPins(t, parent);
+    t.mock.method(S3Client.prototype, "send", async () => {
+      assert.equal(dirname(pins.root), parent);
+      await writeFile(join(pins.root, "keep"), "foreign");
+      throw new Error("bucket setup failed");
+    });
+    await assert.rejects(openStow(), (error: unknown) =>
+      reports("bucket setup failed", "ENOTEMPTY", pins.root)(error));
+    assert.equal(await readFile(join(pins.root, "keep"), "utf8"), "foreign");
+    assert.deepEqual(pins.closed.sort(), [parent, pins.root].sort());
+  });
+});
+
+it("closes the parent pin and reports the retained path if root pinning fails", async (t) => {
+  const { parent } = await fixture(t);
+  const pins = trackPins(t, parent, true);
+  await assert.rejects(openStow().then((stow) => stow.close()), (error: unknown) =>
+    reports("root pin failed", pins.root)(error));
+  assert.equal(dirname(pins.root), parent);
+  assert.ok((await lstat(pins.root)).isDirectory());
+  assert.deepEqual(pins.closed, [parent]);
 });

@@ -1,0 +1,397 @@
+namespace stow_blood;
+
+priv fn handoff_fixture(base: str) -> str needs { std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Clock, ExclusiveRename } fails { std.os.Errno, std.sys.IoError, std.Malformed } {
+    let dest = wc_stage_checkpoint(base, WC_TEST_ID)?
+    defer wc_finish(move dest)
+    assert wc_write_checkpoint(dest, "files/sub/note", b"payload")
+    assert wc_publish_capture(dest, wc_test_manifest(), "", "").is_ok()
+    assert ws_write(ws_record_path(base, "workspace"), b"{\"id\":\"workspace\"}")
+    let args = std.bytes.of_str("{\"workspace_id\":\"workspace\",\"bundle\":\"bundle\",\"checkpoint_id\":\"${WC_TEST_ID}\"}")
+    let reply = mcpwh_tool_call(base, "workspace", base, base, "stow_handoff_export", std.json.Cursor.new(args)) ?? ""
+    assert reply.contains("committed")
+    let data = std.sys.Fs.read("${base}/bundle/checkpoint.tar.gz")?
+    let doc = std.sys.Fs.read_text("${base}/bundle/handoff.json")?
+    assert doc.contains(wca_sha256(data.view_of()))
+    assert doc.contains("\"bytes\":${data.len()}")
+    doc
+}
+
+priv fn handoff_receive(base: str) -> str needs { std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Clock, ExclusiveRename } {
+    let args = std.bytes.of_str("{\"bundle\":\"bundle\",\"destination\":\"restored\"}")
+    mcpwh_tool_call("${base}/receiver", "", base, base, "stow_handoff_adopt", std.json.Cursor.new(args)) ?? ""
+}
+
+test "handoff exports committed evidence and adopts the matching checkpoint" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-handoff-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = std.r#test.TempDir.path(temp)
+        let _ = handoff_fixture(base)?
+        assert handoff_receive(base).contains("committed")
+        assert std.sys.Fs.read_text("${base}/restored/sub/note")? == "payload"
+    }
+}
+
+test "handoff archive paths resolve from the reference across mixed path forms" {
+    provide { std.sys.Host, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-handoff-path-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = std.sys.Fs.resolve(std.r#test.TempDir.path(temp))?
+        let relative = std.path.relative(std.sys.Fs.resolve(".")?, base)
+        let _ = handoff_fixture(base)?
+        let record = WsRegistration { id: "workspace", dir: base.clone(), bucket: "workspace", created: "2026-01-01T00:00:00Z", last_used: "", ttl_seconds: 0, owned: true }
+        assert ws_write(ws_record_path(base, "workspace"), std.bytes.of_str(std.json.encode(record)))
+        for i in 0..3 {
+            let output = std.path.join(if i == 1 { base } else { relative }, "refs/${i}.json")
+            let archive = std.path.join(if i == 2 { base } else { relative }, "bundles/${i}.tar.gz")
+            assert ws_handoff_cmd(["--registry-dir", base.clone(), "--id", "workspace", "--checkpoint-id", WC_TEST_ID, "--archive", archive.clone(), "--output", output.clone()], 0)
+            let raw = std.sys.Fs.read(output)?
+            let .Some(doc) = wca_decode_handoff(raw.view_of()) else { assert false; return }
+            assert doc.archive.path == "../bundles/${i}.tar.gz"
+            let data = std.sys.Fs.read(std.path.join(std.path.parent(output)?, doc.archive.path))?
+            assert doc.archive.sha256 == wca_sha256(data.view_of())
+        }
+    }
+}
+
+test "handoff rejects both identity mismatches before publishing any checkpoint" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-handoff-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = std.r#test.TempDir.path(temp)
+        let doc = handoff_fixture(base)?
+        for wrong in [doc.replace("\"workspace\"", "\"other\""), doc.replace(WC_TEST_ID, "cp_1123456789abcdef01234567")] {
+            assert ws_write("${base}/bundle/handoff.json", std.bytes.of_str(wrong))
+            assert handoff_receive(base).contains("invalid_request")
+            assert !std.sys.Fs.exists("${base}/restored")?
+            assert !std.sys.Fs.exists(wc_cp_dir("${base}/receiver", WC_TEST_ID))?
+        }
+    }
+}
+
+test "verified archive survives replacement while fresh adoption refuses it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-handoff-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = std.r#test.TempDir.path(temp)
+        let doc = handoff_fixture(base)?
+        let path = "${base}/bundle/checkpoint.tar.gz"
+        let .Ok(data) = wca_read_input(path, 0, 0) else { assert false; return }
+        assert doc.contains(wca_sha256(data.view_of()))
+        assert ws_write(path, b"replacement")
+        assert handoff_receive(base).contains("checksum_mismatch")
+        let registry = "${base}/receiver"
+        assert !std.sys.Fs.exists(registry)?
+        assert wca_decode_handoff_archive(data.view_of(), "workspace", WC_TEST_ID, 6, 1, false).is_err()
+        assert !std.sys.Fs.exists(registry)?
+        let .Ok(archive) = wca_decode_handoff_archive(data.view_of(), "workspace", WC_TEST_ID, 7, 1, false) else { assert false; return }
+        assert wc_adopt_verified(registry, move archive, "${base}/restored", "", 0).is_ok()
+        assert std.sys.Fs.read_text("${registry}/checkpoints/${WC_TEST_ID}/files/sub/note")? == "payload"
+    }
+}
+
+test "archive exports bind evidence and competing publications preserve existing bundles" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-handoff-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = std.r#test.TempDir.path(temp)
+        let doc = handoff_fixture(base)?
+        let path = "${base}/standalone.tar.gz"
+        assert wca_export_archive(base, WC_TEST_ID, path, 0, 0, false, "other").is_err()
+        assert !std.sys.Fs.exists(path)?
+        let .Ok(evidence) = wca_export_archive(base, WC_TEST_ID, path, 0, 0, false, "workspace") else { assert false; return }
+        let data = std.sys.Fs.read(path)?
+        assert evidence.sha256 == wca_sha256(data.view_of()) && evidence.bytes == data.len() && evidence.files == 1
+        assert wca_export_archive(base, WC_TEST_ID, path, 0, 0, false).is_err()
+        let before = std.sys.Fs.list(base)?
+        assert wca_publish_export(base, "bundle", b"replacement", "other").is_err()
+        assert std.sys.Fs.read_text("${base}/bundle/handoff.json")? == doc
+        assert std.sys.Fs.list(base)?.len() == before.len()
+        assert handoff_receive(base).contains("committed")
+    }
+}
+
+test "unreadable payload leaves no bundle and retry after lost reply preserves evidence" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-handoff-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = std.r#test.TempDir.path(temp)
+        let doc = handoff_fixture(base)?
+        let args = std.bytes.of_str("{\"workspace_id\":\"workspace\",\"bundle\":\"bundle\",\"checkpoint_id\":\"${WC_TEST_ID}\"}")
+        let retry = mcpwh_tool_call(base, "workspace", base, base, "stow_handoff_export", std.json.Cursor.new(args)) ?? ""
+        assert retry.contains("already_exists")
+        assert std.sys.Fs.read_text("${base}/bundle/handoff.json")? == doc
+        std.os.unlink("${base}/checkpoints/${WC_TEST_ID}/files/sub/note")?
+        let other = std.bytes.of_str("{\"workspace_id\":\"workspace\",\"bundle\":\"second\",\"checkpoint_id\":\"${WC_TEST_ID}\"}")
+        let failed = mcpwh_tool_call(base, "workspace", base, base, "stow_handoff_export", std.json.Cursor.new(other)) ?? ""
+        assert failed.contains("unavailable")
+        assert !std.sys.Fs.exists("${base}/second")?
+    }
+}
+
+test "handoff refuses malformed present bindings but permits omissions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-handoff-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = std.r#test.TempDir.path(temp)
+        let doc = handoff_fixture(base)?
+        let archive = std.sys.Fs.read("${base}/bundle/checkpoint.tar.gz")?
+        let cp = "\"checkpoint_id\":\"${WC_TEST_ID}\","
+        let size = "\"bytes\":${archive.len()},"
+        let path = "${base}/bundle/handoff.json"
+        for bad in [
+            doc.replace(cp, "\"checkpoint_id\":123,"),
+            doc.replace(cp, "\"checkpoint_id\":\"\","),
+            doc.replace(size, "\"bytes\":0,"),
+            doc.replace(size, "\"bytes\":9223372036854775808,"),
+            doc.replace(cp, "\"checkpoint_id\":null,"),
+            doc.replace(cp, "\"team\":true,"),
+            doc.replace(cp, "\"registry_dir\":[],"),
+            doc.replace(size, "\"bytes\":\"wrong\","),
+            doc.replace(size, "\"bytes\":null,"),
+            doc.replace(size, "\"bytes\":-1,"),
+            doc.replace(size, "\"bytes\":18446744073709551616,"),
+            doc.replace("\"files\":1", "\"files\":false"),
+        ] {
+            assert ws_write(path, std.bytes.of_str(bad))
+            assert handoff_receive(base).contains("invalid_request")
+            assert !std.sys.Fs.exists("${base}/receiver")?
+            assert !std.sys.Fs.exists("${base}/restored")?
+        }
+        let bad_args = std.bytes.of_str("{\"bundle\":\"bundle\",\"destination\":\"restored\",\"expect_sha256\":42}")
+        assert ws_write(path, std.bytes.of_str(doc.replace(cp, "").replace(size, "")))
+        let reply = mcpwh_tool_call("${base}/receiver", "", base, base, "stow_handoff_adopt", std.json.Cursor.new(bad_args)) ?? ""
+        assert reply.contains("invalid_request")
+        assert !std.sys.Fs.exists("${base}/receiver")?
+        assert handoff_receive(base).contains("committed")
+    }
+}
+
+test "handoff confirmation reports unknown after a renamed bundle is replaced" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-handoff-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = std.r#test.TempDir.path(temp)
+        let parent = std.os.DirFd.open_dir_nofollow(base)?
+        defer std.os.DirFd.close_quiet(move parent)
+        let dir = wc_child_dir(parent, "stage")?
+        defer std.os.DirFd.close_quiet(move dir)
+        assert publish_new_entry(parent, "stage", parent, "bundle")
+        let path = "${base}/bundle"
+        assert wca_confirm_export(parent, dir, "bundle", path).is_ok()
+        std.os.rename(path, "${base}/moved")?
+        std.os.mkdir(path, 0o700)?
+        let .Err(code) = wca_confirm_export(parent, dir, "bundle", path) else { assert false; return }
+        assert code == WCA_PUBLICATION_UNKNOWN
+        for message in [code, WC_PUBLICATION_UNKNOWN] {
+            let reply = mcpwh_error(message)
+            assert reply.contains("\"outcome\":\"unknown\"")
+            assert reply.contains("\"retryable\":false")
+        }
+        assert std.sys.Fs.exists(path)?
+    }
+}
+
+test "handoff deadline prevents bundle and checkpoint publication" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Test, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-handoff-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = std.r#test.TempDir.path(temp)
+        let _ = handoff_fixture(base)?
+        std.sys.Clock.Test.set_step(std.time.seconds(1))
+        let args = std.bytes.of_str("{\"workspace_id\":\"workspace\",\"bundle\":\"second\",\"checkpoint_id\":\"${WC_TEST_ID}\"}")
+        let export_reply = mcpwh_tool_call(base, "workspace", base, base, "stow_handoff_export", std.json.Cursor.new(args), 1) ?? ""
+        assert export_reply.contains("cancelled")
+        assert !std.sys.Fs.exists("${base}/second")?
+        let adopt = std.bytes.of_str("{\"bundle\":\"bundle\",\"destination\":\"restored\"}")
+        let reply = mcpwh_tool_call("${base}/receiver", "", base, base, "stow_handoff_adopt", std.json.Cursor.new(adopt), 1) ?? ""
+        assert reply.contains("cancelled")
+        assert !std.sys.Fs.exists("${base}/receiver")?
+        assert !std.sys.Fs.exists("${base}/restored")?
+    }
+}
+
+test "identical reimport requires registry and capture locks" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-handoff-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = std.r#test.TempDir.path(temp)
+        let _ = handoff_fixture(base)?
+        let path = "${base}/bundle/checkpoint.tar.gz"
+        assert wca_import_archive(base, path, 0, 0, false).is_ok()
+        {
+            let mutation = ws_lock_registry_mutation(base)
+            assert mutation >= 0
+            defer unlock_dir(mutation)
+            assert wca_import_archive(base, path, 0, 0, false).is_err()
+        }
+        {
+            let capture = ws_lock_capture(base, "workspace")
+            assert capture >= 0
+            defer unlock_dir(capture)
+            assert wca_import_archive(base, path, 0, 0, false).is_err()
+        }
+        assert wca_import_archive(base, path, 0, 0, false).is_ok()
+    }
+}
+
+test "reimport refuses changed archive evidence even if the known fields serialize identically" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-handoff-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = std.r#test.TempDir.path(temp)
+        let _ = handoff_fixture(base)?
+        let path = "${base}/bundle/checkpoint.tar.gz"
+        let .Ok(archive) = wca_read_archive(path, 0, 0, false) else { assert false; return }
+        let retained = "${base}/checkpoints/${WC_TEST_ID}/manifest.json"
+        let original = std.sys.Fs.read_text(retained)?
+        archive.manifest_text = archive.manifest_text.replace("\"version\":1", "\"extra\":true,\"version\":1")
+        assert archive.manifest_text != original && wca_parse_manifest(archive.manifest_text).is_ok()
+        let mutation = ws_lock_registry_mutation(base)
+        assert mutation >= 0
+        defer unlock_dir(mutation)
+        let capture = ws_lock_capture(base, "workspace")
+        assert capture >= 0
+        defer unlock_dir(capture)
+        let result = wca_publish_archive_locked(base, move archive) { false }
+        assert result.is_err()
+        assert std.sys.Fs.read_text(retained)? == original
+    }
+}
+
+test "adoption refuses a reserved destination before importing the checkpoint" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-handoff-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = std.r#test.TempDir.path(temp)
+        let _ = handoff_fixture(base)?
+        let receiver = "${base}/receiver"
+        std.sys.Fs.make_dir_all(receiver)?
+        let args = std.bytes.of_str("{\"bundle\":\"bundle\",\"destination\":\"checkpoints\"}")
+        let reply = mcpwh_tool_call(receiver, "", base, receiver, "stow_handoff_adopt", std.json.Cursor.new(args)) ?? ""
+        assert reply == mcpwh_error("unavailable")
+        assert std.sys.Fs.list(receiver)?.is_empty()
+        assert handoff_receive(base).contains("committed")
+        assert std.sys.Fs.read_text("${base}/restored/sub/note")? == "payload"
+    }
+}
+
+test "late adoption failure retains the imported checkpoint and reports unknown" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-handoff-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = std.r#test.TempDir.path(temp)
+        let _ = handoff_fixture(base)?
+        let receiver = "${base}/receiver"
+        // A .json directory is an ordinary child, invisible to registry scans.
+        // Fixed randomness makes it collide only at final record publication.
+        let id = "ws_${random_hex_32()}"
+        let collision = ws_record_path(receiver, id)
+        std.sys.Fs.make_dir_all(collision)?
+        let original = std.sys.Fs.lstat(collision)?.file_id()
+        let reply = handoff_receive(base)
+        assert reply == mcpwh_error(WC_ADOPTION_UNKNOWN)
+        assert reply.contains("\"outcome\":\"unknown\"") && reply.contains("\"retryable\":false")
+        assert std.sys.Fs.lstat(collision)?.file_id() == original
+        assert !std.sys.Fs.exists("${base}/restored")?
+        let retained = "${receiver}/checkpoints/${WC_TEST_ID}/files/sub/note"
+        let payload = std.sys.Fs.lstat(retained)?.file_id()
+        assert std.sys.Fs.read_text(retained)? == "payload"
+        std.os.rename(collision, "${base}/preserved")?
+        assert handoff_receive(base).contains("committed")
+        assert std.sys.Fs.lstat(retained)?.file_id() == payload
+        assert ws_registered_record(receiver, id).is_some()
+        assert std.sys.Fs.read_text("${base}/restored/sub/note")? == "payload"
+    }
+}
+
+test "portable manifests distinguish header line breaks from literal backslashes" {
+    let manifest = wc_test_manifest()
+    manifest.version = 2
+    manifest.primary_bucket = "bucket"
+    manifest.buckets = ["bucket"]
+    manifest.working_directory = "."
+    manifest.objects.push(WcObject {
+        bucket: "bucket", key: "sub/note", payload: "files/sub/note", size: 7,
+        sha256: wca_sha256(b"payload"), content_type: "text/plain",
+        metadata: [MetaPair { key: "note", value: "literal\\n" }],
+        checksum_algorithm: "", checksum_value: "", checksum_type: "",
+    })
+    assert wca_parse_manifest(wca_manifest_json(manifest)).is_ok()
+    for separator in ["\r", "\n"] {
+        manifest.objects[0].content_type = "text/plain"
+        manifest.objects[0].metadata[0].value = separator.clone()
+        assert wca_parse_manifest(wca_manifest_json(manifest)).is_err()
+        manifest.objects[0].metadata[0].value = "ok"
+        manifest.objects[0].content_type = "text/plain${separator}"
+        assert wca_parse_manifest(wca_manifest_json(manifest)).is_err()
+    }
+}
+
+test "retained checkpoint requires a complete JSON document and a valid creation instant" {
+    let text = wca_manifest_json(wc_test_manifest())
+    assert wca_parse_manifest("${text}\n").is_ok()
+    assert wca_parse_manifest("${text}unparsed").is_err()
+    assert wca_parse_manifest("${text}{}").is_err()
+    for invalid in ["", "yesterday", "2026-02-30T12:00:00Z", "2026-01-01T00:00:00Zjunk"] {
+        assert wca_parse_manifest(text.replace("2026-01-01T00:00:00Z", invalid)).is_err()
+    }
+}
+
+test "full workspace registry refuses adoption before importing a new checkpoint" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-handoff-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = std.r#test.TempDir.path(temp)
+        let _ = handoff_fixture(base)?
+        let registry = "${base}/receiver"
+        assert ws_write("${registry}/.stow/policy.json", b"{\"version\":1,\"max_workspaces\":1}")
+        assert ws_write(ws_record_path(registry, "existing"), b"{\"id\":\"existing\"}")
+        assert handoff_receive(base).contains("failed")
+        assert !std.sys.Fs.exists(wc_cp_dir(registry, WC_TEST_ID))?
+        assert !std.sys.Fs.exists("${base}/restored")?
+    }
+}
+
+test "discarding a refused handoff preserves a colliding document" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-handoff-collision-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = std.r#test.TempDir.path(temp)
+        let parent = std.os.DirFd.open_dir_nofollow(base)?
+        defer std.os.DirFd.close_quiet(move parent)
+        let dir = wc_child_dir(parent, "stage")?
+        defer std.os.DirFd.close_quiet(move dir)
+        let path = "${base}/stage"
+        std.sys.write_text("${path}/handoff.json", "other")?
+        let result = wca_install_export(parent, dir, "stage", path, "bundle", b"archive", "doc") { false }
+        assert result.is_err()
+        assert std.sys.Fs.read_text("${path}/handoff.json")? == "other"
+        assert !std.sys.Fs.exists("${path}/checkpoint.tar.gz")?
+    }
+}
+
+test "handoff refuses a replaced archive and leaves its new owner untouched" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-handoff-swap-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = std.r#test.TempDir.path(temp)
+        let parent = std.os.DirFd.open_dir_nofollow(base)?
+        defer std.os.DirFd.close_quiet(move parent)
+        let dir = wc_child_dir(parent, "stage")?
+        defer std.os.DirFd.close_quiet(move dir)
+        let path = "${base}/stage"
+        let file = "${path}/checkpoint.tar.gz"
+        let result = wca_install_export(parent, dir, "stage", path, "bundle", b"archive", "doc") {
+            std.sys.Fs.rename(file, "${base}/saved") ?? return true
+            std.sys.write_text(file, "archive") ?? return true
+            false
+        }
+        let .Err(code) = result else { assert false; return }
+        assert code == "unavailable"
+        assert !std.sys.Fs.exists("${base}/bundle")?
+        assert std.sys.Fs.read_text(file)? == "archive"
+        assert std.sys.Fs.read_text("${base}/saved")? == "archive"
+        assert !std.sys.Fs.exists("${path}/handoff.json")?
+    }
+}

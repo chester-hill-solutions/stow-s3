@@ -1,0 +1,412 @@
+namespace stow_blood;
+
+test "preview HEAD selects the GET representation without materializing its body" {
+    provide { SiteStatic("/site"), std.sys.MemFs } {
+        assert site_test_seed()
+        std.sys.Fs.write("/site/large.bin", Vec.filled<u8>(8_388_608, 42))?
+        let large = provide { SelectedReads(0, 0, false), SiteStatic("/site") } { http.call(.Head, "/large.bin") }
+        provide { SelectedReads(0, 0, true), SiteStatic("/site") } {
+            assert http.call(.Head, "/large.bin").status == 404
+        }
+        assert large.body is .SizedEmpty(n) && n == 8_388_608
+        for path in ["/", "/docs/plain/", "/assets/logo.svg"] {
+            for accept in ["Accept: text/markdown", "Accept: text/html"] {
+                let head = http.call(.Head, path, accept)
+                let get = http.call(.Get, path, accept)
+                assert head.status == 200
+                assert head.body is .SizedEmpty(size) && size == response_text(get).len()
+                assert head.headers == get.headers
+                assert head.content_type == get.content_type
+            }
+        }
+        assert http.call(.Head, "/missing").status == 404
+        assert http.call(.Head, "/docs/guide?q=x").header("Location") == .Some("/docs/guide/?q=x")
+    }
+}
+
+test "native object response pins range and validators to one version" {
+    provide { CallerOwnedReplies, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        for kind in ["memory", "filesystem"] {
+            let s = load_state(kind, "/data")?
+            assert create_bucket(mut s, "bucket").is_ok()
+            assert put_object(mut s, "bucket", "key", std.bytes.of_str("abcdef"), put_default()).is_ok()
+            assert persist_state(mut s).is_ok()
+            let req = test_request(.GetObject, "bucket", "key")
+            let full = op_get_object(s, req)
+            assert full.status == 200 && response_text(full) == "abcdef"
+            let tag = full.header("ETag") ?? ""
+            assert tag != ""
+            req.range_header = "bytes=1-3"
+            let part = provide { SelectedReads(1, 3, false) } { op_get_object(s, req) }
+            assert part.status == 206 && response_text(part) == "bcd"
+            assert part.header("Content-Range") == .Some("bytes 1-3/6")
+            assert part.header("ETag") == .Some(tag.clone())
+            req.range_header = "bytes=6-"
+            let invalid = provide { SelectedReads(0, 0, false) } { op_get_object(s, req) }
+            assert invalid.status == 416 && invalid.header("Content-Range") == .Some("bytes */6")
+            req.conditions.source_if_none_match = tag.clone()
+            provide { SelectedReads(0, 0, false) } { assert op_get_object(s, req).status == 304 }
+            req.conditions.source_if_none_match = ""
+            req.conditions.source_if_match = tag
+            assert put_object(mut s, "bucket", "key", std.bytes.of_str("uvwxyz"), put_default()).is_ok()
+            assert persist_state(mut s).is_ok()
+            provide { SelectedReads(0, 0, false) } { assert op_get_object(s, req).status == 412 }
+            req.range_header = "bytes=-2"
+            provide { SelectedReads(0, 0, false) } { assert op_get_object(s, req).status == 412 }
+            req.conditions = CopyOptions.default()
+            assert response_text(op_get_object(s, req)) == "yz"
+            if kind == "filesystem" {
+                let path = body_path(s.dir, "bucket", "key")
+                std.sys.Fs.write(path, std.bytes.of_str("short"))?
+                assert op_get_object(s, req).status == 500
+                std.sys.Fs.remove(path)?
+                req.conditions.source_if_none_match = "*"
+                assert op_get_object(s, req).status == 500
+                req.conditions = CopyOptions.default()
+                req.range_header = "bytes=7-"
+                assert op_get_object(s, req).status == 500
+            }
+        }
+    }
+}
+
+test "filesystem range restricts logical reads to one KiB of sixteen MiB" {
+    provide { CallerOwnedReplies, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let s = load_state("filesystem", "/data")?
+        assert create_bucket(mut s, "bucket").is_ok()
+        assert put_object_owned(mut s, "bucket", "key", Vec.filled<u8>(16_777_216, 42), put_default()).is_ok()
+        assert persist_state(mut s).is_ok()
+        let req = test_request(.GetObject, "bucket", "key")
+        req.range_header = "bytes=8388608-8389631"
+        provide { SelectedReads(8_388_608, 1024, false) } {
+            let part = op_get_object(s, req)
+            assert part.status == 206
+            assert part.header("Content-Range") == .Some("bytes 8388608-8389631/16777216")
+            assert part.body is .Bytes(bytes) && bytes == Vec.filled<u8>(1024, 42)
+            req.route.op = .HeadObject
+            let head = op_get_object(s, req)
+            assert head.status == 200
+            assert head.body is .SizedEmpty(n) && n == 16_777_216
+        }
+    }
+}
+priv layer SelectedReads(start: u64, length: u64, deny_open: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn read(_path: str) -> Vec<u8> fails { std.sys.IoError } {
+        fail std.sys.io(.Invalid, "unexpected whole-file read")
+    }
+    fn read_some(_fd: std.os.Fd, mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io(.Invalid, "unexpected sequential read")
+    }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if at != start || len != length { fail std.sys.io(.Invalid, "read outside selection") }
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+
+    // Forward the remaining required Fs operations to the in-memory fixture.
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into(path, mut into)? }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write(path, bytes)? }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(dir)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(path)? }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_fd(fd)? }
+    fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(path)? }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { std.sys.Fs.rename(from, to)? }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(path, mode)? }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.read_link(path)? }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.resolve(path)? }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(path)? }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { std.sys.Fs.make_dir_all(path)? }
+    fn remove_tree(path: str) fails { std.sys.IoError } { std.sys.Fs.remove_tree(path)? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if deny_open { fail std.sys.io(.Denied, "denied") }
+        std.sys.Fs.open(path, how)?
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Fs.write_all(fd, bytes)? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { std.sys.Fs.sync(fd, how)? }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { std.sys.Fs.lock(fd, how)? }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Fs.size(fd)? }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Fs.write_at(fd, at, bytes)? }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { std.sys.Fs.truncate(fd, len)? }
+    fn temp_seed(leaf: str) -> (i32, u64) { std.sys.Fs.temp_seed(leaf) }
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { std.sys.Fs.copy_file_with(from, to, opts)? }
+    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { std.sys.Fs.native_fd(fd) }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Fs.close(move fd)? }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open_mode_os(path, how, mode)? }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into_os(path, mut into)? }
+    fn write_os(path: std.path.OsPath, bytes: Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write_os(path, bytes)? }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_os(path)? }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_follow_os(path)? }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { std.sys.Fs.exists_os(path)? }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.remove_os(path)? }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.rename_os(from, to)? }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.link_os(from, to)? }
+    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode_os(path, mode)? }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(dir)? }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_os(path)? }
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_fd(fd)? }
+    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_shm_ro_fd(fd)? }
+}
+
+priv fn offline_fixture() -> RunthroughRuntime needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
+    let rt = RunthroughRuntime.disabled()
+    rt.enabled = true
+    rt.upstream.endpoint = "https://storage.example"
+    rt.upstream.access_key = "key"
+    rt.upstream.secret_key = "secret"
+    rt.cache_dir = "/cache"
+    rt.cache = Store.open_filesystem(rt.cache_dir)?
+    rt.cache.create_bucket("bucket")?
+    let _ = rt.cache.put_object("bucket", "key", std.bytes.of_str("abcdef"), put_default())?
+    runthrough_reconcile_cache(mut rt)?
+    // A live upstream validator need not equal the local store's MD5.
+    rt.entries[0].meta.etag = "\"origin\""
+    rt.entries[0].accessed_ns = -1
+    rt
+}
+
+test "cache diagnostics respect filters and current proof without read side effects" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let rt = offline_fixture()?
+        assert rt_inspect_snapshot(mut rt, "").entries[0].readable
+        rt.upstream.bucket_filter = "elsewhere"
+        assert !rt_inspect_snapshot(mut rt, "").entries[0].readable
+        rt.upstream.bucket_filter = ""
+        rt.entries[0].stored_version = "replaced"
+        assert !rt_inspect_snapshot(mut rt, "").entries[0].readable
+        rt.entries[0].stored_version = rt.cache.head_object("bucket", "key")?.version_id
+        rt.outbox_path = "/cache/outbox.json"
+        std.sys.write_text(rt.outbox_path, "broken")?
+        assert !rt_inspect_snapshot(mut rt, "").entries[0].readable
+        assert std.sys.Fs.read_text(rt.outbox_path)? == "broken"
+        std.sys.Fs.remove(rt.outbox_path)?
+        assert rt_inspect_snapshot(mut rt, "").entries[0].readable
+        assert rt.hits == 0 && rt.misses == 0 && rt.evictions == 0 && rt.entries[0].accessed_ns == -1
+        assert rt.provenance.is_empty() && !std.sys.Fs.exists(rt.outbox_path)?
+        assert runthrough_snapshot(rt).entries[0].readable
+    }
+}
+
+test "cache inspection verifies only selected rows in response order" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let rt = offline_fixture()?
+        let stored = rt.cache.put_object("bucket", "k", [], put_default())?
+        rt.entries.push(cache_entry(stored, stored, -2, 0))
+        assert rt_probe_cached(rt, 1).is_ok()
+        let .Some(sel) = inspect_selection("prefix=k&limit=1") else { assert false; return }
+        let view = rt_snapshot_rows(rt, sel) { i =>
+            assert i == 1
+            true
+        }
+        assert view.entries.len() == 1 && view.entries[0].key == "k" && view.entries[0].readable
+        assert rt_inspect_snapshot(mut rt, "limit=0").entries.is_empty()
+        assert rt_inspect_snapshot(mut rt, "bucket=other").entries.is_empty()
+        assert runthrough_snapshot(rt).entries.len() == 2
+        assert inspect_selection("limit=-1").is_none()
+        assert inspect_selection("limit=not-a-number").is_none()
+        let .Some(capped) = inspect_selection("limit=99999") else { assert false; return }
+        assert capped.limit == 10000
+    }
+}
+
+test "cache selection keeps only matching oldest keys and outbox details stay off metrics" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let rt = offline_fixture()?
+        for key in ["z", "q8", "q7", "q6", "q5", "q4", "q3", "q2", "q1"] {
+            rt.entries.push(CacheEntry { bucket: "bucket", key: key.clone(), meta: empty_meta(), accessed_ns: 2, expires_ns: 0 })
+        }
+        rt.entries[3].accessed_ns = 1
+        rt.entries.push(CacheEntry { bucket: "other", key: "q0", meta: empty_meta(), accessed_ns: 0, expires_ns: 0 })
+        let entry = std.json.decode<OutboxEntry>(r#"{"id":"1","operation":"delete","bucket":"bucket","key":"gone"}"#)?
+        rt.outbox.push(entry)
+        rt.watch_last_error = "scan error"
+        rt.outbox_last_error = "outbox error"
+        let .Some(sel) = inspect_selection("bucket=bucket&prefix=q&limit=2") else { assert false; return }
+        let view = rt_snapshot_rows(rt, sel) { i =>
+            assert i == 3 || i == 9
+            true
+        }
+        assert view.entries.len() == 2 && view.entries[0].key == "q7" && view.entries[1].key == "q1"
+        assert view.outbox_entries.len() == 1 && runthrough_snapshot(rt).entries.len() == 11
+        assert view.watch_last_error == "scan error" && view.outbox_last_error == "outbox error"
+        let counters = rt_snapshot_status(rt)
+        assert counters.outbox_pending == 1 && counters.outbox_entries.is_empty()
+        assert counters.outbox_last_error == "" && counters.watch_last_error == ""
+    }
+}
+
+test "native inspection applies the default and maximum before copying keys" {
+    provide { std.sys.Random.Fixed } {
+        let rt = RunthroughRuntime.disabled()
+        for i in 0u64..10001 {
+            let at = (10001 - i).to_i64()
+            rt.entries.push(CacheEntry { bucket: "bucket", key: "k${i}", meta: empty_meta(), accessed_ns: at, expires_ns: 0 })
+        }
+        for pair in [("", 500u64), ("limit=10001", 10000u64)] {
+            let .Some(sel) = inspect_selection(pair.0) else { assert false; return }
+            let view = rt_snapshot_rows(rt, sel) { i =>
+                assert rt.entries[i].accessed_ns <= pair.1.to_i64()
+                true
+            }
+            assert view.entries.len() == pair.1
+            for i in 0..pair.1 { assert view.entries[i].accessed_ns == (i + 1).to_i64() }
+        }
+    }
+}
+
+test "retained GET selects bytes under the origin validator and preserves cache counters" {
+    provide { CallerOwnedReplies, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let rt = offline_fixture()?
+        let opts = CopyOptions.default()
+        let full = rt_http_read(mut rt, "bucket", "key", false, opts, "")?
+        assert full.status == 200 && response_text(full) == "abcdef"
+        assert full.header("ETag") == .Some("\"origin\"")
+        opts.source_if_match = "\"origin\""
+        provide { SelectedReads(1, 3, false) } {
+            let part = rt_http_read(mut rt, "bucket", "key", false, opts, "bytes=1-3")?
+            assert part.status == 206 && response_text(part) == "bcd"
+            assert part.header("Content-Range") == .Some("bytes 1-3/6")
+            assert part.header("ETag") == .Some("\"origin\"")
+        }
+        assert rt.entries[0].accessed_ns != -1
+        assert rt.hits == 2 && rt.misses == 0 && rt.evictions == 0
+    }
+}
+
+test "retained HEAD and conditional GET never read body bytes" {
+    provide { CallerOwnedReplies, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let rt = offline_fixture()?
+        let opts = CopyOptions.default()
+        provide { SelectedReads(0, 0, false) } {
+            let head = rt_http_read(mut rt, "bucket", "key", true, opts, "bytes=6-")?
+            assert head.status == 200
+            assert head.body is .SizedEmpty(n) && n == 6
+            let invalid = rt_http_read(mut rt, "bucket", "key", false, opts, "bytes=6-")?
+            assert invalid.status == 416 && invalid.header("Content-Range") == .Some("bytes */6")
+            opts.source_if_match = "\"stale\""
+            assert rt_http_read(mut rt, "bucket", "key", false, opts, "bytes=6-")?.status == 412
+            opts.source_if_match = ""
+            opts.source_if_none_match = "\"origin\""
+            assert rt_http_read(mut rt, "bucket", "key", false, opts, "bytes=6-")?.status == 304
+        }
+        assert rt.hits == 4 && rt.entries.len() == 1
+    }
+}
+
+priv fn check_damaged_cache(mut rt: RunthroughRuntime) needs { DownloadWindow, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+    let opts = CopyOptions.default()
+    for _attempt in 0..2 {
+        for range in ["", "bytes=1-2", "bytes=6-"] {
+            let failed = rt_http_read(mut rt, "bucket", "key", false, opts, range)
+            assert failed is .Err(e) && e.code == "InternalError"
+        }
+        assert rt_http_read(mut rt, "bucket", "key", true, opts, "") is .Err(e) && e.code == "InternalError"
+        assert runthrough_resolve(mut rt, "bucket", "key", true) is .Err(e) && e.code == "InternalError"
+        opts.source_if_none_match = "*"
+    }
+    assert rt.entries.len() == 1 && rt.hits == 0 && rt.evictions == 0
+    assert rt_delete_cached(mut rt, 0) is .Err(e) && e.code == "InternalError"
+    assert rt.entries.len() == 1 && rt.cache.head_object("bucket", "key").is_ok()
+}
+
+test "unproved cache bodies survive refused reads, retirement and reopen" {
+    for damage in ["missing", "short", "long", "foreign"] {
+        provide { CallerOwnedReplies, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let rt = offline_fixture()?
+            let path = body_path(rt.cache_dir, "bucket", "key")
+            rt.cache.create_bucket("unrelated")?
+            let snapshot = std.sys.Fs.read(state_path(rt.cache_dir))?
+            let bytes = std.bytes.of_str(if damage == "short" { "abc" } else if damage == "long" { "abcdefg" } else { "abcdef" })
+            if damage == "missing" {
+                std.sys.Fs.remove(path)?
+            } else if damage == "foreign" {
+                let original = std.sys.Fs.lstat(path)?
+                std.sys.Fs.write("/foreign", bytes)?
+                std.sys.Fs.rename("/foreign", path)?
+                assert std.sys.Fs.lstat(path)?.file_id() != original.file_id()
+            } else {
+                std.sys.Fs.write(path, bytes)?
+            }
+            let before: Option<std.sys.Stat> = try { Option<std.sys.Stat>.Some(std.sys.Fs.lstat(path)?) } catch { std.sys.IoError { .. } => .None }
+            check_damaged_cache(mut rt)
+            rt.cache = Store.open_filesystem(rt.cache_dir)?
+            rt.entries.clear()
+            runthrough_reconcile_cache(mut rt)?
+            check_damaged_cache(mut rt)
+            assert std.sys.Fs.read(state_path(rt.cache_dir))? == snapshot
+            if damage == "missing" { assert !store_entry_exists(path)? }
+            else {
+                assert before == .Some(std.sys.Fs.lstat(path)?)
+                assert std.sys.Fs.read(path)? == bytes
+            }
+        }
+    }
+}
+
+test "retained reads refuse stale origin metadata without deleting the replacement" {
+    provide { CallerOwnedReplies, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let rt = offline_fixture()?
+        let _ = rt.cache.put_object("bucket", "key", std.bytes.of_str("uvwxyz"), put_default())?
+        let opts = CopyOptions.default()
+        opts.source_if_none_match = "\"origin\""
+        let failed = rt_http_read(mut rt, "bucket", "key", false, opts, "bytes=0-1")
+        assert failed is .Err(e) && e.code == "InternalError"
+        let current = rt.cache.get_object("bucket", "key")?
+        assert current.data == std.bytes.of_str("uvwxyz")
+    }
+}
+
+test "cache resolution keeps metadata-only and full-entry callers distinct" {
+    provide { CallerOwnedReplies, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let rt = offline_fixture()?
+        provide { SelectedReads(0, 0, true) } {
+            let meta = runthrough_resolve(mut rt, "bucket", "key", false)?
+            assert meta.data.is_empty() && meta.meta.size == 6
+        }
+        let full = runthrough_resolve(mut rt, "bucket", "key", true)?
+        assert full.data == std.bytes.of_str("abcdef")
+        rt.upstream.bucket_filter = "another"
+        let refused = rt_http_read(mut rt, "bucket", "key", false, CopyOptions.default(), "bytes=1-2")
+        assert refused is .Err(e) && e.code == "ObjectNotFound"
+        assert rt.hits == 2 && rt.entries.len() == 1
+    }
+}
+
+test "inspection preserves equal-key bucket order across compactions and the public count" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let rt = RunthroughRuntime.disabled()
+        for bucket in ["zulu", "yankee", "xray", "whiskey", "victor", "uniform", "tango", "sierra"] {
+            rt.entries.push(CacheEntry { bucket: bucket.clone(), key: "same", meta: empty_meta(), accessed_ns: 1, expires_ns: 0 })
+        }
+        let page = rt_snapshot_rows(rt, InspectSelection { limit: 2 }) { i =>
+            assert i < 2
+            true
+        }
+        assert page.entries.len() == 2 && page.entries[0].bucket == "zulu" && page.entries[1].bucket == "yankee"
+        let full = runthrough_snapshot(rt)
+        assert full.entries.len() == 8
+        for i in 0..full.entries.len() { assert full.entries[i].bucket == rt.entries[i].bucket }
+        let reply = handle_stow_admin(StowAppConfig.default(), new_state("memory", ""), full, METHOD_GET, "/_stow/inspect", "bucket=yankee&limit=1")
+        let body = response_text(reply)
+        assert reply.status == 200 && body.contains("\"cached_key_count\":8")
+        assert body.contains("\"bucket\":\"yankee\"") && !body.contains("\"bucket\":\"zulu\"")
+    }
+}
+
+test "inspection identifies stale journal details even with no selected cache rows" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let rt = offline_fixture()?
+        rt.outbox.push(std.json.decode<OutboxEntry>(r#"{"id":"11","operation":"delete","bucket":"bucket","key":"gone"}"#)?)
+        rt.outbox_last_error = "previous error"
+        rt.outbox_path = "/cache/outbox.json"
+        assert outbox_persist(mut rt)
+        std.sys.write_text(rt.outbox_path, "broken")?
+        let view = rt_inspect_snapshot(mut rt, "bucket=other&limit=0")
+        assert view.entries.is_empty() && view.outbox_pending == 1 && view.outbox_entries[0].id == "11"
+        assert view.outbox_last_error == "outbox refresh failed; showing last known entries"
+        assert rt.outbox_last_error == "previous error"
+        std.sys.Fs.write(rt.outbox_path, rt.outbox_bytes)?
+        let restored = rt_inspect_snapshot(mut rt, "limit=0")
+        assert restored.entries.is_empty() && restored.outbox_entries.len() == 1
+        assert restored.outbox_last_error == "previous error"
+    }
+}

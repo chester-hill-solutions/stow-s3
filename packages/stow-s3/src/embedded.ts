@@ -1,3 +1,4 @@
+import { DisposalFailure, takeClose } from "./runtime-failure.js";
 import { base64Alphabet, bytesToBase64 } from "./embedded-base64.js";
 import type {
   BridgeSaveObservation,
@@ -359,10 +360,13 @@ export class EmbeddedStow {
   }
 
   close(): void {
-    if (this.closed) {
-      return;
+    if (this.closed) return;
+    try { this.invoke<void>({ op: "close" }); }
+    catch (error) {
+      if (!(error instanceof DisposalFailure) || !takeClose(error, this.runtimeHandle)) throw error;
+      this.closed = true;
+      throw Object.assign(hostFailure(error), { cause: error.cause });
     }
-    this.invoke<void>({ op: "close" });
     this.closed = true;
   }
 
@@ -382,6 +386,11 @@ export class EmbeddedStow {
   }
 }
 
+function hostFailure(error: unknown) {
+  const message = error instanceof Error ? error.message : String(error);
+  return new EmbeddedStowError("host_error", `embedded host call failed: ${message}`);
+}
+
 function invoke<T>(host: EmbeddedHost, request: Record<string, unknown>, data?: Uint8Array): T {
   const version = host.callBinary === undefined ? EMBEDDED_PROTOCOL_VERSION : EMBEDDED_BINARY_PROTOCOL_VERSION;
   let parsed: unknown;
@@ -396,8 +405,8 @@ function invoke<T>(host: EmbeddedHost, request: Record<string, unknown>, data?: 
       payload = result.data;
     }
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw new EmbeddedStowError("host_error", `embedded host call failed: ${message}`);
+    if (error instanceof DisposalFailure && request.op === "close") throw error;
+    throw hostFailure(error);
   }
   return decodeEmbeddedResponse<T>(parsed, version, payload, request.op);
 }

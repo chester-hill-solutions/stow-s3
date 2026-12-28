@@ -151,15 +151,16 @@ pub fn site_prefers_markdown(accept: str) -> bool {
     site_media_quality(accept, "text/markdown") > site_media_quality(accept, "text/html")
 }
 
-priv fn site_send_file(path: str, content_type: str, vary: bool) -> http.Response needs { std.sys.Fs } {
-    let data: Vec<u8> = match try { Option<Vec<u8>>.Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => Option<Vec<u8>>.None } {
-        .Some(bytes) => bytes,
-        .None => return site_error(404u16, "Not Found"),
+priv fn site_send_file(path: str, content_type: str, vary: bool, head: bool) -> http.Response needs { std.sys.Fs } {
+    let resp: http.Response = if head {
+        let size = regular_file_length(path) ?? return site_error(404, "Not Found")
+        http.Response { status: 200, content_type: "", headers: "", body: .SizedEmpty(size) }
+    } else {
+        let data = std.sys.Fs.read(path) ?? return site_error(404, "Not Found")
+        http.Response.bytes(200, move data)
     }
-    let is_html: bool = content_type.starts_with("text/html")
-    let cache: str = if is_html { SITE_CACHE_HTML } else { SITE_CACHE_STATIC }
-    let resp: http.Response = http.Response.bytes(200u16, move data).with_content_type(content_type)
-    resp = resp.with_header("Cache-Control", cache)
+    let cache = if content_type.starts_with("text/html") { SITE_CACHE_HTML } else { SITE_CACHE_STATIC }
+    resp = resp.with_content_type(content_type).with_header("Cache-Control", cache)
     if vary {
         resp = resp.with_header("Vary", "Accept")
     }
@@ -171,6 +172,7 @@ pub fn site_handle_request(root: str, mut req: http.Request) -> http.Response ne
     if !(req.head.method is http.Method.Get) && !(req.head.method is http.Method.Head) {
         return site_with_headers(http.Response.wrong_method("GET, HEAD"))
     }
+    let head = req.head.method is http.Method.Head
     let raw_path: str = std.text.from_utf8_lossy(http.Request.path(req))
     let query: str = std.text.from_utf8_lossy(http.Request.query(req))
     let accept: str = http.Request.header(req, "Accept") ?? ""
@@ -202,7 +204,7 @@ pub fn site_handle_request(root: str, mut req: http.Request) -> http.Response ne
                 } else {
                     let index_md: str = std.path.join(target, "index.md")
                     if site_is_file(index_md) {
-                        return site_send_file(index_md, "text/markdown; charset=utf-8", false)
+                        return site_send_file(index_md, "text/markdown; charset=utf-8", false, head)
                     }
                     return site_error(404u16, "Not Found")
                 }
@@ -223,9 +225,9 @@ pub fn site_handle_request(root: str, mut req: http.Request) -> http.Response ne
                     let alternate: str = std.path.join(dir, "agent.md")
                     if site_is_file(alternate) {
                         if site_prefers_markdown(accept) {
-                            return site_send_file(alternate, "text/markdown; charset=utf-8", true)
+                            return site_send_file(alternate, "text/markdown; charset=utf-8", true, head)
                         }
-                        return site_send_file(target, "text/html; charset=utf-8", true)
+                        return site_send_file(target, "text/html; charset=utf-8", true, head)
                     }
                 },
                 .None => {},
@@ -234,7 +236,7 @@ pub fn site_handle_request(root: str, mut req: http.Request) -> http.Response ne
         .None => {},
     }
     let content_type: str = site_content_type(target)
-    site_send_file(target, content_type, false)
+    site_send_file(target, content_type, false, head)
 }
 
 /// Mounts the static site document root as an HTTP application.

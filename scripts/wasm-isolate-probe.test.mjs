@@ -30,7 +30,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const probe = join(here, "wasm-isolate-probe.mjs");
 
 async function probeOutput() {
-  const { stdout } = await run(process.execPath, [probe], {
+  const { stdout } = await run(process.execPath, ["--experimental-vm-modules", probe], {
     cwd: join(here, ".."),
     maxBuffer: 8 * 1024 * 1024,
   });

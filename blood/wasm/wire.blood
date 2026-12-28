@@ -1,0 +1,221 @@
+namespace stow_wasm;
+
+/// Protocol v1 and v2 share a request shape. Derived decoders reject duplicate
+/// known members and invalid types before the runtime consumes a handle.
+@derive(std.Default, std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct OpenOptions {
+    @std.Json(default: true) backend: str,
+    @std.Json(default: true) max_bytes: i64,
+    @std.Json(default: true) max_objects: i64,
+    @std.Json(default: true) max_multipart_uploads: i64,
+}
+
+@derive(std.Default, std.Json)
+priv struct ListRequest {
+    @std.Json(default: true) prefix: str,
+    @std.Json(default: true) delimiter: str,
+    @std.Json(default: true) cursor: str,
+    @std.Json(default: true) limit: i64,
+}
+
+@derive(Copy, std.Default, std.Json)
+priv struct ReadRange {
+    @std.Json(default: true) offset: i64,
+    @std.Json(default: true) length: i64,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct WasmRequest {
+    @std.Json(default: true) version: u64,
+    @std.Json(default: true) handle: u64,
+    op: str,
+    @std.Json(default: true) worker_response_bytes: u64,
+    @std.Json(default: true) options: OpenOptions,
+    @std.Json(default: true) bucket: str,
+    @std.Json(default: true) key: str,
+    @std.Json(default: true) data: str,
+    @std.Json(default: true) content_type: str,
+    @std.Json(default: true) metadata: Map<str, str>,
+    @std.Json(default: true) if_match: str,
+    @std.Json(default: true) if_none_match: str,
+    @std.Json(default: true) list: ListRequest,
+    @std.Json(default: true) range: ReadRange,
+    @std.Json(default: true) token: str,
+    @std.Json(default: true) observation_token: str,
+    @std.Json(default: true) request_key: str,
+    @std.Json(default: true) replace: bool,
+    @std.Json(default: true) length: i64,
+    @std.Json(default: true) size: Option<i64>,
+    @std.Json(default: true) source_bucket: str,
+    @std.Json(default: true) source_key: str,
+    @std.Json(default: true) destination_bucket: str,
+    @std.Json(default: true) destination_key: str,
+}
+
+pub struct OpResult {
+    ok: bool,
+    code: str,
+    message: str,
+    result: str,
+    has_result: bool,
+    data: Vec<u8>,
+    has_data: bool,
+}
+
+pub fn json_bool(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+pub fn json_str(v: str) -> str {
+    stow_blood.go_json_quote(v)
+}
+
+pub fn op_ok_void() -> OpResult {
+    OpResult { ok: true, code: "", message: "", result: "", has_result: false, data: Vec.new<u8>(), has_data: false }
+}
+
+pub fn op_ok_result(move result: str) -> OpResult {
+    OpResult { ok: true, code: "", message: "", result, has_result: true, data: Vec.new<u8>(), has_data: false }
+}
+
+pub fn op_ok_data(move result: str, move data: Vec<u8>) -> OpResult {
+    OpResult { ok: true, code: "", message: "", result, has_result: true, data, has_data: true }
+}
+
+pub fn op_err(move code: str, move message: str) -> OpResult {
+    OpResult { ok: false, code, message, result: "", has_result: false, data: Vec.new<u8>(), has_data: false }
+}
+
+priv fn parse_request(meta: [u8], mode: u32) -> Result<WasmRequest, OpResult> {
+    let req = std.json.decode_bytes<WasmRequest>(meta) ?? return .Err(op_err("invalid_request", "invalid JSON request"))
+    let expected = if mode == 0 { 1u64 } else { 2u64 }
+    if req.version != expected {
+        return .Err(op_err("unsupported_protocol", "unsupported protocol version ${req.version}"))
+    }
+    if mode != 0 && req.data != "" {
+        return .Err(op_err("invalid_request", "binary metadata must not contain encoded object data"))
+    }
+    if mode != 2 { req.worker_response_bytes = 0 }
+    .Ok(move req)
+}
+
+priv fn metadata_pairs(values: Map<str, str>) -> Vec<stow_blood.MetaPair> {
+    let pairs: Vec<stow_blood.MetaPair> = []
+    values.for_each { key, value => pairs.push(stow_blood.MetaPair { key: key.clone(), value: value.clone() }) }
+    pairs
+}
+
+pub fn metadata_json(pairs: Vec<stow_blood.MetaPair>) -> str {
+    if pairs.len() == 0u64 { return "" }
+    let sorted: Vec<stow_blood.MetaPair> = stow_blood.clone_pairs(pairs)
+    sorted.sort_by(|a: stow_blood.MetaPair, b: stow_blood.MetaPair| -> std.Ordering { a.key.cmp(b.key) })
+    let out: str = "{"
+    for i in 0..sorted.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(json_str(sorted[i].key))
+        out.push(":")
+        out.push(json_str(sorted[i].value))
+    }
+    out.push("}")
+    out
+}
+
+pub fn object_result_json(meta: stow_blood.ObjectMeta, inline_data: [u8]) -> str {
+    let out: str = "{\"bucket\":"
+    out.push(json_str(meta.bucket))
+    out.push(",\"key\":")
+    out.push(json_str(meta.key))
+    if inline_data.len > 0 {
+        out.push(",\"data\":")
+        out.push(json_str(std.enc.base64_str(inline_data, std.enc.Base64.Standard)))
+    }
+    out.push(",\"size\":${meta.size},\"etag\":")
+    out.push(json_str(meta.etag))
+    if meta.content_type != "" {
+        out.push(",\"contentType\":")
+        out.push(json_str(meta.content_type))
+    }
+    if meta.metadata.len() > 0u64 {
+        out.push(",\"metadata\":")
+        out.push(metadata_json(meta.metadata))
+    }
+    if meta.last_modified != "" {
+        out.push(",\"lastModified\":")
+        out.push(json_str(meta.last_modified))
+    }
+    out.push("}")
+    out
+}
+
+pub fn absent_object_result_json(bucket: str, key: str) -> str {
+    let out: str = "{\"bucket\":"
+    out.push(json_str(bucket))
+    out.push(",\"key\":")
+    out.push(json_str(key))
+    out.push(",\"size\":0,\"etag\":\"\",\"lastModified\":\"0001-01-01T00:00:00.000Z\"}")
+    out
+}
+
+pub fn map_store_error(e: stow_blood.StoreError) -> OpResult {
+    let mapped: str = match e.code {
+        "BucketNotFound" => "bucket_not_found",
+        "BucketExists" => "bucket_exists",
+        "BucketNotEmpty" => "bucket_not_empty",
+        "ObjectNotFound" => "object_not_found",
+        "InvalidBucketName" => "invalid_bucket",
+        "InvalidKey" => "invalid_key",
+        "PreconditionFailed" => "precondition_failed",
+        "SaveConflict" => "save_conflict",
+        "SaveRequestConflict" => "save_request_conflict",
+        "SaveRequestNotCommitted" => "save_request_not_committed",
+        "SaveRequestNotFound" => "save_request_not_found",
+        "InvalidSaveRequest" => "invalid_save_request",
+        "SaveRequestUnknown" => "save_request_unknown",
+        "InvalidBackend" => "unsupported_backend",
+        _ => "runtime_error",
+    }
+    op_err(mapped, e.message.clone())
+}
+
+priv fn parse_data_bytes(req: WasmRequest, mode: u32, data: [u8]) -> Result<Vec<u8>, str> {
+    if mode != 0 { return .Ok(data.to_vec()) }
+    if req.data == "" {
+        return Result<Vec<u8>, str>.Ok(Vec.new<u8>())
+    }
+    try { Result<Vec<u8>, str>.Ok(std.enc.base64_decode_vec(req.data, std.enc.Base64.Standard)?) }
+    catch { std.Malformed { .. } => Result<Vec<u8>, str>.Err("decode object data: invalid base64") }
+}
+
+priv fn bucket_list_json(buckets: Vec<(str, str)>) -> str {
+    let out = "{\"buckets\":["
+    for i in 0..buckets.len() {
+        if i > 0 { out.push(",") }
+        out.push("{\"name\":${json_str(buckets[i].0)},\"creationDate\":${json_str(buckets[i].1)}}")
+    }
+    out.push("]}")
+    out
+}
+
+priv fn object_page_json(page: stow_blood.ListResult) -> str {
+    let out = "{\"objects\":["
+    for i in 0..page.objects.len() {
+        if i > 0 { out.push(",") }
+        out.push(object_result_json(page.objects[i], b""))
+    }
+    out.push("],\"truncated\":${json_bool(page.is_truncated)}")
+    if page.next_continuation_token != "" {
+        out.push(",\"nextCursor\":${json_str(page.next_continuation_token)}")
+    }
+    if !page.common_prefixes.is_empty() {
+        out.push(",\"commonPrefixes\":[")
+        for i in 0..page.common_prefixes.len() {
+            if i > 0 { out.push(",") }
+            out.push(json_str(page.common_prefixes[i]))
+        }
+        out.push("]")
+    }
+    out.push("}")
+    out
+}

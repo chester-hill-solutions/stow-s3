@@ -1,0 +1,101 @@
+namespace stow_blood;
+
+priv fn keyed_options(key: str, bytes: u64) -> PutOptions {
+    let opts = PutOptions.default()
+    opts.request_key = key.clone()
+    opts.content_type = std.text.from_utf8_lossy(Vec.filled<u8>(bytes, 65))
+    opts
+}
+
+test "keyed object saves charge receipt count before publication and retain prior receipts" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let s = load_state("filesystem", "data")?
+        create_bucket(mut s, "objects")?
+        for n in 0..1024 {
+            let _ = put_object(mut s, "objects", "k", [1u8], keyed_options("r-${n}", 0))?
+        }
+        persist_state(mut s)?
+        let reopened = load_state("filesystem", "data")?
+        assert reopened.saves.len() == 1024
+        let revision = reopened.revision
+        let full = put_object(mut reopened, "objects", "k", [2u8], keyed_options("excess", 0))
+        assert full is .Err(e) && e.code == "SaveRequestFull"
+        assert reopened.revision == revision
+        assert get_object(reopened, "objects", "k")?.data[0] == 1
+        assert resolve_save_request(reopened, "objects", "k", "r-1")?.outcome == "committed"
+        assert replay_save_request(reopened, "objects", "k", [1u8], keyed_options("r-1", 0))?.replayed
+        assert resolve_save_request(reopened, "objects", "k", "excess").is_err()
+        delete_object(mut reopened, "objects", "k")?
+        assert put_object(mut reopened, "objects", "k", [], keyed_options("another", 0)).is_err()
+        assert put_object(mut reopened, "objects", "k", [], PutOptions.default()).is_ok()
+    }
+}
+
+test "keyed object saves bound each entry and reserve pending journal bytes" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let s = load_state("filesystem", "data")?
+        create_bucket(mut s, "objects")?
+        let oversized = put_object(mut s, "objects", "other", [7u8], keyed_options("large", 65536))
+        assert oversized is .Err(e) && e.code == "SaveRequestFull"
+        assert head_object(s, "objects", "other").is_err() && s.saves.is_empty()
+        let accepted: u64 = 0
+        for i in 0..144 {
+            let result = put_object(mut s, "objects", "k", [], keyed_options("r-${i}", 64000))
+            if result is .Err(e) {
+                assert e.code == "SaveRequestFull"
+                break
+            }
+            accepted += 1
+        }
+        assert accepted >= 124 && accepted < 132
+        persist_state(mut s)?
+        let restored = load_state("filesystem", "data")?
+        assert restored.saves.len() == accepted
+        let full = put_object(mut restored, "objects", "k", [], keyed_options("same-size", 64000))
+        assert full is .Err(e) && e.code == "SaveRequestFull"
+        assert resolve_save_request(restored, "objects", "k", "r-0")?.outcome == "committed"
+        assert put_object(mut restored, "objects", "other", [], keyed_options("small", 0)).is_ok()
+    }
+}
+
+test "uncertain metadata must not become an in-memory save acknowledgement" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let s = body_fixture()?
+        let confirmed = keyed_options("ack", 0)
+        let _ = put_object(mut s, "bucket", "key", [1u8], confirmed)?
+        persist_state(mut s)?
+        let attempted = keyed_options("attempt", 0)
+        let _ = put_object(mut s, "bucket", "key", [2u8], attempted)?
+        // An uncertain metadata write cannot roll back its speculative
+        // in-memory state. Neither replay nor resolution may publish it.
+        s.reopen_required = true
+        assert resolve_save_request(s, "bucket", "key", "attempt").is_err()
+        assert replay_save_request(s, "bucket", "key", [2u8], attempted).is_err()
+        assert resolve_save_request(s, "bucket", "key", "ack")?.outcome == "committed"
+        let reopened = load_state("filesystem", "data")?
+        assert resolve_save_request(reopened, "bucket", "key", "attempt").is_err()
+        assert get_object(reopened, "bucket", "key")?.data[0] == 1
+    }
+}
+
+test "a handle awaiting recovery withholds all mutable catalogue views" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let s = body_fixture()?
+        let u = create_multipart(mut s, "bucket", "upload", "", [], "", "")?
+        persist_state(mut s)?
+        let _ = upload_part(mut s, u.upload_id, 1, [1u8])?
+        create_bucket(mut s, "speculative")?
+        s.reopen_required = true
+        assert list_buckets(s).is_err()
+        assert list_objects(s, "bucket", ListOptions.default()).is_err()
+        assert scan_object_usage(s, "bucket").is_err()
+        assert precheck_put(s, "bucket", "next").is_err()
+        assert head_bucket(s, "speculative").is_err()
+        assert list_multipart_uploads(s, "bucket", ListUploadsOptions.default()).is_err()
+        assert validate_multipart_upload(s, u.upload_id, "bucket", "upload").is_err()
+        assert get_multipart(s, u.upload_id).is_err()
+        assert list_parts(s, u.upload_id).is_err()
+        assert dispatch(mut s, b"{\"op\":\"list_buckets\"}").contains("IoError")
+        assert dispatch(mut s, b"{\"op\":\"usage_revision\"}").contains("IoError")
+    }
+}

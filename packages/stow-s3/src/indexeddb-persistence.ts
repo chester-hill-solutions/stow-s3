@@ -1,3 +1,4 @@
+import { batchSlots, PendingBudget } from "./pending-budget.js";
 import {
   BrowserPersistenceError,
   type IndexedDbPersistenceAdapterOptions,
@@ -14,7 +15,7 @@ import {
   readNamespace,
   type StoreNames,
 } from "./indexeddb-store.js";
-import { normalizeChange, normalizeSnapshot } from "./persistence-format.js";
+import { prepareChange, normalizeSnapshot } from "./persistence-format.js";
 
 const DEFAULT_DATABASE_NAME = "chs-stow";
 const DEFAULT_MANIFEST_STORE = "manifest";
@@ -43,6 +44,7 @@ type AdapterLifecycle = ActiveLifecycle
   | { kind: "failed"; completion: Promise<void> };
 
 export class IndexedDbPersistenceAdapter implements PersistenceAdapter {
+  private readonly pending = new PendingBudget();
   private readonly factory: IDBFactory | undefined;
   private readonly databaseName: string;
   private readonly manifestStoreName: string;
@@ -129,11 +131,24 @@ export class IndexedDbPersistenceAdapter implements PersistenceAdapter {
   ): Promise<number> {
     const { database } = this.resourcesFor(namespace);
     validateGeneration(expectedGeneration);
-    const normalizedChanges = changes.map(normalizeChange);
+    const count = changes.length;
+    const items = batchSlots(count);
+    const full = () => new BrowserPersistenceError("quota_exceeded", "pending persistence limit reached");
+    if (!this.pending.reserve(0, items)) throw full();
+    let bytes = 0;
+    const charge = (size: number) => {
+      if (!this.pending.reserve(size, 0)) throw full();
+      bytes += size;
+    };
     try {
-      return await commitChanges(database, namespace, expectedGeneration, normalizedChanges, this.stores);
+      const batch = [];
+      for (let i = 0; i < count; i++) batch.push(prepareChange(changes[i], charge));
+      const normalized = batch.map(capture => capture());
+      return await commitChanges(database, namespace, expectedGeneration, normalized, this.stores);
     } catch (error) {
       throw mapAdapterError(error);
+    } finally {
+      this.pending.release(bytes, items);
     }
   }
 

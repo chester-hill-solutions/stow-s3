@@ -15,6 +15,13 @@ priv fn browser_unpack(encoded: str) -> Option<str> {
     Option<str>.Some(std.text.from_utf8_lossy(html.view_of()))
 }
 
+priv fn mcp_workspace_browser_launch(overview_uri: str) -> str {
+    let bootstrap: str = "{\"mode\":\"workspace\",\"overview_uri\":"
+    bootstrap.push(json_string(overview_uri))
+    bootstrap.push("}")
+    bootstrap
+}
+
 pub fn mcp_workspace_browser_html(overview_uri: str) -> Option<str> {
     let html: str = match mcp_browser_html() {
         .Some(value) => value,
@@ -23,9 +30,7 @@ pub fn mcp_workspace_browser_html(overview_uri: str) -> Option<str> {
     let marker: str = "</head>"
     let at: u64 = try { html.find(marker)? }
         catch { std.NotFound { .. } => return Option<str>.None }
-    let bootstrap: str = "{\"mode\":\"workspace\",\"overview_uri\":"
-    bootstrap.push(json_string(overview_uri))
-    bootstrap.push("}")
+    let bootstrap = mcp_workspace_browser_launch(overview_uri)
     let script: str = "<script type=\"application/json\" id=\"stow-bootstrap\">${bootstrap}</script>"
     let out: str = html[0u64..at].clone()
     out.push(script)

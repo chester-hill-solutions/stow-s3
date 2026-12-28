@@ -1,0 +1,162 @@
+/// Both MCP transports dispatch synchronously. Expiry runs between requests,
+/// so a close never races a native read. The transport stays available for
+/// unrelated tools and for explicit refusals after the saved view expires.
+namespace stow_blood;
+
+/// Only the transport owns the reader descriptors. A tool may need the
+/// registry and capture gates, so give it its own job, even on a single
+/// worker. Join before dispatching another request or closing the reader.
+priv fn mcp_dispatch_tool(registry: str, wid: str, cfg: McpWorkspaceProfileConfig, name: str, args: std.json.Cursor, id_raw: str) -> str needs { std.tasks.Tasks, ExclusiveRename, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    if !cfg.files { return mcpw_tool_call(registry, wid, cfg, name, args, id_raw) }
+    scope {
+        let tool: std.tasks.Task<str, std.tasks.NoError> = fork {
+            mcpw_tool_call(registry, wid, cfg, name, args, id_raw)
+        }
+        std.tasks.Task.join_ok<str>(move tool)
+    }
+}
+
+/// Recovery during editor startup also takes the capture gate.
+priv fn mcp_open_editor(registry: str, wid: str, record: str, recover: bool) -> Option<WfsEditor> needs { std.tasks.Tasks, ExclusiveRename, std.sys.Fs, std.sys.Random, std.os.Libc } {
+    scope {
+        let editor: std.tasks.Task<Option<WfsEditor>, std.tasks.NoError> = fork {
+            wfs_open(registry, wid, record, recover)
+        }
+        std.tasks.Task.join_ok<Option<WfsEditor>>(move editor)
+    }
+}
+
+// A first-byte timeout replaces a result; a stalled transport has a separate
+// hard limit, including after the lease has expired.
+priv const MCP_SAVED_WRITE_MS: u64 = 10_000
+
+priv struct McpReaderLease {
+    workspace: i32 = -1,
+    checkpoint: i32 = -1,
+    root: i32 = -1,
+}
+
+priv fn mcp_reader_close(mut lease: McpReaderLease) needs { std.sys.Fs, std.os.Libc } {
+    if lease.root >= 0 {
+        let dir = std.os.DirFd.from_raw(lease.root)
+        std.os.DirFd.close_quiet(move dir)
+    }
+    unlock_dir(lease.checkpoint)
+    unlock_dir(lease.workspace)
+    lease = McpReaderLease {}
+}
+
+priv fn mcp_reader_prepare(mut lease: McpReaderLease, flags: McpWorkspaceFlags) -> Option<(str, McpCheckpointConfig)> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+    let start = mcp_reader_start()
+    if flags.checkpoint_selected && flags.http_addr == "" { start.cancel = .OutputClosed }
+    let registry = flags.registry_dir
+    let wid = flags.workspace_id
+    if flags.workspace_files {
+        if !wca_valid_workspace_id(wid) { return .None }
+        lease.workspace = ws_lock_reader_shared(registry, wid)
+        if lease.workspace < 0 {
+            std.sys.Stdio.eprintln("mcp: workspace resources unavailable")
+            return .None
+        }
+    }
+    let path = ws_record_path(registry, wid)
+    let input = if flags.checkpoint_selected {
+        let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 1_048_576) ?? return .None
+        let entry = std.json.decode_bytes<WsRegistration>(raw.view_of()) ?? return .None
+        if entry.id != wid || mcp_reader_stopped(start) { return .None }
+        Option<str>.Some(raw.to_str() ?? return .None)
+    } else { ws_read_text(path) }
+    let .Some(record) = input else {
+        std.sys.Stdio.eprintln("mcp: workspace not found: ${wid}")
+        return .None
+    }
+    if !flags.checkpoint_selected { return .Some((record, mcpwcp_inactive())) }
+    let id = flags.checkpoint_id
+    if !wca_valid_id(id) { return .None }
+    lease.checkpoint = ws_lock_checkpoint_shared(registry, id)
+    if lease.checkpoint < 0 { return .None }
+    let root = wc_open_checkpoint(registry, id) ?? return .None
+    let result = mcp_reader_config(root, wid, id, flags.read_roots, start)
+    lease.root = std.os.DirFd.into_raw(move root)
+    let .Ok(cfg) = result else { return .None }
+    if !mcp_reader_current(registry, cfg) { return .None }
+    .Some((record, cfg))
+}
+
+priv fn mcp_reader_expire(mut lease: McpReaderLease, cfg: McpCheckpointConfig) needs { std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    if lease.checkpoint >= 0 && mcp_reader_expired(cfg) { mcp_reader_close(mut lease) }
+}
+
+priv fn mcp_reader_wait(mut lease: McpReaderLease, cfg: McpCheckpointConfig, fd: i32, events: i16, write_until: u64 = 0) -> bool needs { std.sys.Clock, std.sys.Fs, std.os.Libc } {
+    while lease.checkpoint >= 0 || write_until != 0 {
+        if mcp_reader_cancelled(cfg) { return false }
+        if write_until != 0 && std.sys.Clock.now() >= write_until { return false }
+        mcp_reader_expire(mut lease, cfg)
+        if lease.checkpoint < 0 && write_until == 0 { break }
+        let ready = std.os.term_poll(fd, events, 250)
+        if ready > 0 { return write_until == 0 || std.sys.Clock.now() < write_until }
+        if ready < 0 && ready != -std.os.EINTR { return false }
+    }
+    true
+}
+
+priv struct McpSavedDelivery {
+    deadline: u64,
+    id_raw: str,
+}
+
+/// The session clock owns the leases. A request may expire earlier, in
+/// which case only its unsent result is replaced by a JSON-RPC refusal.
+priv fn mcp_reader_late(cfg: McpCheckpointConfig, delivery: Option<McpSavedDelivery>, closed: bool = false) -> Option<str> needs { std.sys.Clock, std.os.Libc } {
+    let .Some(saved) = delivery else { return .None }
+    if !closed && std.sys.Clock.now() < saved.deadline && !mcp_reader_stopped(cfg) { return .None }
+    .Some(mcp_json_error_response(saved.id_raw, -32602, "resource not found"))
+}
+
+/// Check immediately after POLLOUT, before writing the first byte. A write
+/// already in the kernel cannot be preempted. Never swap a started frame:
+/// after a hard transport timeout close the connection instead.
+priv fn mcp_reader_reply(mut lease: McpReaderLease, cfg: McpCheckpointConfig, delivery: Option<McpSavedDelivery>, response: str) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let wire = std.bytes.of_str("${response}\n")
+    let until = if cfg.active { std.sys.Clock.now() + MCP_SAVED_WRITE_MS * 1_000_000 } else { 0u64 }
+    let pos: u64 = 0
+    while pos < wire.len() {
+        if !mcp_reader_wait(mut lease, cfg, 1, std.os.POLLOUT, until) { return false }
+        mcp_reader_expire(mut lease, cfg)
+        if pos == 0 {
+            if mcp_reader_late(cfg, delivery, lease.checkpoint < 0) is .Some(refusal) {
+                wire = std.bytes.of_str("${refusal}\n")
+            }
+        }
+        let end = if !cfg.active { wire.len() } else { std.num.min<u64>(wire.len(), pos + 512) }
+        std.sys.Stdio.write_out(wire.view_of()[pos..end]) ?? return false
+        pos = end
+    }
+    true
+}
+
+priv fn mcp_workspace_stdio(mut lease: McpReaderLease, cfg: McpWorkspaceProfileConfig, registry: str, wid: str) -> u8 needs { std.tasks.Tasks, ExclusiveRename, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let buffer = std.bytes.Bytes.new()
+    loop {
+        if !mcp_reader_wait(mut lease, cfg.cp, 0, std.os.POLLIN) { return if mcp_reader_cancelled(cfg.cp) { 0u8 } else { 1u8 } }
+        let chunk = std.bytes.Bytes.new()
+        let got = std.sys.Stdio.read_in(mut chunk) ?? return 1u8
+        if got == 0 { return 0u8 }
+        let pos: u64 = 0
+        while pos < chunk.len() {
+            match mcp_next_frame(mut buffer, chunk.view_of(), mut pos, MCP_FRAME_LIMIT) {
+                .Partial => break,
+                .Oversized => return 1u8,
+                .Complete => {},
+            }
+            if buffer.is_empty() { continue }
+            mcp_reader_expire(mut lease, cfg.cp)
+            let closed = cfg.cp.active && lease.checkpoint < 0
+            let delivery: Option<McpSavedDelivery> = .None
+            if mcpw_handle_body(registry, wid, cfg, buffer.view_of(), closed, mut delivery) is .Some(response) {
+                if !mcp_reader_reply(mut lease, cfg.cp, delivery, response) { return 1u8 }
+            }
+            buffer.clear()
+        }
+    }
+}

@@ -1,4 +1,4 @@
-import type { EmbeddedBinaryResponse, EmbeddedHost } from "./embedded.js";
+import { type EmbeddedBinaryResponse, type EmbeddedHost } from "./embedded.js";
 import type { HostObjectStoreBridge } from "./wasm-bridge.js";
 export interface BloodWasmBridge {
     call(request: string): string;

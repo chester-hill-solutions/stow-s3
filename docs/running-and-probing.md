@@ -15,8 +15,28 @@ Choose how to manage the server:
 | `stow-s3 serve --port 0` | A server you start and stop yourself | generated unless you pass them |
 | `stow-s3 serve --port 9000` | A fixed port you need | generated unless you pass them |
 
+**Protect existing data.** In this checkout, avoid the TypeScript
+`resetOwnedData` option, its `cleanSlate` alias and the exported
+`resetOwnedData()` helper on any directory you need. Ordinary startup
+can mark a pre-existing directory. Reset can delete unrelated files
+even while another server holds the lock. The TypeScript client in this
+checkout checks for an already-aborted signal before either reset option.
+Older clients can reset even then, and a later abort cannot undo deletion.
+Use a fresh, disposable directory for each test and stop all users before cleanup.
+
 `--port 0` asks the OS for an ephemeral port.
-Read the bound endpoint from readiness output. A requested fixed port can be unavailable.
+Read the scheme and bound port from readiness output. A requested fixed port can be unavailable.
+In this checkout, both readiness formats report the bound IPv4 address
+and the assigned port when you request `--port 0`. `localhost` resolves to
+`127.0.0.1`. The exception is `--host 0.0.0.0`: the listening message and
+`/_stow/status` show the wildcard address, while readiness gives local
+callers `127.0.0.1`. Remote callers need a reachable address or the proxy's
+configured URL. A wildcard bind still requires remote consent, provisioned
+credentials and an admin token.
+
+Published `0.5.0-rc.5` can report `127.0.0.1` even when bound to another
+address. A different process may be listening on loopback. Verify the
+host, scheme and port before probing or sending credentials.
 Legacy single-dash spellings from the old Go CLI (`-port`, `-data-dir`, `-json`, `-id`, ...)
 are normalized to their `--flag` forms; unknown flags are rejected.
 
@@ -25,25 +45,54 @@ On POSIX, `serve` chooses up to four HTTP reactor shards by default.
 own worker pool and shares the listening socket. `SIGINT` and `SIGTERM` drain
 in-flight requests across all shards.
 
+The following limits and admission rules describe this checkout. Check
+the defaults for your installed build.
+
 `serve` and `workspace serve` admit up to 16 requests per process by default.
 `--max-concurrent-requests` sets that limit across all shards. Admission happens
 before body buffering and authentication. A saturated server replies with
 `503 SlowDown` and `Retry-After: 1`. Retry with backoff.
 
-`--max-request-bytes` defaults to 8 MiB per request, including each uploaded part.
-It leaves download sizes unrestricted. Oversized bodies normally return S3
-`EntityTooLarge`. If a chunk-size line arrives separately after the request
+`--max-request-bytes` allows up to and including 8 MiB (8,388,608 bytes)
+per request body by default. Each uploaded part has its own limit.
+This flag does not limit downloads. Cold run-through reads have a separate
+[upstream response limit](guides/run-through.md#cache-limits-and-expiration).
+Oversized request bodies normally return `400 EntityTooLarge`. If a chunk-size line arrives separately after the request
 headers and exceeds the parser's buffer bound, Blood 0.0.22 returns HTTP `413`
 and closes the connection. Clients should handle both responses and reduce
 the request size before retrying.
 
+At the defaults, 16 requests can bring in 128 MiB of body data at once.
+In this checkout a slow reader holds a slot through the HTTP and TLS
+writes. Disconnecting a client leaves any unfinished worker charged until
+the server handles its result. A pipelined request can take over the slot
+on its connection while the previous reply still has encrypted bytes to send.
+
+The native listeners also share a download allowance: **8 MiB per configured
+request slot, up to 128 MiB per process**. Overlapping replies on the same
+connection count separately. When the next read cannot fit, expect
+`503 SlowDown` and `Retry-After: 1`, even if a request slot is free.
+
+| Read | Amount reserved |
+| --- | --- |
+| Local or retained object | Selected body or range length. A metadata-only response uses no download bytes. |
+| Cold run-through fetch | 8 MiB before fetching the body, even for a short range, a conditional request or a HEAD that fills the cache. |
+| Workspace GET or HEAD | Whole file, because Stow verifies the file and calculates its ETag before selecting the response. |
+
+A read larger than the allowance can proceed when it has the full allowance
+to itself. Use ranges for large local objects when possible. Leave memory for
+the largest such read, protocol buffers, copies, listings and stored objects.
+The allowance only accounts for object reads through these listeners.
+Embedding applications that supply their own transport must bound their own
+queues. Published RC5 can release a slot while a reply is still buffered.
+
 Credentials are generated unless you supply `--access-key` and `--secret-key`,
 or `STOW_LOCAL_ACCESS_KEY_ID` and `STOW_LOCAL_SECRET_ACCESS_KEY`.
-Use the reported credentials in your client.
+Use the reported credentials only with the verified server.
 
 ## Learn the endpoint and the credentials
 
-Use the versioned readiness channel for launchers. The legacy stdout line is available for manual use.
+Both examples assume the default loopback bind. Use the versioned readiness channel for launchers. The legacy stdout line is available for manual use.
 
 **The versioned channel (use this).** Pass `--ready-fd <n>` and the server writes
 exactly one JSON object to that inherited descriptor instead of printing
@@ -58,14 +107,18 @@ credentials to stdout:
  "maxMultipartUploads":1024}}
 ```
 
-`capabilities` reports enforced limits. Zero for `maxBytes` or `maxObjects`
+`capabilities` reports enforced limits. `upstream: true` can describe
+configured run-through mode even when `--read-only` disables upstream and
+cache reads. `conditionalWrites: true` does not cover every mutation.
+Zero for `maxBytes` or `maxObjects`
 means that storage limit is unset. Reject unknown `protocolVersion` values.
 `workspace serve` reports `max_request_bytes`, `max_concurrent_requests` and
 `max_multipart_uploads` in its workspace readiness object. Each pending upload
 uses a slot. Parts also count toward the storage byte limit. A workspace can
 narrow the persisted byte and object limits for a session.
 
-**The legacy line.** With no `--ready-fd`, the server prints one line to stdout:
+**The legacy line.** With no `--ready-fd`, select the stdout line beginning
+with `STOW_READY ` after the banner and listening message:
 
 ```
 STOW_READY endpoint=http://127.0.0.1:39115 access_key=... secret_key=... mode=local
@@ -90,8 +143,10 @@ curl -sf "$endpoint/_stow/metrics"    # Prometheus text
 
 Use `/_stow/status` to check `mode`, `write_policy`, `version` and `uptime_sec`.
 
-Read-only diagnostics, including `/_stow/inspect`, need no token on loopback.
-From other addresses, send the configured `STOW_ADMIN_TOKEN` as `X-Stow-Admin`.
+Direct requests to a loopback-only listener can read diagnostics without a
+token. Send the configured `STOW_ADMIN_TOKEN` as `X-Stow-Admin` if the
+request carries `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host` or
+`X-Real-IP`. Every other listener requires the token even for local reads.
 The two outbox mutation routes require that token on every address, including loopback.
 Unauthorized requests return `404`.
 
@@ -108,7 +163,7 @@ See [serving beyond loopback](#serving-beyond-loopback) for what a remote bind r
 Local mode is the default. Upstream credentials alone do not enable run-through mode.
 Use `--mode run-through` or `STOW_MODE=run-through` to select an upstream.
 Enable writes separately with `--allow-live-writes` or `STOW_ALLOW_LIVE_WRITES=true`.
-The startup banner reports the effective settings:
+The startup banner reports the selected settings:
 
 ```
 stow mode: local
@@ -119,7 +174,9 @@ stow mode: local
 
 In local mode, the banner says `upstream: not in use`.
 Run-through mode reports an `override:` note.
-A `mirrorWrites` policy without live-write consent refuses mutations when upstream use is enabled; it stays local when upstream use is unavailable or unauthorized.
+Check launcher flags before startup: `--allow-live-writes` overrides
+`STOW_ALLOW_LIVE_WRITES=false`. See [live writes](guides/run-through.md#live-writes)
+for bucket scope, offline routing and pending deliveries.
 Set `--mode local` explicitly in launchers that require local-only storage.
 
 Use HTTPS for upstream storage. HTTP is allowed for literal loopback addresses;
@@ -127,12 +184,45 @@ DNS names such as `localhost` require `--allow-insecure-upstream`. The endpoint
 must omit user information and URL fragments. Stow follows 307/308 redirects
 only within the original scheme, host and port, with a ten-request limit.
 
-Run `prewarm` before starting the server. It needs exclusive access to the data
-and cache directories. Run-through live writes require a filesystem store.
+Run [prewarm](guides/run-through.md#prewarm-exact-keys) before starting the
+server. Set `--data-dir` and `--cache-dir` explicitly on both commands.
+They need exclusive access to the directories.
+Run-through live writes require a filesystem store.
 Stow records the upstream condition and local version in the
 [durable outbox](guides/outbox.md) and checks for due retries at startup and
 every second. If an error says to verify the outcome before retrying, inspect
 the local object and `/_stow/inspect`: the local change may already be visible.
+Even a successful mirrored PUT can leave a terminal delivery error. Check
+[remote delivery](guides/run-through.md#check-both-copies-after-a-mirrored-put)
+separately. An [online listing](guides/run-through.md#can-i-rely-on-an-object-listing)
+can silently omit upstream keys.
+
+## Verify writes and transfers
+
+In this checkout, use conditional PUT for a guarded replacement. Do not
+rely on destination `If-Match` or `If-None-Match` for `DeleteObject` or
+`CompleteMultipartUpload`. A stale condition can allow deletion or
+replacement of a newer object. A separate HEAD leaves a race. If you need
+that protection, exclude competing writers or defer the operation.
+
+Direct memory, filesystem and workspace stores support `CRC64NVME`
+multipart checksums. Declare the algorithm at initiation and send the
+full-object checksum at completion. `400 BadDigest` leaves the upload
+available for correction. Successful checksummed completion reports the
+value and `FULL_OBJECT`. Full GET and HEAD report the value without a
+checksum type, including for a checksummed single PUT. Composite checksums
+and run-through completion checksum claims return `501 NotImplemented`
+when the request otherwise passes admission.
+
+With AWS CLI 2.27.1, `s3 sync` or recursive `s3 cp` mixing empty and
+nonempty files can report a read timeout or an `'ETag'` error. Some or
+all files may already be stored. Serial transfers can also fail. Check
+destination keys, lengths and content against the source and inspect
+unfinished uploads before retrying. Use a separate CLI process for empty
+files: for example, send those with `s3api put-object` and exclude them
+from the other transfer. This passed local tests with that CLI version.
+For files above the request limit use multipart; each non-final part
+must be at least 5 MiB.
 
 ## Serving beyond loopback
 
@@ -180,10 +270,18 @@ The S3 server has no workspace-lock requirement. Use WSL on Windows for the work
 
 ## A launcher that does all of this correctly
 
+This example uses the default loopback bind and plain HTTP. Set `STOW_BIN`
+to the absolute path of a trusted binary and `STOW_EXPECTED_VERSION` to its
+expected version from your deployment record. A version string alone cannot
+identify a build. Use a fresh working directory for this example.
+
 ```bash
 #!/usr/bin/env bash
 set -euo pipefail
 STOW_BIN="${STOW_BIN:?set STOW_BIN to the stow-s3 binary}"
+
+[[ "$STOW_BIN" = /* ]] || exit 1
+: "${STOW_EXPECTED_VERSION:?set the expected binary version}"
 
 # Use a new temporary file for this run; the server writes through descriptor 3.
 umask 077
@@ -196,13 +294,32 @@ trap 'kill "$server" 2>/dev/null || true; exec 3>&-; rm -f "$ready"' EXIT
 for _ in $(seq 1 100); do [ -s "$ready" ] && break; sleep 0.05; done
 [ -s "$ready" ] || { echo "no readiness record" >&2; exit 1; }
 
-endpoint=$(python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); print(m["endpoint"])' "$ready")
-export AWS_ACCESS_KEY_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["accessKeyId"])' "$ready")
-export AWS_SECRET_ACCESS_KEY=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["secretAccessKey"])' "$ready")
-export AWS_REGION=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["region"])' "$ready")
+endpoint=$(python3 - "$ready" "$STOW_EXPECTED_VERSION" <<'PY'
+import json, sys
+from urllib.parse import urlsplit
+
+with open(sys.argv[1]) as source:
+    record = json.load(source)
+protocol = record["protocolVersion"]
+if type(protocol) is not int or protocol != 1 or record["binaryVersion"] != sys.argv[2]:
+    sys.exit("unexpected readiness version")
+url = record["endpoint"]
+port = urlsplit(url).port
+if record["mode"] != "local" or not port or url != f"http://127.0.0.1:{port}":
+    sys.exit("unexpected mode or endpoint")
+for key in ("accessKeyId", "secretAccessKey", "region"):
+    if not isinstance(record[key], str) or not record[key]:
+        sys.exit("incomplete readiness record")
+print(url)
+PY
+)
+AWS_ACCESS_KEY_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["accessKeyId"])' "$ready")
+AWS_SECRET_ACCESS_KEY=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["secretAccessKey"])' "$ready")
+AWS_REGION=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["region"])' "$ready")
+export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_REGION
 
 # Confirm the server answers before continuing.
-curl -sf "$endpoint/_stow/status" >/dev/null || { echo "not serving" >&2; exit 1; }
+curl --noproxy '*' -sf "$endpoint/_stow/status" >/dev/null || { echo "not serving" >&2; exit 1; }
 ```
 
 For S3 itself, use an SDK and path-style addressing, as every snippet here does.

@@ -298,3 +298,35 @@ func TestWorkspaceMultipartOwnerFailedCreationCleansState(t *testing.T) {
 		t.Fatalf("failed initiation blocks future reconciliation: %v", err)
 	}
 }
+
+func TestWorkspaceMultipartCompletionBarrier(t *testing.T) {
+	f := newOwnerRecoveryFixture(t)
+	marker := workspace.InternalPath(f.root, ".multipart-completion")
+	if err := os.WriteFile(marker, []byte("unknown"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := workspace.CheckWorkspaceFileSaveBarrier(f.root, f.store.ID(), bucket); err == nil {
+		t.Fatal("accepted a capture during incomplete native multipart publication")
+	}
+	if _, err := f.store.ListParts(t.Context(), f.upload.UploadID); !errors.Is(err, storage.ErrWorkspaceFileBlocked) {
+		t.Fatalf("read unfinished parts: %v", err)
+	}
+	if err := f.store.Close(); !errors.Is(err, storage.ErrWorkspaceFileBlocked) {
+		t.Fatalf("saved an index over multipart recovery: %v", err)
+	}
+	if err := f.store.AbortMultipartUpload(t.Context(), f.upload.UploadID); err == nil {
+		t.Fatal("removed parts during native recovery")
+	}
+	if store, err := workspace.New(workspace.Options{Root: f.root, Bucket: bucket}); err == nil {
+		_ = store.Close()
+		t.Fatal("reopened over a native multipart decision")
+	}
+	f.assertRetained(t)
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	reopenOwnerStore(t, f)
+	if err := f.store.AbortMultipartUpload(t.Context(), f.upload.UploadID); err != nil {
+		t.Fatal(err)
+	}
+}

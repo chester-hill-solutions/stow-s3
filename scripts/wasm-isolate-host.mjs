@@ -72,6 +72,25 @@ export function importSurface(bytes) {
   return {};
 }
 
+async function loadRuntime(sandbox) {
+  if (!vm.SourceTextModule) throw new Error("Run this probe with node --experimental-vm-modules");
+  const context = vm.createContext(sandbox);
+  const modules = new Map();
+  function load(specifier) {
+    // The browser distribution uses sibling ES modules. No Node loader or globals.
+    if (!/^\.\/[\w-]+\.js$/.test(specifier)) throw new Error(`Unsupported isolate import: ${specifier}`);
+    if (!modules.has(specifier)) {
+      const source = readFile(join(distDir, specifier), "utf8");
+      modules.set(specifier, source.then(code => new vm.SourceTextModule(code, { context, identifier: specifier })));
+    }
+    return modules.get(specifier);
+  }
+  const entry = await load("./wasm-runtime.js");
+  await entry.link(load);
+  await entry.evaluate();
+  return entry.namespace;
+}
+
 /**
  * Boot the runtime and return a handle.
  *
@@ -110,19 +129,12 @@ export async function bootIsolate({ wasmPath } = {}) {
   sandbox.globalThis = sandbox;
   sandbox.self = sandbox;
 
-  const context = vm.createContext(sandbox);
-  const loaderSource = (await readFile(join(distDir, "wasm-runtime.js"), "utf8"))
-    .replace(/\bexport\s+/g, "");
-  vm.runInContext(loaderSource, context, { filename: "wasm-runtime.js" });
-  if (typeof sandbox.instantiateBloodWasm !== "function") {
-    throw new Error("the Blood WASM loader did not initialize in the isolate");
-  }
-
+  const { instantiateBloodWasm } = await loadRuntime(sandbox);
   const wasmBytes = await readFile(wasmPath ?? join(distDir, "stow-runtime.wasm"));
   const surface = importSurface(wasmBytes);
 
   const started = performance.now();
-  const bridge = await sandbox.instantiateBloodWasm(wasmBytes);
+  const bridge = await instantiateBloodWasm(wasmBytes);
   const bootMs = performance.now() - started;
   if (instance === undefined) {
     throw new Error("the runtime did not instantiate inside an isolate-like realm");

@@ -7,4 +7,5 @@ export declare function snapshotUsage(snapshot: PersistenceSnapshot): {
 };
 export declare function emptySnapshot(generation: number): PersistenceSnapshot;
 export declare function normalizeChange(value: unknown): PersistenceChange;
+export declare function prepareChange(value: unknown, charge?: (size: number) => void): () => PersistenceChange;
 //# sourceMappingURL=persistence-format.d.ts.map

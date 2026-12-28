@@ -29,19 +29,39 @@ test "blood Store API filesystem persistence" {
         let temp = std.r#test.TempDir.with_prefix("stow-api-")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let dir: str = std.r#test.TempDir.path(temp)
-        let store: Store = match Store.open_filesystem(dir) {
-            .Ok(value) => value,
-            .Err(_) => return,
-        }
+        let store = Store.open_filesystem(dir)?
         assert store.create_bucket("api-persist").is_ok()
         assert store.put_object("api-persist", "key", std.bytes.of_str("durable"), PutOptions.default()).is_ok()
-        let reopened: Store = match Store.open_filesystem(dir) {
-            .Ok(value) => value,
-            .Err(_) => return,
-        }
+        let reopened = Store.open_filesystem(dir)?
         assert reopened.head_object("api-persist", "key").is_ok()
         let got: ObjectEntry = try { reopened.get_object("api-persist", "key")? }
         catch { StoreError { .. } => ObjectEntry { data: Vec.new<u8>(), meta: empty_meta() } }
         assert got.data.len() == 7u64
+    }
+}
+
+test "read ranges clip at EOF even at the largest unsigned length" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        for kind in ["memory", "filesystem"] {
+            let s = load_state(kind, "data")?
+            create_bucket(mut s, "objects")?
+            let _ = put_object(mut s, "objects", "k", [1u8, 2u8, 3u8], PutOptions.default())?
+            persist_state(mut s)?
+            let tail = get_object_range(s, "objects", "k", 1, std.u64.MAX)?
+            assert tail.data == [2u8, 3u8] && tail.meta.size == 3
+            assert get_object_range(s, "objects", "k", std.u64.MAX, std.u64.MAX)?.data.is_empty()
+            assert get_object_range(s, "objects", "k", 2, 0)?.data.is_empty()
+        }
+    }
+}
+
+test "reads never combine an incomplete resident payload with a different length" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let s = new_state("memory", "")
+        create_bucket(mut s, "objects")?
+        let _ = put_object(mut s, "objects", "k", [1u8], PutOptions.default())?
+        s.buckets[0].objects[0].meta.size = 2
+        assert get_object(s, "objects", "k").is_err()
+        assert get_object_range(s, "objects", "k", 0, 1).is_err()
     }
 }

@@ -1,3 +1,4 @@
+import { byteView, isByteArray } from "./byte-view.js";
 import {
   BROWSER_PERSISTENCE_FORMAT_VERSION,
   BrowserPersistenceError,
@@ -17,15 +18,16 @@ export function normalizeSnapshot(
   if (formatVersion !== BROWSER_PERSISTENCE_FORMAT_VERSION) {
     throw corrupt(`unsupported persistence format version ${String(formatVersion)}`);
   }
-  const generation = value.generation === undefined ? fallbackGeneration : value.generation;
+  const { generation = fallbackGeneration } = value;
   if (!isGeneration(generation)) {
     throw corrupt("persistence snapshot has an invalid generation");
   }
-  if (!Array.isArray(value.buckets) || !Array.isArray(value.objects)) {
+  const { buckets: rawBuckets, objects: rawObjects } = value;
+  if (!Array.isArray(rawBuckets) || !Array.isArray(rawObjects)) {
     throw corrupt("persistence snapshot has invalid collections");
   }
 
-  const buckets = value.buckets.map(normalizeBucket);
+  const buckets = rawBuckets.map(normalizeBucket);
   const bucketNames = new Set<string>();
   for (const bucket of buckets) {
     if (bucketNames.has(bucket.name)) {
@@ -33,7 +35,7 @@ export function normalizeSnapshot(
     }
     bucketNames.add(bucket.name);
   }
-  const objects = value.objects.map(normalizeObject);
+  const objects = rawObjects.map(item => normalizeObject(item));
   const objectKeys = new Set<string>();
   for (const object of objects) {
     if (!bucketNames.has(object.bucket)) {
@@ -120,38 +122,47 @@ export function emptySnapshot(generation: number): PersistenceSnapshot {
 }
 
 export function normalizeChange(value: unknown): PersistenceChange {
+  return prepareChange(value)();
+}
+
+// Keep a fixed span until the entire batch has passed byte admission.
+export function prepareChange(value: unknown, charge?: (size: number) => void): () => PersistenceChange {
   if (!isRecord(value)) {
     throw corrupt("persistence change is not an object");
   }
   const type = value.type;
   switch (type) {
     case "putBucket":
-      return normalizePutBucket(type, value);
+      return () => normalizePutBucket(type, value);
     case "deleteBucket":
-      return normalizeDeleteBucket(type, value);
-    case "putObject":
-      return { type, object: normalizeObject(isRecord(value.object) ? value.object : value) };
+      return () => normalizeDeleteBucket(type, value);
+    case "putObject": {
+      const nested = value.object;
+      const object = isRecord(nested) ? nested : value;
+      const data = prepareBytes(object.data);
+      const length = data.length;
+      charge?.(length);
+      return () => {
+        if (data instanceof Uint8Array && data.length !== length) throw corrupt("persistence data changed during capture");
+        return { type, object: normalizeObject(object, copyBytes(data, length)) };
+      };
+    }
     case "deleteObject":
-      return normalizeDeleteObject(type, value);
+      return () => normalizeDeleteObject(type, value);
     default:
       throw corrupt("persistence change has an unknown type");
   }
 }
 
 function normalizePutBucket(type: "putBucket", value: Record<string, unknown>): PersistenceChange {
-  const bucket = isRecord(value.bucket)
-    ? value.bucket
-    : typeof value.bucket === "string"
-      ? { name: value.bucket }
-      : value;
-  if (typeof bucket.name !== "string") {
-    throw corrupt("persistence change has an invalid bucket");
-  }
-  return { type, bucket: normalizeBucket(bucket) };
+  const { bucket } = value;
+  const raw = isRecord(bucket) ? bucket : typeof bucket === "string" ? { name: bucket } : value;
+  return { type, bucket: normalizeBucket(raw) };
 }
 
 function normalizeDeleteBucket(type: "deleteBucket", value: Record<string, unknown>): PersistenceChange {
-  const name = typeof value.bucket === "string" ? value.bucket : value.name;
+  const { bucket } = value;
+  const name = typeof bucket === "string" ? bucket : value.name;
   if (typeof name !== "string" || name.length === 0) {
     throw corrupt("persistence change has an invalid bucket name");
   }
@@ -159,65 +170,60 @@ function normalizeDeleteBucket(type: "deleteBucket", value: Record<string, unkno
 }
 
 function normalizeDeleteObject(type: "deleteObject", value: Record<string, unknown>): PersistenceChange {
-  if (typeof value.bucket !== "string" || typeof value.key !== "string") {
+  const { bucket, key } = value;
+  if (typeof bucket !== "string" || typeof key !== "string") {
     throw corrupt("persistence change has an invalid object key");
   }
-  return { type, bucket: value.bucket, key: value.key };
+  return { type, bucket, key };
 }
 
 function normalizeBucket(value: unknown): EmbeddedBucket {
-  if (!isRecord(value) || typeof value.name !== "string" || value.name.length === 0) {
-    throw corrupt("persistence snapshot has an invalid bucket");
-  }
-  return {
-    name: value.name,
-    ...(typeof value.creationDate === "string" ? { creationDate: value.creationDate } : {}),
-  };
+  if (!isRecord(value)) throw corrupt("persistence snapshot has an invalid bucket");
+  const { name } = value;
+  if (typeof name !== "string" || !name) throw corrupt("persistence snapshot has an invalid bucket");
+  const { creationDate } = value;
+  return typeof creationDate === "string" ? { name, creationDate } : { name };
 }
 
-function normalizeObject(value: unknown): EmbeddedObject {
-  if (
-    !isRecord(value) ||
-    typeof value.bucket !== "string" ||
-    value.bucket.length === 0 ||
-    typeof value.key !== "string" ||
-    value.key.length === 0
-  ) {
+function normalizeObject(value: unknown, captured?: Uint8Array): EmbeddedObject {
+  if (!isRecord(value)) throw corrupt("persistence snapshot has an invalid object");
+  const { bucket, key } = value;
+  if (typeof bucket !== "string" || !bucket || typeof key !== "string" || !key) {
     throw corrupt("persistence snapshot has an invalid object");
   }
-  const data = copyBytes(value.data);
-  if (typeof value.size === "number" && value.size !== data.byteLength) {
-    throw corrupt(`persistence object ${value.bucket}/${value.key} has an invalid size`);
+  const data = captured ?? copyBytes(prepareBytes(value.data));
+  const { size } = value;
+  if (typeof size === "number" && size !== data.byteLength) {
+    throw corrupt(`persistence object ${bucket}/${key} has an invalid size`);
   }
+  const { etag, contentType, metadata, lastModified } = value;
+  const tags = isRecord(metadata) ? { ...metadata } : undefined;
   return {
-    bucket: value.bucket,
-    key: value.key,
-    data,
-    size: data.byteLength,
-    etag: typeof value.etag === "string" ? value.etag : "",
-    ...(typeof value.contentType === "string" ? { contentType: value.contentType } : {}),
-    ...(isStringRecord(value.metadata) ? { metadata: { ...value.metadata } } : {}),
-    ...(typeof value.lastModified === "string" ? { lastModified: value.lastModified } : {}),
+    bucket, key, data, size: data.byteLength,
+    etag: typeof etag === "string" ? etag : "",
+    ...(typeof contentType === "string" ? { contentType } : {}),
+    ...(isStringRecord(tags) ? { metadata: tags } : {}),
+    ...(typeof lastModified === "string" ? { lastModified } : {}),
   };
 }
 
-function copyBytes(value: unknown): Uint8Array {
-  if (value instanceof Uint8Array) {
-    return new Uint8Array(value);
-  }
-  if (value instanceof ArrayBuffer) {
-    return new Uint8Array(value.slice(0));
-  }
-  if (ArrayBuffer.isView(value)) {
-    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength).slice();
-  }
-  if (
-    Array.isArray(value) &&
-    value.every((item) => Number.isInteger(item) && item >= 0 && item <= 255)
-  ) {
-    return Uint8Array.from(value);
-  }
+function prepareBytes(value: unknown): Uint8Array | number[] {
+  if (isByteArray(value)) return byteView(value);
+  if (value instanceof ArrayBuffer) return byteView(new Uint8Array(value));
+  if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  if (Array.isArray(value)) return value;
   throw corrupt("persistence object data is not bytes");
+}
+
+function copyBytes(data: Uint8Array | number[], length = data.length): Uint8Array {
+  if (data instanceof Uint8Array) return new Uint8Array(data);
+  const bytes = new Uint8Array(length);
+  for (let i = 0; i < bytes.length; i++) {
+    const item = data[i];
+    if (item === undefined || !Number.isInteger(item) || item < 0 || item > 255) throw corrupt("persistence object data is not bytes");
+    bytes[i] = item;
+  }
+  return bytes;
 }
 
 function isStringRecord(value: unknown): value is Record<string, string> {

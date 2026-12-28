@@ -1,0 +1,426 @@
+namespace stow_blood;
+
+test "upstream URL preserves key segments and encodes query delimiters once" {
+    provide { std.sys.Clock.Fixed } {
+        let config = UpstreamConfig.disabled()
+        config.endpoint = "https://storage.example/root/"
+        let pairs: Vec<(str, str)> = [("prefix", "a/b"), ("continuation-token", "a+b=%")]
+        let req = sign_upstream_request(config, http.Method.Get, "bucket", "a b/é%+", pairs, [])
+        assert req.url == "https://storage.example/root/bucket/a%20b/%C3%A9%25%2B?continuation-token=a%2Bb%3D%25&prefix=a%2Fb"
+        config.virtual_hosted = true
+        let head = sign_upstream_request(config, http.Method.Head, "bucket", "a/b", [], [])
+        assert head.url == "https://bucket.storage.example/root/a/b"
+    }
+}
+
+test "outbox preserves transient retries and recognizes permanent upstream refusals" {
+    for status in [400u16, 403u16, 404u16, 412u16, 499u16] {
+        assert rt_outbox_error_terminal(upstream_error_status(status))
+    }
+    for status in [408u16, 429u16, 500u16, 503u16] {
+        assert !rt_outbox_error_terminal(upstream_error_status(status))
+    }
+    assert !rt_outbox_error_terminal(StoreError { code: "UpstreamError", message: "upstream request failed" })
+}
+
+test "a refused hit cannot advance the durable upstream baseline" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let rt = offline_fixture()?
+        rt_provenance_save(mut rt, "bucket", "key", "prior", false, false)
+        std.sys.Fs.remove(body_path(rt.cache_dir, "bucket", "key"))?
+        assert rt_cache_hit(mut rt, 0, false, .Some("new")) is .Err(e) && e.code == "InternalError"
+        assert rt_provenance_state(rt, "bucket", "key") == .Some(("prior", false, false))
+        assert rt.hits == 0 && rt.entries[0].accessed_ns == -1
+    }
+}
+
+test "a failed cache fill preserves the last observed validator until a successful retry" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let rt = offline_fixture()?
+        rt.outbox_path = "/cache/outbox.json"
+        let entry = rt.cache.get_object("bucket", "key")?
+        rt_observe_read(mut rt, "bucket", "key", "prior", false)?
+        let prior = std.sys.Fs.read(rt.outbox_path)?
+        rt_remove_entry(mut rt, "bucket", "key")?
+        entry.meta.etag = "new"
+        entry.meta.checksum_algorithm = "CRC32"
+        entry.meta.checksum_value = "AAAAAA=="
+        assert runthrough_cache_put(mut rt, "bucket", "key", entry) is .Err(e) && e.code == "ChecksumMismatch"
+        assert rt_provenance_state(rt, "bucket", "key") == .Some(("prior", false, false))
+        assert std.bytes.eq(prior, std.sys.Fs.read(rt.outbox_path)?)
+        entry.meta.checksum_algorithm = ""
+        entry.meta.checksum_value = ""
+        runthrough_cache_put(mut rt, "bucket", "key", entry)?
+        assert rt_provenance_state(rt, "bucket", "key") == .Some(("new", false, false))
+    }
+}
+
+test "a journal failure after cache fill discards the unobserved entry" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let rt = offline_fixture()?
+        rt.outbox_path = "/cache/outbox.json"
+        let entry = rt.cache.get_object("bucket", "key")?
+        rt_remove_entry(mut rt, "bucket", "key")?
+        std.sys.Fs.make_dir_all(rt.outbox_path)?
+        assert runthrough_cache_put(mut rt, "bucket", "key", entry) is .Err(e) && e.code == "InternalError"
+        assert rt.entries.is_empty()
+        assert rt.cache.head_object("bucket", "key") is .Err(missing) && missing.code == "ObjectNotFound"
+        assert rt_provenance_state(rt, "bucket", "key").is_none()
+    }
+}
+
+test "prefetch and fallback preserve the baseline until a foreground selection succeeds" {
+    let stub = http.ClientStubConfig.empty().with_default_reply(http.StubReply.Ok { status: 503, body: [] })
+    provide { CallerOwnedReplies, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, http.Client.Stub(move stub) } {
+        let rt = offline_fixture()?
+        rt.outbox_path = "/cache/outbox.json"
+        rt_observe_read(mut rt, "bucket", "key", "A", false)?
+        let entry = rt.cache.get_object("bucket", "key")?
+        entry.meta.etag = "B"
+        runthrough_cache_put(mut rt, "bucket", "key", entry, true)?
+        let opts = CopyOptions.default()
+        assert rt_http_read(mut rt, "bucket", "key", false, opts, "")?.status == 200
+        assert rt_provenance_state(rt, "bucket", "key") == .Some(("A", false, false))
+        rt.offline = false
+        rt.revalidate = true
+        assert rt_http_read(mut rt, "bucket", "key", false, opts, "")?.status == 200
+        assert rt_provenance_state(rt, "bucket", "key") == .Some(("A", false, false))
+        rt.revalidate = false
+        assert rt_http_read(mut rt, "bucket", "key", false, opts, "bytes=6-")?.status == 416
+        opts.source_if_match = "A"
+        assert rt_http_read(mut rt, "bucket", "key", false, opts, "")?.status == 412
+        assert rt_provenance_state(rt, "bucket", "key") == .Some(("A", false, false))
+        opts.source_if_match = "B"
+        assert rt_http_read(mut rt, "bucket", "key", false, opts, "bytes=0-0")?.status == 206
+        assert rt_provenance_state(rt, "bucket", "key") == .Some(("B", false, false))
+    }
+}
+
+test "deleting a bucket cancels its active watch and prefetch without discarding other work" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let rt = watch_test_scheduler()
+        rt.cache_dir = "/cache"
+        std.sys.Fs.make_dir_all(rt.cache_dir)?
+        assert watch_test_seed_scope(mut rt, "bucket", "docs/", "docs/old")
+        assert watch_test_seed_scope(mut rt, "kept", "docs/", "docs/other")
+        let .Some(job) = runthrough_watch_next(mut rt, ["bucket", "kept"], 100) else { assert false; return }
+        assert job.bucket == "bucket"
+        rt.watch_prefetch_queue = [("bucket", "docs/drop"), ("kept", "docs/other")]
+        rt.watch_fetching = rt_provenance_identity("bucket", "docs/in-flight")
+        rt_forget_bucket(mut rt, "bucket")?
+        assert rt.watch_prefetch_queue == [("kept", "docs/other")]
+        assert !rt_take_prefetch(mut rt, "bucket", "docs/in-flight")
+        // A late page cannot publish into a newly added, idle scope.
+        assert rt_watch_ensure_scopes(mut rt, ["bucket", "kept"])
+        let opts = watch_test_options("docs/")
+        let late = paginate_objects([watch_test_meta("docs/old", "old", 1)], opts)
+        runthrough_watch_apply_page(mut rt, job.bucket, job.prefix, late, 101)
+        assert runthrough_watch_page(rt, "bucket", opts).is_none()
+        assert runthrough_watch_entry_count(rt) == 1 && rt.watch_scans == 0
+    }
+}
+
+test "retry a failed bucket invalidation before permitting local removal" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let rt = RunthroughRuntime.disabled()
+        rt.cache_dir = "/cache"
+        assert watch_test_seed_scope(mut rt, "bucket", "", "old")
+        std.sys.write_text(rt.cache_dir, "blocked")?
+        assert rt_forget_bucket(mut rt, "bucket") is .Err(e) && e.code == "InternalError"
+        assert rt.watch_index_dirty
+        std.sys.Fs.remove(rt.cache_dir)?
+        std.sys.Fs.make_dir_all(rt.cache_dir)?
+        rt_forget_bucket(mut rt, "bucket")?
+        assert !rt.watch_index_dirty && rt.watch_scopes.is_empty()
+        assert std.sys.Fs.read_text(rt_watch_index_path(rt))? == "{\"version\":1,\"scopes\":[]}"
+    }
+}
+
+test "legacy cached bytes cannot supply a write validator or authorize a fresh HEAD" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let rt = offline_fixture()?
+        rt.entries.clear()
+        runthrough_reconcile_cache(mut rt)?
+        rt.outbox_path = "/cache/outbox.json"
+        rt.offline = false
+        let result = runthrough_resolve(mut rt, "bucket", "key", true)?
+        assert result.data == std.bytes.of_str("abcdef")
+        assert rt_provenance_state(rt, "bucket", "key") == .Some(("", false, true))
+    }
+}
+
+test "remote listing rejects the first excess row without growing either result vector" {
+    let opts = UpstreamListOptions { prefix: "", delimiter: "/", max_keys: 1, continuation_token: "", start_after: "" }
+    let contents: Vec<str> = ["ListBucketResult", "Contents"]
+    let groups: Vec<str> = ["ListBucketResult", "CommonPrefixes"]
+    for first_prefix in [false, true] {
+        let doc = UpstreamPage { current: empty_meta() }
+        doc.current.key = "one"
+        doc.group = "two/"
+        if first_prefix { assert upstream_list_field(mut doc, groups, "", "bucket", opts) }
+        else { assert upstream_list_field(mut doc, contents, "", "bucket", opts) }
+        doc.current.key = "extra"
+        doc.group = "extra/"
+        assert !upstream_list_field(mut doc, contents, "", "bucket", opts)
+        assert !upstream_list_field(mut doc, groups, "", "bucket", opts)
+        assert doc.objects.len() + doc.prefixes.len() == 1
+    }
+}
+
+priv fn racing_prefetch(cold: bool) -> RunthroughRuntime needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
+    let rt = offline_fixture()?
+    rt.offline = false
+    rt.revalidate = true
+    rt.outbox_path = "/cache/outbox.json"
+    rt_observe_read(mut rt, "bucket", "key", "prior", false)?
+    if cold { rt_remove_entry(mut rt, "bucket", "key")? }
+    rt.watch_prefetch = true
+    rt.watch_prefetch_queue.push(("bucket", "key"))
+    assert rt_watch_find_prefetch(mut rt).is_some()
+    rt
+}
+
+test "foreground fence rejects a late prefetch after confirmed absence" {
+    for head in [false, true] {
+        for cold in [true, false] {
+            let stub = http.ClientStubConfig.empty().with_default_reply(http.StubReply.Ok { status: 404, body: [] })
+            provide { CallerOwnedReplies, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, http.Client.Stub(move stub) } {
+                let rt = racing_prefetch(cold)?
+                rt.max_bytes = 8
+                assert rt_http_read(mut rt, "bucket", "key", head, CopyOptions.default(), "") is .Err(e) && e.code == "ObjectNotFound"
+                let calls = http.ClientStubCtrl.requests()
+                assert calls.len() == 1
+                assert calls[0].method == (if head || !cold { http.Method.Head } else { http.Method.Get })
+                assert !rt_take_prefetch(mut rt, "bucket", "key")
+                assert rt.entries.is_empty()
+                assert rt.cache.head_object("bucket", "key") is .Err(missing) && missing.code == "ObjectNotFound"
+                let reopened = RunthroughRuntime.disabled()
+                reopened.enabled = true
+                reopened.outbox_path = rt.outbox_path.clone()
+                assert op_reload(mut reopened)
+                assert rt_provenance_state(reopened, "bucket", "key") == .Some(("", true, false))
+            }
+        }
+    }
+}
+
+test "foreground fence covers fresh bodies, bypass and equal validators" {
+    for head in [true, false] {
+        for cold in [true, false] {
+            for fits in [true, false] {
+                let equal = !cold && fits
+                let tag = if equal { "\"origin\"" } else { "\"new\"" }
+                let headers = http.ClientHeaders.new()
+                headers.set("ETag", tag)?
+                let body = if fits { "newest" } else { "too-large" }
+                headers.set("Content-Length", "${body.len()}")?
+                let stub = http.ClientStubConfig.empty().with_default_reply(http.StubReply.Ok {
+                    status: 200, headers, body: std.bytes.of_str(body),
+                })
+                provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, http.Client.Stub(move stub) } {
+                    let rt = racing_prefetch(cold)?
+                    rt.max_bytes = 8
+                    let result = runthrough_resolve(mut rt, "bucket", "key", !head)?
+                    assert result.meta.etag == tag
+                    if !head { assert result.data == std.bytes.of_str(if equal { "abcdef" } else { body.clone() }) }
+                    assert !rt_take_prefetch(mut rt, "bucket", "key")
+                    assert rt.entries.is_empty() == !fits
+                    assert rt_provenance_state(rt, "bucket", "key") == .Some((tag.clone(), false, false))
+                    if head && !fits {
+                        let calls = http.ClientStubCtrl.requests()
+                        assert calls.len() == 1 && calls[0].method == http.Method.Head
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "foreground fence leaves unrelated work and honors a reloaded delete" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let rt = racing_prefetch(true)?
+        assert runthrough_resolve(mut rt, "bucket", "other", true) is .Err(unrelated) && unrelated.code == "UpstreamError"
+        assert rt.watch_fetching == rt_provenance_identity("bucket", "key")
+        http.ClientStubCtrl.clear_requests()
+        let writer = RunthroughRuntime.disabled()
+        writer.enabled = true
+        writer.outbox_path = rt.outbox_path.clone()
+        assert op_reload(mut writer)
+        let entry = std.json.decode<OutboxEntry>(r#"{"id":"1","operation":"delete","bucket":"bucket","key":"key"}"#)?
+        writer.outbox.push(entry)
+        assert outbox_persist(mut writer)
+        assert runthrough_resolve(mut rt, "bucket", "key", true) is .Err(e) && e.code == "ObjectNotFound"
+        assert !rt_take_prefetch(mut rt, "bucket", "key")
+        rt.watch_prefetch_queue.push(("bucket", "key"))
+        assert rt_watch_find_prefetch(mut rt).is_none()
+        assert rt_pending_delete(rt, "bucket", "key")
+        assert http.ClientStubCtrl.request_count() == 0
+        assert rt_provenance_state(rt, "bucket", "key") == .Some(("prior", false, false))
+    }
+}
+
+test "foreground fence discards older work without accepting failed observations" {
+    for status in [200u16, 403u16, 503u16] {
+        let stub = http.ClientStubConfig.empty().with_default_reply(http.StubReply.Ok { status, body: std.bytes.of_str("new") })
+        provide { CallerOwnedReplies, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, http.Client.Stub(move stub) } {
+            let rt = racing_prefetch(true)?
+            let prior = std.sys.Fs.read(rt.outbox_path)?
+            let opts = CopyOptions.default()
+            opts.source_if_match = "\"different\""
+            let result = rt_http_read(mut rt, "bucket", "key", false, opts, "")
+            if status == 200 { assert result is .Ok(reply) && reply.status == 412 }
+            else { assert result is .Err(e) && e.code == "UpstreamError" }
+            assert !rt_take_prefetch(mut rt, "bucket", "key")
+            assert rt_provenance_state(rt, "bucket", "key") == .Some(("prior", false, false))
+            assert std.bytes.eq(prior, std.sys.Fs.read(rt.outbox_path)?)
+        }
+    }
+}
+
+test "object LIST omits missing dates across watch pages in both versions" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let rt = watch_test_scheduler()
+        rt.watch_prefixes = [""]
+        let request = UpstreamListOptions { prefix: "", delimiter: "", max_keys: 2, continuation_token: "", start_after: "" }
+        let first = "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>next</NextContinuationToken><Contents><Key>a</Key><LastModified>2026-12-24T00:00:00Z</LastModified></Contents></ListBucketResult>"
+        let last = "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>b</Key><Size>7</Size></Contents><Contents><Key>dir/c</Key></Contents></ListBucketResult>"
+        let now: i64 = 100
+        for xml in [first, last] {
+            let .Some(job) = runthrough_watch_next(mut rt, ["bucket"], now) else { assert false; return }
+            request.continuation_token = job.token.clone()
+            let .Some(page) = upstream_list_xml(std.bytes.of_str(xml), "bucket", request) else { assert false; return }
+            runthrough_watch_apply_page(mut rt, "bucket", "", page, now)
+            now += 100
+        }
+        for query in ["", "delimiter=%2F", "list-type=2", "list-type=2&delimiter=%2F"] {
+            let .Ok(opts) = list_options("bucket", query) else { assert false; return }
+            let .Some(page) = runthrough_watch_page(rt, "bucket", opts) else { assert false; return }
+            let text = response_text(list_response("bucket", query, opts, page))
+            assert text.contains("<Key>a</Key><LastModified>2026-12-24T00:00:00Z</LastModified><ETag>")
+            assert text.contains("<Key>b</Key><ETag></ETag><Size>7</Size>")
+            assert text.split("<LastModified>").len() == 2
+            if opts.delimiter == "" { assert text.contains("<Key>dir/c</Key><ETag>") }
+            else {
+                assert text.contains("<CommonPrefixes><Prefix>dir/</Prefix></CommonPrefixes>")
+                assert !text.contains("<Key>dir/c</Key>")
+            }
+            if query.starts_with("list-type=2") { assert text.contains("<KeyCount>3</KeyCount>") }
+            else { assert text.contains("<Marker></Marker>") }
+        }
+    }
+}
+
+test "object LIST keeps the stored local timestamp" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let rt = offline_fixture()?
+        let opts = ListOptions.default()
+        let page = rt.cache.list_objects("bucket", opts)?
+        let date = page.objects[0].last_modified.clone()
+        assert date != ""
+        for query in ["", "list-type=2"] {
+            let text = response_text(list_response("bucket", query, opts, page))
+            assert text.contains("<Key>key</Key><LastModified>${date}</LastModified><ETag>")
+        }
+    }
+}
+
+test "watch restore validates the whole index before publishing any scope" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/cache")?
+        let rt = RunthroughRuntime.disabled()
+        rt.cache_dir = "/cache"
+        assert watch_test_seed_scope(mut rt, "bucket", "docs/", "docs/known")
+        let first = "{\"bucket\":\"bucket\",\"prefix\":\"docs/\",\"complete\":true,\"entries\":[{\"key\":\"docs/new\"}]}"
+        let root = "{\"version\":1,\"scopes\":[${first}"
+        let other = ",{\"bucket\":\"other\",\"prefix\":\"a/\",\"complete\":true,\"entries\":["
+        let row = "{\"key\":\"a/good\"}"
+        let label = "a/"
+        for _ in 0..512 { label.push("é") }
+        for bad in [
+            "", root, "${root}]}x", "${root},${first}]}",
+            "${root}${other}${row},${row}]}]}",
+            "${root}${other}${row},{\"key\":\"x/other\"}]}]}",
+            "${root}${other}${row},{\"key\":\"${label}\"}]}]}",
+            "${root}${other}{\"key\":\"a/k\",\"key\":\"a/other\"}]}]}",
+            "${root}${other}{\"key\":\"a/k\",\"size\":\"large\"}]}]}",
+            "${root}${other}{\"key\":\"a/k\",\"last_modified\":7}]}]}",
+        ] {
+            std.sys.write_text(rt_watch_index_path(rt), bad)?
+            runthrough_watch_load(mut rt)
+            assert rt.watch_scopes.len() == 1
+            assert rt.watch_scopes[0].entries.len() == 1 && rt.watch_scopes[0].entries[0].key == "docs/known"
+            assert rt.watch_last_error != ""
+            assert std.sys.Fs.read_text(rt_watch_index_path(rt))? == bad
+        }
+    }
+}
+
+test "watch restore sorts legacy rows and keeps overlapping scopes without restoring trust" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/cache")?
+        let rt = RunthroughRuntime.disabled()
+        rt.cache_dir = "/cache"
+        let data = "{\"version\":1,\"scopes\":[{\"bucket\":\"bucket\",\"prefix\":\"\",\"complete\":true,\"entries\":[{\"key\":\"z\"},{\"key\":\"a/old\"}]},{\"bucket\":\"bucket\",\"prefix\":\"a/\",\"complete\":true,\"entries\":[]}]}"
+        std.sys.write_text(rt_watch_index_path(rt), data)?
+        runthrough_watch_load(mut rt)
+        assert rt.watch_scopes.len() == 2
+        assert rt.watch_scopes[0].entries[0].key == "a/old"
+        assert rt_watch_owner(rt, "bucket", "a/old") == .Some(1)
+        assert rt.watch_scopes[1].last_complete_ns == 0 && rt.watch_scopes[1].entries.is_empty()
+        assert rt.watch_last_error == ""
+    }
+}
+
+test "watch reconciliation refuses to expose a cached key hidden by an omitted row" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let rt = offline_fixture()?
+        rt.watch_enabled = true
+        assert watch_test_seed_scope(mut rt, "bucket", "", "key")
+        assert rt_watch_add_scope(mut rt, "bucket", "k")
+        rt.watch_scopes[1].complete = true
+        runthrough_watch_persist(mut rt)
+        let previous = std.sys.Fs.read(rt_watch_index_path(rt))?
+        assert !rt_watch_ensure_scopes(mut rt, ["bucket"])
+        assert rt.watch_scopes.len() == 2 && rt.watch_scopes[0].entries[0].key == "key"
+        assert std.bytes.eq(previous, std.sys.Fs.read(rt_watch_index_path(rt))?)
+        rt.watch_prefixes = ["", "k"]
+        assert rt_watch_ensure_scopes(mut rt, ["bucket"])
+        let opts = ListOptions.default()
+        assert rt_cached_page(rt, "bucket", opts, 1).key_count == 0
+        let .Some(visible) = runthrough_watch_page(rt, "bucket", opts) else { assert false; return }
+        assert visible.key_count == 0 && rt.entries.len() == 1
+        assert rt_probe_cached(rt, 0).is_ok()
+    }
+}
+
+test "watch scope identity requires an explicit string prefix and unique decoded fields" {
+    let owner = "{\"version\":1,\"scopes\":[{\"bucket\":\"bucket\","
+    let rows = "\"complete\":true,\"entries\":[]}]}"
+    for invalid in ["", "\"prefix\":null,", "\"prefix\":\"docs/\",\"pre\\u0066ix\":\"\","] {
+        assert (watch_decode_index(std.bytes.of_str("${owner}${invalid}${rows}")) ?? .None).is_none()
+    }
+    let empty = "${owner}\"prefix\":\"\",${rows}"
+    assert (watch_decode_index(std.bytes.of_str(empty)) ?? .None).is_some()
+}
+
+test "watch page admission rejects rows the saved index cannot restore" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let rt = watch_test_scheduler()
+        rt.cache_dir = "/"
+        assert watch_test_seed_scope(mut rt, "bucket", "docs/", "docs/old")
+        runthrough_watch_persist(mut rt)
+        let original = std.sys.Fs.read_text(rt_watch_index_path(rt))?
+        let long = "docs/"
+        for _ in 0..510 { long.push("é") }
+        for key in ["", "other/bad", long, "docs/valid"] {
+            rt.watch_scopes[0].scan_active = true
+            let page = paginate_objects([watch_test_meta("docs/valid", "new", 5)], ListOptions.default())
+            page.objects[0].key = key.clone()
+            if key == "docs/valid" { page.objects[0].bucket = "other" }
+            runthrough_watch_apply_page(mut rt, "bucket", "docs/", page, 100)
+            assert rt.watch_scans == 0 && !runthrough_watch_scanning(rt)
+            assert rt.watch_last_error != "" && rt.watch_scopes[0].entries[0].key == "docs/old"
+            assert std.sys.Fs.read_text(rt_watch_index_path(rt))? == original
+        }
+    }
+}

@@ -1,0 +1,199 @@
+namespace stow_blood;
+
+/// Observe actual gate attempts, including when the scheduler runs a job inline.
+priv layer McpToolLocks(reader: u64, registry: str): std.sys.Fs needs { std.sys.Fs } {
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        assert std.tasks.job_id() != reader
+        assert how is .ExclusiveNonBlocking
+        assert ws_lock_reader_removal(registry, "workspace") < 0
+        assert ws_lock_checkpoint_removal(registry, WC_TEST_ID) < 0
+        std.sys.Fs.lock(fd, how)?
+    }
+    ..
+}
+
+test "mixed checkpoint tools acquire gates outside the reader job without detaching" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-reader-tool-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let registry = std.r#test.TempDir.path(temp)
+        assert ws_write(ws_record_path(registry, "workspace"), b"{\"id\":\"workspace\"}")
+        let capture = ws_lock_capture(registry, "workspace")
+        defer unlock_dir(capture)
+        assert capture >= 0
+        let lease = McpReaderLease {
+            workspace: ws_lock_reader_shared(registry, "workspace"),
+            checkpoint: ws_lock_checkpoint_shared(registry, WC_TEST_ID),
+        }
+        defer mcp_reader_close(mut lease)
+        assert lease.workspace >= 0 && lease.checkpoint >= 0
+        let cfg = McpWorkspaceProfileConfig {
+            edit: false, files: true, browser: false, resources_only: false, export_root: "", adopt_root: "",
+            max_bytes: 1024, max_files: 8, max_file_bytes: 1024, timeout_ns: 10_000_000_000,
+            read_roots: [], write_roots: [], cp: mcpwcp_inactive(), owner: .None,
+        }
+        cfg.cp.active = true
+        cfg.cp.deadline = std.u64.MAX
+        cfg.cp.expires_ns = std.i64.MAX
+        let reader = std.tasks.job_id()
+        let delivery: Option<McpSavedDelivery> = .None
+        provide { McpToolLocks(reader, registry) } {
+            for action in ["create", "resolve"] {
+                let request = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"stow_checkpoint_${action}\",\"arguments\":{\"workspace_id\":\"workspace\",\"request_key\":\"busy\"}}}")
+                let result = mcpw_handle_body(registry, "workspace", cfg, request.view_of(), false, mut delivery) ?? ""
+                assert result.contains("workspace capture unavailable")
+            }
+        }
+        assert ws_lock_reader_removal(registry, "workspace") < 0
+        assert ws_lock_checkpoint_removal(registry, WC_TEST_ID) < 0
+    }
+}
+
+/// The first deadline check inside the verifier occurs after open and stat.
+/// Replace the leaf then, so both handles see identical bytes but different IDs.
+priv layer McpSwapClock(from_path: str, to_path: str, after: u64): std.sys.Clock needs { std.os.Libc, std.sys.Clock } {
+    fn now() -> u64 {
+        if std.sys.Clock.now() >= after { std.os.rename(from_path, to_path) ?? () }
+        0
+    }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+test "checkpoint verification refuses expiry mid-stream and a replaced payload" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("stow-reader-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let registry = std.r#test.TempDir.path(temp)
+        let dest = wc_stage_checkpoint(registry, WC_TEST_ID)?
+        defer wc_finish(move dest)
+        let bytes = Vec.filled<u8>(131_073, 42)
+        let file = WcFile { path: "note", size: bytes.len(), sha256: wca_sha256(bytes), mode: 0o644 }
+        assert wc_write_checkpoint(dest, "files/note", bytes)
+        assert wc_write_checkpoint(dest, "files/replacement", bytes)
+        let cfg = mcpwcp_inactive()
+        cfg.active = true
+        cfg.deadline = 3_000_000_000
+        cfg.expires_ns = 300_000_000_000
+        provide { std.sys.Clock.Test } {
+            assert mcp_reader_window(dest.dir, cfg, file, 0, 1) is .Some(data) && data == [42u8]
+            // An already readable descriptor models the HTTP watcher's
+            // pending shutdown event. The verifier must leave it readable.
+            let signal = mcp_reader_open(dest.dir, ["files", "note"], 0)?
+            defer std.sys.Fs.close_quiet(move signal)
+            cfg.cancel = .Shutdown(signal.borrow().raw_fd())
+            assert mcp_reader_window(dest.dir, cfg, file, 0, 1).is_none()
+            assert mcp_reader_cancelled(cfg)
+            let saved = Option<McpSavedDelivery>.Some(McpSavedDelivery { deadline: cfg.deadline, id_raw: "9" })
+            assert mcp_reader_late(cfg, saved).is_some()
+            cfg.cancel = .None
+            std.sys.Clock.Test.set_step(std.time.seconds(1))
+            assert mcp_reader_window(dest.dir, cfg, file, 0, 1).is_none()
+        }
+        let from_path = std.path.join(dest.path, "files/replacement")
+        let to_path = std.path.join(dest.path, "files/note")
+        provide { std.sys.Clock.Fixed, McpSwapClock(from_path, to_path, 0) } {
+            assert mcp_reader_window(dest.dir, cfg, file, 0, 1).is_none()
+        }
+        assert !std.sys.Fs.exists(from_path)?
+    }
+}
+
+test "checkpoint owner releases both locks exactly once on expiry and close" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc, std.sys.Clock.Test } {
+        let temp = std.r#test.TempDir.with_prefix("stow-reader-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let registry = std.r#test.TempDir.path(temp)
+        let lease = McpReaderLease {
+            workspace: ws_lock_reader_shared(registry, "workspace"),
+            checkpoint: ws_lock_checkpoint_shared(registry, WC_TEST_ID),
+        }
+        defer mcp_reader_close(mut lease)
+        assert lease.workspace >= 0 && lease.checkpoint >= 0
+        let cfg = mcpwcp_inactive()
+        cfg.active = true
+        cfg.deadline = 5_000_000_000
+        cfg.expires_ns = 5_000_000_000
+        mcp_reader_expire(mut lease, cfg)
+        assert ws_lock_reader_removal(registry, "workspace") < 0
+        assert ws_lock_checkpoint_removal(registry, WC_TEST_ID) < 0
+        std.sys.Clock.Test.advance(std.time.seconds(5))
+        mcp_reader_expire(mut lease, cfg)
+        let workspace = ws_lock_reader_removal(registry, "workspace")
+        defer unlock_dir(workspace)
+        let checkpoint = ws_lock_checkpoint_removal(registry, WC_TEST_ID)
+        defer unlock_dir(checkpoint)
+        assert workspace >= 0 && checkpoint >= 0
+        mcp_reader_close(mut lease)
+        assert ws_lock_reader_shared(registry, "workspace") < 0
+        assert ws_lock_checkpoint_shared(registry, WC_TEST_ID) < 0
+    }
+}
+
+test "a changed manifest with the same file entries suppresses the assembled reply" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc, std.sys.Clock.Test } {
+        let temp = std.r#test.TempDir.with_prefix("stow-reader-manifest-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let registry = std.r#test.TempDir.path(temp)
+        let path = wc_cp_dir(registry, WC_TEST_ID)
+        std.sys.Fs.make_dir_all(std.path.join(path, "files/sub"))?
+        let manifest = std.path.join(path, "manifest.json")
+        let replacement = std.path.join(path, "replacement")
+        let raw = wca_manifest_json(wc_test_manifest())
+        assert ws_write(manifest, std.bytes.of_str(raw))
+        assert ws_write(replacement, std.bytes.of_str("${raw}\n"))
+        wp_set_mode(manifest, 0o600)
+        wp_set_mode(replacement, 0o600)
+        let payload = std.path.join(path, "files/sub/note")
+        assert ws_write(payload, b"payload")
+        wp_set_mode(payload, 0o400)
+        let .Ok(cfg) = mcpwcp_prepare(registry, "workspace", WC_TEST_ID, []) else { assert false; return }
+        let uri = mcpwcp_range_uri("workspace", WC_TEST_ID, "sub/note", 1, 2)
+        assert mcpwcp_resource_read(registry, "workspace", cfg, uri, "1").is_some()
+        // The requested bytes still match, but the last byte differs.
+        let corrupt = wc_test_manifest().files[0].clone()
+        corrupt.sha256 = wca_sha256(b"payloae")
+        let dir = wc_open_checkpoint(registry, WC_TEST_ID)?
+        defer std.os.DirFd.close_quiet(move dir)
+        assert mcp_reader_window(dir, cfg, corrupt, 1, 2).is_none()
+        let expired = cfg.clone()
+        expired.deadline = 0
+        assert mcpwcp_resource_read(registry, "workspace", expired, uri, "1").is_none()
+        // Swap after the initial manifest verification, during the read.
+        std.sys.Clock.Test.set_step(std.time.seconds(1))
+        provide { McpSwapClock(replacement, manifest, 5_000_000_000) } {
+            assert mcpwcp_resource_read(registry, "workspace", cfg, uri, "1").is_none()
+        }
+        assert !std.sys.Fs.exists(replacement)?
+    }
+}
+
+test "delivery refuses an expired request without retiring other routes or the attachment" {
+    provide { std.os.Libc, std.sys.Clock.Test } {
+        let cfg = mcp_reader_start()
+        cfg.active = true
+        let saved = Option<McpSavedDelivery>.Some(McpSavedDelivery { deadline: std.sys.Clock.now() + 1_000_000_000, id_raw: "7" })
+        assert mcp_reader_late(cfg, saved).is_none()
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        let refusal = mcp_json_error_response("7", -32602, "resource not found")
+        assert mcp_reader_late(cfg, saved) == .Some(refusal.clone())
+        assert !mcp_reader_expired(cfg)
+        let later = Option<McpSavedDelivery>.Some(McpSavedDelivery { deadline: cfg.deadline, id_raw: "8" })
+        assert mcp_reader_late(cfg, later).is_none()
+        assert mcp_reader_late(cfg, later, true).is_some()
+        std.sys.Clock.Test.advance(std.time.seconds(299))
+        assert mcp_reader_late(cfg, later).is_some()
+        // Guides, tools and error replies carry no saved delivery.
+        assert mcp_reader_late(cfg, .None).is_none()
+    }
+}
+
+test "a stalled checkpoint writer remains bounded after releasing the leases" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Clock.Test } {
+        let lease = McpReaderLease {}
+        let cfg = mcp_reader_start()
+        std.sys.Clock.Test.advance(std.time.seconds(301))
+        assert !mcp_reader_wait(mut lease, cfg, 1, std.os.POLLOUT, cfg.deadline)
+    }
+}

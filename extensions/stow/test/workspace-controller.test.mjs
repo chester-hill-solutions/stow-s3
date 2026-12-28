@@ -144,15 +144,16 @@ test('late page and preview replies cannot replace the current selection', async
 
 test('composer updates preserve other context, cap file references at ten and recover from errors', async () => {
   const initialContent = [{ type: 'text', text: 'keep this' }];
-  let current = { content: initialContent };
+  const structuredContent = { draft: 'preserve this too' };
+  let current = { content: initialContent, structuredContent };
   const updates = [];
   let failUpdate = false;
   const composer = {
     getCurrent: () => current,
-    update: async ({ content }) => {
+    update: async update => {
       if (failUpdate) throw new Error('host refused');
-      updates.push(content);
-      current = { content };
+      updates.push(update.content);
+      current = update;
     },
   };
   const resources = new Map([
@@ -162,6 +163,7 @@ test('composer updates preserve other context, cap file references at ten and re
   const { controller } = createController(resources, composer);
   await controller.start();
   await controller.toggleAttachment(file, true);
+  assert.deepEqual(current.structuredContent, structuredContent);
   assert.equal(updates[0][0].text, 'keep this');
   assert.equal(updates[0][1].uri, fileUri);
   for (let index = 1; index < 10; index++) {
@@ -171,6 +173,10 @@ test('composer updates preserve other context, cap file references at ten and re
   await controller.toggleAttachment({ ...file, name: 'eleventh', uri: 'stow://file/eleventh' }, true);
   assert.equal(updates.length, 10);
   assert.match(controller.getSnapshot().message, /up to 10/);
+  // Hosts can supply the same URI twice. Both blocks count against the limit.
+  current = { ...current, content: [...current.content.slice(0, -1), current.content.at(-2)] };
+  await controller.toggleAttachment({ ...file, name: 'another', uri: 'stow://file/another' }, true);
+  assert.equal(updates.length, 10);
   failUpdate = true;
   await controller.toggleAttachment(file, false);
   assert.match(controller.getSnapshot().message, /could not be attached/);

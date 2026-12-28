@@ -58,9 +58,14 @@ try {
 
 ```ts
 interface AsyncEmbeddedHost {
+  readonly cancellableAcquisitions?: boolean | undefined;
   callBinary(metadata: string, data?: Uint8Array<ArrayBufferLike> | undefined, options?: WorkerCallOptions | undefined): Promise<EmbeddedBinaryResponse>;
 }
 ```
+
+| Field | Type | Optional | Description |
+| --- | --- | --- | --- |
+| `cancellableAcquisitions` | `boolean \| undefined` | Yes | The transport rolls back acquisitions cancelled before receipt. |
 
 ### AsyncEmbeddedHost.callBinary
 
@@ -604,6 +609,7 @@ interface EmbeddedStreamPutOptions  extends EmbeddedPutOptions {
 
 ```ts
 interface HostObjectStoreBridge {
+  acquireWriter(): Promise<HostWriter>;
   call(metadata: string, data: Uint8Array<ArrayBufferLike>): Promise<EmbeddedBinaryResponse>;
   checkConditions?: ((metadata: string) => string) | undefined;
 }
@@ -612,6 +618,16 @@ interface HostObjectStoreBridge {
 | Field | Type | Optional | Description |
 | --- | --- | --- | --- |
 | `checkConditions` | `((metadata: string) => string) \| undefined` | Yes |  |
+
+### HostObjectStoreBridge.acquireWriter
+
+Acquire exclusive backing-store ownership and pin one validated catalogue until opened.
+
+```ts
+acquireWriter(): Promise<HostWriter>
+```
+
+Returns: `Promise<HostWriter>`.
 
 ### HostObjectStoreBridge.call
 
@@ -654,7 +670,7 @@ interface PersistentAsyncEmbeddedOptions  extends EmbeddedStowOptions {
 
 ## serveEmbeddedWorker
 
-Cancellation stops calls awaiting initialization; started Go operations finish.
+Started mutations finish; a declined acquisition is released before returning admission.
 
 ```ts
 serveEmbeddedWorker(endpoint: WorkerEndpoint, host: Promise<EmbeddedHost | AsyncEmbeddedHost>, options?: WorkerHostOptions): () => void
@@ -690,11 +706,16 @@ Bounds admitted calls instead of retaining an unbounded queue of copied payloads
 
 ```ts
 class WorkerEmbeddedHost  implements AsyncEmbeddedHost {
+  readonly cancellableAcquisitions: true;
   constructor(endpoint: WorkerEndpoint, options?: WorkerHostOptions);
   callBinary(metadata: string, data?: Uint8Array<ArrayBufferLike> | undefined, options?: WorkerCallOptions): Promise<EmbeddedBinaryResponse>;
   close(): void;
 }
 ```
+
+| Field | Type | Optional | Description |
+| --- | --- | --- | --- |
+| `cancellableAcquisitions` | `true` | No | The transport rolls back acquisitions cancelled before receipt. |
 
 ### WorkerEmbeddedHost.constructor
 

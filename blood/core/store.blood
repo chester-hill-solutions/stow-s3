@@ -33,64 +33,6 @@ pub struct CopyRequest {
     pub metadata: Vec<MetaPair>,
 }
 
-pub struct ChecksumClaim {
-    pub upload_alg: str,
-    pub upload_val: str,
-    pub claim_alg: str,
-    pub claim_val: str,
-    pub claim_type: str,
-}
-
-pub struct PartRef {
-    pub part_number: u64,
-    pub etag: str,
-}
-
-pub struct ListOptions {
-    pub prefix: str,
-    pub delimiter: str,
-    pub continuation_token: str,
-    pub max_keys: u64,
-    pub start_after: str,
-}
-
-pub struct ListUploadsOptions {
-    pub prefix: str,
-    pub delimiter: str,
-    pub key_marker: str,
-    pub upload_id_marker: str,
-    pub max_uploads: u64,
-}
-
-pub struct ListPartsResult {
-    pub parts: Vec<PartEntry>,
-    pub part_number_marker: u64,
-    pub next_part_number_marker: u64,
-    pub max_parts: u64,
-    pub is_truncated: bool,
-}
-
-pub struct ListUploadsResult {
-    pub uploads: Vec<UploadEntry>,
-    pub prefix: str,
-    pub delimiter: str,
-    pub key_marker: str,
-    pub upload_id_marker: str,
-    pub next_key_marker: str,
-    pub next_upload_id_marker: str,
-    pub max_uploads: u64,
-    pub is_truncated: bool,
-}
-
-pub struct ListResult {
-    pub objects: Vec<ObjectMeta>,
-    pub common_prefixes: Vec<str>,
-    pub is_truncated: bool,
-    pub continuation_token: str,
-    pub next_continuation_token: str,
-    pub key_count: u64,
-}
-
 pub fn new_state(kind: str, dir: str) -> StoreState needs { std.sys.Random } {
     let index_key: std.crypto.SipKey = try { std.crypto.SipKey.random()? }
         catch { std.os.Errno { .. } => std.crypto.SipKey.from_bytes([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]) }
@@ -103,6 +45,7 @@ pub fn new_state(kind: str, dir: str) -> StoreState needs { std.sys.Random } {
         persisted: "",
         reopen_required: false,
         retired_uploads: [],
+        part_owners: std.SecureMap.with_key<str, BodyProof>(index_key),
         buckets: Vec.new<BucketEntry>(),
         saves: Vec.new<SaveEntry>(),
         revision: 0u64,
@@ -116,8 +59,15 @@ priv fn reopen_error() -> StoreError {
     fail_code("IoError", "local publication requires recovery; reopen the store and verify the outcome before retrying")
 }
 
-pub fn check_mutable(s: StoreState) -> Result<(), StoreError> {
+/// During interrupted publication the catalogue and canonical files may
+/// describe different versions. Only confirmed receipts are usable.
+pub fn check_readable(s: StoreState) -> Result<(), StoreError> {
     if s.reopen_required { return .Err(reopen_error()) }
+    .Ok(())
+}
+
+pub fn check_mutable(s: StoreState) -> Result<(), StoreError> {
+    check_readable(s)?
     if s.pending_unknown {
         return Result<(), StoreError>.Err(StoreError { code: "SaveRequestUnknown", message: "save request effect is unknown" })
     }
@@ -172,184 +122,35 @@ pub fn rebuild_indexes(mut s: StoreState) {
     }
 }
 
-priv fn put_object_entry(mut b: BucketEntry, existing_idx: Option<u64>, move entry: ObjectEntry) {
+priv fn put_object_entry(mut s: StoreState, bi: u64, existing_idx: Option<u64>, move entry: ObjectEntry) {
     if existing_idx is .Some(oi) {
-        b.objects[oi] = entry
+        remember_object(mut s, bi, oi)
+        s.buckets[bi].objects[oi] = entry
     } else {
         let key: str = entry.meta.key.clone()
-        let idx: u64 = b.objects.len()
-        b.objects.push(entry)
-        b.object_index.insert(key, idx)
+        let idx: u64 = s.buckets[bi].objects.len()
+        s.buckets[bi].objects.push(entry)
+        s.buckets[bi].object_index.insert(key, idx)
     }
 }
 
-priv fn remove_object_at(mut b: BucketEntry, oi: u64) {
-    if oi >= b.objects.len() {
+priv fn remove_object_at(mut s: StoreState, bi: u64, oi: u64) {
+    if oi >= s.buckets[bi].objects.len() {
         return
     }
-    let removed_key: str = b.objects[oi].meta.key.clone()
-    let _ = try { b.objects.swap_remove(oi)? } catch { std.NotFound { .. } => return }
-    let _ = std.SecureMap.remove(mut b.object_index, removed_key)
-    if oi < b.objects.len() {
-        let moved_key: str = b.objects[oi].meta.key.clone()
-        b.object_index.insert(moved_key, oi)
+    remember_object(mut s, bi, oi)
+    let removed_key: str = s.buckets[bi].objects[oi].meta.key.clone()
+    let _ = try { s.buckets[bi].objects.swap_remove(oi)? } catch { std.NotFound { .. } => return }
+    let _ = std.SecureMap.remove(mut s.buckets[bi].object_index, removed_key)
+    if oi < s.buckets[bi].objects.len() {
+        let moved_key: str = s.buckets[bi].objects[oi].meta.key.clone()
+        s.buckets[bi].object_index.insert(moved_key, oi)
     }
-}
-
-priv fn remove_upload_at(mut s: StoreState, bi: u64, ui: u64) {
-    if bi >= s.buckets.len() || ui >= s.buckets[bi].uploads.len() {
-        return
-    }
-    let removed_id: str = s.buckets[bi].uploads[ui].upload_id.clone()
-    if s.kind == "filesystem" { s.retired_uploads.push(removed_id.clone()) }
-    let _ = try { s.buckets[bi].uploads.swap_remove(ui)? } catch { std.NotFound { .. } => return }
-    let _ = std.SecureMap.remove(mut s.buckets[bi].upload_index, removed_id.clone())
-    let _ = std.SecureMap.remove(mut s.upload_bucket, removed_id)
-    if ui < s.buckets[bi].uploads.len() {
-        let moved_id: str = s.buckets[bi].uploads[ui].upload_id.clone()
-        s.buckets[bi].upload_index.insert(moved_id.clone(), ui)
-        s.upload_bucket.insert(moved_id, bi)
-    }
-}
-
-pub fn validate_upload_id(upload_id: str) -> Result<(), StoreError> {
-    if upload_id.len() != 32u64 {
-        return Result<(), StoreError>.Err(StoreError { code: "InvalidUpload", message: "invalid multipart upload id" })
-    }
-    for i in 0..upload_id.len() {
-        let c: u8 = upload_id.byte(i)
-        let ok: bool = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
-        if !ok {
-            return Result<(), StoreError>.Err(StoreError { code: "InvalidUpload", message: "invalid multipart upload id" })
-        }
-    }
-    Result<(), StoreError>.Ok(())
-}
-
-priv fn strip_quotes(value: str) -> str {
-    let start: u64 = 0u64
-    let end: u64 = value.len()
-    while start < end && value.byte(start) == 34u8 { start += 1u64 }
-    while end > start && value.byte(end - 1u64) == 34u8 { end -= 1u64 }
-    value[start..end].clone()
-}
-
-priv fn starts_with_weak(value: str) -> bool {
-    value.len() >= 2u64 && (value.byte(0u64) == 119u8 || value.byte(0u64) == 87u8) && value.byte(1u64) == 47u8
-}
-
-/// Mirrors storage.ETagHeaderMatches.
-pub fn etag_header_matches(header: str, actual: str, weak: bool) -> bool {
-    let candidates: Vec<str> = header.split(",")
-    for raw in candidates {
-        let candidate: str = raw.trim()
-        if candidate == "*" {
-            return true
-        }
-        let value: str = candidate
-        if starts_with_weak(candidate) {
-            if !weak {
-                continue
-            }
-            value = candidate[2..candidate.len()]
-        }
-        if strip_quotes(value) == strip_quotes(actual) {
-            return true
-        }
-    }
-    false
-}
-
-// Ensures a statement is evaluated; used to make intent explicit at call sites.
-pub fn etag_equal(left: str, right: str) -> bool {
-    strip_quotes(left) == strip_quotes(right)
-}
-
-pub fn check_write_preconditions(if_match: str, if_none_match: str, exists: bool, etag: str) -> Result<(), StoreError> {
-    if if_match != "" {
-        if !exists || !etag_header_matches(if_match, etag, false) {
-            return Result<(), StoreError>.Err(StoreError { code: "PreconditionFailed", message: "precondition failed" })
-        }
-    }
-    if if_none_match != "" && exists && etag_header_matches(if_none_match, etag, true) {
-        return Result<(), StoreError>.Err(StoreError { code: "PreconditionFailed", message: "precondition failed" })
-    }
-    Result<(), StoreError>.Ok(())
-}
-
-priv fn month_number(name: str) -> Option<u8> {
-    if name == "Jan" { return Option<u8>.Some(1u8) }
-    if name == "Feb" { return Option<u8>.Some(2u8) }
-    if name == "Mar" { return Option<u8>.Some(3u8) }
-    if name == "Apr" { return Option<u8>.Some(4u8) }
-    if name == "May" { return Option<u8>.Some(5u8) }
-    if name == "Jun" { return Option<u8>.Some(6u8) }
-    if name == "Jul" { return Option<u8>.Some(7u8) }
-    if name == "Aug" { return Option<u8>.Some(8u8) }
-    if name == "Sep" { return Option<u8>.Some(9u8) }
-    if name == "Oct" { return Option<u8>.Some(10u8) }
-    if name == "Nov" { return Option<u8>.Some(11u8) }
-    if name == "Dec" { return Option<u8>.Some(12u8) }
-    Option<u8>.None
-}
-
-/// HTTP validators compare whole seconds. Keep this in seconds so a valid
-/// four-digit year need not fit in the nanosecond range of a Timestamp.
-priv fn http_date_seconds(raw: str) -> Option<i64> {
-    let parts = raw.split(" ")
-    if parts.len() != 6 || parts[5] != "GMT" || parts[1].len() != 2 || parts[3].len() != 4 { return .None }
-    match parts[0] {
-        "Mon," | "Tue," | "Wed," | "Thu," | "Fri," | "Sat," | "Sun," => {},
-        _ => return .None,
-    }
-    let day = std.num.parse_u64(parts[1]) ?? return .None
-    let month = month_number(parts[2]) ?? return .None
-    let year = std.num.parse_u64(parts[3]) ?? return .None
-    if day < 1 || day > 31 { return .None }
-    let date = std.time.date(year.to_i32(), std.time.Month(month), std.time.Day(day.to_u8())) ?? return .None
-    let hms = parts[4].split(":")
-    if hms.len() != 3 || hms[0].len() != 2 || hms[1].len() != 2 || hms[2].len() != 2 { return .None }
-    let hour = std.num.parse_u64(hms[0]) ?? return .None
-    let minute = std.num.parse_u64(hms[1]) ?? return .None
-    let second = std.num.parse_u64(hms[2]) ?? return .None
-    if hour > 23 || minute > 59 || second > 59 { return .None }
-    .Some(std.time.days_from_civil(date) * 86400 + (hour * 3600 + minute * 60 + second).to_i64())
-}
-
-pub fn parse_http_date_ns(raw: str) -> Option<i64> {
-    let seconds = http_date_seconds(raw) ?? return .None
-    if seconds < 0 || seconds > std.i64.MAX / 1_000_000_000 { return .None }
-    .Some(seconds * 1_000_000_000)
-}
-
-pub enum ObjectCondition { Satisfied, Failed, NotModified }
-
-/// Reads and copies have identical validator precedence. Only GET and HEAD
-/// can turn an unchanged representation into a successful bodyless response.
-pub fn object_condition(opts: CopyOptions, etag: str, last_modified: str) -> ObjectCondition {
-    let modified = (std.time.parse_rfc3339(last_modified) ?? std.time.Timestamp { ns: 0 }).ns / 1_000_000_000
-    if opts.source_if_match != "" {
-        if !etag_header_matches(opts.source_if_match, etag, false) { return .Failed }
-    } else if opts.source_if_unmodified_since != "" {
-        let limit = http_date_seconds(opts.source_if_unmodified_since) ?? return .Failed
-        if modified > limit { return .Failed }
-    }
-    if opts.source_if_none_match != "" {
-        if etag_header_matches(opts.source_if_none_match, etag, true) { return .NotModified }
-    } else if opts.source_if_modified_since != "" {
-        let limit = http_date_seconds(opts.source_if_modified_since) ?? return .Failed
-        if modified <= limit { return .NotModified }
-    }
-    .Satisfied
-}
-
-pub fn check_copy_source_conditions(opts: CopyOptions, etag: str, last_modified: str) -> Result<(), StoreError> {
-    if object_condition(opts, etag, last_modified) is .Satisfied { return .Ok(()) }
-    .Err(StoreError { code: "PreconditionFailed", message: "precondition failed" })
 }
 
 /// Resolves a bucket name already validated by the caller.
 pub fn bucket_index_or_fail(s: StoreState, bucket: str) -> Result<u64, StoreError> {
+    check_readable(s)?
     match find_bucket(s, bucket) {
         .Some(i) => Result<u64, StoreError>.Ok(i),
         .None => Result<u64, StoreError>.Err(StoreError { code: "BucketNotFound", message: "bucket not found" }),
@@ -376,6 +177,7 @@ pub fn create_bucket(mut s: StoreState, name: str) -> Result<(), StoreError> nee
         created: now_rfc3339(),
         objects: Vec.new<ObjectEntry>(),
         uploads: Vec.new<UploadEntry>(),
+        owners: std.SecureMap.with_key<str, BodyProof>(index_key),
         object_index: std.SecureMap.with_key<str, u64>(index_key),
         upload_index: std.SecureMap.with_key<str, u64>(index_key),
     })
@@ -385,16 +187,19 @@ pub fn create_bucket(mut s: StoreState, name: str) -> Result<(), StoreError> nee
     Result<(), StoreError>.Ok(())
 }
 
-pub fn delete_bucket(mut s: StoreState, name: str) -> Result<(), StoreError> {
+/// Run-through deletion must reject a nonempty bucket before evicting its cache.
+pub fn deletable_bucket_index(s: StoreState, name: str) -> Result<u64, StoreError> {
     validate_bucket_name(name)?
     check_mutable(s)?
-    let bi: u64 = match find_bucket(s, name) {
-        .Some(i) => i,
-        .None => return Result<(), StoreError>.Err(StoreError { code: "BucketNotFound", message: "bucket not found" }),
+    let bi = bucket_index_or_fail(s, name)?
+    if !s.buckets[bi].objects.is_empty() || !s.buckets[bi].uploads.is_empty() {
+        return .Err(StoreError { code: "BucketNotEmpty", message: "bucket not empty" })
     }
-    if s.buckets[bi].objects.len() > 0u64 || s.buckets[bi].uploads.len() > 0u64 {
-        return Result<(), StoreError>.Err(StoreError { code: "BucketNotEmpty", message: "bucket not empty" })
-    }
+    .Ok(bi)
+}
+
+pub fn delete_bucket(mut s: StoreState, name: str) -> Result<(), StoreError> {
+    let bi = deletable_bucket_index(s, name)?
     let _ = try { s.buckets.swap_remove(bi)? } catch { std.NotFound { .. } => return Result<(), StoreError>.Err(StoreError { code: "BucketNotFound", message: "bucket not found" }) }
     let _ = std.SecureMap.remove(mut s.bucket_index, name.clone())
     if bi < s.buckets.len() {
@@ -407,48 +212,18 @@ pub fn delete_bucket(mut s: StoreState, name: str) -> Result<(), StoreError> {
 
 pub fn head_bucket(s: StoreState, name: str) -> Result<str, StoreError> {
     validate_bucket_name(name)?
-    let bi: u64 = match find_bucket(s, name) {
-        .Some(i) => i,
-        .None => return Result<str, StoreError>.Err(StoreError { code: "BucketNotFound", message: "bucket not found" }),
-    }
+    let bi = bucket_index_or_fail(s, name)?
     Result<str, StoreError>.Ok(s.buckets[bi].created.clone())
 }
 
-pub fn list_buckets(s: StoreState) -> Vec<(str, str)> {
+pub fn list_buckets(s: StoreState) -> Result<Vec<(str, str)>, StoreError> {
+    check_readable(s)?
     let out: Vec<(str, str)> = Vec.new<(str, str)>()
     for b in s.buckets {
         out.push((b.name.clone(), b.created.clone()))
     }
     out.sort_by(|a: (str, str), b: (str, str)| -> std.Ordering { a.0.cmp(b.0) })
-    out
-}
-
-priv struct PutDigests {
-    md5: [u8; 16],
-    checksum: Result<(str, str), StoreError>,
-}
-
-/// The bytes and options cannot change after hashing. As in the Go memory
-/// store, preparation observes no store state and publication consumes it.
-pub struct PreparedPut {
-    priv data: Vec<u8>,
-    priv opts: PutOptions,
-    priv digests: PutDigests,
-}
-
-pub fn prepare_put(move data: Vec<u8>, move opts: PutOptions) -> PreparedPut {
-    let digests = PutDigests {
-        md5: std.crypto.md5(data),
-        checksum: resolve_put_checksum(opts.compute_checksum, opts.checksum_algorithm, opts.checksum_value, data),
-    }
-    PreparedPut { data, opts, digests }
-}
-
-pub fn PreparedPut.md5(put: PreparedPut) -> [u8; 16] { put.digests.md5 }
-
-pub fn put_prepared_object(mut s: StoreState, bucket: str, key: str, move put: PreparedPut) -> Result<ObjectMeta, StoreError> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
-    let PreparedPut { data, opts, digests } = move put
-    commit_put(mut s, bucket, key, move data, opts, .Some(digests))
+    .Ok(move out)
 }
 
 pub fn put_object_owned(mut s: StoreState, bucket: str, key: str, move data: Vec<u8>, opts: PutOptions) -> Result<ObjectMeta, StoreError> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
@@ -459,10 +234,7 @@ priv fn commit_put(mut s: StoreState, bucket: str, key: str, move data: Vec<u8>,
     validate_bucket_name(bucket)?
     validate_key(key)?
     check_mutable(s)?
-    let bi: u64 = match find_bucket(s, bucket) {
-        .Some(i) => i,
-        .None => return Result<ObjectMeta, StoreError>.Err(StoreError { code: "BucketNotFound", message: "bucket not found" }),
-    }
+    let bi = bucket_index_or_fail(s, bucket)?
     // Report a prepared checksum error only after checking the store and bucket.
     let (algorithm, checksum_value) = match digests {
         .Some(ready) => ready.checksum.clone()?,
@@ -498,11 +270,7 @@ priv fn commit_put(mut s: StoreState, bucket: str, key: str, move data: Vec<u8>,
                 if opts.guard_absent {
                     return Result<ObjectMeta, StoreError>.Err(StoreError { code: "SaveConflict", message: "guarded save conflicts with current object" })
                 }
-                let existing_data: Vec<u8> = if s.kind == "filesystem" && s.buckets[bi].objects[oi].data.len() < s.buckets[bi].objects[oi].meta.size {
-                    read_object_body(s.dir, bucket, key, s.buckets[bi].objects[oi].meta.size)?
-                } else {
-                    s.buckets[bi].objects[oi].data.clone()
-                }
+                let existing_data = entry_window(s, s.buckets[bi].objects[oi], 0, std.u64.MAX)?
                 let existing_fp: str = object_fingerprint(s.buckets[bi].objects[oi].meta, existing_data)
                 if existing_fp != opts.guard_fingerprint {
                     return Result<ObjectMeta, StoreError>.Err(StoreError { code: "SaveConflict", message: "guarded save conflicts with current object" })
@@ -534,19 +302,19 @@ priv fn commit_put(mut s: StoreState, bucket: str, key: str, move data: Vec<u8>,
         checksum_algorithm: algorithm,
         checksum_value: checksum_value,
     }
-    let entry: ObjectEntry = ObjectEntry { data: move data, meta: clone_meta(meta) }
-    put_object_entry(mut s.buckets[bi], existing_idx, move entry)
     if opts.request_key != "" {
-        s.saves.push(SaveEntry {
+        reserve_save(mut s, SaveEntry {
             request_key: opts.request_key.clone(),
             bucket: bucket.clone(),
             key: key.clone(),
-            meaning: save_meaning_value.clone(),
+            meaning: save_meaning_value,
             phase: "committed",
             has_meta: true,
             meta: clone_meta(meta),
-        })
+        })?
     }
+    let entry: ObjectEntry = ObjectEntry { data: move data, meta: clone_meta(meta) }
+    put_object_entry(mut s, bi, existing_idx, move entry)
     s.revision += 1u64
     Result<ObjectMeta, StoreError>.Ok(meta)
 }
@@ -557,54 +325,53 @@ pub fn put_object(mut s: StoreState, bucket: str, key: str, data: Vec<u8>, opts:
     put_object_owned(mut s, bucket, key, data.clone(), opts)
 }
 
-pub fn get_object(s: StoreState, bucket: str, key: str) -> Result<ObjectEntry, StoreError> needs { std.sys.Fs } {
-    if s.reopen_required { return .Err(reopen_error()) }
+/// Keep the selected version borrowed until the caller takes the bytes it
+/// needs. Only a nonempty external filesystem body may lack resident bytes.
+pub fn lookup_object(s: StoreState, bucket: str, key: str) -> Result<view ObjectEntry, StoreError> from { s } {
     validate_bucket_name(bucket)?
     validate_key(key)?
-    let bi: u64 = bucket_index_or_fail(s, bucket)?
-    let oi: u64 = object_index_or_fail(s.buckets[bi], key)?
-    let expected_size: u64 = s.buckets[bi].objects[oi].meta.size
-    let body: Vec<u8> = if s.kind == "filesystem" && s.buckets[bi].objects[oi].data.len() < expected_size {
-        read_object_body(s.dir, bucket, key, expected_size)?
-    } else {
-        s.buckets[bi].objects[oi].data.clone()
-    }
-    Result<ObjectEntry, StoreError>.Ok(ObjectEntry {
-        data: body,
-        meta: clone_meta(s.buckets[bi].objects[oi].meta),
-    })
+    let bi = bucket_index_or_fail(s, bucket)?
+    let oi = object_index_or_fail(s.buckets[bi], key)?
+    let obj: view ObjectEntry = s.buckets[bi].objects[oi]
+    check_entry_size(s, obj)?
+    .Ok(obj)
 }
 
-/// Reads one byte range of an object, using `read_at` on filesystem bodies so
-/// a range request never loads the whole object.
-pub fn get_object_range(s: StoreState, bucket: str, key: str, offset: u64, length: u64) -> Result<ObjectEntry, StoreError> needs { std.sys.Fs } {
-    if s.reopen_required { return .Err(reopen_error()) }
-    validate_bucket_name(bucket)?
-    validate_key(key)?
-    let bi: u64 = bucket_index_or_fail(s, bucket)?
-    let oi: u64 = object_index_or_fail(s.buckets[bi], key)?
-    let expected_size: u64 = s.buckets[bi].objects[oi].meta.size
-    let body: Vec<u8> = if s.kind == "filesystem" && s.buckets[bi].objects[oi].data.len() < expected_size {
-        read_object_range(s.dir, bucket, key, expected_size, offset, length)?
-    } else {
-        let data: Vec<u8> = s.buckets[bi].objects[oi].data.clone()
-        let start: u64 = if offset > data.len() { data.len() } else { offset }
-        let end: u64 = if start + length > data.len() { data.len() } else { start + length }
-        data.slice(start, end)
+priv fn check_entry_size(s: StoreState, obj: ObjectEntry) -> Result<(), StoreError> {
+    if obj.data.len() == obj.meta.size || (s.kind == "filesystem" && obj.data.is_empty()) { return .Ok(()) }
+    .Err(fail_code("CorruptState", "resident object size differs from metadata"))
+}
+
+/// Clip before adding. A zero-byte selection of an external body still
+/// validates its descriptor for conditional responses without reading bytes.
+pub fn entry_window(s: StoreState, obj: ObjectEntry, offset: u64, length: u64) -> Result<Vec<u8>, StoreError> needs { std.sys.Fs } {
+    check_readable(s)?
+    check_entry_size(s, obj)?
+    let size = obj.meta.size
+    if obj.data.is_empty() && size > 0 {
+        let bi = bucket_index_or_fail(s, obj.meta.bucket)?
+        let proof = std.SecureMap.get_cloned_str(s.buckets[bi].owners, obj.meta.key) ?? BodyProof {}
+        return file_window(s.dir, obj.meta.bucket, obj.meta.key, size, offset, length, s.snapshot_owner, proof.owner, proof.digest)
     }
-    Result<ObjectEntry, StoreError>.Ok(ObjectEntry {
-        data: body,
-        meta: clone_meta(s.buckets[bi].objects[oi].meta),
-    })
+    let start = std.num.min(offset, size)
+    let count = std.num.min(length, size - start)
+    if count == size { return .Ok(obj.data.clone()) }
+    .Ok(obj.data.slice(start, start + count))
+}
+
+pub fn get_object(s: StoreState, bucket: str, key: str) -> Result<ObjectEntry, StoreError> needs { std.sys.Fs } {
+    get_object_range(s, bucket, key, 0, std.u64.MAX)
+}
+
+pub fn get_object_range(s: StoreState, bucket: str, key: str, offset: u64, length: u64) -> Result<ObjectEntry, StoreError> needs { std.sys.Fs } {
+    let obj = lookup_object(s, bucket, key)?
+    let data = entry_window(s, obj, offset, length)?
+    .Ok(ObjectEntry { data, meta: clone_meta(obj.meta) })
 }
 
 pub fn head_object(s: StoreState, bucket: str, key: str) -> Result<ObjectMeta, StoreError> {
-    if s.reopen_required { return .Err(reopen_error()) }
-    validate_bucket_name(bucket)?
-    validate_key(key)?
-    let bi: u64 = bucket_index_or_fail(s, bucket)?
-    let oi: u64 = object_index_or_fail(s.buckets[bi], key)?
-    Result<ObjectMeta, StoreError>.Ok(clone_meta(s.buckets[bi].objects[oi].meta))
+    let obj = lookup_object(s, bucket, key)?
+    .Ok(clone_meta(obj.meta))
 }
 
 pub fn delete_object(mut s: StoreState, bucket: str, key: str) -> Result<(), StoreError> {
@@ -613,7 +380,7 @@ pub fn delete_object(mut s: StoreState, bucket: str, key: str) -> Result<(), Sto
     check_mutable(s)?
     let bi: u64 = bucket_index_or_fail(s, bucket)?
     let oi: u64 = object_index_or_fail(s.buckets[bi], key)?
-    remove_object_at(mut s.buckets[bi], oi)
+    remove_object_at(mut s, bi, oi)
     s.revision += 1u64
     Result<(), StoreError>.Ok(())
 }
@@ -643,7 +410,7 @@ pub fn delete_objects(mut s: StoreState, bucket: str, keys: Vec<str>) -> DeleteM
     }
     for key in keys {
         if find_object(s.buckets[bi], key) is .Some(oi) {
-            remove_object_at(mut s.buckets[bi], oi)
+            remove_object_at(mut s, bi, oi)
         }
         deleted.push(key.clone())
     }
@@ -682,481 +449,10 @@ pub fn copy_object(mut s: StoreState, req: CopyRequest) -> Result<ObjectMeta, St
         checksum_algorithm: src_meta.checksum_algorithm.clone(),
         checksum_value: src_meta.checksum_value.clone(),
     }
-    let data: Vec<u8> = if s.kind == "filesystem" && s.buckets[sbi].objects[soi].data.len() < src_meta.size {
-        read_object_body(s.dir, req.source_bucket, req.source_key, src_meta.size)?
-    } else {
-        s.buckets[sbi].objects[soi].data.clone()
-    }
+    let data = entry_window(s, s.buckets[sbi].objects[soi], 0, src_meta.size)?
     let existing_idx: Option<u64> = find_object(s.buckets[dbi], req.dest_key)
     let entry: ObjectEntry = ObjectEntry { data: move data, meta: clone_meta(meta) }
-    put_object_entry(mut s.buckets[dbi], existing_idx, move entry)
+    put_object_entry(mut s, dbi, existing_idx, move entry)
     s.revision += 1u64
     Result<ObjectMeta, StoreError>.Ok(meta)
-}
-
-priv fn common_prefix_for(key: str, prefix: str, delimiter: str) -> str {
-    if delimiter == "" {
-        return ""
-    }
-    if !key.starts_with(prefix) {
-        return ""
-    }
-    let rest: str = key[prefix.len()..key.len()]
-    let idx: u64 = try { rest.find(delimiter)? } catch { std.NotFound {} => return "" }
-    let out: str = prefix.clone()
-    out.push(rest[0..idx + delimiter.len()])
-    out
-}
-
-pub fn list_objects(s: StoreState, bucket: str, opts: ListOptions) -> Result<ListResult, StoreError> {
-    validate_bucket_name(bucket)?
-    let bi: u64 = bucket_index_or_fail(s, bucket)?
-    let items: Vec<ObjectMeta> = Vec.new<ObjectMeta>()
-    for o in s.buckets[bi].objects {
-        if opts.prefix != "" && !o.meta.key.starts_with(opts.prefix) {
-            continue
-        }
-        items.push(clone_meta(o.meta))
-    }
-    Result<ListResult, StoreError>.Ok(paginate_objects(items, opts))
-}
-
-pub struct LogicalEntry {
-    pub value: str,
-    pub prefix: bool,
-    pub meta: Option<ObjectMeta>,
-}
-
-pub fn paginate_objects(items: Vec<ObjectMeta>, opts: ListOptions, more: bool = false) -> ListResult {
-    let max_keys: u64 = if opts.max_keys == 0u64 || opts.max_keys > 1000u64 { 1000u64 } else { opts.max_keys }
-    let start_after: str = if opts.continuation_token != "" { opts.continuation_token.clone() } else { opts.start_after.clone() }
-    let entries: Vec<LogicalEntry> = Vec.new<LogicalEntry>()
-    let seen_prefixes: Set<str> = Set.new()
-    for i in 0..items.len() {
-        let item: ObjectMeta = clone_meta(items[i])
-        let cp: str = common_prefix_for(item.key, opts.prefix, opts.delimiter)
-        if cp != "" {
-            if seen_prefixes.insert(cp.clone()) {
-                entries.push(LogicalEntry { value: cp.clone(), prefix: true, meta: Option<ObjectMeta>.None })
-            }
-            continue
-        }
-        let key_value: str = item.key.clone()
-        entries.push(LogicalEntry { value: key_value, prefix: false, meta: Option<ObjectMeta>.Some(item) })
-    }
-    entries.sort_by(|a: LogicalEntry, b: LogicalEntry| -> std.Ordering { a.value.cmp(b.value) })
-    let objects: Vec<ObjectMeta> = Vec.new<ObjectMeta>()
-    let prefixes: Vec<str> = Vec.new<str>()
-    let result: ListResult = ListResult {
-        objects,
-        common_prefixes: prefixes,
-        is_truncated: false,
-        continuation_token: opts.continuation_token.clone(),
-        next_continuation_token: "",
-        key_count: 0u64,
-    }
-    let last_value: str = ""
-    for entry in entries {
-        if start_after != "" && entry.value <= start_after {
-            continue
-        }
-        if result.objects.len() + result.common_prefixes.len() >= max_keys {
-            result.is_truncated = true
-            if last_value != "" {
-                result.next_continuation_token = last_value.clone()
-            } else {
-                result.next_continuation_token = entry.value.clone()
-            }
-            break
-        }
-        if entry.prefix {
-            result.common_prefixes.push(entry.value.clone())
-        } else {
-            match entry.meta {
-                .Some(m) => result.objects.push(clone_meta(m)),
-                .None => {},
-            }
-        }
-        last_value = entry.value.clone()
-    }
-    result.key_count = result.objects.len() + result.common_prefixes.len()
-    if more && !result.is_truncated && result.key_count == max_keys {
-        result.is_truncated = true
-        result.next_continuation_token = last_value
-    }
-    result
-}
-pub fn composite_etag(part_etags: Vec<str>) -> str {
-    let digests: Vec<u8> = Vec.new<u8>()
-    for etag in part_etags {
-        let raw: Vec<u8> = try { std.enc.hex_decode_vec(strip_quotes(etag))? } catch { std.Malformed { .. } => Vec.new<u8>() }
-        for b in raw {
-            digests.push(b)
-        }
-    }
-    let digest: [u8; 16] = std.crypto.md5(digests)
-    "\"${std.enc.hex_str(digest)}-${part_etags.len()}\""
-}
-
-pub fn completion_etag(part_etags: Vec<str>) -> str {
-    if part_etags.len() == 1u64 {
-        return part_etags[0].clone()
-    }
-    composite_etag(part_etags)
-}
-
-pub fn validate_part_numbers(parts: Vec<PartRef>) -> Result<(), StoreError> {
-    if parts.len() == 0u64 {
-        return Result<(), StoreError>.Err(StoreError { code: "InvalidPart", message: "invalid multipart part" })
-    }
-    let previous: u64 = 0u64
-    for p in parts {
-        if p.part_number < 1u64 || p.part_number > 10000u64 || p.part_number <= previous {
-            return Result<(), StoreError>.Err(StoreError { code: "InvalidPart", message: "invalid multipart part" })
-        }
-        previous = p.part_number
-    }
-    Result<(), StoreError>.Ok(())
-}
-
-pub fn apply_checksum_claim(claim: ChecksumClaim) -> Result<(str, str), StoreError> {
-    if claim.claim_type != "" && normalize_algorithm(claim.claim_type) != "FULL_OBJECT" {
-        return Result<(str, str), StoreError>.Err(StoreError { code: "ChecksumTypeUnsupported", message: "multipart checksum type is not supported" })
-    }
-    if claim.claim_val == "" {
-        if claim.claim_alg != "" && normalize_algorithm(claim.upload_alg) != "" && normalize_algorithm(claim.upload_alg) != normalize_algorithm(claim.claim_alg) {
-            return Result<(str, str), StoreError>.Err(StoreError { code: "ChecksumMismatch", message: "checksum mismatch" })
-        }
-        return Result<(str, str), StoreError>.Ok((claim.upload_alg.clone(), claim.upload_val.clone()))
-    }
-    let algorithm: str = normalize_algorithm(claim.claim_alg)
-    if algorithm == "" || (normalize_algorithm(claim.upload_alg) != "" && normalize_algorithm(claim.upload_alg) != algorithm) {
-        return Result<(str, str), StoreError>.Err(StoreError { code: "ChecksumMismatch", message: "checksum mismatch" })
-    }
-    Result<(str, str), StoreError>.Ok((algorithm, claim.claim_val.clone()))
-}
-
-pub fn create_multipart(mut s: StoreState, bucket: str, key: str, content_type: str, metadata: Vec<MetaPair>, checksum_algorithm: str, checksum_value: str) -> Result<UploadEntry, StoreError> needs { std.sys.Clock, std.sys.Random } {
-    validate_bucket_name(bucket)?
-    validate_key(key)?
-    check_mutable(s)?
-    let bi: u64 = bucket_index_or_fail(s, bucket)?
-    let upload_id: str = random_hex_32()
-    let upload: UploadEntry = UploadEntry {
-        upload_id: upload_id,
-        bucket: bucket.clone(),
-        key: key.clone(),
-        initiated: now_rfc3339(),
-        content_type: content_type.clone(),
-        metadata: clone_pairs(metadata),
-        checksum_algorithm: normalize_algorithm(checksum_algorithm),
-        checksum_value: checksum_value.clone(),
-        parts: Vec.new<PartEntry>(),
-    }
-    s.buckets[bi].uploads.push(clone_upload(upload))
-    let ui: u64 = s.buckets[bi].uploads.len() - 1u64
-    let uid: str = s.buckets[bi].uploads[ui].upload_id.clone()
-    s.buckets[bi].upload_index.insert(uid.clone(), ui)
-    s.upload_bucket.insert(uid, bi)
-    s.revision += 1u64
-    Result<UploadEntry, StoreError>.Ok(upload)
-}
-
-pub fn get_multipart(s: StoreState, upload_id: str) -> Result<UploadEntry, StoreError> {
-    validate_upload_id(upload_id)?
-    let (bi, ui) = match find_upload_loc(s, upload_id) {
-        .Some(loc) => loc,
-        .None => return Result<UploadEntry, StoreError>.Err(StoreError { code: "UploadNotFound", message: "multipart upload not found" }),
-    }
-    Result<UploadEntry, StoreError>.Ok(clone_upload(s.buckets[bi].uploads[ui]))
-}
-
-pub fn upload_part(mut s: StoreState, upload_id: str, part_number: u64, move data: Vec<u8>) -> Result<PartEntry, StoreError> needs { std.sys.Clock } {
-    check_mutable(s)?
-    if part_number < 1u64 || part_number > 10000u64 {
-        return Result<PartEntry, StoreError>.Err(StoreError { code: "InvalidPart", message: "invalid multipart part" })
-    }
-    validate_upload_id(upload_id)?
-    let (bi, ui) = match find_upload_loc(s, upload_id) {
-        .Some(loc) => loc,
-        .None => return Result<PartEntry, StoreError>.Err(StoreError { code: "UploadNotFound", message: "multipart upload not found" }),
-    }
-    let etag: str = etag_for(data)
-    let size: u64 = data.len()
-    let last_modified: str = now_rfc3339()
-    let existing: Option<u64> = for i in 0..s.buckets[bi].uploads[ui].parts.len() {
-        if s.buckets[bi].uploads[ui].parts[i].part_number == part_number {
-            break Option<u64>.Some(i)
-        }
-    } else { Option<u64>.None }
-    let stored: PartEntry = PartEntry {
-        part_number: part_number,
-        etag: etag.clone(),
-        size: size,
-        last_modified: last_modified.clone(),
-        data: move data,
-    }
-    match existing {
-        .Some(i) => { s.buckets[bi].uploads[ui].parts[i] = stored },
-        .None => { s.buckets[bi].uploads[ui].parts.push(stored) },
-    }
-    s.revision += 1u64
-    Result<PartEntry, StoreError>.Ok(PartEntry {
-        part_number: part_number,
-        etag: etag,
-        size: size,
-        last_modified: last_modified,
-        data: Vec.new<u8>(),
-    })
-}
-
-pub fn abort_multipart(mut s: StoreState, upload_id: str) -> Result<(), StoreError> {
-    check_mutable(s)?
-    validate_upload_id(upload_id)?
-    let (bi, ui) = match find_upload_loc(s, upload_id) {
-        .Some(loc) => loc,
-        .None => return Result<(), StoreError>.Err(StoreError { code: "UploadNotFound", message: "multipart upload not found" }),
-    }
-    remove_upload_at(mut s, bi, ui)
-    s.revision += 1u64
-    Result<(), StoreError>.Ok(())
-}
-
-pub fn validate_multipart_upload(s: StoreState, upload_id: str, bucket: str, key: str) -> Result<(), StoreError> {
-    validate_upload_id(upload_id)?
-    let (bi, ui) = match find_upload_loc(s, upload_id) {
-        .Some(loc) => loc,
-        .None => return Result<(), StoreError>.Err(StoreError { code: "NoSuchUpload", message: "no such upload" }),
-    }
-    if s.buckets[bi].uploads[ui].bucket != bucket || s.buckets[bi].uploads[ui].key != key {
-        return Result<(), StoreError>.Err(StoreError { code: "NoSuchUpload", message: "no such upload" })
-    }
-    Result<(), StoreError>.Ok(())
-}
-
-pub fn list_parts(s: StoreState, upload_id: str) -> Result<Vec<PartEntry>, StoreError> {
-    validate_upload_id(upload_id)?
-    let (bi, ui) = match find_upload_loc(s, upload_id) {
-        .Some(loc) => loc,
-        .None => return Result<Vec<PartEntry>, StoreError>.Err(StoreError { code: "UploadNotFound", message: "multipart upload not found" }),
-    }
-    let parts: Vec<PartEntry> = Vec.new<PartEntry>()
-    for i in 0..s.buckets[bi].uploads[ui].parts.len() {
-        let p: PartEntry = PartEntry {
-            part_number: s.buckets[bi].uploads[ui].parts[i].part_number,
-            etag: s.buckets[bi].uploads[ui].parts[i].etag.clone(),
-            size: s.buckets[bi].uploads[ui].parts[i].size,
-            last_modified: s.buckets[bi].uploads[ui].parts[i].last_modified.clone(),
-            data: Vec.new<u8>(),
-        }
-        parts.push(p)
-    }
-    parts.sort_by(|a: PartEntry, b: PartEntry| -> std.Ordering { a.part_number.cmp(b.part_number) })
-    Result<Vec<PartEntry>, StoreError>.Ok(parts)
-}
-
-pub fn list_parts_page(s: StoreState, upload_id: str, marker: u64, max_parts: u64) -> Result<ListPartsResult, StoreError> {
-    let all: Vec<PartEntry> = list_parts(s, upload_id)?
-    let max: u64 = if max_parts == 0u64 || max_parts > 1000u64 { 1000u64 } else { max_parts }
-    let page: Vec<PartEntry> = Vec.new<PartEntry>()
-    let result: ListPartsResult = ListPartsResult {
-        parts: page,
-        part_number_marker: marker,
-        next_part_number_marker: 0u64,
-        max_parts: max,
-        is_truncated: false,
-    }
-    for i in 0..all.len() {
-        let part: PartEntry = PartEntry {
-            part_number: all[i].part_number,
-            etag: all[i].etag.clone(),
-            size: all[i].size,
-            last_modified: all[i].last_modified.clone(),
-            data: Vec.new<u8>(),
-        }
-        if part.part_number <= marker {
-            continue
-        }
-        if result.parts.len() >= max {
-            result.is_truncated = true
-            result.next_part_number_marker = result.parts[result.parts.len() - 1u64].part_number
-            break
-        }
-        result.parts.push(part)
-    }
-    Result<ListPartsResult, StoreError>.Ok(result)
-}
-
-/// Validated parts in request order. Each backend supplies its own reader;
-/// descriptor selection, integrity checks and completion rules stay identical.
-pub struct MultipartBody {
-    pub data: Vec<u8>,
-    pub etag: str,
-    pub checksum_algorithm: str,
-    pub checksum_value: str,
-}
-
-pub fn assemble_multipart(upload: UploadEntry, parts: Vec<PartRef>, claim_alg: str, claim_val: str, claim_type: str, read_part: PartEntry -> Result<Vec<u8>, StoreError>) -> Result<MultipartBody, StoreError> {
-    validate_part_numbers(parts)?
-    let (algorithm, value) = apply_checksum_claim(ChecksumClaim {
-        upload_alg: upload.checksum_algorithm.clone(), upload_val: upload.checksum_value.clone(),
-        claim_alg: claim_alg.clone(), claim_val: claim_val.clone(), claim_type: claim_type.clone(),
-    })?
-    let by_number = Map.new<u64, u64>()
-    for i in 0..upload.parts.len() { by_number.insert(upload.parts[i].part_number, i) }
-    let data: Vec<u8> = []
-    let etags: Vec<str> = []
-    for i in 0..parts.len() {
-        let requested = parts[i]
-        let idx = by_number.get(requested.part_number) ?? return Result.Err(StoreError { code: "InvalidPart", message: "invalid multipart part" })
-        let part = upload.parts[idx]
-        if requested.etag == "" || !etag_equal(requested.etag, part.etag) {
-            return Result.Err(StoreError { code: "InvalidPart", message: "invalid multipart part" })
-        }
-        if i + 1 < parts.len() && part.size < 5_242_880u64 {
-            return Result.Err(StoreError { code: "EntityTooSmall", message: "a non-final multipart part is smaller than the minimum allowed size" })
-        }
-        let bytes = read_part(part)?
-        if bytes.len() != part.size || etag_for(bytes) != part.etag {
-            return Result.Err(StoreError { code: "InvalidPart", message: "stored multipart part does not match its descriptor" })
-        }
-        data.push_bytes(bytes)
-        etags.push(part.etag.clone())
-    }
-    let (checksum_algorithm, checksum_value) = resolve_multipart_checksum(algorithm, value, data)?
-    Result.Ok(MultipartBody { data, etag: completion_etag(etags), checksum_algorithm, checksum_value })
-}
-
-pub fn complete_multipart(mut s: StoreState, upload_id: str, parts: Vec<PartRef>, claim_alg: str, claim_val: str, claim_type: str) -> Result<ObjectMeta, StoreError> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
-    validate_upload_id(upload_id)?
-    check_mutable(s)?
-    let (bi, ui) = match find_upload_loc(s, upload_id) {
-        .Some(loc) => loc,
-        .None => return Result<ObjectMeta, StoreError>.Err(StoreError { code: "UploadNotFound", message: "multipart upload not found" }),
-    }
-    let upload = s.buckets[bi].uploads[ui]
-    let assembled = assemble_multipart(upload, parts, claim_alg, claim_val, claim_type) { part =>
-        if s.kind == "filesystem" && part.data.len() < part.size {
-            read_part_body(s.dir, upload_id, part.part_number, part.size)
-        } else {
-            Result.Ok(part.data.clone())
-        }
-    }?
-    let version_id: str = random_hex_32()
-    let now: str = now_rfc3339()
-    let meta: ObjectMeta = ObjectMeta {
-        bucket: upload.bucket.clone(),
-        key: upload.key.clone(),
-        version_id: version_id,
-        size: assembled.data.len(),
-        etag: assembled.etag,
-        content_type: upload.content_type.clone(),
-        last_modified: now,
-        metadata: clone_pairs(upload.metadata),
-        checksum_algorithm: assembled.checksum_algorithm,
-        checksum_value: assembled.checksum_value,
-    }
-    let existing_idx: Option<u64> = find_object(s.buckets[bi], upload.key)
-    let entry: ObjectEntry = ObjectEntry { data: move assembled.data, meta: clone_meta(meta) }
-    put_object_entry(mut s.buckets[bi], existing_idx, move entry)
-    remove_upload_at(mut s, bi, ui)
-    s.revision += 1u64
-    Result<ObjectMeta, StoreError>.Ok(meta)
-}
-
-pub fn list_multipart_uploads(s: StoreState, bucket: str, opts: ListUploadsOptions) -> Result<ListUploadsResult, StoreError> {
-    validate_bucket_name(bucket)?
-    let bi: u64 = bucket_index_or_fail(s, bucket)?
-    let uploads: Vec<UploadEntry> = Vec.new<UploadEntry>()
-    for i in 0..s.buckets[bi].uploads.len() {
-        let u: UploadEntry = clone_upload(s.buckets[bi].uploads[i])
-        if opts.prefix != "" && !u.key.starts_with(opts.prefix) {
-            continue
-        }
-        uploads.push(u)
-    }
-    uploads.sort_by(|a: UploadEntry, b: UploadEntry| -> std.Ordering {
-        if a.key != b.key { return a.key.cmp(b.key) }
-        if a.initiated != b.initiated { return a.initiated.cmp(b.initiated) }
-        a.upload_id.cmp(b.upload_id)
-    })
-    let max_uploads: u64 = if opts.max_uploads == 0u64 || opts.max_uploads > 1000u64 { 1000u64 } else { opts.max_uploads }
-    let selected: Vec<UploadEntry> = Vec.new<UploadEntry>()
-    let result: ListUploadsResult = ListUploadsResult {
-        uploads: selected,
-        prefix: opts.prefix.clone(),
-        delimiter: opts.delimiter.clone(),
-        key_marker: opts.key_marker.clone(),
-        upload_id_marker: opts.upload_id_marker.clone(),
-        next_key_marker: "",
-        next_upload_id_marker: "",
-        max_uploads: max_uploads,
-        is_truncated: false,
-    }
-    let last_key: str = ""
-    let last_upload_id: str = ""
-    for i in 0..uploads.len() {
-        let u: UploadEntry = clone_upload(uploads[i])
-        if opts.key_marker != "" {
-            if u.key < opts.key_marker {
-                continue
-            }
-            if u.key == opts.key_marker && opts.upload_id_marker != "" && u.upload_id <= opts.upload_id_marker {
-                continue
-            }
-        }
-        if result.uploads.len() >= max_uploads {
-            result.is_truncated = true
-            if last_key != "" {
-                result.next_key_marker = last_key.clone()
-                result.next_upload_id_marker = last_upload_id.clone()
-            } else {
-                result.next_key_marker = u.key.clone()
-                result.next_upload_id_marker = u.upload_id.clone()
-            }
-            break
-        }
-        result.uploads.push(UploadEntry {
-            upload_id: u.upload_id.clone(),
-            bucket: u.bucket.clone(),
-            key: u.key.clone(),
-            initiated: u.initiated.clone(),
-            content_type: u.content_type.clone(),
-            metadata: clone_pairs(u.metadata),
-            checksum_algorithm: u.checksum_algorithm.clone(),
-            checksum_value: u.checksum_value.clone(),
-            parts: Vec.new<PartEntry>(),
-        })
-        last_key = u.key.clone()
-        last_upload_id = u.upload_id.clone()
-    }
-    Result<ListUploadsResult, StoreError>.Ok(result)
-}
-
-@derive(Copy)
-pub struct Usage { bytes: u64, objects: u64 }
-
-pub fn Usage.bytes(u: Usage) -> u64 { u.bytes }
-pub fn Usage.objects(u: Usage) -> u64 { u.objects }
-
-pub fn scan_object_usage(s: StoreState, bucket: str) -> Result<Usage, StoreError> {
-    validate_bucket_name(bucket)?
-    let bi: u64 = bucket_index_or_fail(s, bucket)?
-    let bytes: u64 = 0u64
-    let objects: u64 = s.buckets[bi].objects.len()
-    for i in 0..s.buckets[bi].objects.len() {
-        bytes += s.buckets[bi].objects[i].meta.size
-    }
-    Result<Usage, StoreError>.Ok(Usage { bytes, objects })
-}
-
-
-
-pub fn precheck_put(s: StoreState, bucket: str, key: str) -> Result<(), StoreError> {
-    validate_bucket_name(bucket)?
-    validate_key(key)?
-    if find_bucket(s, bucket) is .None {
-        return Result<(), StoreError>.Err(StoreError { code: "BucketNotFound", message: "bucket not found" })
-    }
-    Result<(), StoreError>.Ok(())
 }

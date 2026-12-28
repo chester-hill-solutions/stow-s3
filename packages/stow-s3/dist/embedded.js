@@ -1,3 +1,4 @@
+import { DisposalFailure, takeClose } from "./runtime-failure.js";
 import { base64Alphabet, bytesToBase64 } from "./embedded-base64.js";
 export const EMBEDDED_PROTOCOL_VERSION = 1;
 export const EMBEDDED_BINARY_PROTOCOL_VERSION = 2;
@@ -174,10 +175,17 @@ export class EmbeddedStow {
         this.invoke({ op: "reset" });
     }
     close() {
-        if (this.closed) {
+        if (this.closed)
             return;
+        try {
+            this.invoke({ op: "close" });
         }
-        this.invoke({ op: "close" });
+        catch (error) {
+            if (!(error instanceof DisposalFailure) || !takeClose(error, this.runtimeHandle))
+                throw error;
+            this.closed = true;
+            throw Object.assign(hostFailure(error), { cause: error.cause });
+        }
         this.closed = true;
     }
     invoke(request, data) {
@@ -193,6 +201,10 @@ export class EmbeddedStow {
             throw new EmbeddedStowError("closed", "embedded runtime is closed");
         }
     }
+}
+function hostFailure(error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return new EmbeddedStowError("host_error", `embedded host call failed: ${message}`);
 }
 function invoke(host, request, data) {
     const version = host.callBinary === undefined ? EMBEDDED_PROTOCOL_VERSION : EMBEDDED_BINARY_PROTOCOL_VERSION;
@@ -210,8 +222,9 @@ function invoke(host, request, data) {
         }
     }
     catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        throw new EmbeddedStowError("host_error", `embedded host call failed: ${message}`);
+        if (error instanceof DisposalFailure && request.op === "close")
+            throw error;
+        throw hostFailure(error);
     }
     return decodeEmbeddedResponse(parsed, version, payload, request.op);
 }

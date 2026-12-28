@@ -1,0 +1,93 @@
+/// Bounded object browser pages and live object resource links.
+namespace stow_blood;
+
+priv fn mcp_object_uri(bucket: str, key: str) -> str {
+    let encoded: str = std.enc.base64_str(std.bytes.of_str(key), std.enc.Base64.UrlNoPad)
+    "stow://objects/${bucket}/${encoded}"
+}
+
+priv fn mcp_browser_item_json(meta: ObjectMeta, bucket: str) -> str {
+    let mime: str = if meta.content_type != "" { meta.content_type.clone() } else { "application/octet-stream" }
+    let out: str = "{\"type\":\"resource_link\",\"uri\":"
+    out.push(json_string(mcp_object_uri(bucket, meta.key)))
+    out.push(",\"name\":")
+    out.push(json_string(meta.key))
+    out.push(",\"mimeType\":")
+    out.push(json_string(mime))
+    out.push(",\"size\":${meta.size}}")
+    out
+}
+
+priv fn mcp_browser_resources(enabled: bool) -> str {
+    if !enabled { return "{\"resources\":[]}" }
+    "{\"resources\":[{\"uri\":\"ui://stow/browser-v1\",\"name\":\"Stow bucket browser\",\"mimeType\":\"text/html;profile=mcp-app\"}]}"
+}
+
+priv fn mcp_browser_templates(enabled: bool) -> str {
+    if !enabled { return "{\"resourceTemplates\":[]}" }
+    "{\"resourceTemplates\":[{\"uriTemplate\":\"stow://objects/{bucket}/{key}\",\"name\":\"Configured bucket object\",\"description\":\"Bounded current object contents; the key is an opaque base64url identifier.\"}]}"
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpBrowserArgs {
+    @std.Json(default: true) prefix: str,
+    @std.Json(default: true) cursor: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpMentionArgs { query: str }
+
+priv fn mcp_browser_call(store: Store, config: McpObjectConfig, name: str, args: std.json.Cursor) -> McpObjectReply {
+    if !config.browser { return mcp_refusal("invalid") }
+    let mentions = name == "stow_object_mentions"
+    let input = if mentions {
+        let query = args.decode<McpMentionArgs>() ?? return mcp_refusal("invalid")
+        McpBrowserArgs { prefix: query.query, cursor: "" }
+    } else {
+        args.decode<McpBrowserArgs>() ?? return mcp_refusal("invalid")
+    }
+    if input.prefix.len() > 1024 || input.cursor.len() > 4096 { return mcp_refusal("invalid") }
+    let opts = ListOptions { prefix: input.prefix, delimiter: "", continuation_token: input.cursor, max_keys: 50, start_after: "" }
+    let page = store.list_objects(config.bucket, opts).ok() ?? return mcp_refusal("unavailable")
+    let out = "{"
+    if !mentions { out.push("\"bucket\":${json_string(config.bucket)},") }
+    out.push("\"items\":[")
+    for i in 0..page.objects.len() {
+        if i != 0 { out.push(",") }
+        out.push(mcp_browser_item_json(page.objects[i], config.bucket))
+    }
+    out.push("]")
+    if !mentions {
+        out.push(",\"truncated\":${json_bool(page.is_truncated)}")
+        if page.is_truncated && page.next_continuation_token != "" {
+            out.push(",\"next_cursor\":${json_string(page.next_continuation_token)}")
+        }
+        out.push(",\"max_bytes\":${config.max_object_bytes}")
+    }
+    out.push("}")
+    McpObjectReply { browser_page: out }
+}
+
+priv fn mcp_object_preview(store: Store, config: McpObjectConfig, uri: str) -> Option<str> needs { std.sys.Fs } {
+    let prefix = "stow://objects/${config.bucket}/"
+    if !uri.starts_with(prefix) || uri.len() > 2048 { return .None }
+    let decoded = std.enc.base64_decode_vec(std.bytes.of_str(uri[prefix.len()..uri.len()]), std.enc.Base64.UrlNoPad) ?? return .None
+    let key = std.text.from_utf8(decoded) ?? return .None
+    if validate_key(key).is_err() || mcp_object_uri(config.bucket, key) != uri { return .None }
+    let meta = store.head_object(config.bucket, key).ok() ?? return .None
+    let entry = mcp_selected_body(store, config, key, meta).ok() ?? return .None
+    let mime = if meta.content_type != "" { meta.content_type } else { "application/octet-stream" }
+    let text = (mime.starts_with("text/") || mime == "application/json") && std.bytes.is_valid_utf8(entry.data)
+    let out = "{\"contents\":[{\"uri\":${json_string(uri)},\"mimeType\":${json_string(mime)}"
+    if text && !entry.data.is_empty() {
+        out.push(",\"text\":")
+        out.push(json_string(std.text.from_utf8_lossy(entry.data)))
+    } else {
+        out.push(",\"blob\":")
+        out.push(json_string(std.enc.base64_str(entry.data, std.enc.Base64.Standard)))
+    }
+    out.push("}]}")
+    .Some(move out)
+}

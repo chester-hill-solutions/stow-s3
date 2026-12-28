@@ -34,8 +34,6 @@ func (i *Instance) CreateMultipartUpload(ctx context.Context, bucket, key string
 	if err != nil {
 		return nil, err
 	}
-	// A target that already holds a reservation has spent its object slot, so
-	// only a first upload for a missing object needs room for one.
 	needsObjectSlot := !exists && !i.hasTargetReservation(target)
 	if needsObjectSlot && !i.objectQuotaFits(target, 1) {
 		return nil, ErrQuotaExceeded
@@ -189,9 +187,13 @@ func (i *Instance) completeThroughStore(ctx context.Context, uploadID string, pa
 	return checksummer.CompleteMultipartUploadWithChecksum(ctx, uploadID, parts, claim)
 }
 
+func confirmedUploadMissing(err error) bool {
+	return storage.IsOnly(err, storage.ErrUploadNotFound)
+}
+
 func (i *Instance) reconcileCompletionError(ctx context.Context, uploadID string, cause error) error {
 	_, err := i.multipartStore.GetMultipartUpload(ctx, uploadID)
-	if errors.Is(err, storage.ErrUploadNotFound) && !errors.Is(err, storage.ErrMutationCommitted) {
+	if confirmedUploadMissing(err) {
 		i.removeUpload(uploadID, true)
 		return cause
 	}
@@ -273,7 +275,7 @@ func (i *Instance) reconcileMissingMultipartUpload(ctx context.Context, uploadID
 		return
 	}
 	_, err := i.multipartStore.GetMultipartUpload(ctx, uploadID)
-	if !errors.Is(err, storage.ErrUploadNotFound) || errors.Is(err, storage.ErrMutationCommitted) {
+	if !confirmedUploadMissing(err) {
 		return
 	}
 	_, err = i.quotaStore().HeadObject(ctx, bucket, key)
@@ -300,6 +302,7 @@ func (i *Instance) ListMultipartUploads(ctx context.Context, bucket string, opts
 		return nil, err
 	}
 	clone := *result
+	clone.CommonPrefixes = append([]string(nil), result.CommonPrefixes...)
 	clone.Uploads = append([]storage.MultipartUpload(nil), result.Uploads...)
 	return &clone, nil
 }

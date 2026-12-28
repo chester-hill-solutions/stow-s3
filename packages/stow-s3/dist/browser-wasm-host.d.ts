@@ -1,6 +1,7 @@
 import type { AsyncWasmBridge } from "./wasm-bridge.js";
 import { WorkerEmbeddedHost, type WorkerHostOptions } from "./worker-host.js";
 export interface BrowserWasmOptions {
+    /** Legacy modules remain usable for memory stores; openHost requires writer and close reporting v1. */
     wasmUrl?: string | URL;
     /** Ignored compatibility option; Blood WASM needs no separate runtime JS asset. */
     runtimeUrl?: string | URL;

@@ -12,16 +12,8 @@ import (
 	"github.com/chester-hill-solutions/stow-s3/internal/storage"
 )
 
-// handleGetBucketLocation answers ?location.
-//
-// It existed as a 400, which is the one status an SDK cannot recover from: the
-// operation is part of a bucket's own surface, so a client configuring from an existing
-// bucket hits it before anything else works, and "Invalid request" names neither the
-// operation nor the fix.
-//
-// The answer is the empty string, which is what S3 returns for us-east-1 and what every
-// SDK reads as the default region. There is one region here and it is not
-// configurable, so a fixed value is the honest answer.
+// SDKs probe ?location when attaching to an existing bucket. S3 uses the
+// empty location constraint for us-east-1, Stow's only region.
 func (s *Server) handleGetBucketLocation(ctx context.Context, w http.ResponseWriter, r *http.Request, bucket string) {
 	if _, err := s.store.HeadBucket(ctx, bucket); err != nil {
 		writeError(w, r, mapStorageError(err, "/"+bucket))
@@ -108,13 +100,9 @@ func (s *Server) handleListObjectsV2(ctx context.Context, w http.ResponseWriter,
 	encodeURL := encodingType == "url"
 	respPrefix := prefix
 	respDelimiter := delimiter
-	respContinuation := result.ContinuationToken
-	respNextContinuation := result.NextContinuationToken
 	if encodeURL {
 		respPrefix = urlEncodeKey(respPrefix)
 		respDelimiter = urlEncodeKey(respDelimiter)
-		respContinuation = urlEncodeKey(respContinuation)
-		respNextContinuation = urlEncodeKey(respNextContinuation)
 	}
 	resp := listBucketResult{
 		Xmlns:                 xmlNS,
@@ -123,8 +111,8 @@ func (s *Server) handleListObjectsV2(ctx context.Context, w http.ResponseWriter,
 		KeyCount:              result.KeyCount,
 		MaxKeys:               maxKeys,
 		IsTruncated:           result.IsTruncated,
-		ContinuationToken:     respContinuation,
-		NextContinuationToken: respNextContinuation,
+		ContinuationToken:     result.ContinuationToken,
+		NextContinuationToken: result.NextContinuationToken,
 		Delimiter:             respDelimiter,
 	}
 	if encodeURL {

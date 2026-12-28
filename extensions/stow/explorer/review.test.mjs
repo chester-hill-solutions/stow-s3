@@ -53,7 +53,7 @@ export const reviews = {
     assert.equal(readFileSync(join(restored, 'README.md'), 'utf8'), 'Next version');
     assert.equal(readFileSync(join(root, 'README.md'), 'utf8'), 'Working version');
   },
-  async references({ page, button, workspace, registry, binary, first, write }) {
+  async references({ page, button, workspace, registry, binary, first, write, shot }) {
     await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
     async function copy() {
       await button('README.md').click();
@@ -65,6 +65,7 @@ export const reviews = {
     await page.getByTitle(first).click();
     const saved = await copy();
     assert.match(saved, new RegExp(`/checkpoints/${first}/files/`));
+    await shot('saved');
     write('README.md', 'New working version');
     function resolve(uri, ...flags) {
       const input =
@@ -90,7 +91,7 @@ export const reviews = {
     assert.equal(resolve(live), 'New working version');
     assert.equal(resolve(saved, '--checkpoint-id', first), 'First version');
   },
-  async cleanup({ page, registry, workspace, command, root, first, button }) {
+  async cleanup({ page, registry, workspace, command, root, first, button, shot }) {
     const details = page.getByText('Before cleanup');
     await details.click();
     await page.getByText(/Associated checkpoints: 2/).waitFor();
@@ -99,6 +100,7 @@ export const reviews = {
     renameSync(root, moved);
     await button('Refresh storage').click();
     await page.getByText(/Check the path before pruning/).waitFor();
+    await shot('missing');
     const list = () => command('list', '--registry-dir', registry).results;
     assert.equal(list()[0].readable, false);
     assert.ok(existsSync(saved));

@@ -106,6 +106,12 @@ priv fn xml_field(mut doc: MutationXml, stack: Vec<str>, value: str) -> bool {
         let parent = xml_local(stack[1])
         if parent == "Object" && field == "Key" {
             doc.keys[doc.keys.len() - 1] = value.clone()
+        } else if parent == "Part" && field.starts_with("Checksum") {
+            let alg = field[8..field.len()]
+            let i = doc.parts.len() - 1
+            if !checksum_supported(alg) || alg != normalize_algorithm(alg) || value == "" || doc.parts[i].checksum_value != "" { return false }
+            doc.parts[i].checksum_algorithm = alg.clone()
+            doc.parts[i].checksum_value = value.clone()
         } else if parent == "Part" && field == "ETag" {
             doc.parts[doc.parts.len() - 1].etag = value.clone()
         } else if parent == "Part" && field == "PartNumber" {

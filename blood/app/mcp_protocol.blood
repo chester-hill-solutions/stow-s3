@@ -1,0 +1,495 @@
+/// MCP tool schemas, result envelopes and JSON-RPC encoding.
+namespace stow_blood;
+
+/// Read only the new bytes in each chunk. Refuse a long line before copying
+/// it, including when the peer never sends the terminating newline.
+priv const MCP_OBJECT_LINE_LIMIT: u64 = 1_048_576
+priv const MCP_FRAME_LIMIT: u64 = 4_194_304
+
+priv enum McpFrame { Partial, Complete, Oversized }
+
+priv fn mcp_next_frame(mut buffer: std.bytes.Bytes, bytes: [u8], mut pos: u64, limit: u64) -> McpFrame {
+    let begin = pos
+    while pos < bytes.len && bytes[pos] != 10 { pos += 1 }
+    if buffer.len() + (pos - begin) > limit { return .Oversized }
+    buffer.push_bytes(bytes[begin..pos])
+    if pos == bytes.len { return .Partial }
+    pos += 1
+    .Complete
+}
+
+/// Only a correlated JSON-RPC request may perform an object operation. Keep
+/// enough room to echo its ID alongside a minimal post-commit refusal.
+priv const MCP_REPLY_RESERVE: u64 = 1024
+
+/// Byte offsets keep borrowed parameters valid as the cursor advances.
+priv struct McpRequest {
+    id: str = "",
+    method: str = "",
+    params_begin: u64 = 0,
+    params_end: u64 = 0,
+}
+
+priv fn mcp_parse_request(line: [u8]) -> Option<McpRequest> fails { std.json.Bad } {
+    let object = std.json.Cursor.new(line)
+    let request = McpRequest {}
+    let version = false
+    loop {
+        let .Some(field) = object.next_field()? else { break }
+        match field.key_str()? {
+            "jsonrpc" => {
+                if version || field.value.as_str()? != "2.0" { return .None }
+                version = true
+            },
+            "method" => {
+                if request.method != "" { return .None }
+                request.method = field.value.as_str()?
+                if request.method == "" { return .None }
+            },
+            "params" => {
+                if request.params_end != 0 { return .None }
+                let size = field.value.raw()?.len
+                request.params_end = object.offset()
+                request.params_begin = request.params_end - size
+            },
+            "id" => {
+                if request.id != "" { return .None }
+                match field.value.kind()? {
+                    .Str => {},
+                    .Number => { let _ = field.value.as_i64()? },
+                    _ => return .None,
+                }
+                let raw = field.value.raw()?
+                if raw.len > MCP_MAX_RESPONSE_BYTES - MCP_REPLY_RESERVE { return .None }
+                request.id = std.text.from_utf8_lossy(raw)
+            },
+            _ => {},
+        }
+    }
+    if !version || request.method == "" || std.json.skip_ws(line, object.offset()) != line.len { return .None }
+    if request.method.starts_with("notifications/") && request.id != "" { return .None }
+    .Some(move request)
+}
+
+priv fn mcp_call_fields(params: [u8]) -> Option<(str, std.json.Cursor)> fails { std.json.Bad } {
+    let object = std.json.Cursor.new(params)
+    let name = ""
+    let args: Option<std.json.Cursor> = .None
+    loop {
+        let .Some(field) = object.next_field()? else { break }
+        match field.key_str()? {
+            "name" => {
+                if name != "" { return .None }
+                name = field.value.as_str()?
+                if name == "" { return .None }
+            },
+            "arguments" => {
+                if args.is_some() || !(field.value.kind()? is .Object) { return .None }
+                let size = field.value.raw()?.len
+                let end = object.offset()
+                args = .Some(std.json.Cursor.new(params[end - size..end]))
+            },
+            _ => {},
+        }
+    }
+    if name == "" { return .None }
+    .Some((name, args ?? std.json.Cursor.new(b"{}")))
+}
+
+/// Both profiles use the explicit token first. A blank CLI value made of
+/// whitespace is a configuration error, even when the environment has a token.
+priv fn mcp_token(raw: str) -> Option<str> needs { std.sys.Env, std.sys.Stdio } {
+    if raw == "" { return .Some(std.text.trim(std.sys.Env.var("STOW_MCP_TOKEN") ?? "")) }
+    let token = std.text.trim(raw)
+    if token != "" { return .Some(move token) }
+    std.sys.Stdio.eprintln("mcp: --mcp-token must not contain only whitespace")
+    .None
+}
+
+@derive(Copy)
+priv enum McpProfile { Objects(bool), Workspace }
+
+priv fn mcp_initialize(params: std.json.Cursor, profile: McpProfile) -> str {
+    let requested = mcp_arg_str(params, "protocolVersion")
+    let protocol = if requested == "" { "2025-11-25" } else { requested }
+    let result = "{\"protocolVersion\":${json_string(protocol)},\"capabilities\":{\"tools\":{\"listChanged\":false}"
+    match profile {
+        .Workspace => result.push(",\"resources\":{}"),
+        .Objects(browser) => if browser { result.push(",\"resources\":{\"listChanged\":false}") },
+    }
+    let name = if profile is .Workspace { "stow-storage" } else { "stow-objects" }
+    result.push("},\"serverInfo\":{\"name\":\"${name}\",\"version\":\"1\"},\"instructions\":")
+    result.push(json_string(if profile is .Workspace { WORKSPACE_GUIDE } else { MCP_OBJECT_GUIDE }))
+    result.push("}")
+    result
+}
+
+priv fn mcp_error_message(code: str) -> str {
+    if code == "denied" { return "object operation denied" }
+    if code == "unavailable" { return "object operation unavailable" }
+    if code == "conflict" || code == "request_conflict" || code == "not_found"
+        || code == "not_committed" || code == "retention_full" || code == "quota_exceeded"
+        || code == "unsupported" {
+        return "object operation ${code}"
+    }
+    "object request ${code}"
+}
+
+priv fn mcp_map_store_code(code: str) -> str {
+    if code == "ObjectNotFound" { return "not_found" }
+    if code == "SaveConflict" { return "conflict" }
+    if code == "SaveRequestConflict" { return "request_conflict" }
+    if code == "SaveRequestNotFound" { return "not_found" }
+    if code == "SaveRequestNotCommitted" { return "not_committed" }
+    if code == "SaveRequestFull" { return "retention_full" }
+    if code == "QuotaExceeded" { return "quota_exceeded" }
+    if code == "InvalidSaveCondition" || code == "InvalidSaveRequest" || code == "InvalidKey" || code == "InvalidBucketName" {
+        return "invalid"
+    }
+    "unavailable"
+}
+
+priv fn mcp_pairs_json(pairs: Vec<MetaPair>) -> str {
+    let out: str = "{"
+    let first: bool = true
+    for p in pairs {
+        if !first { out.push(",") }
+        first = false
+        out.push(json_string(p.key))
+        out.push(":")
+        out.push(json_string(p.value))
+    }
+    out.push("}")
+    out
+}
+
+priv fn mcp_object_json(meta: ObjectMeta, data_base64: str, include_data: bool) -> str {
+    let out: str = "{\"key\":"
+    out.push(json_string(meta.key))
+    out.push(",\"size\":${meta.size}")
+    out.push(",\"etag\":")
+    out.push(json_string(meta.etag))
+    if meta.content_type != "" {
+        out.push(",\"content_type\":")
+        out.push(json_string(meta.content_type))
+    }
+    if meta.metadata.len() > 0u64 {
+        out.push(",\"metadata\":")
+        out.push(mcp_pairs_json(meta.metadata))
+    }
+    out.push(",\"last_modified\":")
+    out.push(json_string(meta.last_modified))
+    if include_data {
+        out.push(",\"data_base64\":")
+        out.push(json_string(data_base64))
+    }
+    out.push("}")
+    out
+}
+
+/// The five object tools use one versioned result shape. Preserve the outcome
+/// and observation identity until both copies of the result have been encoded.
+priv struct McpObjectReply {
+    outcome: str = "ok",
+    object_json: str = "",
+    token: str = "",
+    absent: bool = false,
+    replayed: bool = false,
+    released: bool = false,
+    capabilities: str = "",
+    error_code: str = "",
+    browser_page: str = "",
+}
+
+priv fn mcp_refusal(code: str, outcome: str = "unknown", replayed: bool = false) -> McpObjectReply {
+    McpObjectReply { outcome: outcome.clone(), error_code: code.clone(), replayed }
+}
+
+priv fn mcp_reply_body(reply: McpObjectReply) -> str {
+    if reply.browser_page != "" { return reply.browser_page.clone() }
+    let out = "{\"version\":1,\"outcome\":"
+    out.push(json_string(reply.outcome))
+    let available = reply.error_code == ""
+    out.push(",\"available\":${json_bool(available)}")
+    if reply.object_json != "" {
+        out.push(",\"object\":")
+        out.push(reply.object_json)
+    }
+    if reply.token != "" {
+        out.push(",\"observation_token\":")
+        out.push(json_string(reply.token))
+    }
+    out.push(",\"absent\":${json_bool(reply.absent)},\"replayed\":${json_bool(reply.replayed)}")
+    if reply.released { out.push(",\"released\":true") }
+    if reply.capabilities != "" {
+        out.push(",\"capabilities\":")
+        out.push(reply.capabilities)
+    }
+    if reply.error_code != "" {
+        out.push(",\"error\":{\"code\":")
+        out.push(json_string(reply.error_code))
+        out.push(",\"message\":")
+        out.push(json_string(mcp_error_message(reply.error_code)))
+        out.push("}")
+    }
+    out.push("}")
+    out
+}
+
+/// Browser schemas describe only successful pages or launch descriptors.
+/// A refusal keeps its JSON text and isError without an invalid structured copy.
+@derive(Copy)
+priv enum McpReplyKind { Success, Refusal, FileRefusal, BrowserRefusal }
+
+priv fn mcp_refusal_kind(name: str) -> McpReplyKind {
+    match name {
+        "stow_browser" | "stow_object_mentions" | "stow_workspace_browser" => .BrowserRefusal,
+        _ if name.starts_with("stow_workspace_file_") => .FileRefusal,
+        _ => .Refusal,
+    }
+}
+
+priv fn mcp_tool_response(mut obs: McpObservations, id: str, reply: McpObjectReply, refusal: McpReplyKind) -> str {
+    let kind: McpReplyKind = if reply.error_code != "" { refusal } else { .Success }
+    if mcp_bounded_tool(id, mcp_reply_body(reply), kind) is .Some(response) { return response }
+    if reply.token != "" { mcp_remove_token(mut obs, reply.token) }
+    let minimal = mcp_refusal("response_too_large", reply.outcome, reply.replayed)
+    mcp_encode_tool(id, mcp_reply_body(minimal), refusal)
+}
+
+/// Normal replies include two copies, one escaped. Skip impossible envelopes
+/// before escaping; only the final encoding decides whether a candidate fits.
+priv fn mcp_bounded_tool(id: str, body: str, kind: McpReplyKind) -> Option<str> {
+    if body.len() > MCP_MAX_RESPONSE_BYTES / 2 { return .None }
+    let response = mcp_encode_tool(id, body, kind)
+    if response.len() > MCP_MAX_RESPONSE_BYTES { return .None }
+    .Some(move response)
+}
+
+priv fn mcp_encode_tool(id_raw: str, result_body: str, kind: McpReplyKind) -> str {
+    let out: str = "{\"jsonrpc\":\"2.0\",\"id\":"
+    out.push(id_raw)
+    out.push(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":")
+    out.push(json_string(result_body))
+    out.push("}]")
+    if !(kind is .BrowserRefusal) {
+        out.push(",\"structuredContent\":")
+        out.push(result_body)
+    }
+    out.push(",\"isError\":${json_bool(!(kind is .Success))}}}")
+    out
+}
+
+priv fn mcp_simple_result(id_raw: str, result_json: str) -> str {
+    let out: str = "{\"jsonrpc\":\"2.0\",\"id\":"
+    out.push(id_raw)
+    out.push(",\"result\":")
+    out.push(result_json)
+    out.push("}")
+    out
+}
+
+priv fn mcp_json_error_response(id_raw: str, code: i64, message: str) -> str {
+    let out: str = "{\"jsonrpc\":\"2.0\",\"id\":"
+    out.push(id_raw)
+    out.push(",\"error\":{\"code\":${code},\"message\":")
+    out.push(json_string(message))
+    out.push("}}")
+    out
+}
+
+priv fn mcp_arg_str(args: std.json.Cursor, key: str) -> str {
+    args.str_or(key, "") ?? ""
+}
+
+priv fn mcp_arg_bool(args: std.json.Cursor, key: str) -> bool {
+    args.bool_or(key, false) ?? false
+}
+
+priv fn mcp_capabilities_json(config: McpObjectConfig) -> str {
+    let out: str = "{\"backend\":\"filesystem\",\"persistent\":true,\"guarded_saves\":true,\"durable_save_requests\":true,\"read_only\":${json_bool(config.read_only)},\"max_object_bytes\":${config.max_object_bytes},\"max_observations\":${config.max_observations},\"observation_ttl_seconds\":900,\"max_response_bytes\":${MCP_MAX_RESPONSE_BYTES},\"max_tool_arguments_bytes\":${MCP_MAX_RESPONSE_BYTES},\"max_concurrent_calls\":8}"
+    out
+}
+
+priv const MCP_OBJECT_OUTPUT: str = "\"outputSchema\":{\"type\":\"object\",\"properties\":{\"version\":{\"type\":\"integer\"},\"outcome\":{\"type\":\"string\"},\"available\":{\"type\":\"boolean\"},\"object\":{\"type\":[\"null\",\"object\"],\"properties\":{\"key\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"etag\":{\"type\":\"string\"},\"content_type\":{\"type\":\"string\"},\"metadata\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"last_modified\":{\"type\":\"string\"},\"data_base64\":{\"type\":\"string\"}},\"required\":[\"key\",\"size\",\"etag\",\"last_modified\"],\"additionalProperties\":false},\"observation_token\":{\"type\":\"string\"},\"absent\":{\"type\":\"boolean\"},\"replayed\":{\"type\":\"boolean\"},\"released\":{\"type\":\"boolean\"},\"capabilities\":{\"type\":[\"null\",\"object\"],\"properties\":{\"backend\":{\"type\":\"string\"},\"persistent\":{\"type\":\"boolean\"},\"guarded_saves\":{\"type\":\"boolean\"},\"durable_save_requests\":{\"type\":\"boolean\"},\"read_only\":{\"type\":\"boolean\"},\"max_object_bytes\":{\"type\":\"integer\"},\"max_observations\":{\"type\":\"integer\"},\"observation_ttl_seconds\":{\"type\":\"integer\"},\"max_response_bytes\":{\"type\":\"integer\"},\"max_tool_arguments_bytes\":{\"type\":\"integer\"},\"max_concurrent_calls\":{\"type\":\"integer\"}},\"required\":[\"backend\",\"persistent\",\"guarded_saves\",\"durable_save_requests\",\"read_only\",\"max_object_bytes\",\"max_observations\",\"observation_ttl_seconds\",\"max_response_bytes\",\"max_tool_arguments_bytes\",\"max_concurrent_calls\"],\"additionalProperties\":false},\"error\":{\"type\":[\"null\",\"object\"],\"properties\":{\"code\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}},\"required\":[\"code\",\"message\"],\"additionalProperties\":false}},\"required\":[\"version\",\"outcome\",\"available\",\"absent\",\"replayed\"],\"additionalProperties\":false"
+
+priv fn mcp_tools_json(browser: bool) -> str {
+    let out: str = "{\"tools\":["
+    out.push("{\"name\":\"stow_object_read_for_save\",\"title\":\"Read an object for saving\",\"description\":\"Read one object's bytes and metadata from the configured bucket and return a short-lived comparison token. Use it before a guarded save, or to check what a key contains; do not use it to browse the bucket, which stow_browser pages by prefix. The token expires, so save promptly. Returns outcome observed, base64 bytes, ETag and observation_token; refusals carry a next step.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"}},\"required\":[\"key\"],\"additionalProperties\":false},\"annotations\":{\"title\":\"Read an object for saving\",\"readOnlyHint\":true,\"openWorldHint\":false},${MCP_OBJECT_OUTPUT}}},")
+    out.push("{\"name\":\"stow_object_save\",\"title\":\"Save an object\",\"description\":\"Save one object using the observation token from stow_object_read_for_save, or replace true to overwrite deliberately. Persist request_key before calling: retrying with the same key returns the original receipt instead of a second write, and that is the only safe retry. Do not reuse a key for a different body or path. Returns outcome committed, not_committed or unknown, metadata, and a next step on refusal.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"data_base64\":{\"type\":\"string\"},\"content_type\":{\"type\":\"string\"},\"metadata\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"observation_token\":{\"type\":\"string\"},\"replace\":{\"type\":\"boolean\"},\"request_key\":{\"type\":\"string\"}},\"required\":[\"key\",\"data_base64\",\"request_key\"],\"additionalProperties\":false},\"annotations\":{\"title\":\"Save an object\",\"destructiveHint\":true,\"openWorldHint\":false},${MCP_OBJECT_OUTPUT}}},")
+    out.push("{\"name\":\"stow_object_resolve_save\",\"title\":\"Resolve an object save\",\"description\":\"Return the retained result of an earlier object save, identified by its original request key. Use it after a timeout, a dropped reply or outcome unknown; never use it to start a new save. It is safe to call repeatedly. Returns the same receipt with replayed true.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"request_key\":{\"type\":\"string\"}},\"required\":[\"key\",\"request_key\"],\"additionalProperties\":false},\"annotations\":{\"title\":\"Resolve an object save\",\"readOnlyHint\":true,\"openWorldHint\":false},${MCP_OBJECT_OUTPUT}}},")
+    out.push("{\"name\":\"stow_object_release_observation\",\"title\":\"Release an object observation\",\"description\":\"Release a live object observation token and stop counting it against the observation limit. Use it when the edit will not happen; an unknown or expired token is an error. Saved receipts are unaffected.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"observation_token\":{\"type\":\"string\"}},\"required\":[\"observation_token\"],\"additionalProperties\":false},\"annotations\":{\"title\":\"Release an object observation\",\"destructiveHint\":false,\"openWorldHint\":false},${MCP_OBJECT_OUTPUT}}},")
+    out.push("{\"name\":\"stow_object_capabilities\",\"title\":\"Inspect object capabilities\",\"description\":\"Report the configured object profile: allowed bucket, byte and object bounds, observation limits and whether saves are enabled. Use it when a call was refused for a bound you do not know. Read-only, and it does not disclose host paths.\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false},\"annotations\":{\"title\":\"Inspect object capabilities\",\"readOnlyHint\":true,\"openWorldHint\":false},${MCP_OBJECT_OUTPUT}}}")
+    if browser {
+        out.push(",{\"name\":\"stow_browser\",\"title\":\"Stow bucket browser\",\"description\":\"Browse a bounded page in the configured bucket by key prefix. This browser never saves or deletes objects.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"prefix\":{\"type\":\"string\"},\"cursor\":{\"type\":\"string\"}},\"additionalProperties\":false},\"annotations\":{\"title\":\"Stow bucket browser\",\"readOnlyHint\":true,\"openWorldHint\":false},\"outputSchema\":{\"type\":\"object\",\"properties\":{\"bucket\":{\"type\":\"string\"},\"items\":{\"type\":[\"null\",\"array\"],\"items\":{\"type\":\"object\",\"properties\":{\"type\":{\"type\":\"string\"},\"uri\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"mimeType\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"}},\"required\":[\"type\",\"uri\",\"name\",\"mimeType\",\"size\"],\"additionalProperties\":false}},\"truncated\":{\"type\":\"boolean\"},\"next_cursor\":{\"type\":\"string\"},\"max_bytes\":{\"type\":\"integer\"}},\"required\":[\"bucket\",\"items\",\"truncated\",\"max_bytes\"],\"additionalProperties\":false}}")
+        out.push(",{\"name\":\"stow_object_mentions\",\"title\":\"Find object mentions\",\"description\":\"Find up to 50 object references by key prefix in the configured bucket.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"],\"additionalProperties\":false},\"outputSchema\":{\"type\":\"object\",\"properties\":{\"items\":{\"type\":[\"null\",\"array\"],\"items\":{\"type\":\"object\",\"properties\":{\"type\":{\"type\":\"string\"},\"uri\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},\"mimeType\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"}},\"required\":[\"type\",\"uri\",\"name\",\"mimeType\",\"size\"],\"additionalProperties\":false}}},\"required\":[\"items\"],\"additionalProperties\":false},\"annotations\":{\"title\":\"Find object mentions\",\"readOnlyHint\":true,\"openWorldHint\":false}}")
+    }
+    out.push("]}")
+    out
+}
+
+/// List and admit the same tools. A call reads just its input schema. The
+/// response schemas and human-readable descriptions are only for tools/list.
+@derive(Copy)
+priv enum McpToolScope { Workspace, Editor, Export, Adopt, Browser }
+
+priv struct McpWorkspaceTool {
+    name: str,
+    title: str,
+    description: str,
+    input: str,
+    scope: McpToolScope,
+}
+
+priv const MCP_CAPTURE_INPUT: str = r#"{"type":"object","properties":{"workspace_id":{"type":"string"},"request_key":{"type":"string"},"parent_id":{"type":"string"},"max_bytes":{"type":"integer"},"max_files":{"type":"integer"}},"required":["workspace_id","request_key"],"additionalProperties":false}"#
+priv const MCP_WORKSPACE_OUTPUT: str = r#"{"type":"object","properties":{"version":{"type":"integer"},"outcome":{"type":"string"},"workspace":{"type":["null","object"],"properties":{"workspace_id":{"type":"string"},"directory":{"type":"string"},"bucket":{"type":"string"},"max_checkpoint_bytes":{"type":"integer"},"max_checkpoints":{"type":"integer"},"max_file_bytes":{"type":"integer"}},"required":["workspace_id","directory","bucket","max_checkpoint_bytes","max_checkpoints","max_file_bytes"],"additionalProperties":false},"capture":{"type":["null","object"],"properties":{"checkpoint":{"type":"object","properties":{"version":{"type":"integer"},"objects":{"type":"integer"},"id":{"type":"string"},"workspace_id":{"type":"string"},"parent_id":{"type":"string"},"created":{"type":"string"},"files":{"type":"integer"},"bytes":{"type":"integer"},"excluded":{"type":["null","array"],"items":{"type":"string"}}},"required":["id","workspace_id","parent_id","created","files","bytes","excluded"],"additionalProperties":false},"replayed":{"type":"boolean"},"outcome":{"type":"string"}},"required":["checkpoint","replayed","outcome"],"additionalProperties":false},"checkpoint_id":{"type":"string"},"entries":{"type":["null","array"],"items":{"type":"object","properties":{"object":{"type":["null","object"],"properties":{"bucket":{"type":"string"},"key":{"type":"string"},"payload":{"type":"string"},"size":{"type":"integer"},"sha256":{"type":"string"},"content_type":{"type":"string"},"metadata":{"type":"object","additionalProperties":{"type":"string"}},"checksum_algorithm":{"type":"string"},"checksum_value":{"type":"string"},"checksum_type":{"type":"string"}},"required":["bucket","key","payload","size","sha256","content_type"],"additionalProperties":false},"bucket":{"type":"string"},"object_change":{"type":["null","object"],"properties":{"bucket":{"type":"string"},"key":{"type":"string"},"kind":{"type":"string"},"from":{"type":["null","object"],"properties":{"bucket":{"type":"string"},"key":{"type":"string"},"payload":{"type":"string"},"size":{"type":"integer"},"sha256":{"type":"string"},"content_type":{"type":"string"},"metadata":{"type":"object","additionalProperties":{"type":"string"}},"checksum_algorithm":{"type":"string"},"checksum_value":{"type":"string"},"checksum_type":{"type":"string"}},"required":["bucket","key","payload","size","sha256","content_type"],"additionalProperties":false},"to":{"type":["null","object"],"properties":{"bucket":{"type":"string"},"key":{"type":"string"},"payload":{"type":"string"},"size":{"type":"integer"},"sha256":{"type":"string"},"content_type":{"type":"string"},"metadata":{"type":"object","additionalProperties":{"type":"string"}},"checksum_algorithm":{"type":"string"},"checksum_value":{"type":"string"},"checksum_type":{"type":"string"}},"required":["bucket","key","payload","size","sha256","content_type"],"additionalProperties":false}},"required":["bucket","key","kind"],"additionalProperties":false},"bucket_change":{"type":["null","object"],"properties":{"bucket":{"type":"string"},"kind":{"type":"string"}},"required":["bucket","kind"],"additionalProperties":false},"kind":{"type":"string"},"file":{"type":["null","object"],"properties":{"path":{"type":"string"},"size":{"type":"integer"},"mode":{"type":"integer","minimum":0,"maximum":4294967295},"sha256":{"type":"string"}},"required":["path","size","mode","sha256"],"additionalProperties":false},"change":{"type":["null","object"],"properties":{"path":{"type":"string"},"kind":{"type":"string"},"from":{"type":["null","object"],"properties":{"path":{"type":"string"},"size":{"type":"integer"},"mode":{"type":"integer","minimum":0,"maximum":4294967295},"sha256":{"type":"string"}},"required":["path","size","mode","sha256"],"additionalProperties":false},"to":{"type":["null","object"],"properties":{"path":{"type":"string"},"size":{"type":"integer"},"mode":{"type":"integer","minimum":0,"maximum":4294967295},"sha256":{"type":"string"}},"required":["path","size","mode","sha256"],"additionalProperties":false}},"required":["path","kind"],"additionalProperties":false},"excluded":{"type":"string"}},"required":["kind"],"additionalProperties":false}},"next_cursor":{"type":"string"},"handoff":{"type":["null","object"],"properties":{"version":{"type":"integer"},"workspace_id":{"type":"string"},"checkpoint_id":{"type":"string"},"registry_dir":{"type":"string"},"team":{"type":"string"},"archive":{"type":["null","object"],"properties":{"path":{"type":"string"},"sha256":{"type":"string"},"bytes":{"type":"integer"},"files":{"type":"integer"}},"required":["path","sha256","bytes","files"],"additionalProperties":false}},"required":["version","workspace_id"],"additionalProperties":false},"bundle":{"type":"string"},"origin_checkpoint_id":{"type":"string"},"error":{"type":["null","object"],"properties":{"code":{"type":"string"},"phase":{"type":"string"},"attempts":{"type":"integer"},"retryable":{"type":"boolean"},"message":{"type":"string"}},"required":["code","phase","attempts","retryable","message"],"additionalProperties":false}},"required":["version","outcome"],"additionalProperties":false}"#
+priv const MCP_FILE_OUTPUT: str = r#"{"type":"object","properties":{"version":{"type":"integer"},"outcome":{"type":"string"},"available":{"type":"boolean"},"path":{"type":"string"},"absent":{"type":"boolean"},"data_base64":{"type":["null","string"]},"text":{"type":["null","string"]},"sha256":{"type":"string"},"mode":{"type":["null","integer"],"minimum":0,"maximum":4294967295},"modified":{"type":"string"},"generation":{"type":"string"},"observation_token":{"type":"string"},"expires_at":{"type":"string"},"replayed":{"type":"boolean"},"committed":{"type":"boolean"},"released":{"type":"boolean"},"object":{"type":["null","object"],"properties":{"path":{"type":"string"},"size":{"type":"integer"},"etag":{"type":"string"},"content_type":{"type":"string"},"metadata":{"type":"object","additionalProperties":{"type":"string"}},"last_modified":{"type":"string"}},"required":["path","size","etag","last_modified"],"additionalProperties":false},"error":{"type":["null","object"],"properties":{"code":{"type":"string"},"message":{"type":"string"}},"required":["code","message"],"additionalProperties":false},"next":{"type":"string"}},"required":["version","outcome","available","absent"],"additionalProperties":false}"#
+priv const MCP_BROWSER_OUTPUT: str = r#"{"type":"object","properties":{"mode":{"type":"string"},"overview_uri":{"type":"string"}},"required":["mode","overview_uri"],"additionalProperties":false}"#
+
+priv const MCP_WORKSPACE_TOOLS: [McpWorkspaceTool; 12] = [
+    McpWorkspaceTool {
+        name: "stow_workspace_inspect", scope: .Workspace,
+        title: "Inspect a workspace",
+        description: "Read the registered workspace ID, directory, bucket, checkpoint limits and file size limit. A successful inspection does not check file-save recovery or confirm that the workspace is ready to resume.",
+        input: r#"{"type":"object","properties":{"workspace_id":{"type":"string"}},"required":["workspace_id"],"additionalProperties":false}"#,
+    },
+    McpWorkspaceTool {
+        name: "stow_checkpoint_create", scope: .Workspace,
+        title: "Create a checkpoint",
+        description: "Capture the workspace's current files into a new checkpoint. Persist a random request key before calling and reuse it to reconcile a lost reply instead of capturing again. Stop known writers first: this is a quiescent capture, not a live snapshot. Returns outcome, checkpoint id, file and byte totals, and excluded paths.",
+        input: MCP_CAPTURE_INPUT,
+    },
+    McpWorkspaceTool {
+        name: "stow_checkpoint_resolve", scope: .Workspace,
+        title: "Resolve a checkpoint capture",
+        description: "Return the result of a previous checkpoint capture using its original key and options, without capturing again. Use it after a timeout or an uncertain reply; a missing receipt is not proof that no checkpoint exists. Returns the same result with replayed true.",
+        input: MCP_CAPTURE_INPUT,
+    },
+    McpWorkspaceTool {
+        name: "stow_checkpoint_inspect", scope: .Workspace,
+        title: "Inspect a checkpoint",
+        description: "Inspect bounded pages of a saved checkpoint's entries and excluded paths. Use it to answer what a checkpoint contains before restoring or handing it off; it does not read file contents. Returns one page plus a cursor.",
+        input: r#"{"type":"object","properties":{"checkpoint_id":{"type":"string"},"limit":{"type":"integer"},"cursor":{"type":"string"}},"required":["checkpoint_id"],"additionalProperties":false}"#,
+    },
+    McpWorkspaceTool {
+        name: "stow_checkpoint_diff", scope: .Workspace,
+        title: "Compare checkpoints",
+        description: "Compare two checkpoints in the configured workspace and report added, changed and deleted paths. Use it to summarise what a task changed; it does not compare working files against a checkpoint. Returns the diff document.",
+        input: r#"{"type":"object","properties":{"from_id":{"type":"string"},"to_id":{"type":"string"},"limit":{"type":"integer"},"cursor":{"type":"string"}},"required":["from_id","to_id"],"additionalProperties":false}"#,
+    },
+    McpWorkspaceTool {
+        name: "stow_workspace_file_read_for_save", scope: .Editor,
+        title: "Read a workspace file for saving",
+        description: "Read one file in the configured workspace and return its bytes, digest, mode and a short-lived observation token. Use it before a guarded save, or to see what a tracked file contains; do not use it as a general filesystem reader outside the configured read roots. The token expires, so save promptly and read again if it has. Returns outcome observed with data_base64, text below 64 KiB, sha256 and observation_token; refusals carry a next step.",
+        input: r#"{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}"#,
+    },
+    McpWorkspaceTool {
+        name: "stow_workspace_file_save", scope: .Editor,
+        title: "Save a workspace file",
+        description: "Save exactly one file using the observation token from stow_workspace_file_read_for_save, or replace true to overwrite deliberately. Use it for edits inside the configured write roots; do not use it outside them, and do not retry an uncertain save with a new request key. Persist request_key before calling: retrying with the same key returns the original receipt and never writes twice. Returns outcome committed, not_committed or unknown, the object metadata, and a next step on refusal.",
+        input: r#"{"type":"object","properties":{"path":{"type":"string"},"text":{"type":["null","string"]},"data_base64":{"type":["null","string"]},"request_key":{"type":"string"},"observation_token":{"type":"string"},"replace":{"type":"boolean"}},"required":["path","request_key"],"additionalProperties":false}"#,
+    },
+    McpWorkspaceTool {
+        name: "stow_workspace_file_resolve_save", scope: .Editor,
+        title: "Resolve a workspace file save",
+        description: "Return the retained result of an earlier workspace save by path and request key, without writing anything. Use it after a timeout, a dropped reply or outcome unknown; do not use it to start a new save or to test whether some other request happened. It is safe to call repeatedly. Returns the same receipt with replayed true.",
+        input: r#"{"type":"object","properties":{"path":{"type":"string"},"request_key":{"type":"string"}},"required":["path","request_key"],"additionalProperties":false}"#,
+    },
+    McpWorkspaceTool {
+        name: "stow_workspace_file_release_observation", scope: .Editor,
+        title: "Release a workspace file observation",
+        description: "Release a live observation token so it cannot be used for a save and stops counting against the observation limit. Use it when the edit will not happen; do not release a token you are about to save with. Releasing an unknown or expired token is an error, not a no-op. Returns released true; saved receipts are unaffected.",
+        input: r#"{"type":"object","properties":{"observation_token":{"type":"string"}},"required":["observation_token"],"additionalProperties":false}"#,
+    },
+    McpWorkspaceTool {
+        name: "stow_handoff_export", scope: .Export,
+        title: "Export a handoff bundle",
+        description: "Export a checkpoint into a named, verified bundle under the configured transfer directory. Use it to move work to another machine or archive it; it does not delete the source checkpoint. Returns the bundle path and archive digest, which is what the receiver checks. No automatic retries.",
+        input: r#"{"type":"object","properties":{"workspace_id":{"type":"string"},"checkpoint_id":{"type":"string"},"bundle":{"type":"string"}},"required":["workspace_id","checkpoint_id","bundle"],"additionalProperties":false}"#,
+    },
+    McpWorkspaceTool {
+        name: "stow_handoff_adopt", scope: .Adopt,
+        title: "Adopt a handoff bundle",
+        description: "Adopt a named transfer bundle into a new directory under the configured destination root. Use it on the receiving machine after export; it never runs commands and never overwrites an existing root. Returns the new workspace identity and the adopted checkpoint. The receiver grants storage access.",
+        input: r#"{"type":"object","properties":{"bundle":{"type":"string"},"destination":{"type":"string"},"expect_sha256":{"type":"string"}},"required":["bundle","destination"],"additionalProperties":false}"#,
+    },
+    McpWorkspaceTool {
+        name: "stow_workspace_browser", scope: .Browser,
+        title: "Stow workspace browser",
+        description: "Open the read-only workspace browser through bounded resources. Use it when a human wants to look at the working files; it never edits or saves. Returns a launch descriptor pointing at the workspace overview resource.",
+        input: r#"{"type":"object","additionalProperties":false}"#,
+    },
+]
+
+priv fn mcpw_enabled(scope: McpToolScope, cfg: McpWorkspaceProfileConfig) -> bool {
+    if cfg.resources_only { return false }
+    match scope {
+        .Workspace => true,
+        .Editor => cfg.edit,
+        .Export => cfg.export_root != "",
+        .Adopt => cfg.export_root != "" && cfg.adopt_root != "",
+        .Browser => cfg.browser,
+    }
+}
+
+priv fn mcpw_tools_json(cfg: McpWorkspaceProfileConfig) -> str {
+    let out = "{\"tools\":["
+    let first = true
+    for tool in MCP_WORKSPACE_TOOLS {
+        if !mcpw_enabled(tool.scope, cfg) { continue }
+        if !first { out.push(",") }
+        first = false
+        out.push("{\"name\":${json_string(tool.name)},\"title\":${json_string(tool.title)},\"description\":${json_string(tool.description)},\"inputSchema\":")
+        out.push(tool.input)
+        if tool.scope is .Browser { out.push(r#","annotations":{"title":"Stow workspace browser","readOnlyHint":true,"openWorldHint":false}"#) }
+        out.push(",\"outputSchema\":")
+        match tool.scope {
+            .Browser => out.push(MCP_BROWSER_OUTPUT),
+            .Editor => out.push(MCP_FILE_OUTPUT),
+            _ => out.push(MCP_WORKSPACE_OUTPUT),
+        }
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}
+
+priv fn mcpw_valid_args(cfg: McpWorkspaceProfileConfig, name: str, raw: [u8]) -> bool fails { std.json.Bad } {
+    for tool in MCP_WORKSPACE_TOOLS {
+        if tool.name == name {
+            if !mcpw_enabled(tool.scope, cfg) { return false }
+            return mcpw_matches_schema(std.json.Cursor.new(tool.input), raw)?
+        }
+    }
+    false
+}
+
+priv fn mcpw_matches_schema(schema: std.json.Cursor, raw: [u8]) -> bool fails { std.json.Bad } {
+    let args = std.json.Cursor.new(raw)
+    let seen: Set<str> = Set.new()
+    while args.next_field()? is .Some(field) {
+        let key = field.key_str()?
+        let selector = match key {
+            "parent_checkpoint_id" => "parent_id",
+            "from" => "from_id",
+            "to" => "to_id",
+            _ => key.clone(),
+        }
+        let kind = schema.field("properties")?.field(selector)?.field("type")?
+        if !seen.insert(selector.clone()) { return false }
+        // Save bodies advertise [null, string]; a supplied body must carry bytes.
+        let scalar = if kind.kind()? is .Array { kind.index(1)?.as_str()? } else { kind.as_str()? }
+        match scalar {
+            "integer" => { let _ = field.value.as_i64()? },
+            "boolean" => { let _ = field.value.as_bool()? },
+            "string" => { if !(field.value.kind()? is .Str) { return false } },
+            _ => return false,
+        }
+    }
+    let .Some(required) = schema.opt_field("required")? else { return true }
+    while required.next_elem()? is .Some(key) {
+        // The configured workspace supplies an omitted workspace_id.
+        if key.as_str()? != "workspace_id" && !seen.contains(key.as_str()?) { return false }
+    }
+    true
+}

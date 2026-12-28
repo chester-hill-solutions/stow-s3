@@ -145,6 +145,9 @@ func hashCheckpointPayload(ctx context.Context, file io.Reader, offset, count, e
 			continue
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, "", 0, err
+	}
 	if position != expectedSize {
 		return nil, "", 0, ErrCheckpointReadUnavailable
 	}

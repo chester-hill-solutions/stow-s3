@@ -10,8 +10,8 @@ pub fn stow_blood_abi_version() -> u32 {
 /// directory for the filesystem backend. Returns an opaque handle, or 0.
 @export("stow_blood_open")
 pub fn stow_blood_open(kind: [u8], dir: [u8]) -> u64 {
-    provide { std.sys.SystemFs, std.sys.Random.Live } {
-        open_store(kind, dir).ok() ?? 0u64
+    provide { ReplyBudget, std.sys.SystemFs, std.sys.Random.Live } {
+        open_store(kind, dir, false).ok() ?? 0u64
     }
 }
 
@@ -20,7 +20,16 @@ pub fn stow_blood_open(kind: [u8], dir: [u8]) -> u64 {
 /// just to retrieve an error: recovery and locking belong to one attempt.
 @export("stow_blood_open_with_error")
 pub fn stow_blood_open_with_error(kind: [u8], dir: [u8], mut out: [u8]) -> u64 {
-    let result = provide { std.sys.SystemFs, std.sys.Random.Live } { open_store(kind, dir) }
+    provide { ReplyBudget, std.sys.SystemFs, std.sys.Random.Live } { diagnosed_open(kind, dir, mut out, false) }
+}
+
+@export("stow_blood_open_retaining")
+pub fn stow_blood_open_retaining(kind: [u8], dir: [u8], mut out: [u8]) -> u64 {
+    provide { ReplyBudget, std.sys.SystemFs, std.sys.Random.Live } { diagnosed_open(kind, dir, mut out, true) }
+}
+
+priv fn diagnosed_open(kind: [u8], dir: [u8], mut out: [u8], retaining: bool) -> u64 needs { ReplyBudget, std.sys.Fs, std.sys.Random } {
+    let result = open_store(kind, dir, retaining)
     match result {
         .Ok(handle) => handle,
         .Err(message) => {
@@ -34,102 +43,285 @@ pub fn stow_blood_open_with_error(kind: [u8], dir: [u8], mut out: [u8]) -> u64 {
     }
 }
 
-priv fn open_store(kind: [u8], dir: [u8]) -> Result<u64, str> needs { std.sys.Fs, std.sys.Random } {
+priv fn open_store(kind: [u8], dir: [u8], retaining: bool) -> Result<u64, str> needs { ReplyBudget, std.sys.Fs, std.sys.Random } {
     let kind_text = std.text.from_utf8_slice(kind) ?? return .Err("invalid UTF-8 in store kind")
     let dir_text = std.text.from_utf8_slice(dir) ?? return .Err("invalid UTF-8 in store path")
     // Opening a store can finish a publication or reclaim retired parts.
     // Hold the same directory lock as serve before touching either.
     let lock = if kind_text == "filesystem" { lock_dir(dir_text) } else { -1i32 }
     if kind_text == "filesystem" && lock < 0 { return .Err("cannot lock store; check permissions and stop other writers") }
-    let ready = match load_state(kind_text, dir_text) {
+    ReplyBudget.arm(0, lock, 0)
+    let opened = load_state(kind_text, dir_text)
+    let ready = match opened {
         .Ok(loaded) => loaded,
-        .Err(err) => { unlock_dir(lock); return .Err(move err.message) },
+        .Err(err) => { ReplyBudget.disarm(); unlock_dir(lock); return .Err(move err.message) },
     }
     ready.lock_fd = lock
-    match std.hot.try_box_new_shared<StoreState>(ready) {
+    let result = std.hot.try_box_new_shared<Option<Session>>(.Some(Session { state: move ready, retaining }))
+    ReplyBudget.disarm()
+    match result {
         .Ok(handle) => .Ok(handle),
         .Err(_) => { unlock_dir(lock); .Err("cannot allocate store handle") },
     }
 }
 
-priv fn write_payload(payload: Option<Vec<u8>>, mut out: [u8]) -> i64 {
-    let bytes: Vec<u8> = match payload {
-        .Some(value) => value,
-        .None => return -2i64,
-    }
-    if bytes.len() > out.len() {
-        return bytes.len().to_i64()
-    }
-    for i in 0..bytes.len() {
-        out[i] = bytes[i]
-    }
-    bytes.len().to_i64()
+/// ABI 1 opt-in: serialize a call and its takes on the same handle.
+/// A new dispatch abandons any outstanding reply, including after a
+/// cancelled or failed client allocation. Close also relinquishes the slot.
+priv struct Session {
+    state: StoreState,
+    retaining: bool,
+    text: str = "",
+    reserved: bool = false,
+    pending: Vec<u8> = [],
 }
 
-/// Dispatches one JSON request against a store handle.
-///
-/// Writes the JSON response into `out` and returns its length when it fits.
-/// When `out` is too small, returns the required capacity without writing. A
-/// negative result means the handle was not usable.
+pub shareable extern service ReplyBudget {
+    priv fn arm(handle: u64, fd: i32, reserved: u32) = "stow_blood_arm";
+    priv fn disarm() = "stow_blood_disarm";
+    priv fn armed(handle: u64) -> u32 = "stow_blood_armed";
+    priv fn abandon() -> i32 = "stow_blood_abandon";
+    priv fn reserve() -> u32 = "stow_blood_reserve_slot";
+    priv fn release() = "stow_blood_release_slot";
+}
+
+// Count escaped values without constructing a second copy of the reply.
+// Each pair contributes brackets and two commas (including the separator).
+priv fn options_size(content_type: str, pairs: Vec<MetaPair>, algorithm: str, value: str) -> u64 {
+    let n = std.json.str_encoded_len(content_type) + std.json.str_encoded_len(algorithm) + std.json.str_encoded_len(value)
+    for pair in pairs {
+        n += 4u64 + std.json.str_encoded_len(pair.key) + std.json.str_encoded_len(pair.value)
+    }
+    n
+}
+
+priv fn meta_size(m: ObjectMeta) -> u64 {
+    options_size(m.content_type, m.metadata, m.checksum_algorithm, m.checksum_value) +
+    std.json.str_encoded_len(m.bucket) + std.json.str_encoded_len(m.key) +
+    std.json.str_encoded_len(m.etag) + std.json.str_encoded_len(m.version_id) + std.json.str_encoded_len(m.last_modified)
+}
+
+// Only the referenced record can contribute bytes absent from the request.
+// Invalid lookups return a small error envelope from the normal dispatcher.
+priv fn copy_size(state: StoreState, c: std.json.Cursor) -> u64 {
+    let bucket = c.str_or("source_bucket", "") ?? return 0
+    let .Some(bi) = find_bucket(state, bucket) else { return 0 }
+    let encoded = c.opt_str("source_key_b64") ?? return 0
+    let key = if encoded is .Some(text) {
+        let bytes = std.enc.base64_decode_vec(text, .Standard) ?? return 0
+        std.text.from_utf8_slice(bytes) ?? return 0
+    } else {
+        c.str_or("source_key", "") ?? return 0
+    }
+    let .Some(oi) = find_object(state.buckets[bi], key) else { return 0 }
+    let m: view ObjectMeta = state.buckets[bi].objects[oi].meta
+    let replace = c.bool_or("replace_metadata", false) ?? false
+    if replace {
+        return std.json.str_encoded_len(m.etag) + std.json.str_encoded_len(m.checksum_algorithm) + std.json.str_encoded_len(m.checksum_value)
+    }
+    return meta_size(m)
+}
+
+priv fn completion_size(state: StoreState, c: std.json.Cursor) -> u64 {
+    let id = c.str_or("upload_id", "") ?? return 0
+    let .Some(loc) = find_upload_loc(state, id) else { return 0 }
+    let (bi, ui) = loc
+    let u: view UploadEntry = state.buckets[bi].uploads[ui]
+    return options_size(u.content_type, u.metadata, u.checksum_algorithm, u.checksum_value) +
+        std.json.str_encoded_len(u.bucket) + std.json.str_encoded_len(u.key)
+}
+
+priv fn receipt_size(state: StoreState, c: std.json.Cursor) -> u64 {
+    let key = c.str_or("request_key", "") ?? return 0
+    if key != "" {
+        let .Some(si) = find_save_entry(state, key) else { return 0 }
+        return meta_size(state.saves[si].meta)
+    }
+    0
+}
+
+priv const MAX_REPLY: u64 = 256 * 1024 * 1024
+priv const FIXED_FIELDS: u64 = 1024
+
+// Only explicit reads may be repeated. Every new wire operation must
+// choose a bound here before it can reach a native mutation.
+priv fn plan(state: StoreState, op: WireOperation, c: std.json.Cursor, request_len: u64) -> i64 {
+    let prior: u64 = match op {
+        .HeadBucket | .ListBuckets | .PutPrecheck | .GetObject | .HeadObject |
+        .ListObjectsV2 | .ResolveSaveRequest | .ReplaySaveRequest | .GetMultipart |
+        .ListParts | .ListPartsPage | .ValidateMultipart | .ListMultipartUploads |
+        .ScanObjectUsage | .UsageRevision => return 0,
+        .CreateBucket | .DeleteBucket | .DeleteObject | .AbortMultipart | .UploadPart => return FIXED_FIELDS.to_i64(),
+        .CopyObject => copy_size(state, c),
+        .CompleteMultipart => completion_size(state, c),
+        .PutObject => receipt_size(state, c),
+        .DeleteObjects | .CreateMultipart | .Close | .Malformed | .Unknown => 0,
+    }
+    // Envelope, generated fields, inherited metadata and worst-case escaping.
+    let limit = std.i64.MAX.to_u64()
+    if prior > limit - FIXED_FIELDS || request_len > (limit - prior - FIXED_FIELDS) / 6 {
+        return -6
+    }
+    (FIXED_FIELDS + prior + 6u64 * request_len).to_i64()
+}
+
+/// Optional ABI 1 preflight. No dispatch, reservation, or change to the
+/// pending reply. Zero means a repeatable read. A positive bound allows the
+/// caller to allocate before dispatch, including above the retention limit.
+@export("stow_blood_reply_capacity")
+pub fn stow_blood_reply_capacity(handle: u64, req: [u8]) -> i64 {
+    provide { ReplyBudget } {
+        std.hot.try_with_box<Option<Session>, i64>(handle, |slot| {
+            let .Some(session) = slot else { return -2i64 }
+            arm(handle, session)
+            let c = std.json.Cursor.new(req)
+            let bound = plan(session.state, wire_operation(c), c, req.len())
+            ReplyBudget.disarm()
+            bound
+        }) ?? -2i64
+    }
+}
+
+priv fn arm(handle: u64, session: Session) needs { ReplyBudget } {
+    ReplyBudget.arm(handle, session.state.lock_fd, if session.reserved { 1u32 } else { 0u32 })
+}
+
+priv fn release_reply(mut session: Session) needs { ReplyBudget } {
+    if session.reserved {
+        session.pending = []
+        session.text = ""
+        session.reserved = false
+        ReplyBudget.release()
+    }
+}
+
+@derive(Copy)
+priv enum Operation { Control, Object, Range, Take }
+
+priv struct Delivery {
+    status: i64,
+    bytes: Vec<u8> = [],
+    text: str = "",
+}
+
+priv fn execute(mut session: Session, op: Operation, req: [u8], body: [u8], capacity: u64) -> Delivery needs { ReplyBudget, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let repeatable = false
+    if op is .Take {
+        if session.pending.is_empty() && session.text.is_empty() { return Delivery { status: -3 } }
+    } else {
+        release_reply(mut session)
+        let c = std.json.Cursor.new(req)
+        let control: Option<WireOperation> = if op is .Control { .Some(wire_operation(c)) } else { .None }
+        let sizing = if control is .Some(wire) { plan(session.state, wire, c, req.len()) } else { 0i64 }
+        if sizing < 0 { return Delivery { status: -6 } }
+        repeatable = sizing == 0
+        // ABI 1 callers retry a short call with the returned capacity.
+        // Size legacy writes before dispatch so this retry commits once.
+        if !session.retaining && sizing.to_u64() > capacity { return Delivery { status: sizing } }
+        if session.retaining {
+            if sizing.to_u64() > std.num.max(capacity, MAX_REPLY) { return Delivery { status: -6 } }
+            if ReplyBudget.reserve() == 0 { return Delivery { status: -4 } }
+            session.reserved = true
+        }
+        // Move the original JSON string into the session. A second native
+        // allocation to convert the reply to bytes could fail after commit.
+        if control is .Some(wire) {
+            session.text = dispatch_wire(mut session.state, wire, c, body)
+        } else {
+            session.pending = read_wire_object(session.state, c, op is .Range)
+        }
+    }
+    let n = session.pending.len() + session.text.len()
+    if n > capacity && !session.retaining && !repeatable {
+        session.text = ""
+        return Delivery { status: -5 }
+    }
+    if n > capacity && session.retaining {
+        if n <= MAX_REPLY { return Delivery { status: n.to_i64() } }
+        release_reply(mut session)
+        if repeatable { return Delivery { status: -n.to_i64() } }
+        return Delivery { status: -5 }
+    }
+    let bytes = std.mem.replace<Vec<u8>>(mut session.pending, [])
+    let text = std.mem.replace<str>(mut session.text, "")
+    release_reply(mut session)
+    Delivery { status: n.to_i64(), bytes: move bytes, text: move text }
+}
+
+priv fn run(handle: u64, op: Operation, req: [u8], body: [u8], mut out: [u8]) -> i64 needs { ReplyBudget, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let capacity = out.len()
+    let .Some(result) = std.hot.try_with_box_mut<Option<Session>, Delivery>(handle, |mut slot| {
+        let .Some(session) = slot.take() else { return Delivery { status: -2 } }
+        arm(handle, session)
+        let result = execute(mut session, op, req, body, capacity)
+        slot = .Some(move session)
+        ReplyBudget.disarm()
+        result
+    }) else { return -2 }
+    if result.text.len() <= capacity {
+        for i in 0..result.text.len() { out[i] = result.text.byte(i) }
+    }
+    if result.bytes.len() <= capacity {
+        for i in 0..result.bytes.len() { out[i] = result.bytes[i] }
+    }
+    result.status
+}
+
+@export("stow_blood_take_result")
+pub fn stow_blood_take_result(handle: u64, mut out: [u8]) -> i64 {
+    provide { ReplyBudget, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } { run(handle, .Take, b"", b"", mut out) }
+}
+
 @export("stow_blood_call")
 pub fn stow_blood_call(handle: u64, req: [u8], mut out: [u8]) -> i64 {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
-        let payload: Option<Vec<u8>> = std.hot.try_with_box_mut<StoreState, Vec<u8>>(handle, |mut state| {
-            let response: str = dispatch(mut state, req)
-            std.bytes.of_str(response)
-        })
-        write_payload(payload, mut out)
-    }
+    provide { ReplyBudget, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } { run(handle, .Control, req, b"", mut out) }
 }
 
-/// Like `stow_blood_call`, with the request body passed as raw bytes beside the
-/// JSON control document (when `body_raw` is true).
 @export("stow_blood_call_body")
 pub fn stow_blood_call_body(handle: u64, req: [u8], body: [u8], mut out: [u8]) -> i64 {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
-        let payload: Option<Vec<u8>> = std.hot.try_with_box_mut<StoreState, Vec<u8>>(handle, |mut state| {
-            let response: str = dispatch_body(mut state, req, body)
-            std.bytes.of_str(response)
-        })
-        write_payload(payload, mut out)
-    }
+    provide { ReplyBudget, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } { run(handle, .Control, req, body, mut out) }
 }
 
-/// Returns a get_object response as one JSON envelope line followed by the raw
-/// object bytes, so the host does not decode base64 or duplicate the body.
 @export("stow_blood_get_object")
 pub fn stow_blood_get_object(handle: u64, req: [u8], mut out: [u8]) -> i64 {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
-        let payload: Option<Vec<u8>> = std.hot.try_with_box_mut<StoreState, Vec<u8>>(handle, |mut state| {
-            get_object_wire(state, req)
-        })
-        write_payload(payload, mut out)
-    }
+    provide { ReplyBudget, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } { run(handle, .Object, req, b"", mut out) }
 }
 
 @export("stow_blood_get_object_range")
 pub fn stow_blood_get_object_range(handle: u64, req: [u8], mut out: [u8]) -> i64 {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } {
-        let payload: Option<Vec<u8>> = std.hot.try_with_box_mut<StoreState, Vec<u8>>(handle, |mut state| {
-            get_object_range_wire(state, req)
-        })
-        write_payload(payload, mut out)
+    provide { ReplyBudget, std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live } { run(handle, .Range, req, b"", mut out) }
+}
+
+/// After a trap, copy the diagnostic and call this on the same thread
+/// before any further use. A refused argument never entered the borrow:
+/// return zero and leave the handle and any pending result intact.
+/// A trapped borrow leaves a thread-owned TAKEN slot on Blood 0.0.22.
+/// Restore only a tombstone, then retire it. Never reuse interrupted state.
+@export("stow_blood_discard_trapped")
+pub fn stow_blood_discard_trapped(handle: u64) -> i32 {
+    provide { ReplyBudget, std.sys.SystemFs } { discard_trapped(handle) }
+}
+
+priv fn discard_trapped(handle: u64) -> i32 needs { ReplyBudget, std.sys.Fs } {
+    if ReplyBudget.armed(handle) == 0 { return 0 }
+    if handle != 0 {
+        if std.hot.try_box_put<Option<Session>>(handle, .None) is .Some(_) { return -1 }
     }
+    let fd = ReplyBudget.abandon()
+    unlock_dir(fd)
+    if handle != 0 && !std.hot.try_box_drop<Option<Session>>(handle) { return -1 }
+    1
 }
 
 @export("stow_blood_close")
 pub fn stow_blood_close(handle: u64) -> i32 {
-    let _ = provide { std.sys.SystemFs } {
-        std.hot.try_with_box_mut<StoreState, ()>(handle, |mut state| {
-            if state.lock_fd >= 0i32 {
-                let raw: i32 = state.lock_fd
-                state.lock_fd = -1i32
-                unlock_dir(raw)
-            }
-        })
+    provide { ReplyBudget, std.sys.SystemFs } {
+        if handle == 0 { return -1 }
+        if discard_trapped(handle) != 0 { return -1 }
+        let .Some(slot) = std.hot.try_box_into_inner<Option<Session>>(handle) else { return -1 }
+        let .Some(session) = slot else { return -1 }
+        release_reply(mut session)
+        unlock_dir(session.state.lock_fd)
+        0
     }
-    if std.hot.try_box_drop<StoreState>(handle) {
-        return 0i32
-    }
-    -1i32
 }

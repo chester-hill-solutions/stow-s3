@@ -62,6 +62,13 @@ Its ETag, content type, normalized user metadata and requested checksum must mat
 Matching bytes alone do not confirm a metadata change.
 A delete is confirmed when the upstream object is absent.
 
+Deleting an empty local bucket leaves the upstream bucket alone. A committed
+object delete can still retry after local bucket removal, subject to the same
+live-write permission and bucket scope. After a lost reply, Stow checks whether
+the upstream object is gone before retrying with the original condition.
+A newer local version after bucket recreation blocks the old delete.
+Removing the bucket does not confirm a prepared operation.
+
 If recovery cannot confirm the result, Stow may make another conditional attempt.
 Delivery is not guaranteed to occur exactly once.
 A newer local version does not replace the version recorded by the original intent.

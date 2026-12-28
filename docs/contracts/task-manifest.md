@@ -36,12 +36,35 @@ capture recovery, registry policy and MCP tools. Existing v1 file checkpoints re
 
 ## Paths and inputs
 
+Use one JSON object with `version: 1`. The Blood CLI in this checkout checks the
+whole manifest before creating a directory. It rejects unknown fields, duplicate
+fields (including case variants), incorrect types and incomplete inputs.
+The published RC5 binary can silently skip malformed inputs. On that binary,
+check every staged file before handing the directory to an agent.
+
 Relative `root`, `registry_dir` and source paths resolve from the manifest's directory.
-The returned `root` and `working_directory` use that same relative form when the manifest used a relative root; run later commands from the manifest directory or use absolute paths.
+The CLI returns absolute paths for `root` and `working_directory`. If you omit
+`registry_dir`, subsequent commands can use the same user's default registry.
 For CLI commands, use the manifest's registry base and team together. The returned `registry_dir` already includes the team. See [Preparation result and teams](#preparation-result-and-teams) before connecting a host.
-Destinations are relative to the new workspace. Directory inputs copy their contents beneath the destination.
+Destinations and `working_directory` are relative to the new workspace. A regular
+file requires a destination filename. A directory copies its contents beneath the
+destination; omitting the destination or using `""`, `null` or `"."` copies them
+into the workspace root. The Blood CLI also accepts an empty workspace: omit
+`inputs` or use `[]`. For compatibility with 0.4.4, supply at least one input.
+
+Omit `bucket` or use `""` for a generated name. An explicit bucket must pass the
+same name checks as a resumed workspace. Invalid names are rejected before
+creating the workspace or registry. The published RC5 CLI may accept an invalid
+name and then fail on `resume`.
+
 The root's parent must exist; the root itself must not exist.
 Sources are copied without modification.
+
+Use nonnegative integers for quotas and `ttl_seconds`. Zero disables idle expiry.
+The largest accepted TTL is 9,223,372,036 seconds so readers can represent it in
+signed nanoseconds. A v1 task cannot set `max_multipart_uploads`; the Blood CLI
+rejects that field even when set to zero. New tasks use the default of 1,024
+outstanding multipart uploads.
 
 Preparation rejects duplicate file destinations, absolute destinations, parent traversal, `.stow` destinations,
 symlinks and non-regular input files. Destination names must satisfy portable filesystem naming rules,
@@ -143,7 +166,8 @@ workspace cleanup does not remove it.
 Preparation checks seeded bytes and file count, including shallow Git metadata, against workspace limits.
 The result includes:
 
-- `base_identity`, workspace ID, bucket, root and working directory;
+- workspace ID, bucket, root and working directory;
+- `base_identity` on builds that report it;
 - effective capabilities and authority;
 - resolved commits when using a build with Git repository support;
 - checkpoint limits and registry headroom.
@@ -151,6 +175,7 @@ The result includes:
 Prepared tasks default to local `ReadWrite` authority, with no upstream access or S3 credentials.
 
 `team` selects `<registry_dir>/teams/<team>`. Commands list, resume and collect within that partition.
+Use up to 64 ASCII letters, digits, hyphens, underscores or periods. A name cannot start with a period.
 It is a directory partition, not an authorization identity.
 Without `team`, records use the registry root.
 For a manifest under `/work` with `registry_dir: "./registry"` and `team: "platform"`,
@@ -179,7 +204,11 @@ stow-s3 workspace restore --checkpoint-id <checkpoint-id> --root <new-root>
 
 Capture scans before and after copying and rejects detected changes.
 This does not provide a snapshot of an actively changing filesystem.
-It excludes `.stow`, `.git` and sensitive-looking paths unless explicitly included.
+Capture excludes the workspace's `.stow` directory and all `.git` directories.
+Use `--include-sensitive` to include files filtered by the sensitive-path policy.
+For a portable checkpoint, choose a `working_directory` outside `.git` (including
+case variants). A local workspace can use such a directory, but portable capture
+cannot preserve it and will refuse the request.
 Checkpoints are stored outside the workspace, on the same machine.
 A handoff can include `--checkpoint-id` to name a checkpoint alongside the mutable workspace.
 

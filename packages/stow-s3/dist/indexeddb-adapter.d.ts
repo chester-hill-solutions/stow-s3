@@ -45,6 +45,7 @@ export interface AdapterListResult {
     nextContinuationToken: string;
 }
 export declare class IndexedDbAdapter {
+    private readonly pending;
     private readonly database;
     private readonly now;
     private closed;
@@ -58,6 +59,7 @@ export declare class IndexedDbAdapter {
     close(): void;
     private read;
     private write;
+    private publish;
     private assertOpen;
 }
 //# sourceMappingURL=indexeddb-adapter.d.ts.map

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
-	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -252,12 +251,7 @@ func (s *FilesystemStore) ScanObjectUsage(ctx context.Context, bucket string) (s
 		if ctx != nil && ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if meta.Size < 0 || usage.Bytes > math.MaxInt64-meta.Size {
-			return fmt.Errorf("invalid object usage")
-		}
-		usage.Bytes += meta.Size
-		usage.Objects++
-		return nil
+		return usage.Add(meta.Size)
 	}}
 	err := s.walkObjects(bucket, s.objectsDir(bucket), walk)
 	return usage, err

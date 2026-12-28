@@ -187,6 +187,7 @@ type listMultipartUploadsResult struct {
 	MaxUploads         int                  `xml:"MaxUploads"`
 	IsTruncated        bool                 `xml:"IsTruncated"`
 	Uploads            []multipartUploadXML `xml:"Upload"`
+	CommonPrefixes     []commonPrefix       `xml:"CommonPrefixes"`
 }
 
 type multipartUploadXML struct {

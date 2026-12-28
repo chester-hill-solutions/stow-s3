@@ -1,5 +1,6 @@
 import { type IndexedDbPersistenceAdapterOptions, type PersistenceAdapter, type PersistenceChange, type PersistenceSnapshot } from "./browser-types.js";
 export declare class IndexedDbPersistenceAdapter implements PersistenceAdapter {
+    private readonly pending;
     private readonly factory;
     private readonly databaseName;
     private readonly manifestStoreName;

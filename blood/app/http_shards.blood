@@ -1,0 +1,192 @@
+namespace stow_blood;
+
+priv fn open_worker_pool(config: StowAppConfig, shards: u64) -> Option<http.WorkerPool> needs { std.tasks.Tasks } {
+    let max_in_flight: u64 = transport_capacity(config.max_concurrent_requests)
+    // The reactor queues an already materialized reply. Host files and joined
+    // multipart objects can be larger than any individual request; applying
+    // the request limit here would drop the connection mid-download.
+    let max_response_bytes = std.u64.MAX
+    let workers: u64 = if shards > 1u64 {
+        let limit: u64 = http.WorkerPool.max_workers()
+        if limit >= 2u64 { 2u64 } else { 1u64 }
+    } else {
+        0u64
+    }
+    try {
+        Option<http.WorkerPool>.Some(http.WorkerPool.new(http.WorkerConfig {
+            offload: http.OffloadOptions { max_in_flight },
+            workers, max_response_bytes,
+        })?)
+    } catch {
+        http.WorkerLimitExceeded { .. } => Option<http.WorkerPool>.None,
+    }
+}
+
+priv fn stop_requested(stop: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<bool>, bool>(stop, |flag: std.sync.Atomic<bool>| -> bool {
+        std.sync.Atomic.load(flag, std.sync.Ordering.Acquire)
+    })
+}
+
+priv fn request_stop(stop: std.sync.Shared<std.sync.Atomic<bool>>) {
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(stop, |flag: std.sync.Atomic<bool>| -> () {
+        std.sync.Atomic.store(flag, true, std.sync.Ordering.Release)
+    })
+}
+
+/// Each shard owns its reactor and pool; the whole group shares the same
+/// admission counter, signal watcher and stop flag. The transport stays in a
+/// layer so the plain-only binary has no reference to TLS.
+priv shareable service ShardRunner {
+    fn run(move server: http.BoundServer, shard_id: u64, shards: u64, admission: std.sync.Shared<HttpCapacity>, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Result<(), str>;
+    fn retry(_stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Result<(), str> { Result<(), str>.Ok(()) }
+}
+
+priv fn run_shards(move servers: Vec<http.BoundServer>, move watcher: std.sys.SignalWatcher, config: StowAppConfig) -> Result<(), str> needs { ShardRunner, std.sys.Net, std.sys.Signals, std.tasks.Tasks } {
+    let shards: u64 = servers.len()
+    let admission = http_capacity(config.max_concurrent_requests)
+    let stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+    let shard_servers: std.sync.Channel<http.BoundServer> = std.sync.Channel.new<http.BoundServer>(shards)
+    let handles = Vec.new_linear<http.ServerHandle>()
+    for server in move servers {
+        handles.push_linear(server.handle())
+        match shard_servers.send(move server) {
+            .Ok(_) => {},
+            .Err(err) => match err {
+                .Closed { item } => item.close(),
+                .Full { item } => item.close(),
+            },
+        }
+    }
+    let outcome: Result<(), str> = shard_servers.with_receiver(|rx: std.sync.Receiver<http.BoundServer>| -> Result<(), str> {
+        scope {
+            let tasks: Vec<std.tasks.Task<Result<(), str>, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<Result<(), str>, std.tasks.NoError>>()
+            for shard_id in 0..shards {
+                let task: std.tasks.Task<Result<(), str>, std.tasks.NoError> = fork {
+                    let rx2: std.sync.Receiver<http.BoundServer> = rx.share()
+                    defer std.sync.Receiver.release<http.BoundServer>(move rx2)
+                    let received: Result<http.BoundServer, std.sync.ChannelClosed> = try {
+                        Result<http.BoundServer, std.sync.ChannelClosed>.Ok(rx2.recv()?)
+                    } catch {
+                        std.sync.ChannelClosed { .. } => Result<http.BoundServer, std.sync.ChannelClosed>.Err(std.sync.ChannelClosed {})
+                    }
+                    let result: Result<(), str> = match move received {
+                        .Ok(server) => ShardRunner.run(move server, shard_id, shards, admission, stop),
+                        .Err(_) => Result<(), str>.Err("worker pool"),
+                    }
+                    if result is .Err(_) { request_stop(stop) }
+                    result
+                }
+                tasks.push_linear(move task)
+            }
+            if config.mode == "run-through" {
+                let retry_task: std.tasks.Task<Result<(), str>, std.tasks.NoError> = fork { ShardRunner.retry(stop) }
+                tasks.push_linear(move retry_task)
+            }
+            while !stop_requested(stop) {
+                let pending: Option<std.sys.Signal> = try {
+                    std.sys.Signals.wait(watcher, Option<u64>.Some(200_000_000u64))?
+                } catch {
+                    std.sys.IoError { .. } => Option<std.sys.Signal>.None
+                }
+                if pending is .Some(_) { request_stop(stop) }
+            }
+            // Wake every reactor before joining any of them. The server owns
+            // the listener and drains accepted work on its own task.
+            for handle in handles { handle.shutdown() }
+            let first_failure: Option<str> = Option.None
+            for task in move tasks {
+                let result: Result<(), str> = std.tasks.Task.join_ok<Result<(), str>>(move task)
+                if result is .Err(message) && first_failure is .None {
+                    first_failure = Option.Some(message)
+                }
+            }
+            match first_failure {
+                .Some(message) => Result<(), str>.Err(message),
+                .None => Result<(), str>.Ok(()),
+            }
+        }
+    })
+    for handle in move handles { handle.release() }
+    std.sys.SignalWatcher.close(move watcher) ?? ()
+    shard_servers.close_drain<http.BoundServer>(|move server: http.BoundServer| -> () { server.close() })
+    std.sync.Shared.release_atomic<bool>(move stop)
+    std.sync.Shared.release<HttpCapacity>(move admission)
+    outcome
+}
+
+priv fn parent_tick(pid: i32, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> http.TickAction needs { std.sys.Process } {
+    if stop_requested(stop) { return http.TickAction.Stop }
+    if pid > 0i32 {
+        let alive: bool = try { std.sys.Process.kill(pid.to_u64(), 0)?; true }
+            catch { std.os.Errno { .. } => false }
+        if !alive {
+            request_stop(stop)
+            return http.TickAction.Stop
+        }
+    }
+    http.TickAction.Continue
+}
+
+priv fn dup_listener_fd(raw: i32) -> Option<i32> needs { std.os.Libc } {
+    if std.os.target_os() >= 2u8 { return Option<i32>.None }
+    let cmd: i32 = if std.os.linux() { 1030i32 } else { 67i32 }
+    let result: Result<i32, std.os.Errno> = loop {
+        let attempt: Result<i32, std.os.Errno> = try {
+            Result<i32, std.os.Errno>.Ok(std.os.Libc.fcntl(raw, cmd, 3i32)?)
+        } catch {
+            std.os.Errno { code } => Result<i32, std.os.Errno>.Err(std.os.Errno { code }),
+        }
+        match attempt {
+            .Ok(value) => break Result<i32, std.os.Errno>.Ok(value),
+            .Err(err) => if err.code == std.os.EINTR { continue } else { break Result<i32, std.os.Errno>.Err(err) },
+        }
+    }
+    match result {
+        .Ok(value) => if value >= 0i32 { Option<i32>.Some(value) } else { Option<i32>.None },
+        .Err(_) => Option<i32>.None,
+    }
+}
+
+/// Each shard owns a duplicate of the same listening socket. Never hand off
+/// an unresolved ephemeral port, even if the socket is already listening.
+priv fn bind_shared_listener(config: http.ServerConfig, shards: u64) -> Option<(Vec<http.BoundServer>, u16)> needs { std.sys.Net, std.os.Libc } {
+    let listener = http.listen_on(config.addr, config.port) ?? return .None
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true) ?? return .None
+    let port = if config.port == 0 { std.sys.Net.local_port(listener) ?? return .None } else { config.port }
+    if port == 0 { return .None }
+
+    let servers = Vec.new_linear<http.BoundServer>()
+    let bound = http.BoundAddr.Tcp { addr: config.addr, port }
+    for _ in 0..shards {
+        let .Some(raw) = dup_listener_fd(listener.borrow().raw_fd()) else {
+            for server in move servers { server.close() }
+            return .None
+        }
+        let (server, handle) = http.BoundServer.from_listener(std.os.from_raw(raw), bound, config.clone())
+        handle.release()
+        servers.push_linear(move server)
+    }
+    .Some((move servers, port))
+}
+
+/// A failed shared bind releases every descriptor before the one-shard retry.
+priv fn bind_servers_with_fallback(addr: u32, port: u16, shards: u64, max_body: u64, max_conns: u64, tick_setting: Option<u64>) -> Option<(Vec<http.BoundServer>, u16)> needs { std.sys.Net, std.os.Libc } {
+    let config = http.ServerConfig {
+        addr, port, config: http.Config { max_body }, max_conns, tick_ms: tick_setting,
+    }
+    if shards > 1 {
+        match bind_shared_listener(config, shards) {
+            .Some(pair) => return .Some(move pair),
+            .None => {},
+        }
+    }
+    let (server, handle) = http.BoundServer.bind(move config) ?? return .None
+    handle.release()
+    let actual = server.port()
+    if actual == 0 { server.close(); return .None }
+    let servers = Vec.new_linear<http.BoundServer>()
+    servers.push_linear(move server)
+    .Some((move servers, actual))
+}

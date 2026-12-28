@@ -26,13 +26,17 @@ func bloodSignedRequest(t *testing.T, fields map[string]string, spec bloodS3Requ
 	req, err := http.NewRequest(spec.method, fields["endpoint"]+spec.path, strings.NewReader(spec.body))
 	bloodMust(t, err, "build "+spec.method+" "+spec.path)
 	for name, value := range spec.headers {
-		req.Header.Set(name, value)
+		req.Header.Add(name, value)
 	}
-	req.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
+	payload := req.Header.Get("X-Amz-Content-Sha256")
+	if payload == "" {
+		payload = "UNSIGNED-PAYLOAD"
+		req.Header.Set("X-Amz-Content-Sha256", payload)
+	}
 	creds := aws.Credentials{AccessKeyID: fields["access_key"], SecretAccessKey: fields["secret_key"]}
 	// Match the S3 SDK: req.URL already contains the escaped key.
 	signer := v4.NewSigner(func(o *v4.SignerOptions) { o.DisableURIPathEscaping = true })
-	bloodMust(t, signer.SignHTTP(context.Background(), creds, req, "UNSIGNED-PAYLOAD", "s3", "us-east-1", time.Now()), "sign "+spec.method+" "+spec.path)
+	bloodMust(t, signer.SignHTTP(context.Background(), creds, req, payload, "s3", "us-east-1", time.Now()), "sign "+spec.method+" "+spec.path)
 	resp, err := http.DefaultClient.Do(req)
 	bloodMust(t, err, spec.method+" "+spec.path)
 	raw, err := io.ReadAll(resp.Body)
@@ -269,7 +273,9 @@ func bloodCheckDeleteXML(t *testing.T, fields map[string]string, bucket string) 
 func bloodCheckMultipartXML(t *testing.T, fields map[string]string, bucket string) {
 	t.Helper()
 	key := bucket + "/upload"
-	resp, body := bloodSignedRequest(t, fields, bloodS3Request{method: "POST", path: key + "?uploads"})
+	resp, body := bloodSignedRequest(t, fields, bloodS3Request{method: "PUT", path: key, body: "prior"})
+	bloodCheck(t, resp.StatusCode == 200, "seed destination: %s %s", resp.Status, body)
+	resp, body = bloodSignedRequest(t, fields, bloodS3Request{method: "POST", path: key + "?uploads", headers: map[string]string{"X-Amz-Checksum-Algorithm": "CRC32"}})
 	var created struct {
 		UploadID string `xml:"UploadId"`
 	}
@@ -278,6 +284,23 @@ func bloodCheckMultipartXML(t *testing.T, fields map[string]string, bucket strin
 	resp, body = bloodSignedRequest(t, fields, bloodS3Request{method: "PUT", path: path + "&partNumber=1", body: "part"})
 	bloodCheck(t, resp.StatusCode == 200, "upload part: %s %s", resp.Status, body)
 	etag := resp.Header.Get("ETag")
+	// A server without UploadPartCopy must not replace an existing part with
+	// the empty request body. The final completion still uses the first ETag.
+	for _, headers := range []map[string]string{
+		{"X-Amz-Copy-Source": bucket + "/published"},
+		{"X-Amz-Copy-Source": bucket + "/published", "X-Amz-Copy-Source-Range": "bytes=0-2"},
+	} {
+		got, raw := bloodSignedRequest(t, fields, bloodS3Request{method: "PUT", path: path + "&partNumber=1", headers: headers})
+		if got.StatusCode != 501 || !strings.Contains(raw, "<Code>NotImplemented</Code>") {
+			t.Errorf("unsupported part copy: %s %s", got.Status, raw)
+		}
+	}
+	for _, query := range []string{"partNumber=1", "uploads", "delete"} {
+		got, raw := bloodSignedRequest(t, fields, bloodS3Request{method: "DELETE", path: path + "&" + query})
+		if got.StatusCode != 400 || !strings.Contains(raw, "<Code>InvalidArgument</Code>") {
+			t.Errorf("ambiguous abort %s: %s %s", query, got.Status, raw)
+		}
+	}
 	for _, query := range []string{"max-parts=0", "max-parts=1001", "max-parts=", "max-parts=1&max-parts=2", "part-number-marker=-1", "part-number-marker=no", "part-number-marker=10001"} {
 		resp, raw := bloodSignedRequest(t, fields, bloodS3Request{method: "GET", path: path + "&" + query})
 		if resp.StatusCode != 400 || !strings.Contains(raw, "InvalidArgument") {
@@ -297,7 +320,15 @@ func bloodCheckMultipartXML(t *testing.T, fields map[string]string, bucket strin
 		resp, raw := bloodSignedRequest(t, fields, bloodS3Request{method: "POST", path: path, body: invalid})
 		bloodCheck(t, resp.StatusCode == 400, "invalid completion: %s %s", resp.Status, raw)
 	}
-	completion.headers = nil
+	completion.headers = map[string]string{
+		"X-Amz-Checksum-Type": "FULL_OBJECT", "X-Amz-Checksum-Algorithm": "CRC32",
+		"X-Amz-Checksum-Sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+	}
+	resp, body = bloodSignedRequest(t, fields, completion)
+	bloodCheck(t, resp.StatusCode == 400, "conflicting checksum published: %s %s", resp.Status, body)
+	resp, body = bloodSignedRequest(t, fields, bloodS3Request{method: "GET", path: key})
+	bloodCheck(t, resp.StatusCode == 200 && body == "prior", "refused completion changed target: %s %s", resp.Status, body)
+	completion.headers = map[string]string{"X-Amz-Checksum-Algorithm": "CRC32"}
 	resp, body = bloodSignedRequest(t, fields, completion)
 	bloodCheck(t, resp.StatusCode == 200, "retained upload: %s %s", resp.Status, body)
 }
@@ -306,6 +337,17 @@ func bloodCheckUploadSelectors(t *testing.T, fields map[string]string, bucket st
 	t.Helper()
 	key := bucket + "/published"
 	for _, tc := range []struct{ method, query string }{
+		{"DELETE", "uploads"},
+		{"DELETE", "uploadid=other"},
+		{"DELETE", "partnumber=1"},
+		{"DELETE", "list-type=2"},
+		{"PUT", "list-type=2&uploads"},
+		{"PUT", "Location"},
+		{"PUT", "uploadId=missing&uploadId=other"},
+		{"PUT", "partNumber=1&partNumber=2&uploadId=missing"},
+		{"DELETE", "versionid=other"},
+		{"DELETE", "partNumber=1"},
+		{"PUT", "uploads"},
 		{"DELETE", "uploadId="},
 		{"DELETE", "uploadId=&uploadId=elsewhere"},
 		{"PUT", "partNumber=1&uploadId="},
@@ -325,4 +367,32 @@ func bloodCheckUploadSelectors(t *testing.T, fields map[string]string, bucket st
 			t.Errorf("invalid multipart selector %v changed object: %s %s", tc, resp.Status, raw)
 		}
 	}
+	// A COPY selector on a different method must not fall through to DELETE.
+	// A signed empty header fails authentication before operation selection.
+	for _, tc := range []struct {
+		method  string
+		headers map[string]string
+		status  int
+	}{
+		{"DELETE", map[string]string{"X-Amz-Copy-Source": key}, 400},
+		{"PUT", map[string]string{"X-Amz-Copy-Source": ""}, 403},
+		{"PUT", map[string]string{"X-Amz-Copy-Source": key + "?versionId=missing"}, 400},
+		{"PUT", map[string]string{"X-Amz-Copy-Source": key, "x-amz-copy-source": key + "-other"}, 400},
+	} {
+		resp, raw := bloodSignedRequest(t, fields, bloodS3Request{
+			method: tc.method, path: key, body: "wrong", headers: tc.headers,
+		})
+		bloodCheck(t, resp.StatusCode == tc.status, "ambiguous %s %v: %s %s", tc.method, tc.headers, resp.Status, raw)
+		resp, raw = bloodSignedRequest(t, fields, bloodS3Request{method: "GET", path: key})
+		bloodCheck(t, resp.StatusCode == 200 && raw == "retained", "invalid copy changed object: %s %s", resp.Status, raw)
+	}
+	// A percent-encoded question mark is part of a literal object key.
+	literal := key + "%3FversionId%3Dliteral"
+	resp, _ := bloodSignedRequest(t, fields, bloodS3Request{method: "PUT", path: literal, body: "literal"})
+	bloodCheck(t, resp.StatusCode == 200, "literal source: %s", resp.Status)
+	resp, raw := bloodSignedRequest(t, fields, bloodS3Request{method: "PUT", path: key,
+		headers: map[string]string{"X-Amz-Copy-Source": literal}})
+	bloodCheck(t, resp.StatusCode == 200, "copy literal: %s %s", resp.Status, raw)
+	resp, raw = bloodSignedRequest(t, fields, bloodS3Request{method: "GET", path: key})
+	bloodCheck(t, resp.StatusCode == 200 && raw == "literal", "copied literal: %s %s", resp.Status, raw)
 }

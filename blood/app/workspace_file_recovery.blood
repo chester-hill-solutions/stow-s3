@@ -1,0 +1,119 @@
+/// Only published identity can authorize index repair. A publishing record
+/// never proves which writer installed the current bytes.
+namespace stow_blood;
+
+priv fn wfs_unknown(code: str) -> str {
+    mcpwf_error(code, "unknown")
+}
+
+priv fn wfs_reply(r: WfsRecord, replayed: bool, pending: bool = false) -> str {
+    let next = if pending { ",\"next\":\"Resolve this request again to finish journal cleanup before another save.\"" } else { "" }
+    if r.phase == "not_committed" {
+        return "{\"version\":1,\"outcome\":\"not_committed\",\"available\":false,\"absent\":false,\"replayed\":${replayed}${next},\"error\":{\"code\":\"not_committed\",\"message\":\"save was not published\"}}"
+    }
+    let .Some(meta) = r.meta else { return wfs_unknown("unknown") }
+    let path = json_string(r.path)
+    let out = "{\"version\":1,\"outcome\":\"committed\",\"committed\":true,\"available\":true,\"absent\":false,\"path\":${path}"
+    out.push(",\"sha256\":\"${r.payload_digest}\",\"generation\":\"${meta.VersionID}\",\"replayed\":${replayed}")
+    out.push(next)
+    out.push(",\"object\":{\"path\":${path},\"size\":${meta.Size},\"etag\":${json_string(meta.ETag)},\"last_modified\":${json_string(meta.LastModified)}")
+    if meta.ContentType != "" { out.push(",\"content_type\":${json_string(meta.ContentType)}") }
+    if meta.Metadata is .Some(values) { out.push(",\"metadata\":${std.json.encode(values)}") }
+    out.push("}}")
+    out
+}
+
+priv fn wfs_prove(editor: WfsEditor, r: WfsRecord) -> Option<WfsProof> needs { std.sys.Fs, std.os.Libc } {
+    let .Ok(file) = wfs_current(editor, r.path, r.payload_size) else { return .None }
+    if file.absent || file.digest != r.payload_digest || file.data.len() != r.payload_size || file.mode != r.mode { return .None }
+    .Some(WfsProof {
+        root_device: editor.id.root_device, root_inode: editor.id.root_inode,
+        parent_device: file.parent.dev, parent_inode: file.parent.inode,
+        file_device: file.dev, file_inode: file.inode, modified_ns: file.modified_ns,
+        digest: file.digest.clone(), size: file.data.len(), mode: file.mode,
+    })
+}
+
+priv fn wfs_repair(editor: WfsEditor, r: WfsRecord) -> bool needs { std.sys.Fs, std.sys.Random, std.os.Libc, ExclusiveRename } {
+    let .Some(index) = ws_read_index(editor.root, true) else { return false }
+    let current = wfs_entry(index, r.bucket, r.path)
+    if current is .Some(e) {
+        if std.json.encode(e) == std.json.encode(r.planned_entry) { return true }
+    }
+    if std.json.encode(current) != std.json.encode(r.pre_entry) { return false }
+    let entries = index.buckets.remove(r.bucket) ?? Map.new<str, WsIndexEntry>()
+    entries.insert(r.path.clone(), r.planned_entry.clone())
+    index.buckets.insert(r.bucket.clone(), move entries)
+    wfs_write(editor, ".stow/index.json", std.bytes.of_str(std.json.encode(index)), 0o600)
+}
+
+// A visible receipt may have survived a failed rename fence. Only after that
+// fence succeeds can pending-slot errors be reported as cleanup-only failures.
+priv fn wfs_settle(dir: std.os.DirFd, receipts: std.os.DirFd, r: WfsRecord, replayed: bool) -> str needs { std.os.Libc } {
+    receipts.sync() ?? return wfs_unknown("unknown")
+    let cleared = (try dir.unlink_at("pending.json", 0)).is_ok() && (try dir.sync()).is_ok()
+    wfs_reply(r, replayed, !cleared)
+}
+
+priv fn wfs_terminal(editor: WfsEditor, r: WfsRecord, replayed: bool, retained: bool) -> str needs { std.sys.Fs, std.sys.Random, std.os.Libc, ExclusiveRename } {
+    let failure = wfs_unknown("unknown")
+    let root = std.os.DirFd.open_dir_nofollow(editor.root) ?? return failure
+    defer std.os.DirFd.close_quiet(move root)
+    if !wfs_same_root(root, editor.id) { return failure }
+    let meta = root.open_dir_at_nofollow(".stow") ?? return failure
+    defer std.os.DirFd.close_quiet(move meta)
+    let dir = meta.open_dir_at_nofollow("file-saves") ?? return failure
+    defer std.os.DirFd.close_quiet(move dir)
+    let receipts = if retained {
+        dir.open_dir_at_nofollow("receipts") ?? return failure
+    } else {
+        wc_child_dir(dir, "receipts") ?? return failure
+    }
+    defer std.os.DirFd.close_quiet(move receipts)
+    let name = wfs_receipt_name(r.request_key)
+    let doc = wfs_encode(r.clone())
+    if !retained {
+        // A prior mkdir may have succeeded before its parent sync failed.
+        dir.sync() ?? return failure
+        let dest = ".stow/file-saves/receipts/${name}"
+        if doc.len() > WFS_RECORD_LIMIT || !wfs_write(editor, dest, std.bytes.of_str(doc), 0o600, true) { return failure }
+    }
+    let .Some((bytes, _)) = ws_read_at(receipts, [name.clone()], 0, WFS_RECORD_LIMIT) else { return failure }
+    let text = std.text.from_utf8(bytes) ?? return failure
+    if text != doc { return failure }
+    // A retained rename may also have missed the staging directory sync.
+    if retained { meta.sync() ?? return failure }
+    wfs_settle(dir, receipts, r, replayed)
+}
+
+priv fn wfs_finish(editor: WfsEditor, move r: WfsRecord, replayed: bool) -> str needs { std.sys.Fs, std.sys.Random, std.os.Libc, ExclusiveRename } {
+    match r.phase {
+        "prepared" => r.phase = "not_committed",
+        "published" => {
+            let .Some(proof) = wfs_prove(editor, r) else { return wfs_unknown("unknown") }
+            if std.json.encode(r.published) != std.json.encode(proof) || !wfs_repair(editor, r) { return wfs_unknown("unknown") }
+            r.phase = "committed"
+            r.meta = .Some(wfs_meta(r, rfc3339_from_ns(proof.modified_ns)))
+        },
+        _ => return wfs_unknown("unknown"),
+    }
+    if !wfs_record_ok(r, editor.id) { return wfs_unknown("unknown") }
+    wfs_terminal(editor, r, replayed, false)
+}
+
+priv fn wfs_lookup(editor: WfsEditor, j: WfsJournal, path: str, key: str, meaning: str) -> Option<str> needs { std.sys.Fs, std.sys.Random, std.os.Libc, ExclusiveRename } {
+    if j.terminal is .Some(t) {
+        if t.path != path || (meaning != "" && t.meaning != meaning) { return .Some(wfs_unknown("request_conflict")) }
+        if j.pending is .Some(p) {
+            if p.request_key == key { return .Some(wfs_terminal(editor, t, true, true)) }
+        }
+        return .Some(wfs_reply(t, true))
+    }
+    if j.pending is .Some(p) {
+        if p.request_key != key { return .Some(wfs_unknown("unknown")) }
+        if p.path != path || (meaning != "" && p.meaning != meaning) { return .Some(wfs_unknown("request_conflict")) }
+        return .Some(wfs_finish(editor, p.clone(), true))
+    }
+    if meaning == "" { return .Some(wfs_unknown("not_found")) }
+    .None
+}

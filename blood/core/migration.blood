@@ -1,0 +1,77 @@
+/// Offline import is the only path that can establish ownership without
+/// a publication journal. Its destination is an unpublished, private sibling.
+namespace stow_blood;
+
+pub fn migration_changed() -> StoreError {
+    fail_code("MigrationChanged", "migration staging changed; preserve the private staging directory and start from a fresh copy")
+}
+
+/// Keep the exclusive descriptor through write, durable sync and byte-for-byte
+/// verification. A later stat of the name alone cannot establish ownership.
+priv fn migration_file(path: str, body: [u8]) -> Result<str, StoreError> needs { std.sys.Fs } {
+    let error = fail_code("MigrationError", "cannot write or verify migration data; check space and permissions")
+    let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o600)? } catch {
+        std.sys.IoError { kind: .Exists, .. } => return .Err(migration_changed()),
+        std.sys.IoError { .. } => return .Err(error),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, body) ?? return .Err(error)
+    std.sys.Fs.sync(fd, .Stable) ?? return .Err(error)
+    let st = std.sys.Fs.stat_fd(fd) ?? return .Err(error)
+    let owner = body_stamp(st)
+    if owner == "" || st.len != body.len() { return .Err(migration_changed()) }
+    let actual = std.sys.Fs.read_exact_at(fd, 0, st.len) ?? return .Err(error)
+    if !std.bytes.eq(body, actual) || snapshot_stamp(path) != owner { return .Err(migration_changed()) }
+    .Ok(move owner)
+}
+
+pub fn add_migrated_object(dir: str, mut bucket: BucketEntry, move meta: ObjectMeta, body: [u8]) -> Result<(), StoreError> needs { std.sys.Fs } {
+    if bucket.name != meta.bucket || body.len() != meta.size || bucket.object_index.contains(meta.key) {
+        return .Err(fail_code("MigrationError", "duplicate or inconsistent 0.4.4 object key"))
+    }
+    let owner = migration_file(body_path(dir, bucket.name, meta.key), body)?
+    bucket.owners.insert(meta.key.clone(), BodyProof { owner, digest: std.enc.hex_str(std.crypto.sha256(body)) })
+    bucket.object_index.insert(meta.key.clone(), bucket.objects.len())
+    bucket.objects.push(ObjectEntry { meta, data: [] })
+    .Ok(())
+}
+
+pub fn add_migrated_part(mut s: StoreState, id: str, number: u64, body: [u8]) -> Result<(), StoreError> needs { std.sys.Fs } {
+    validate_upload_id(id)?
+    if number < 1 || number > 10000 { return .Err(fail_code("InvalidPart", "invalid part number")) }
+    let owner = migration_file(part_path(s.dir, id, number), body)?
+    let digest = std.enc.hex_str(std.crypto.sha256(body))
+    s.part_owners.insert(part_name(id, number), BodyProof { owner, digest })
+    .Ok(())
+}
+
+/// Include partial uploads: a failed import may not yet have attached their
+/// descriptors to a bucket. Only stamps captured on exclusive creation count.
+pub fn migration_inventory(s: StoreState, mut entries: Map<str, str>) {
+    for bucket in s.buckets {
+        for key in bucket.owners.keys_view() {
+            let .Some(proof) = bucket.owners.get_view(key) else { continue }
+            entries.insert(body_path("", bucket.name, key), proof.owner.clone())
+        }
+    }
+    for name in s.part_owners.keys_view() {
+        let .Some(proof) = s.part_owners.get_view(name) else { continue }
+        entries.insert(canonical_path("", name), proof.owner.clone())
+    }
+}
+
+/// The destination has no prior snapshot or visible readers. Use the same
+/// snapshot encoder, with exclusive creation for every remaining member.
+pub fn seal_migration(s: StoreState, mut entries: Map<str, str>) -> Result<str, StoreError> needs { std.sys.Fs } {
+    let plan = body_plan(s, .None)?
+    if plan.before != "" || !plan.incoming.is_empty() || !plan.retiring.is_empty() { return .Err(migration_changed()) }
+    let text = std.json.encode(snapshot_document(s, plan, "")?)
+    for (name, data) in [(".stow-publication.lock", ""), (".stow-owner", STORE_OWNER_MARKER), ("buckets", BLOOD_STORE_GUARD)] {
+        let owner = migration_file(std.path.join(s.dir, name), data)?
+        entries.insert(name.clone(), move owner)
+    }
+    let owner = migration_file(state_path(s.dir), text)?
+    entries.insert("state.json", move owner)
+    if !sync_store_dir(s.dir) { return .Err(publication_error()) }
+    .Ok(move text)
+}

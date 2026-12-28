@@ -5,32 +5,33 @@ priv layer WorkspaceShardTicker(pid: i32, stop: std.sync.Shared<std.sync.Atomic<
     fn on_tick(_now_ms: u64) -> http.TickAction { parent_tick(pid, stop) }
 }
 
-priv layer WorkspaceShards(ctx: WsServeCtx, tree: std.sync.Shared<std.sync.Semaphore>, config: StowAppConfig, parent_pid: i32): ShardRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Process, std.tasks.Tasks } {
-    fn run(move server: http.BoundServer, _shard_id: u64, shards: u64, admission: std.sync.Shared<std.sync.Semaphore>, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Result<(), str> {
+priv layer WorkspaceShards(ctx: WsServeCtx, tree: std.sync.Shared<std.sync.Semaphore>, config: StowAppConfig, parent_pid: i32): ShardRunner needs { ExclusiveRename, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Process, std.tasks.Tasks } {
+    fn run(move server: http.BoundServer, _shard_id: u64, shards: u64, admission: std.sync.Shared<HttpCapacity>, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Result<(), str> {
+        let pending = std.sync.Shared.new_mutex<PendingRequests>(new_pending_requests())
+        defer finish_admission(move pending, admission)
         provide {
-            WorkspaceServeWorker(ctx, config, tree),
-            AdmittedWorker(admission),
+            WorkspaceServeWorker(ctx, config, tree, pending, admission),
             WorkspaceShardTicker(parent_pid, stop),
         } {
-            run_plain_shard(move server, config, shards, admission)
+            run_plain_shard(move server, config, shards, pending, admission)
         }
     }
 }
 
-pub fn ws_serve_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Signals, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
+pub fn ws_serve_cmd(args: Vec<str>, start: u64) -> bool needs { ExclusiveRename, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Signals, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks } {
     let id: str = ws_flag(args, start, "id")
     if id == "" { std.sys.Stdio.eprintln("workspace serve requires --id"); return false }
     let team: str = ws_flag(args, start, "team")
-    let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), team.clone())
-    let record: str = match ws_read_text(ws_record_path(registry.clone(), id.clone())) {
+    let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), team)
+    let record: str = match ws_read_text(ws_record_path(registry, id)) {
         .Some(v) => v,
         .None => { std.sys.Stdio.eprintln("workspace not found: ${id}"); return false },
     }
-    if ws_u64(record.clone(), "policy_version") != 1u64 {
+    if ws_u64(record, "policy_version") != 1u64 {
         std.sys.Stdio.eprintln("stow: workspace ${id} has no supported persisted access policy; reopen it explicitly with OpenWorkspace or recreate it before resuming")
         return false
     }
-    let authority_mask: u64 = ws_u64(record.clone(), "authority_mask")
+    let authority_mask: u64 = ws_u64(record, "authority_mask")
     let max_request_bytes: i64 = ws_flag_i64(args, start, "max-request-bytes", 8388608i64)
     let max_concurrent: i64 = ws_flag_i64(args, start, "max-concurrent-requests", 16i64)
     if max_request_bytes <= 0i64 || max_concurrent <= 0i64 {
@@ -47,7 +48,7 @@ pub fn ws_serve_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Stdio, s
     }
     let root: str = ws_field(record, "root")
     let .Some(root_id) = ws_root_id(root) else { std.sys.Stdio.eprintln("workspace: invalid root"); return false }
-    let session_lock: i32 = ws_lock_session(root.clone())
+    let session_lock: i32 = ws_lock_session(root)
     if session_lock < 0i32 {
         std.sys.Stdio.eprintln("workspace is in use by a live session: ${root}")
         return false
@@ -92,7 +93,7 @@ pub fn ws_serve_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Stdio, s
         },
     }
     let (servers, port) = packed
-    let base: str = ws_result_full_mask(id.clone(), root.clone(), working.clone(), bucket.clone(), "", registry.clone(), team.clone(), max_bytes, max_objects, limits.checkpoint_bytes, limits.checkpoints, 0u64, 0u64, 0u64, 0u64, Vec.new<str>(), authority_mask)
+    let base: str = ws_result_full_mask(id, root, working, bucket, "", registry, team, max_bytes, max_objects, limits.checkpoint_bytes, limits.checkpoints, 0u64, 0u64, 0u64, 0u64, Vec.new<str>(), authority_mask)
     let result: str = base[0u64..base.len - 1u64].clone()
     result.push(",\"max_multipart_uploads\":${max_multipart},\"max_concurrent_requests\":${max_concurrent},\"max_request_bytes\":${max_request_bytes},\"endpoint\":")
     result.push(json_string("http://127.0.0.1:${port}"))

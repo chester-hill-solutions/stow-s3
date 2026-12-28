@@ -22,117 +22,102 @@ priv fn ws_check_quota(ctx: WsServeCtx, index: WsIndex, key: str, uploads: Vec<U
     Option.None
 }
 
-priv fn ws_s3_handle_put(ctx: WsServeCtx, mut index: WsIndex, req: http.Request, query_text: str, key: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
-    let bucket: str = ctx.bucket.clone()
-    let root: str = ctx.root.clone()
-    let body: Vec<u8> = http.Request.body_bytes(req).to_vec()
-    let upload_id: str = query_str(query_text.clone(), "uploadId")
-    let .Some(uploads) = ws_s3_load_uploads(root) else { return ws_s3_upload_error() }
-    let copy_source_header: str = header(req, "x-amz-copy-source")
-    let resource: str = resource_of(bucket.clone(), key.clone())
-    if upload_id != "" || copy_source_header == "" {
-        if check_content_md5(header(req, "Content-MD5"), body, resource) is .Some(resp) { return resp }
+priv fn ws_s3_put(ctx: WsServeCtx, mut index: WsIndex, info: S3Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let key = info.key
+    let body = info.body.view_of()
+    let resource = resource_of(ctx.bucket, key)
+    if check_content_md5(info.content_md5, body, resource) is .Some(resp) { return resp }
+    let .Some(uploads) = ws_s3_load_uploads(ctx.root) else { return ws_s3_upload_error() }
+    if info.route.op is .UploadPart {
+        let id = info.route.upload_id
+        let number = info.route.part_number
+        if ws_s3_find_upload(uploads, ctx.bucket, key, id) is .None {
+            return error_response(404, "NoSuchUpload", "multipart upload not found", resource)
+        }
+        if check_part_checksum(info.checksum_algorithm, info.checksum_value, body, resource) is .Some(resp) { return resp }
+        if ws_check_quota(ctx, index, key, uploads, quota_part(id, number, body.len())) is .Some(resp) { return resp }
+        let path = ws_s3_part_path(ctx.root, id, number)
+        let .Some(etag) = ws_s3_write_part(path, number, body) else { return ws_s3_upload_error() }
+        return part_response(etag, info.checksum_algorithm, info.checksum_value)
     }
-    if upload_id != "" {
-        let part_number: u64 = query_u64(query_text.clone(), "partNumber", 0u64)
-
-        if ws_s3_find_upload(uploads, bucket, key, upload_id) is .None {
-            return error_response(404u16, "NoSuchUpload", "multipart upload not found", resource)
-        }
-        let (alg, val) = checksum_pair(req)
-        if check_part_checksum(alg, val, body, resource) is .Some(resp) { return resp }
-        let usage = quota_part(upload_id, part_number, body.len())
-        if ws_check_quota(ctx, index, key, uploads, move usage) is .Some(resp) { return resp }
-        let part_path = ws_s3_part_path(root, upload_id, part_number)
-        let .Some(etag) = ws_s3_write_part(part_path, part_number, body.view_of()) else { return ws_s3_upload_error() }
-        return part_response(etag, alg, val)
-    }
-    if copy_source_header != "" {
-        let (source_bucket, source_key) = parse_copy_source(copy_source_header)
-        let .Some(present) = ws_bucket_present(ctx, source_bucket) else { return ws_s3_index_error() }
-        if !present { return ws_missing_bucket(source_bucket) }
-        let src = ctx.clone()
-        src.bucket = source_bucket.clone()
-        if (ctx.authority_mask & 1u64) == 0u64 {
-            return error_response(403u16, "AccessDenied", "Access Denied", resource)
-        }
-        let .Some(source) = ws_object_path(src, index, source_key) else { return ws_s3_index_error() }
-        let .Some(object) = ws_read_object(src, index, source_key, source) else {
-            return error_response(404u16, "NoSuchKey", "The specified key does not exist", "/${source_bucket}/${source_key}")
-        }
-        let source_meta = object.meta
-        let source_data = object.data
-        let copy_opts = request_conditions(req, "x-amz-copy-source-")
-        match check_copy_source_conditions(copy_opts, source_meta.etag.clone(), source_meta.last_modified.clone()) {
-            .Ok(_) => {},
-            .Err(e) => return store_error_response(e, resource),
-        }
-        let usage = quota_target(bucket, key, Option.Some(source_data.len()))
-        if ws_check_quota(ctx, index, key, uploads, move usage) is .Some(resp) { return resp }
-        let replace_metadata: bool = std.text.upper(std.text.trim(header(req, "x-amz-metadata-directive"))) == "REPLACE"
-        let source_ct: str = source_meta.content_type.clone()
-        let source_metadata: Vec<MetaPair> = clone_pairs(source_meta.metadata)
-        let source_alg: str = source_meta.checksum_algorithm.clone()
-        let source_val: str = source_meta.checksum_value.clone()
-        let dest_ct: str = if replace_metadata {
-            let ct: str = header(req, "Content-Type")
-            if ct != "" { ct } else { "application/octet-stream" }
-        } else { source_ct }
-        let dest_metadata: Vec<MetaPair> = if replace_metadata {
-            match extract_metadata(req) {
-                .Ok(v) => v,
-                .Err(e) => return store_error_response(e, resource),
-            }
-        } else { source_metadata }
-        let .Some(now_meta) = ws_publish_object(ctx, mut index, key, source_data, dest_ct, dest_metadata, source_alg, source_val, "") else {
-            return ws_s3_index_error()
-        }
-        return http.Response.text(200u16, copy_result_xml(now_meta)).with_content_type("application/xml")
-    }
-    let (alg, val) = checksum_pair(req)
-    let (resolved_alg, resolved_val) = match resolve_put_checksum(false, alg, val, body) {
+    let (alg, val) = match resolve_put_checksum(false, info.checksum_algorithm, info.checksum_value, body) {
         .Ok(pair) => pair,
         .Err(e) => return store_error_response(e, resource),
     }
-    let if_match = header(req, "If-Match")
-    let if_none = header(req, "If-None-Match")
+    let if_match = info.conditions.source_if_match
+    let if_none = info.conditions.source_if_none_match
     if if_match != "" || if_none != "" {
         let .Some(rel) = ws_object_path(ctx, index, key) else { return ws_s3_index_error() }
-        let existing = ws_read_object(ctx, index, key, rel)
+        let existing = ws_read_object(ctx, index, key, rel) ?? return ws_s3_index_error()
         let etag = if existing is .Some(obj) { obj.meta.etag.clone() } else { "" }
         if check_write_preconditions(if_match, if_none, existing.is_some(), etag) is .Err(e) {
             return store_error_response(e, resource)
         }
     }
-    let usage = quota_target(bucket, key, Option.Some(body.len()))
+    let usage = quota_target(ctx.bucket, key, .Some(body.len()))
     if ws_check_quota(ctx, index, key, uploads, move usage) is .Some(resp) { return resp }
-    let ct: str = header(req, "Content-Type")
-    let ct_value: str = if ct == "" { "application/octet-stream" } else { ct.clone() }
-    let metadata = match extract_metadata(req) {
-        .Ok(v) => v,
-        .Err(e) => return store_error_response(e, resource),
-    }
-    let .Some(meta_out) = ws_publish_object(ctx, mut index, key, body, ct_value, metadata, resolved_alg, resolved_val, "") else {
-        return ws_s3_index_error()
-    }
-    with_checksum_header(http.Response.empty(200u16).with_header("ETag", meta_out.etag), meta_out)
+    let .Some(meta) = ws_publish_object(ctx, mut index, key, body, info.content_type, info.metadata, alg, val) else { return ws_s3_index_error() }
+    with_checksum_header(http.Response.empty(200).with_header("ETag", meta.etag), meta)
 }
 
-priv fn ws_s3_handle_get(ctx: WsServeCtx, index: WsIndex, req: http.Request, query_text: str, key: str, is_head: bool) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
-    let bucket: str = ctx.bucket.clone()
-    let upload_id = query_str(query_text, "uploadId")
-    let resource = resource_of(bucket, key)
-    if upload_id != "" {
-        return ws_s3_list_uploads(ctx, key, query_text, upload_id, is_head)
+priv fn ws_s3_copy(ctx: WsServeCtx, mut index: WsIndex, info: S3Request) -> http.Response needs { std.sys.Fs, std.sys.Random, std.os.Libc } {
+    let src = ctx.clone()
+    src.bucket = info.source.bucket.clone()
+    let key = info.source.key
+    let .Some(present) = ws_bucket_present(ctx, src.bucket) else { return ws_s3_index_error() }
+    if !present { return ws_missing_bucket(src.bucket) }
+    let .Some(rel) = ws_object_path(src, index, key) else { return ws_s3_index_error() }
+    let selected = ws_read_object(src, index, key, rel) ?? return ws_s3_index_error()
+    let .Some(object) = selected else {
+        return error_response(404, "NoSuchKey", "The specified key does not exist", resource_of(src.bucket, key))
     }
-    let .Some(rel) = ws_object_path(ctx, index, key) else { return ws_s3_index_error() }
-    let .Some(entry) = ws_read_object(ctx, index, key, rel) else {
-        if is_head { return http.Response.empty(404u16) }
-        return error_response(404u16, "NoSuchKey", "The specified key does not exist", resource)
+    let meta = object.meta
+    if check_copy_source_conditions(info.conditions, meta.etag, meta.last_modified) is .Err(e) {
+        return store_error_response(e, resource_of(ctx.bucket, info.key))
     }
-    if check_read_preconditions(request_conditions(req, ""), entry.meta, resource) is .Some(resp) { return resp }
-    if is_head { return meta_headers(200u16, [], entry.meta, true, true) }
-    object_response(move entry, header(req, "Range"), resource)
+    let .Some(uploads) = ws_s3_load_uploads(ctx.root) else { return ws_s3_upload_error() }
+    let usage = quota_target(ctx.bucket, info.key, .Some(object.data.len()))
+    if ws_check_quota(ctx, index, info.key, uploads, move usage) is .Some(resp) { return resp }
+    if info.source.replace_metadata {
+        meta.content_type = info.content_type.clone()
+        meta.metadata = clone_pairs(info.metadata)
+    }
+    let .Some(dest) = ws_publish_object(ctx, mut index, info.key, object.data, meta.content_type, meta.metadata, meta.checksum_algorithm, meta.checksum_value) else {
+        return ws_s3_index_error()
+    }
+    http.Response.text(200, copy_result_xml(dest)).with_content_type("application/xml")
+}
+
+priv fn ws_s3_get(ctx: WsServeCtx, index: WsIndex, info: S3Request) -> http.Response needs { DownloadWindow, std.sys.Fs, std.os.Libc } {
+    let head = info.route.op is .HeadObject
+    if info.route.upload_id != "" { return ws_s3_list_uploads(ctx, info) }
+    let resource = resource_of(ctx.bucket, info.key)
+    let .Some(rel) = ws_object_path(ctx, index, info.key) else { return ws_s3_index_error() }
+    let selected = try { ws_select_object(ctx, index, info.key, rel)? } catch {
+        DownloadBusy {} => return download_busy(resource),
+        std.sys.IoError { .. } => return ws_s3_index_error(),
+    }
+    let .Some(entry) = selected else {
+        if head { return http.Response.empty(404) }
+        return error_response(404, "NoSuchKey", "The specified key does not exist", resource)
+    }
+    let selection = select_read(entry.meta, info.conditions, head, info.range_header, resource)
+    owned_response(move entry, move selection)
+}
+
+priv fn ws_s3_list(ctx: WsServeCtx, index: WsIndex, query: str) -> http.Response needs { std.sys.Fs, std.os.Libc } {
+    let opts = match list_options(ctx.bucket, query) { .Ok(v) => v, .Err(resp) => return resp }
+    let dir = std.os.DirFd.open_dir_nofollow(ctx.root) ?? return ws_s3_index_error()
+    defer std.os.DirFd.close_quiet(move dir)
+    if !ws_dir_matches(dir, ctx.root_id) { return ws_s3_index_error() }
+    let .Ok(files) = ws_bucket_files(ctx.root, dir, ctx.primary, ctx.bucket, index, false) else { return ws_s3_index_error() }
+    let result = list_object_names(files.keys_view(), opts, |key: str| -> ObjectMeta {
+        let .Some(rel) = files.get_view(key) else { fail std.NotFound {} }
+        let selected = ws_read_object(ctx, index, key, rel) ?? fail std.NotFound {}
+        let .Some(entry) = selected else { fail std.NotFound {} }
+        move entry.meta
+    }) ?? return ws_s3_index_error()
+    list_response(ctx.bucket, query, opts, result)
 }
 
 priv fn ws_missing_bucket(bucket: str) -> http.Response {
@@ -160,159 +145,117 @@ priv fn ws_delete_bucket(ctx: WsServeCtx, index: WsIndex) -> http.Response needs
     http.Response.no_content()
 }
 
-priv fn ws_s3_dispatch(session: WsServeCtx, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
-    let method: http.Method = req.head.method
-    let path_text: str = std.text.from_utf8_lossy(http.Request.path(req))
-    let query_text: str = std.text.from_utf8_lossy(http.Request.query(req))
-    let method_id: u32 = method_id_of(method)
-    let (bucket, key) = match s3_target(path_text, .None) {
-        .Ok(target) => target,
-        .Err(e) => return store_error_response(e, path_text),
+/// Required grants in the persisted workspace authority mask. Copy checks
+/// both grants before looking up either bucket or loading source bytes.
+priv fn ws_s3_grants(op: S3Op) -> u64 {
+    match op {
+        .GetObject | .HeadObject | .ListParts => 1,
+        .PutObject | .CreateUpload | .UploadPart | .CompleteUpload | .AbortUpload => 2,
+        .CopyObject => 1 | 2,
+        .DeleteObject | .DeleteObjects => 4,
+        .ListObjects | .ListUploads => 8,
+        .CreateBucket => 16,
+        .DeleteBucket => 32,
+        .ListBuckets | .HeadBucket | .BucketLocation => 64,
     }
-    if unsupported_semantic_response(req, query_text, method_id, bucket, key) is .Some(resp) { return resp }
-    if bucket == "" {
-        if !(method is http.Method.Get) { return unsupported_route("", "") }
-        if (session.authority_mask & 64u64) == 0 { return error_response(403u16, "AccessDenied", "Access Denied", "/") }
+}
+
+priv fn ws_s3_dispatch(session: WsServeCtx, info: S3Request) -> http.Response needs { DownloadWindow, ExclusiveRename, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let op = info.route.op
+    let required = ws_s3_grants(op)
+    if (session.authority_mask & required) != required {
+        return error_response(403, "AccessDenied", "Access Denied", resource_of(info.bucket, info.key))
+    }
+    if op is .ListBuckets {
         let .Some(names) = ws_bucket_names(session.root, session.primary) else { return ws_s3_index_error() }
         let buckets: Vec<(str, str)> = []
         for name in names { buckets.push((name.clone(), session.created.clone())) }
-        return http.Response.text(200u16, list_buckets_xml(buckets)).with_content_type("application/xml")
-    }
-    let required_bit: u64 = if key == "" {
-        if method is http.Method.Head || (method is http.Method.Get && query_present(query_text, "location")) { 64u64 }
-        else if method is http.Method.Get { 8u64 }
-        else if method is http.Method.Put { 16u64 }
-        else if method is http.Method.Delete { 32u64 }
-        else if method is http.Method.Post && query_present(query_text, "delete") { 4u64 }
-        else { 0u64 }
-    } else if method is http.Method.Get || method is http.Method.Head { 1u64 }
-    else if method is http.Method.Put || method is http.Method.Post { 2u64 }
-    else if method is http.Method.Delete && query_str(query_text, "uploadId") != "" { 2u64 }
-    else if method is http.Method.Delete { 4u64 }
-    else { 0u64 }
-    if required_bit != 0 && (session.authority_mask & required_bit) == 0 {
-        return error_response(403u16, "AccessDenied", "Access Denied", path_text)
+        return http.Response.text(200, list_buckets_xml(buckets)).with_content_type("application/xml")
     }
     let ctx = session.clone()
-    ctx.bucket = bucket.clone()
-    let .Some(exists) = ws_bucket_present(ctx, bucket) else { return ws_s3_index_error() }
-    if key == "" && method is http.Method.Put {
+    ctx.bucket = info.bucket.clone()
+    let .Some(exists) = ws_bucket_present(ctx, ctx.bucket) else { return ws_s3_index_error() }
+    if op is .CreateBucket {
         if !exists {
-            std.sys.Fs.make_dir_all(std.path.join(ctx.root, ws_bucket_base(ctx.primary, bucket))) ?? return ws_s3_index_error()
+            std.sys.Fs.make_dir_all(std.path.join(ctx.root, ws_bucket_base(ctx.primary, ctx.bucket))) ?? return ws_s3_index_error()
         }
-        return http.Response.empty(200u16)
+        return http.Response.empty(200)
     }
-    if !exists { return ws_missing_bucket(bucket) }
+    if !exists { return ws_missing_bucket(ctx.bucket) }
     let .Some(index) = ws_read_index(ctx.root) else { return ws_s3_index_error() }
-    if key == "" {
-        if method is http.Method.Get || method is http.Method.Head {
-            if query_present(query_text.clone(), "location") && method is http.Method.Get {
-                return bucket_location_response()
+    match op {
+        .BucketLocation => bucket_location_response(),
+        .HeadBucket => http.Response.empty(200),
+        .ListUploads => ws_s3_list_uploads(ctx, info),
+        .ListObjects => ws_s3_list(ctx, index, info.query),
+        .DeleteBucket => ws_delete_bucket(ctx, index),
+        .DeleteObjects => {
+            for key in info.delete_keys {
+                if !ws_delete_object(ctx, mut index, key) { return ws_s3_index_error() }
             }
-            if query_present(query_text.clone(), "uploads") {
-                return ws_s3_list_uploads(ctx, "", query_text, "", method is http.Method.Head)
-            }
-            if method is http.Method.Head { return http.Response.empty(200u16) }
-            let .Some(state) = ws_s3_synthetic_state(ctx, index, false) else { return ws_s3_index_error() }
-            return op_list_objects(state, ctx.bucket, query_text)
-        }
-        if method is http.Method.Delete {
-            if query_present(query_text.clone(), "delete") {
-                return error_response(501u16, "NotImplemented", "The requested operation is not implemented", "/${bucket}")
-            }
-            return ws_delete_bucket(ctx, index)
-        }
-        if method is http.Method.Post && query_present(query_text.clone(), "delete") {
-            let doc = match delete_request(http.Request.body_bytes(req), bucket) {
-                .Ok(v) => v,
-                .Err(resp) => return resp,
-            }
-            for k in doc.keys {
-                if !ws_delete_object(ctx, mut index, k) { return ws_s3_index_error() }
-            }
-            let reported: Vec<str> = if doc.quiet { [] } else { doc.keys }
-            return http.Response.text(200u16, delete_result_xml(reported)).with_content_type("application/xml")
-        }
-        return unsupported_route(bucket, "")
+            delete_response(info.delete_keys, info.delete_quiet)
+        },
+        .PutObject | .UploadPart => ws_s3_put(ctx, mut index, info),
+        .CopyObject => ws_s3_copy(ctx, mut index, info),
+        .GetObject | .HeadObject | .ListParts => ws_s3_get(ctx, index, info),
+        .DeleteObject => {
+            if !ws_delete_object(ctx, mut index, info.key) { return ws_s3_index_error() }
+            http.Response.no_content()
+        },
+        .CreateUpload | .CompleteUpload | .AbortUpload => ws_s3_upload(ctx, mut index, info),
+        .CreateBucket | .ListBuckets => unsupported_route(info.bucket, info.key),
     }
-
-    if method is http.Method.Put {
-        return ws_s3_handle_put(ctx, mut index, req, query_text, key)
-    }
-    if method is http.Method.Get || method is http.Method.Head {
-        return ws_s3_handle_get(ctx, index, req, query_text, key, method is http.Method.Head)
-    }
-    if method is http.Method.Delete {
-        let upload_id: str = query_str(query_text.clone(), "uploadId")
-        if upload_id != "" {
-            let .Some(uploads) = ws_s3_load_uploads(ctx.root) else { return ws_s3_upload_error() }
-            if ws_s3_find_upload(uploads, bucket, key, upload_id) is .None {
-                return error_response(404u16, "NoSuchUpload", "multipart upload not found", resource_of(bucket, key))
-            }
-            if !ws_s3_finish_upload(ctx.root, upload_id) { return ws_s3_upload_error() }
-            return http.Response.no_content()
-        }
-        if !ws_delete_object(ctx, mut index, key) { return ws_s3_index_error() }
-        return http.Response.no_content()
-    }
-    if method is http.Method.Post {
-        let upload_id: str = query_str(query_text.clone(), "uploadId")
-        if query_present(query_text.clone(), "uploads") {
-            let .Some(uploads) = ws_s3_load_uploads(ctx.root) else { return ws_s3_upload_error() }
-            if uploads.len() >= ctx.max_multipart { return storage_quota_error(bucket, key) }
-            if ws_check_quota(ctx, index, key, uploads, quota_target(bucket, key, Option.None)) is .Some(resp) { return resp }
-            let (alg, val) = checksum_pair(req)
-            let upload = UploadEntry {
-                upload_id: random_hex_32(), bucket: ctx.bucket.clone(), key: key.clone(), initiated: now_rfc3339(),
-                content_type: if header(req, "Content-Type") != "" { header(req, "Content-Type") } else { "application/octet-stream" },
-                metadata: match extract_metadata(req) {
-                    .Ok(v) => v,
-                    .Err(e) => return store_error_response(e, resource_of(bucket, key)),
-                }, checksum_algorithm: normalize_algorithm(alg), checksum_value: val, parts: [],
-            }
-            if !ws_s3_create_owner(ctx.root, upload) { return ws_s3_upload_error() }
-            return http.Response.text(200u16, initiate_multipart_xml(upload)).with_content_type("application/xml")
-        }
-        if upload_id != "" {
-            let .Some(uploads) = ws_s3_load_uploads(ctx.root) else { return ws_s3_upload_error() }
-            let .Some(upload_index) = ws_s3_find_upload(uploads, bucket, key, upload_id) else {
-                return error_response(404u16, "NoSuchUpload", "multipart upload not found", resource_of(bucket, key))
-            }
-            let upload = uploads.remove(upload_index) ?? return ws_s3_upload_error()
-            let .Some(doc) = mutation_xml(http.Request.body_bytes(req), "CompleteMultipartUpload") else { return malformed_xml(resource_of(bucket, key)) }
-            let (algorithm, value) = checksum_pair(req)
-            let assembled = assemble_multipart(upload, doc.parts, algorithm, value, header(req, "x-amz-checksum-type")) { part =>
-                let path = ws_s3_part_path(ctx.root, upload_id, part.part_number)
-                let .Some(record) = ws_s3_read_part(path, part.part_number, true) else {
-                    return Result.Err(StoreError { code: "InvalidPart", message: "could not read multipart part" })
-                }
-                Result.Ok(move record.data)
-            }
-            let body = match move assembled {
-                .Ok(v) => v,
-                .Err(e) => return store_error_response(e, resource_of(bucket, key)),
-            }
-            let usage = quota_target(bucket, key, Option.Some(body.data.len()))
-            if ws_check_quota(ctx, index, key, uploads, move usage) is .Some(resp) { return resp }
-            let .Some(meta) = ws_publish_object(ctx, mut index, key, body.data, upload.content_type, upload.metadata, body.checksum_algorithm, body.checksum_value, body.etag) else {
-                return ws_s3_index_error()
-            }
-            if !ws_s3_finish_upload(ctx.root, upload_id) { return committed_error(resource_of(bucket, key)) }
-            return multipart_response(ctx.bucket, key, meta)
-        }
-    }
-    unsupported_route(bucket, key)
 }
 
-priv fn ws_s3_synthetic_state(ctx: WsServeCtx, index: WsIndex, include_uploads: bool) -> Option<StoreState> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+priv fn ws_s3_upload(ctx: WsServeCtx, mut index: WsIndex, info: S3Request) -> http.Response needs { ExclusiveRename, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let bucket = ctx.bucket
+    let key = info.key
+    let .Some(uploads) = ws_s3_load_uploads(ctx.root) else { return ws_s3_upload_error() }
+    if info.route.op is .CreateUpload {
+        if uploads.len() >= ctx.max_multipart { return storage_quota_error(bucket, key) }
+        if ws_check_quota(ctx, index, key, uploads, quota_target(bucket, key, .None)) is .Some(resp) { return resp }
+        let upload = UploadEntry {
+            upload_id: random_hex_32(), bucket: bucket.clone(), key: key.clone(), initiated: now_rfc3339(),
+            content_type: info.content_type.clone(), metadata: clone_pairs(info.metadata),
+            checksum_algorithm: normalize_algorithm(info.checksum_algorithm), checksum_value: info.checksum_value.clone(), parts: [],
+        }
+        if !ws_s3_create_owner(ctx.root, upload) { return ws_s3_upload_error() }
+        return http.Response.text(200, initiate_multipart_xml(upload)).with_content_type("application/xml")
+    }
+    let upload_id = info.route.upload_id
+    let .Some(upload_index) = ws_s3_find_upload(uploads, bucket, key, upload_id) else {
+        return error_response(404, "NoSuchUpload", "multipart upload not found", resource_of(bucket, key))
+    }
+    let upload = uploads.remove(upload_index) ?? return ws_s3_upload_error()
+    let .Some(plan) = ws_retirement(ctx.root, ctx.workspace_id, upload) else { return ws_s3_upload_error() }
+    if info.route.op is .AbortUpload {
+        if !ws_record_completion(ctx.root, mut plan) || !ws_displace_upload(ctx.root, plan) { return ws_s3_upload_error() }
+        if !ws_finish_retirement(ctx.root, plan) { return committed_error(resource_of(bucket, key)) }
+        return http.Response.no_content()
+    }
+    let .Some(doc) = mutation_xml(info.body.view_of(), "CompleteMultipartUpload") else { return malformed_xml(resource_of(bucket, key)) }
+    let assembled = assemble_multipart(upload, doc.parts, info.checksum_algorithm, info.checksum_value, info.checksum_type) { part =>
+        let path = ws_s3_part_path(ctx.root, upload_id, part.part_number)
+        let .Some(record) = ws_s3_read_part(path, part.part_number, true) else {
+            return Result.Err(StoreError { code: "InvalidPart", message: "could not read multipart part" })
+        }
+        Result.Ok(move record.data)
+    }
+    let body = match move assembled {
+        .Ok(v) => v,
+        .Err(e) => return store_error_response(e, resource_of(bucket, key)),
+    }
+    let usage = quota_target(bucket, key, .Some(body.data.len()))
+    if ws_check_quota(ctx, index, key, uploads, move usage) is .Some(resp) { return resp }
+    ws_complete_upload(ctx, mut index, move plan, upload, body)
+}
+
+priv fn ws_admin_state(ctx: WsServeCtx, index: WsIndex) -> Option<StoreState> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let dir = std.os.DirFd.open_dir_nofollow(ctx.root) ?? return Option.None
     defer std.os.DirFd.close_quiet(move dir)
     if !ws_dir_matches(dir, ctx.root_id) { return Option.None }
     let state = new_state("workspace", ctx.root)
-    let buckets: Vec<str> = if include_uploads {
-        let .Some(names) = ws_bucket_names(ctx.root, ctx.primary) else { return Option.None }
-        names
-    } else { [ctx.bucket.clone()] }
+    let .Some(buckets) = ws_bucket_names(ctx.root, ctx.primary) else { return Option.None }
     for bucket in buckets {
         if create_bucket(mut state, bucket).is_err() { return Option.None }
         let .Some(bi) = find_bucket(state, bucket) else { return Option.None }
@@ -322,69 +265,53 @@ priv fn ws_s3_synthetic_state(ctx: WsServeCtx, index: WsIndex, include_uploads: 
         current.bucket = bucket.clone()
         for key in files.keys_view() {
             let .Some(rel) = files.get_view(key) else { return Option.None }
-            let .Some(entry) = ws_read_object(current, index, key, rel) else { return Option.None }
+            let selected = ws_read_object(current, index, key, rel) ?? return .None
+            let .Some(entry) = selected else { return .None }
             state.buckets[bi].objects.push(ObjectEntry { data: [], meta: move entry.meta })
         }
     }
-    if include_uploads {
-        let .Some(uploads) = ws_s3_load_uploads(ctx.root) else { return Option.None }
-        while !uploads.is_empty() {
-            let upload = uploads.pop() ?? break
-            let .Some(bi) = find_bucket(state, upload.bucket) else { return Option.None }
-            state.buckets[bi].uploads.push(move upload)
-        }
+    let .Some(uploads) = ws_s3_load_uploads(ctx.root) else { return Option.None }
+    while !uploads.is_empty() {
+        let upload = uploads.pop() ?? break
+        let .Some(bi) = find_bucket(state, upload.bucket) else { return Option.None }
+        state.buckets[bi].uploads.push(move upload)
     }
     rebuild_indexes(mut state)
     Option.Some(move state)
 }
 
-priv fn ws_serve_request(ctx: WsServeCtx, config: StowAppConfig, tree: std.sync.Shared<std.sync.Semaphore>, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
-    if http.Request.body_bytes(req).len() > config.max_request_bytes { return request_too_large(req, config) }
-    let method: http.Method = req.head.method
-    let origin: str = header(req, "Origin")
-    if method is http.Method.Options { return preflight_response(config, origin) }
-    let path: str = std.text.from_utf8_lossy(http.Request.path(req))
-    if is_admin_path(path) {
-        if !admin_authorized(config, req, path) {
-            return with_cors(http.Response.text(404u16, "404 page not found\n").with_content_type("text/plain; charset=utf-8"), config, origin)
-        }
-        if path == "/_stow/health" {
-            return with_cors(admin_health(method_id_of(method)), config, origin)
-        }
-        let .Some(state) = tree.with(|sem: std.sync.Semaphore| -> Option<StoreState> {
-            sem.acquire(1u64)
-            defer sem.release(1u64)
-            if !ws_session_valid(ctx) { return Option.None }
-            let .Some(index) = ws_read_index(ctx.root) else { return Option.None }
-            ws_s3_synthetic_state(ctx, index, true)
-        }) else { return with_cors(ws_s3_index_error(), config, origin) }
-        let query: str = std.text.from_utf8_lossy(http.Request.query(req))
-        let response: http.Response = handle_stow_admin(config, state, CacheSnapshot.empty(), method_id_of(method), path, query)
-        return with_cors(response, config, origin)
-    }
-    let body: [u8] = http.Request.body_bytes(req)
-    match verify_request(req, body, ctx.creds) {
-        .Some(e) => {
-            let status: u16 = if e.code == "NotImplemented" { 501u16 } else { 403u16 }
-            return with_cors(error_response(status, e.code.clone(), e.message.clone(), ""), config, origin)
+priv fn ws_serve_request(ctx: WsServeCtx, config: StowAppConfig, tree: std.sync.Shared<std.sync.Semaphore>, req: http.Request) -> http.Response needs { DownloadWindow, ExclusiveRename, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    s3_exchange(req, ctx.creds, config, .PathOnly,
+        |method: u32, path: str, query: str| -> http.Response {
+            let .Some(state) = tree.with(|sem: std.sync.Semaphore| -> Option<StoreState> {
+                sem.acquire(1)
+                defer sem.release(1)
+                if !ws_session_valid(ctx) { return .None }
+                let .Some(index) = ws_read_index(ctx.root) else { return .None }
+                ws_admin_state(ctx, index)
+            }) else { return ws_s3_index_error() }
+            handle_stow_admin(config, state, CacheSnapshot.empty(), method, path, query)
         },
-        .None => {},
-    }
-    // All shards share the workspace index and staged upload directories. Allow
-    // concurrent reads, but keep each quota/precondition check, file update
-    // and index publication together across all shards.
-    let permits: u64 = if method is http.Method.Get || method is http.Method.Head { 1u64 } else { config.max_concurrent_requests }
-    let response: http.Response = tree.with(|sem: std.sync.Semaphore| -> http.Response {
-        sem.acquire(permits)
-        defer sem.release(permits)
-        if !ws_session_valid(ctx) { return ws_s3_index_error() }
-        ws_s3_dispatch(ctx, req)
-    })
-    with_cors(response, config, origin)
+        |move info: S3Request| -> http.Response {
+            // All shards share a tree. A writer holds all permits through
+            // its quota check, preconditions, file and index publication.
+            let permits: u64 = match info.route.op {
+                .ListBuckets | .HeadBucket | .BucketLocation | .ListObjects | .ListUploads | .ListParts | .GetObject | .HeadObject => 1,
+                _ => config.max_concurrent_requests,
+            }
+            tree.with(|sem: std.sync.Semaphore| -> http.Response {
+                sem.acquire(permits)
+                defer sem.release(permits)
+                if !ws_session_valid(ctx) { return ws_s3_index_error() }
+                ws_s3_dispatch(ctx, info)
+            })
+        })
 }
 
-priv layer WorkspaceServeWorker(ctx: WsServeCtx, config: StowAppConfig, tree: std.sync.Shared<std.sync.Semaphore>): http.WorkerHandler needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
-    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        http.Outcome.Reply(ws_serve_request(ctx, config, tree, req))
+priv layer WorkspaceServeWorker(ctx: WsServeCtx, config: StowAppConfig, tree: std.sync.Shared<std.sync.Semaphore>, pending: std.sync.Shared<std.sync.Mutex<PendingRequests>>, admission: std.sync.Shared<HttpCapacity>): http.WorkerHandler needs { ExclusiveRename, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        provide { ServerReplies(pending, admission, meta.conn_id.raw()) } {
+            http.Outcome.Reply(ws_serve_request(ctx, config, tree, req))
+        }
     }
 }

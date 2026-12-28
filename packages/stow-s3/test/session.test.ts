@@ -250,7 +250,7 @@ describe("stow session", session, () => {
     );
   });
 
-  it("preserves both errors and the cleanup cause when callback and cleanup fail", async () => {
+  it("preserves both errors and the callback cause when callback and cleanup fail", async () => {
     const callbackError = new Error("callback failed");
     const cleanupError = new Error("cleanup failed");
     let dataDir = "";
@@ -267,7 +267,7 @@ describe("stow session", session, () => {
       (error: unknown) => {
         assert.ok(error instanceof AggregateError);
         assert.deepEqual(error.errors, [callbackError, cleanupError]);
-        assert.equal(error.cause, cleanupError);
+        assert.equal(error.cause, callbackError);
         return true;
       },
     );

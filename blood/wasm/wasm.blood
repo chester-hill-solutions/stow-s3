@@ -1,10 +1,22 @@
 namespace stow_wasm;
 
+priv fn result_envelope(version: u32, result: str) -> str {
+    "{\"version\":${version},\"ok\":true,\"result\":${result}}"
+}
+
+priv fn admit_reply(req: WasmRequest, result: str, bytes: u64) -> Result<(), OpResult> {
+    let limit = req.worker_response_bytes
+    if limit != 0 && (bytes > limit || result.len() + result_envelope(2, "").len() > limit - bytes) {
+        return .Err(op_err("payload_limit", "worker response exceeds payload limit"))
+    }
+    .Ok(())
+}
+
 priv fn deliver_envelope(mode: u32, result: OpResult) needs { WasmHost } {
     let version: u32 = if mode == 0u32 { 1u32 } else { 2u32 }
     let meta: str = if result.ok {
         if result.has_result {
-            "{\"version\":${version},\"ok\":true,\"result\":${result.result}}"
+            result_envelope(version, result.result)
         } else {
             "{\"version\":${version},\"ok\":true}"
         }
@@ -16,12 +28,31 @@ priv fn deliver_envelope(mode: u32, result: OpResult) needs { WasmHost } {
         out.push("}}")
         out
     }
-    let meta_bytes: Vec<u8> = std.bytes.of_str(meta)
-    WasmHost.stow_deliver(meta_bytes.view_of(), result.data.view_of(), if result.has_data { 1u32 } else { 0u32 })
+    WasmHost.stow_deliver(meta, result.data, if result.has_data { 1u32 } else { 0u32 })
 }
 
-priv fn deliver_parse_error(mode: u32, parser: ReqParse) needs { WasmHost } {
-    deliver_envelope(mode, OpResult { ok: false, code: parser.code.clone(), message: parser.message.clone(), result: "", has_result: false, data: Vec.new<u8>(), has_data: false })
+/// Each exported entry point supplies its own backend and transport mode.
+/// Parse and register the resulting runtime once for either backend.
+priv fn open_runtime(host_id: u64, backend: str, mode: u32, protocol_handle: u64, meta: [u8]) -> u64 needs { WasmHost, std.sys.Random } {
+    let req = match parse_request(meta, mode) {
+        .Ok(value) => value,
+        .Err(e) => { deliver_envelope(mode, e); return 0 },
+    }
+    let rt = match runtime_open(host_id, backend, req.options) {
+        .Ok(value) => value,
+        .Err(e) => { deliver_envelope(mode, e); return 0 },
+    }
+    let result = "{\"handle\":${protocol_handle},\"capabilities\":${capabilities_json(rt)}}"
+    match std.hot.try_box_new_shared<WasmRuntime>(move rt) {
+        .Err(_) => {
+            deliver_envelope(mode, op_err("runtime_error", "runtime registry is full"))
+            0
+        },
+        .Ok(box_handle) => {
+            deliver_envelope(mode, op_ok_result(result))
+            box_handle
+        },
+    }
 }
 
 pub service WasmOps {
@@ -32,70 +63,17 @@ pub service WasmOps {
 
 pub layer WasmOps.Live: WasmOps needs { WasmHost, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     fn open(mode: u32, protocol_handle: u64, meta: [u8], data: [u8]) -> u64 {
-        let parsed: ReqParse = parse_request(meta, mode)
-        if !parsed.ok {
-            deliver_parse_error(mode, parsed)
-            return 0u64
-        }
-        let opened: Result<WasmRuntime, OpResult> = runtime_open_memory(parsed.req)
-        match opened {
-            .Err(err) => {
-                deliver_envelope(mode, err)
-                0u64
-            },
-            .Ok(rt) => {
-                let caps: str = capabilities_json(rt)
-                let result: str = "{\"handle\":${protocol_handle},\"capabilities\":${caps}}"
-                let box_opt: Result<u64, WasmRuntime> = std.hot.try_box_new_shared<WasmRuntime>(rt)
-                match box_opt {
-                    .Err(_) => {
-                        deliver_envelope(mode, op_err("runtime_error", "runtime registry is full"))
-                        0u64
-                    },
-                    .Ok(box_handle) => {
-                        deliver_envelope(mode, op_ok_result(result))
-                        box_handle
-                    },
-                }
-            },
-        }
+        open_runtime(0, "memory", mode, protocol_handle, meta)
     }
 
     fn open_host(host_id: u64, protocol_handle: u64, meta: [u8], data: [u8]) -> u64 {
-        let parsed: ReqParse = parse_request(meta, 2u32)
-        if !parsed.ok {
-            deliver_parse_error(2u32, parsed)
-            return 0u64
-        }
-        let opened: Result<WasmRuntime, OpResult> = runtime_open_host(host_id, parsed.req)
-        match opened {
-            .Err(err) => {
-                deliver_envelope(2u32, err)
-                0u64
-            },
-            .Ok(rt) => {
-                let caps: str = capabilities_json(rt)
-                let result: str = "{\"handle\":${protocol_handle},\"capabilities\":${caps}}"
-                let box_opt: Result<u64, WasmRuntime> = std.hot.try_box_new_shared<WasmRuntime>(rt)
-                match box_opt {
-                    .Err(_) => {
-                        deliver_envelope(2u32, op_err("runtime_error", "runtime registry is full"))
-                        0u64
-                    },
-                    .Ok(box_handle) => {
-                        deliver_envelope(2u32, op_ok_result(result))
-                        box_handle
-                    },
-                }
-            },
-        }
+        open_runtime(host_id, "host", 2, protocol_handle, meta)
     }
 
     fn dispatch(box_handle: u64, mode: u32, meta: [u8], data: [u8]) -> u64 {
-        let parsed: ReqParse = parse_request(meta, mode)
-        if !parsed.ok {
-            deliver_parse_error(mode, parsed)
-            return 0u64
+        let req = match parse_request(meta, mode) {
+            .Ok(value) => value,
+            .Err(e) => { deliver_envelope(mode, e); return 0 },
         }
         let taken: Option<WasmRuntime> = std.hot.try_box_take<WasmRuntime>(box_handle)
         let rt: WasmRuntime = match taken {
@@ -105,17 +83,13 @@ pub layer WasmOps.Live: WasmOps needs { WasmHost, std.sys.Clock, std.sys.Fs, std
                 return 0u64
             },
         }
-        let result: OpResult = dispatch_memory(mut rt, parsed.req, mode, data)
-        if rt.closed {
-            let restored: Option<WasmRuntime> = std.hot.try_box_put<WasmRuntime>(box_handle, move rt)
-            match restored { .Some(_) => {}, .None => {} }
-            let _ = std.hot.try_box_drop<WasmRuntime>(box_handle)
-        } else {
-            let restored: Option<WasmRuntime> = std.hot.try_box_put<WasmRuntime>(box_handle, move rt)
-            match restored { .Some(_) => {}, .None => {} }
-        }
+        let result: OpResult = dispatch_operation(mut rt, req, mode, data)
+        let consumed = rt.closed
+        let restored = std.hot.try_box_put<WasmRuntime>(box_handle, move rt)
+        match restored { .Some(_) => {}, .None => {} }
+        if consumed { let _ = std.hot.try_box_drop<WasmRuntime>(box_handle) }
         deliver_envelope(mode, result)
-        0u64
+        if consumed { 1u64 } else { 0u64 }
     }
 }
 
@@ -133,3 +107,11 @@ pub fn stow_open_host(host_id: u64, protocol_handle: u64, meta: [u8], data: [u8]
 pub fn stow_dispatch(box_handle: u64, mode: u32, meta: [u8], data: [u8]) -> u64 {
     provide { WasmOps.Live, std.sys.SystemFs, WasmClock, WasmRandom } { WasmOps.dispatch(box_handle, mode, meta, data) }
 }
+
+@export("stow_close_consumed_version")
+pub fn stow_close_consumed_version() -> u32 { 1u32 }
+
+// Writer v1 rebuilds usage from the pinned catalogue and rechecks replacement
+// credit at commit. Wire protocol v2 alone does not guarantee either property.
+@export("stow_host_writer_version")
+pub fn stow_host_writer_version() -> u32 { 1u32 }

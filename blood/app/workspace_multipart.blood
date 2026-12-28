@@ -42,20 +42,20 @@ priv fn ws_s3_create_owner(root: str, upload: UploadEntry) -> bool needs { std.s
         },
     }
     let dir = ws_s3_part_dir(root, upload.upload_id)
-    std.sys.Fs.make_dir_all(ws_s3_upload_dir(root)) ?? return false
-    std.sys.Fs.create_dir_mode(dir, 448u32) ?? return false
-    if ws_write(std.path.join(dir, "upload.json"), std.bytes.of_str(std.json.encode(owner))) { return true }
-    std.sys.Fs.remove_tree(dir) ?? ()
-    false
-}
-
-// Move out of the active namespace before unlinking anything. A failed
-// rename leaves the owner and all acknowledged parts intact for retry.
-priv fn ws_s3_finish_upload(root: str, id: str) -> bool needs { std.sys.Fs } {
-    let retired = std.path.join(std.path.join(root, ".stow"), "finished-${id}")
-    std.sys.Fs.rename(ws_s3_part_dir(root, id), retired) ?? return false
-    std.sys.Fs.remove_tree(retired) ?? ()
-    true
+    let parent = ws_s3_upload_dir(root)
+    if !(ws_directory_present(parent) ?? return false) {
+        std.sys.Fs.create_dir_mode(parent, 0o700) ?? return false
+    }
+    std.sys.Fs.create_dir_mode(dir, 0o700) ?? return false
+    let identity = dir_identity(dir)
+    if identity == "" { return false }
+    // A failed directory fence can leave a complete owner. Never sweep
+    // through an upload whose publication or membership is uncertain.
+    std.sys.Fs.write_durable(std.path.join(dir, "upload.json"), std.json.encode(owner), .Stable) ?? {
+        if dir_identity(dir) == identity { std.sys.Fs.remove(dir) ?? () }
+        return false
+    }
+    sync_store_dir(parent) && sync_store_dir(std.path.join(root, ".stow")) && sync_store_dir(root)
 }
 
 // STOWPART1, little-endian part number, size, seconds, nanos, binary ETag.
@@ -72,7 +72,7 @@ priv fn ws_s3_write_part(path: str, number: u64, data: [u8]) -> Option<str> need
     record.push_u32_le((now % 1_000_000_000u64).to_u32())
     record.push_bytes(digest)
     record.push_bytes(data)
-    std.sys.Fs.write_atomic(path, record.view_of()) ?? return Option.None
+    std.sys.Fs.write_durable(path, record.view_of(), .Stable) ?? return Option.None
     Option.Some("\"${std.enc.hex_str(digest)}\"")
 }
 
@@ -150,29 +150,22 @@ priv fn ws_s3_find_upload(uploads: Vec<UploadEntry>, bucket: str, key: str, id: 
     Option.None
 }
 
-/// Use the native S3 ordering, markers and XML for both list APIs.
-priv fn ws_s3_list_uploads(ctx: WsServeCtx, key: str, query: str, upload_id: str, head: bool) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+/// Both profiles select directly from borrowed upload descriptors.
+priv fn ws_s3_list_uploads(ctx: WsServeCtx, info: S3Request) -> http.Response needs { std.sys.Fs } {
     let .Some(uploads) = ws_s3_load_uploads(ctx.root) else { return ws_s3_upload_error() }
-    let state = new_state("workspace", ctx.root)
-    if create_bucket(mut state, ctx.bucket).is_err() { return ws_s3_upload_error() }
-    while !uploads.is_empty() {
-        let upload = uploads.pop() ?? break
-        if upload.bucket == ctx.bucket { state.buckets[0u64].uploads.push(move upload) }
+    if info.route.op is .ListUploads { return op_list_uploads(uploads, ctx.bucket, info.query) }
+    let .Some(i) = ws_s3_find_upload(uploads, ctx.bucket, info.key, info.route.upload_id) else {
+        return error_response(404, "NoSuchUpload", "multipart upload not found", resource_of(ctx.bucket, info.key))
     }
-    rebuild_indexes(mut state)
-    if upload_id != "" && validate_multipart_upload(state, upload_id, ctx.bucket, key).is_err() {
-        return error_response(404u16, "NoSuchUpload", "multipart upload not found", resource_of(ctx.bucket, key))
-    }
-    if head { return http.Response.empty(200u16) }
-    if upload_id != "" { return op_list_parts(state, ctx.bucket, key, query, upload_id) }
-    op_list_uploads(state, ctx.bucket, query)
+    if info.route.op is .HeadObject { return http.Response.empty(200) }
+    op_list_parts(uploads[i], info.query)
 }
 
 priv fn ws_s3_upload_error() -> http.Response {
     error_response(500u16, "InternalError", "Could not access multipart upload state", "")
 }
 
-priv fn ws_s3_check_open(root: str, id: str, bucket: str, max_bytes: u64, max_objects: u64, max_multipart: u64) -> bool needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+priv fn ws_s3_check_open(root: str, id: str, bucket: str, max_bytes: u64, max_objects: u64, max_multipart: u64) -> bool needs { ExclusiveRename, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
     let identity = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(root, ".stow/manifest.json"), 1_048_576) ?? {
         std.sys.Stdio.eprintln("workspace: cannot read workspace identity")
         return false
@@ -184,9 +177,14 @@ priv fn ws_s3_check_open(root: str, id: str, bucket: str, max_bytes: u64, max_ob
         std.sys.Stdio.eprintln("workspace: workspace identity does not match the registry")
         return false
     }
-    if ws_file_save_barrier_message(root, id, bucket) is .Some(message) { std.sys.Stdio.eprintln(message); return false }
+    let .Some(markers) = ws_journals(root) else { std.sys.Stdio.eprintln("workspace: unknown save request"); return false }
+    if !wfs_settled(root, id, bucket, markers) { std.sys.Stdio.eprintln("workspace: unknown save request"); return false }
     let .Some(index) = ws_read_index(root) else { std.sys.Stdio.eprintln("workspace: invalid object index"); return false }
     if validate_bucket_name(bucket).is_err() { std.sys.Stdio.eprintln("workspace: invalid bucket"); return false }
+    if !ws_reconcile_completion(root, id, bucket, mut index) {
+        std.sys.Stdio.eprintln("workspace: incomplete multipart publication; preserve upload and repair access before retrying")
+        return false
+    }
     let .Some(uploads) = ws_s3_load_uploads(root) else {
         std.sys.Stdio.eprintln("workspace: invalid multipart upload state")
         return false

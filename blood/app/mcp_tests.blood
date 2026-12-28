@@ -11,25 +11,25 @@ priv fn mcp_test_config() -> McpObjectConfig {
 priv fn mcp_test_read(mut store: Store, mut obs: McpObservations, config: McpObjectConfig, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let bytes: Vec<u8> = std.bytes.of_str(args_json)
     let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
-    mcp_read_tool(mut store, mut obs, config, cursor)
+    mcp_reply_body(mcp_read_tool(mut store, mut obs, config, cursor))
 }
 
 priv fn mcp_test_save(mut store: Store, mut obs: McpObservations, config: McpObjectConfig, args_json: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let bytes: Vec<u8> = std.bytes.of_str(args_json)
     let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
-    mcp_save_tool(mut store, mut obs, config, cursor)
+    mcp_reply_body(mcp_save_tool(mut store, mut obs, config, cursor))
 }
 
 priv fn mcp_test_resolve(store: Store, config: McpObjectConfig, args_json: str) -> str {
     let bytes: Vec<u8> = std.bytes.of_str(args_json)
     let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
-    mcp_resolve_tool(store, config, cursor)
+    mcp_reply_body(mcp_resolve_tool(store, config, cursor))
 }
 
 priv fn mcp_test_release(mut obs: McpObservations, args_json: str) -> str needs { std.sys.Clock } {
     let bytes: Vec<u8> = std.bytes.of_str(args_json)
     let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
-    mcp_release_tool(mut obs, cursor)
+    mcp_reply_body(mcp_release_tool(mut obs, cursor))
 }
 
 test "mcp object profile tools" {
@@ -65,7 +65,7 @@ test "mcp object profile tools" {
         let refused: str = mcp_test_save(mut store, mut obs, config, stale_text)
         assert refused.contains("\"outcome\":\"not_committed\"")
         assert refused.contains("\"code\":\"conflict\"")
-        let caps: str = mcp_capabilities_tool(config)
+        let caps: str = mcp_reply_body(mcp_capabilities_tool(config))
         assert caps.contains("\"capabilities\":")
         assert caps.contains("\"guarded_saves\":true")
         let release_json: str = "{\"observation_token\":\"${stale_token}\"}"
@@ -99,13 +99,95 @@ test "mcp object call admission bounds parallel tools calls" {
     mcp_call_admission_release(active)
     assert mcp_call_admission_try(active)
     let body: Vec<u8> = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\"}")
-    assert mcp_http_object_is_tool_call(body.view_of())
-    let busy: str = mcp_http_object_busy_response(body.view_of())
+    let request = mcp_decode_request(body.view_of()).ok() ?? McpRequest {}
+    assert request.method == "tools/call"
+    let busy = mcp_busy_response(request, body.view_of())
     assert busy.contains("\"id\":7")
     assert busy.contains("\"isError\":true")
     assert busy.contains("\"code\":\"busy\"")
     assert busy.contains("\"outcome\":\"unknown\"")
+    let page = r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"stow_browser"}}"#
+    let denied = mcp_busy_response(mcp_decode_request(page).ok() ?? McpRequest {}, page)
+    assert denied.contains(r#""isError":true"#) && denied.contains("busy") && !denied.contains("structuredContent")
     std.sync.Shared.release_atomic<u64>(move active)
+}
+
+priv fn mcp_test_workspace_call(registry: str, cfg: McpWorkspaceProfileConfig, name: str, args: str) -> str needs { std.tasks.Tasks, ExclusiveRename, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let request = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":\"opaque-id\",\"method\":\"tools/call\",\"params\":{\"name\":\"${name}\",\"arguments\":${args}}}")
+    let delivery: Option<McpSavedDelivery> = .None
+    let reply = mcpw_handle_body(registry, WFS_TEST_ID, cfg, request.view_of(), false, mut delivery) ?? ""
+    assert reply.contains("\"id\":\"opaque-id\"")
+    reply
+}
+
+test "mcp workspace closed schema rejects extra save fields before consuming a key" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-mcp-schema-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = std.r#test.TempDir.path(temp)
+        let root = std.path.join(base, "root")
+        let registry = std.path.join(base, "registry")
+        std.sys.Fs.make_dir_all(root)?
+        let .Some(editor) = wfs_test_editor(root) else { assert false; return }
+        let created = "2026-01-01T00:00:00Z"
+        let record = ws_record_json_full(WFS_TEST_ID, root, root, "workspace", registry, created, created, 0, 1024, 8, 0, 0, true, 1279)
+        assert ws_write(ws_record_path(registry, WFS_TEST_ID), std.bytes.of_str(record))
+        let path = std.path.join(root, "note")
+        std.sys.write_text(path, "prior")?
+        let cfg = McpWorkspaceProfileConfig {
+            edit: true, files: true, browser: true, resources_only: false, export_root: "", adopt_root: "",
+            max_bytes: 1024, max_files: 8, max_file_bytes: 1024, timeout_ns: 10_000_000_000,
+            read_roots: ["."], write_roots: ["."], cp: mcpwcp_inactive(), owner: .Some(editor),
+        }
+        let save = "stow_workspace_file_save"
+        for extra in [r#""if_match":"not-current""#, r#""limit":1"#, r#""repl\u0061ce":true"#] {
+            let args = "{\"path\":\"note\",\"request_key\":\"probe-save-key-0001\",\"text\":\"changed\",\"replace\":true,${extra}}"
+            let reply = mcp_test_workspace_call(registry, cfg, save, args)
+            assert reply.contains("\"isError\":true") && reply.contains("\"code\":\"invalid\"")
+            assert std.sys.Fs.read_text(path)? == "prior"
+        }
+        let retry = mcp_test_workspace_call(registry, cfg, save, r#"{"path":"note","request_key":"probe-save-key-0001","data_base64":"bmV3","replace":true}"#)
+        assert retry.contains("\"committed\":true") && !retry.contains("\"replayed\":true")
+        assert std.sys.Fs.read_text(path)? == "new"
+        let diff = "stow_checkpoint_diff"
+        assert mcp_test_workspace_call(registry, cfg, diff, r#"{"from":"a"}"#).contains("invalid arguments")
+        assert mcp_test_workspace_call(registry, cfg, diff, r#"{"from":"a","to":"b","limit":1}"#).contains("checkpoint not found")
+        assert mcp_test_workspace_call(registry, cfg, diff, r#"{"from":"a","from_id":"a","to":"b"}"#).contains("invalid arguments")
+        assert mcp_test_workspace_call(registry, cfg, diff, r#"{"from_id":"a","to_id":"b","max_files":1}"#).contains("invalid arguments")
+        let capture = "{\"workspace_id\":\"${WFS_TEST_ID}\",\"request_key\":\"other\",\"parent_checkpoint_id\":\"p\",\"max_files\":9}"
+        assert mcp_test_workspace_call(registry, cfg, "stow_checkpoint_create", capture).contains("capture limits must narrow")
+        assert mcp_test_workspace_call(registry, cfg, "stow_workspace_browser", "{}").contains("\"isError\":false")
+        assert mcp_test_workspace_call(registry, cfg, "stow_workspace_browser", r#"{"cursor":""}"#).contains("invalid arguments")
+    }
+}
+
+test "mcp tool admission follows the advertised workspace profile" {
+    let cfg = McpWorkspaceProfileConfig {
+        edit: false, files: true, browser: false, resources_only: false, export_root: "", adopt_root: "",
+        max_bytes: 1024, max_files: 8, max_file_bytes: 1024, timeout_ns: 10_000_000_000,
+        read_roots: ["."], write_roots: [], cp: mcpwcp_inactive(), owner: .None,
+    }
+    let save = "stow_workspace_file_save"
+    let export_name = "stow_handoff_export"
+    let adopt = "stow_handoff_adopt"
+    let body = std.bytes.of_str(r#"{"path":"note","request_key":"save","text":"new"}"#)
+    let bundle = std.bytes.of_str(r#"{"bundle":"x","destination":"y"}"#)
+    let tools = mcpw_tools_json(cfg)
+    assert !tools.contains(save) && !tools.contains(export_name) && !tools.contains(adopt)
+    assert !mcpw_valid_args(cfg, save, body)?
+    cfg.edit = true
+    cfg.export_root = "/exports"
+    let enabled = mcpw_tools_json(cfg)
+    assert enabled.contains(save) && enabled.contains(export_name) && !enabled.contains(adopt)
+    assert mcpw_valid_args(cfg, save, body)?
+    assert !mcpw_valid_args(cfg, adopt, bundle)?
+    cfg.adopt_root = "/imports"
+    assert mcpw_tools_json(cfg).contains(adopt)
+    assert mcpw_valid_args(cfg, adopt, bundle)?
+    cfg.resources_only = true
+    assert mcpw_tools_json(cfg) == r#"{"tools":[]}"#
+    assert !mcpw_valid_args(cfg, adopt, bundle)?
+    assert !mcpw_valid_args(cfg, "stow_workspace_inspect", b"{}")?
 }
 
 test "mcp workspace admission slots coordinate parallel bounds" {
@@ -127,8 +209,290 @@ test "mcp workspace admission slots coordinate parallel bounds" {
     }
 }
 
-test "mcp workspace page admission distinguishes scans from continuations" {
-    assert mcpwf_page_lock_kind("ws", "stow://workspaces/ws/v1") == 0u64
-    assert mcpwf_page_lock_kind("ws", "stow://workspaces/ws/tree-pages/v1/QQ") == 1u64
-    assert mcpwf_page_lock_kind("ws", "stow://workspaces/ws/tree-pages/v1/QQ/MQ") == 2u64
+priv fn mcp_test_resource(registry: str, cfg: McpWorkspaceProfileConfig, route: str) -> str needs { std.tasks.Tasks, ExclusiveRename, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let uri = "stow://workspaces/${WFS_TEST_ID}/${route}"
+    let request = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":27,\"method\":\"resources/read\",\"params\":{\"uri\":${json_string(uri)}}}")
+    let delivery: Option<McpSavedDelivery> = .None
+    let reply = mcpw_handle_body(registry, WFS_TEST_ID, cfg, request.view_of(), false, mut delivery) ?? ""
+    assert reply.contains("\"id\":27")
+    assert delivery.is_none()
+    reply
+}
+
+test "mcp workspace page slots bound scans and continuations and release on refusal" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-mcp-slots-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let registry = std.r#test.TempDir.path(temp)
+        let cfg = McpWorkspaceProfileConfig {
+            edit: false, files: true, browser: false, resources_only: true, export_root: "", adopt_root: "",
+            max_bytes: 1024, max_files: 8, max_file_bytes: 1024, timeout_ns: 10_000_000_000,
+            read_roots: ["."], write_roots: [], cp: mcpwcp_inactive(), owner: .None,
+        }
+        // A missing registration distinguishes admission refusal from lookup.
+        let first = "tree-pages/v1/Lg"
+        let next = "tree-pages/v1/Lg/MQ"
+        let scan = ws_lock_slots(registry, WFS_TEST_ID, "scan", 1)
+        assert scan >= 0
+        assert mcp_test_resource(registry, cfg, first).contains("\"code\":-32603")
+        assert mcp_test_resource(registry, cfg, next).contains("\"code\":-32602")
+        unlock_dir(scan)
+        for kind in ["scratch", "active"] {
+            let held: Vec<i32> = []
+            for i in 0..8 {
+                let slot = ws_lock_slots(registry, WFS_TEST_ID, kind, 8)
+                assert slot >= 0
+                held.push(slot)
+            }
+            assert mcp_test_resource(registry, cfg, first).contains("\"code\":-32603")
+            assert mcp_test_resource(registry, cfg, next).contains("\"code\":-32603")
+            let code = if kind == "active" { "-32603" } else { "-32602" }
+            assert mcp_test_resource(registry, cfg, "v1").contains(code)
+            for slot in held { unlock_dir(slot) }
+            assert mcp_test_resource(registry, cfg, first).contains("\"code\":-32602")
+        }
+    }
+}
+
+// MemFs appends one descriptor per open. Markers isolate body opens from setup.
+priv fn mcp_fd_marker() -> i32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open("marker", .Read)?
+    let raw = fd.borrow().raw_fd()
+    std.sys.Fs.close(move fd)?
+    raw
+}
+
+test "mcp preview opens only selected in-limit bodies and never retains observations" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        std.sys.write_text("marker", "")?
+        let writer = Store.open_filesystem("data")?
+        assert writer.create_bucket("objects").is_ok()
+        let config = mcp_test_config()
+        config.max_object_bytes = 4
+        config.browser = true
+        let obs = McpObservations { entries: [] }
+        for key in ["abc", "abcd", "abcde"] {
+            let opts = PutOptions.default()
+            opts.content_type = "text/plain"
+            assert writer.put_object("objects", key, std.bytes.of_str(key), opts).is_ok()
+            let store = Store.open_filesystem("data")?
+            let uri = mcp_object_uri("objects", key)
+            let line = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/read\",\"params\":{\"uri\":\"${uri}\"}}")
+            let before = mcp_fd_marker()?
+            let response = mcp_handle_line(mut store, mut obs, config, line) ?? ""
+            let opens = mcp_fd_marker()? - before - 1
+            assert obs.entries.is_empty()
+            assert !response.contains("observation_token")
+            if key.len() > config.max_object_bytes {
+                assert response.contains("\"code\":-32602")
+                assert opens == 0
+            } else {
+                assert response.contains("\"text\":\"${key}\"")
+                assert opens == 1
+            }
+        }
+    }
+}
+
+test "mcp read refuses changed selection, inconsistent size and oversized delivered bytes" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let store = Store.open_memory()
+        assert store.create_bucket("objects").is_ok()
+        let config = mcp_test_config()
+        let selected = store.put_object("objects", "key", std.bytes.of_str("data"), PutOptions.default())?
+        assert mcp_selected_body(store, config, "key", selected).is_ok()
+        let version = selected.version_id.clone()
+        selected.version_id = "different"
+        assert mcp_selected_body(store, config, "key", selected) is .Err("unavailable")
+        selected.version_id = version
+        selected.size = 3
+        assert mcp_selected_body(store, config, "key", selected) is .Err("unavailable")
+        config.max_object_bytes = 3
+        assert mcp_selected_body(store, config, "key", selected) is .Err("payload_too_large")
+        let obs = McpObservations { entries: [] }
+        let result = mcp_test_read(mut store, mut obs, config, "{\"key\":\"key\"}")
+        assert result.contains("\"code\":\"payload_too_large\"")
+        assert obs.entries.is_empty()
+    }
+}
+
+priv fn mcp_test_call(mut store: Store, mut obs: McpObservations, cfg: McpObjectConfig, name: str, args: str, id: str = "3") -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let line = "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"tools/call\",\"params\":{\"name\":\"${name}\",\"arguments\":${args}}}"
+    mcp_handle_line(mut store, mut obs, cfg, line) ?? ""
+}
+
+test "mcp full response bounds keep the known outcome and release undelivered observations" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let store = Store.open_memory()
+        store.create_bucket("objects")?
+        let config = mcp_test_config()
+        config.max_observations = 1
+        let obs = mcp_observations_empty()
+        // The structured result alone fits. Including its matching text
+        // representation in the JSON-RPC reply crosses the 256 KiB limit.
+        let large = std.text.from_utf8_lossy(Vec.filled<u8>(51000, 65))
+        let id = json_string(std.text.from_utf8_lossy(Vec.filled<u8>(165000, 105)))
+        let args = "{\"key\":\"big\",\"replace\":true,\"request_key\":\"k\",\"data_base64\":\"YQ==\",\"content_type\":\"${large}\"}"
+        for replay in [false, true] {
+            let saved = mcp_test_call(mut store, mut obs, config, "stow_object_save", args, id)
+            assert saved.contains("\"code\":\"response_too_large\"") && saved.len() <= MCP_MAX_RESPONSE_BYTES
+            assert saved.contains("\"outcome\":\"committed\"")
+            assert saved.contains("\"replayed\":${json_bool(replay)}")
+            assert std.bytes.eq(store.get_object("objects", "big")?.data, "a")
+        }
+        let resolved = mcp_test_call(mut store, mut obs, config, "stow_object_resolve_save", "{\"key\":\"big\",\"request_key\":\"k\"}", id)
+        assert resolved.contains("\"outcome\":\"committed\"") && resolved.contains("\"replayed\":true")
+        let read = mcp_test_call(mut store, mut obs, config, "stow_object_read_for_save", "{\"key\":\"big\"}", id)
+        assert read.contains("response_too_large")
+        assert obs.entries.is_empty()
+        assert mcp_test_read(mut store, mut obs, config, "{\"key\":\"other\"}").contains("observation_token")
+    }
+}
+
+test "mcp malformed inputs and caller supplied selectors never become an empty or unconditional write" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let store = Store.open_memory()
+        store.create_bucket("objects")?
+        let obs = mcp_observations_empty()
+        let config = mcp_test_config()
+        for extra in ["", ",\"data_base64\":false", ",\"data_base64\":null", ",\"data_base64\":\"\",\"bucket\":\"other\"",
+            ",\"data_base64\":\"\",\"if_match\":\"old\"", ",\"data_base64\":\"\",\"path\":\"other\"",
+            ",\"data_base64\":\"\",\"data_base64\":\"YQ==\"", ",\"data_base64\":\"\",\"content_type\":false"] {
+            let args = "{\"key\":\"k\",\"request_key\":\"save\",\"replace\":true${extra}}"
+            let result = mcp_test_call(mut store, mut obs, config, "stow_object_save", args)
+            assert result.contains("\"code\":\"invalid\"")
+            assert store.head_object("objects", "k").is_err()
+            assert store.resolve_save_request("objects", "k", "save").is_err()
+        }
+        let read = mcp_test_call(mut store, mut obs, config, "stow_object_read_for_save", "{\"key\":\"k\",\"bucket\":\"other\"}")
+        assert read.contains("\"code\":\"invalid\"") && obs.entries.is_empty()
+        let res = mcp_test_save(mut store, mut obs, config, "{\"key\":\"k\",\"request_key\":\"save\",\"replace\":true,\"data_base64\":\"\"}")
+        assert res.contains("\"outcome\":\"committed\"")
+        assert store.get_object("objects", "k")?.data.is_empty()
+    }
+}
+
+test "mcp quota includes other buckets, staged bytes and missing multipart targets" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let store = Store.open_memory()
+        store.create_bucket("objects")?
+        store.create_bucket("another")?
+        store.put_object("another", "elsewhere", [0u8], PutOptions.default())?
+        let upload = store.create_multipart_upload("objects", "target", "", [], "", "")?
+        store.upload_part(upload.upload_id, 1, [1u8, 2u8])?
+        let config = mcp_test_config()
+        let obs = mcp_observations_empty()
+        config.max_bytes = 4
+        config.max_objects = 2
+        let zero = "{\"key\":\"extra\",\"replace\":true,\"request_key\":\"no-slot\",\"data_base64\":\"\"}"
+        let two = "{\"key\":\"target\",\"replace\":true,\"request_key\":\"too-big\",\"data_base64\":\"YWE=\"}"
+        let one = "{\"key\":\"target\",\"replace\":true,\"request_key\":\"fits\",\"data_base64\":\"YQ==\"}"
+        assert mcp_test_save(mut store, mut obs, config, zero).contains("quota_exceeded")
+        assert mcp_test_save(mut store, mut obs, config, two).contains("quota_exceeded")
+        assert store.resolve_save_request("objects", "target", "too-big").is_err()
+        assert mcp_test_save(mut store, mut obs, config, one).contains("\"outcome\":\"committed\"")
+        config.max_bytes = 1
+        assert mcp_test_save(mut store, mut obs, config, one).contains("\"replayed\":true")
+        assert store.get_object("objects", "target")?.data.len() == 1
+    }
+}
+
+test "mcp browser resources stay behind the browser flag" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let store = Store.open_memory()
+        store.create_bucket("objects")?
+        store.put_object("objects", "target", [1u8], PutOptions.default())?
+        let config = mcp_test_config()
+        let obs = mcp_observations_empty()
+        let uri = mcp_object_uri("objects", "target")
+        let line = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/read\",\"params\":{\"uri\":\"${uri}\"}}")
+        let refused = mcp_handle_line(mut store, mut obs, config, line) ?? ""
+        assert !refused.contains("contents") && refused.contains("\"code\":-32602")
+        config.browser = true
+        let permitted = mcp_handle_line(mut store, mut obs, config, line) ?? ""
+        assert permitted.contains("\"blob\":\"AQ==\"") && obs.entries.is_empty()
+    }
+}
+
+test "mcp invalid envelopes cannot commit an uncorrelated operation" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let store = Store.open_memory()
+        store.create_bucket("objects")?
+        let config = mcp_test_config()
+        let obs = mcp_observations_empty()
+        let args = r#"{"key":"k","request_key":"r","data_base64":"YQ==","replace":true}"#
+        let call = "\"method\":\"tools/call\",\"params\":{\"name\":\"stow_object_save\",\"arguments\":${args}}"
+        let huge = std.text.from_utf8_lossy(Vec.filled<u8>(262144, 65))
+        for line in ["{\"jsonrpc\":\"2.0\",${call}}", "{\"jsonrpc\":\"2.0\",\"id\":null,${call}}",
+                     "{\"jsonrpc\":\"2.0\",\"id\":\"${huge}\",${call}}", "{\"jsonrpc\":\"2.0\",\"id\":1,${call}}{}",
+                     "{\"jsonrpc\":\"1.0\",\"id\":1,${call}}", "{\"jsonrpc\":\"2.0\",\"id\":false,${call}}"] {
+            let result = mcp_handle_line(mut store, mut obs, config, line) ?? ""
+            assert result.len() <= MCP_MAX_RESPONSE_BYTES && !result.contains("committed")
+            assert store.head_object("objects", "k").is_err()
+        }
+        let busy = mcp_decode_request("{\"jsonrpc\":\"2.0\",\"id\":\"${huge}\",${call}}")
+        assert busy is .Err(message) && message.len() <= MCP_MAX_RESPONSE_BYTES
+    }
+}
+
+test "mcp schemas reject unknown capabilities and invalid browser arguments" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let store = Store.open_memory()
+        store.create_bucket("objects")?
+        let config = mcp_test_config()
+        config.browser = true
+        let obs = mcp_observations_empty()
+        for (name, args) in [("stow_object_capabilities", "{\"bucket\":\"elsewhere\"}"),
+            ("stow_object_mentions", "{}"), ("stow_browser", "{\"prefix\":42}"),
+            ("stow_browser", "{\"bucket\":\"elsewhere\"}"), ("stow_object_mentions", "{\"query\":false}")] {
+            let result = mcp_test_call(mut store, mut obs, config, name, args)
+            assert result.contains(r#"\"code\":\"invalid\""#) && result.contains(r#""isError":true"#)
+            assert result.contains("structuredContent") == (name == "stow_object_capabilities")
+        }
+    }
+}
+
+test "tool errors are top-level only and escaped data remains valid JSON" {
+    let reply = mcp_json_response("7", r#"{"metadata":{"error":{"code":"field name"}}}"#)
+    assert reply.contains(r#""isError":false"#)
+    let error = mcp_json_response("7", r#"{"error":{"code":"invalid"}}"#)
+    assert error.contains(r#""isError":true"#)
+    let text = std.text.from_utf8_lossy([1u8, 8u8, 12u8, 23u8])
+    assert std.json.decode<str>(json_string(text))? == text
+}
+
+test "checkpoint pages preserve envelope order and bind the cursor to the selection" {
+    let entries: Vec<str> = ["{\"n\":1}", "{\"n\":2}"]
+    let cursor = mcpwc_encode_cursor("scope", 1)
+    let first = mcpwc_page_response(entries, "scope", std.json.Cursor.new(b"{\"limit\":1}"), "cp")
+    assert first == "{\"version\":1,\"outcome\":\"ok\",\"checkpoint_id\":\"cp\",\"entries\":[{\"n\":1}],\"next_cursor\":\"${cursor}\"}"
+    let next = std.bytes.of_str("{\"cursor\":\"${cursor}\"}")
+    assert mcpwc_page_response(entries, "scope", std.json.Cursor.new(next)) == r#"{"version":1,"outcome":"ok","entries":[{"n":2}]}"#
+    assert mcpwc_page_response(entries, "other", std.json.Cursor.new(next)).contains("cursor does not match this result")
+    assert mcpwc_page_response([], "scope", std.json.Cursor.new(b"{}")) == r#"{"version":1,"outcome":"ok","entries":[]}"#
+}
+
+priv fn mcp_test_object(bucket: str, key: str) -> WcObject {
+    WcObject {
+        bucket: bucket.clone(), key: key.clone(), payload: "objects/hash", size: 1,
+        sha256: "hash", content_type: "text/plain", metadata: [],
+        checksum_algorithm: "", checksum_value: "", checksum_type: "",
+    }
+}
+
+test "checkpoint diff merges unordered portable objects by bucket then key before bucket changes" {
+    let before = wc_test_manifest()
+    let after = wc_test_manifest()
+    before.buckets = ["zzz", "aaa"]
+    after.buckets = ["bbb", "aaa"]
+    before.objects = [mcp_test_object("zzz", "a"), mcp_test_object("aaa", "b"), mcp_test_object("aaa", "same")]
+    after.objects = [mcp_test_object("aaa", "same"), mcp_test_object("aaa", "b"), mcp_test_object("aaa", "a")]
+    after.objects[1].content_type = "text/html"
+    let changes = mcpwc_diff_entries(mut before, mut after)
+    assert changes.len() == 5
+    assert changes[0] == "{\"kind\":\"object_change\",\"object_change\":{\"bucket\":\"aaa\",\"key\":\"a\",\"kind\":\"added\",\"to\":${wca_object_json(after.objects[0])}}}"
+    assert changes[1] == "{\"kind\":\"object_change\",\"object_change\":{\"bucket\":\"aaa\",\"key\":\"b\",\"kind\":\"changed\",\"from\":${wca_object_json(before.objects[0])},\"to\":${wca_object_json(after.objects[1])}}}"
+    assert changes[2] == "{\"kind\":\"object_change\",\"object_change\":{\"bucket\":\"zzz\",\"key\":\"a\",\"kind\":\"deleted\",\"from\":${wca_object_json(before.objects[2])}}}"
+    assert changes[3] == r#"{"kind":"bucket_change","bucket_change":{"bucket":"bbb","kind":"added"}}"#
+    assert changes[4] == r#"{"kind":"bucket_change","bucket_change":{"bucket":"zzz","kind":"deleted"}}"#
 }

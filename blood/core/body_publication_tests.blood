@@ -1,0 +1,279 @@
+namespace stow_blood;
+
+priv fn body_fixture() -> Result<StoreState, StoreError> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let state = load_state("filesystem", "data")?
+    create_bucket(mut state, "bucket")?
+    let _ = put_object(mut state, "bucket", "key", std.bytes.of_str("first"), PutOptions.default())?
+    persist_state(mut state)?
+    .Ok(move state)
+}
+
+priv fn check_body(expected: str) needs { std.sys.Random, std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    for _ in 0..2 {
+        let opened = load_state("filesystem", "data")?
+        let obj = get_object(opened, "bucket", "key")?
+        assert std.bytes.eq(obj.data, expected)
+        assert !store_entry_exists(intent_path("data"))?
+        assert std.sys.Fs.list(stage_dir("data"))?.is_empty()
+    }
+}
+
+test "rollback removes only an interrupted stage owned by this attempt" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let s = body_fixture()?
+        let _ = put_object(mut s, "bucket", "key", std.bytes.of_str("second"), PutOptions.default())?
+        let plan = body_plan(s, .None)?
+        let _ = reserve_bodies(s.dir, mut plan)?
+        let stage = stage_path(s.dir, plan.incoming[0])
+        let fd = std.sys.Fs.open(stage, .ReadWriteNoFollow)?
+        { defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, b"sec")?
+        }
+        std.sys.Fs.rename(stage, "saved")?
+        std.sys.write_text(stage, "abc")?
+        assert load_state("filesystem", s.dir).is_err()
+        assert std.sys.Fs.read_text(stage)? == "abc"
+        assert store_entry_exists(intent_path(s.dir))?
+        std.sys.Fs.remove(stage)?
+        std.sys.Fs.rename("saved", stage)?
+        check_body("first")?
+    }
+}
+
+test "publication recovers on both sides of canonical movement, link and unlink" {
+    for stop in 0..5 {
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            let s = body_fixture()?
+            let meta = put_object(mut s, "bucket", "key", std.bytes.of_str("after"), PutOptions.default())?
+            let plan = body_plan(s, .None)?
+            let publication = reserve_bodies(s.dir, mut plan)?
+            let file = plan.incoming[0]
+            let owner = fill_stage(s.dir, file, b"after")?
+            let path = body_path(s.dir, "bucket", "key")
+            let held = held_path(s.dir)
+            let stage = stage_path(s.dir, file)
+            let document = std.json.decode<PersistState>(s.persisted)?
+            document.publication = publication
+            document.buckets[0].objects[0] = PersistObject {
+                body_sha256: "",
+                meta, file_owner: owner, staged_sha256: file.digest.clone(), data: "",
+            }
+            std.sys.Fs.write_durable(state_path(s.dir), std.json.encode(document), .Stable)?
+            if stop >= 1 { std.sys.Fs.rename(path, held)? }
+            if stop >= 2 { std.sys.Fs.link_os(std.path.OsPath.from_str(stage), std.path.OsPath.from_str(path))? }
+            if stop >= 3 { std.sys.Fs.remove(held)? }
+            if stop >= 4 { std.sys.Fs.remove(stage)? }
+            check_body("after")?
+        }
+    }
+}
+
+test "committed retirement retains evidence if a different owner replaces the file" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let s = body_fixture()?
+        let path = body_path(s.dir, "bucket", "key")
+        delete_object(mut s, "bucket", "key")?
+        let plan = body_plan(s, .None)?
+        let publication = reserve_bodies(s.dir, mut plan)?
+        let document = std.json.decode<PersistState>(s.persisted)?
+        document.publication = publication
+        document.buckets[0].objects.clear()
+        std.sys.Fs.write_durable(state_path(s.dir), std.json.encode(document), .Stable)?
+        std.sys.Fs.rename(path, "original")?
+        std.sys.write_text(path, "first")?
+        assert load_state("filesystem", s.dir).is_err()
+        assert std.sys.Fs.read_text(path)? == "first"
+        assert store_entry_exists(intent_path(s.dir))?
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.rename("original", path)?
+        let reopened = load_state("filesystem", s.dir)?
+        assert head_object(reopened, "bucket", "key").is_err()
+        assert !store_entry_exists(path)?
+        assert !store_entry_exists(intent_path(s.dir))?
+    }
+}
+
+test "a stale writer cannot replace a committed snapshot" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let s = body_fixture()?
+        let stale = load_state("filesystem", s.dir)?
+        let _ = put_object(mut s, "bucket", "key", std.bytes.of_str("newer"), PutOptions.default())?
+        persist_state(mut s)?
+        assert get_object(stale, "bucket", "key").is_err()
+        assert get_object_range(stale, "bucket", "key", 1, 2).is_err()
+        delete_object(mut stale, "bucket", "key")?
+        assert persist_state(mut stale).is_err()
+        assert get_object(stale, "bucket", "key").is_err()
+        assert get_object_range(stale, "bucket", "key", 1, 2).is_err()
+        check_body("newer")?
+    }
+}
+
+test "one decision bounds incoming plus peak retiring bytes and identity records" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let s = body_fixture()?
+        let _ = put_object(mut s, "bucket", "key", std.bytes.of_str("other"), PutOptions.default())?
+        let plan = body_plan(s, .None)?
+        plan.incoming[0].size = MAX_PENDING_BYTES - 5
+        assert pending_bytes(plan).is_some()
+        plan.incoming[0].size += 1
+        assert pending_bytes(plan).is_none()
+        plan.incoming[0].size = std.u64.MAX
+        assert pending_bytes(plan).is_none()
+        plan.incoming.clear()
+        let entry = plan.retiring[0].clone()
+        plan.retiring = Vec.filled<RetiringBody>(MAX_BODY_RECORDS, entry.clone())
+        assert pending_bytes(plan).is_some()
+        plan.retiring.push(move entry)
+        assert pending_bytes(plan).is_none()
+        assert !store_entry_exists(intent_path(s.dir))?
+        check_body("first")?
+    }
+}
+
+test "committed descriptors must identify the exact journal input before any old name moves" {
+    for damage in ["size", "sha256", "identity", "omitted"] {
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            let s = body_fixture()?
+            let _ = put_object(mut s, "bucket", "key", std.bytes.of_str("newer"), PutOptions.default())?
+            let plan = body_plan(s, .None)?
+            let publication = reserve_bodies(s.dir, mut plan)?
+            let doc = snapshot_document(s, plan, move publication)?
+            let row = doc.buckets[0].objects[0].clone()
+            if damage == "size" { row.meta.size += 1 }
+            if damage == "sha256" { row.staged_sha256 = snapshot_digest("wrong") }
+            if damage == "identity" { row.file_owner = "unknown" }
+            if damage == "omitted" { row.staged_sha256 = "" }
+            doc.buckets[0].objects[0] = move row
+            std.sys.Fs.write_durable(state_path(s.dir), std.json.encode(doc), .Stable)?
+            assert load_state("filesystem", s.dir).is_err()
+            assert std.sys.Fs.read_text(body_path(s.dir, "bucket", "key"))? == "first"
+            assert std.sys.Fs.read_text(stage_path(s.dir, plan.incoming[0]))? == "newer"
+            assert store_entry_exists(intent_path(s.dir))?
+        }
+    }
+}
+
+test "a digest-named sibling must still be the original publication" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let s = body_fixture()?
+        let path = body_path(s.dir, "bucket", "key")
+        let staged = "${path}.next-${snapshot_digest("first")}"
+        std.sys.Fs.rename(path, "original")?
+        std.sys.write_text(staged, "first")?
+        assert load_state("filesystem", s.dir).is_err()
+        assert std.sys.Fs.read_text(staged)? == "first"
+        assert !store_entry_exists(path)?
+    }
+}
+
+test "unrecorded stages and partial records are preserved and charged against admission" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let s = body_fixture()?
+        let _ = put_object(mut s, "bucket", "key", std.bytes.of_str("later"), PutOptions.default())?
+        let plan = body_plan(s, .None)?
+        let source = record_source(s.dir, plan)
+        let stage = stage_path(s.dir, plan.incoming[0])
+        std.sys.write_text(source, "metadata")?
+        std.sys.write_text(stage, "not ours")?
+        let over = plan.clone()
+        over.incoming[0].size = MAX_PENDING_BYTES - 5
+        assert !admit_staging(s.dir, over)
+        persist_state(mut s)?
+        let reopened = load_state("filesystem", "data")?
+        assert std.bytes.eq(get_object(reopened, "bucket", "key")?.data, "later")
+        assert std.sys.Fs.read_text(stage)? == "not ours"
+        assert std.sys.Fs.read_text(source)? == "metadata"
+    }
+}
+
+test "body identity rejects a same-sized replacement and unknown ownership without touching either" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let s = Store { state: body_fixture()? }
+        let path = body_path(s.state.dir, "bucket", "key")
+        s.verify_object_body("bucket", "key")?
+        std.sys.Fs.rename(path, "original")?
+        assert s.verify_object_body("bucket", "key").is_err()
+        std.sys.write_text(path, "first")?
+        assert s.verify_object_body("bucket", "key").is_err()
+        assert std.sys.Fs.read_text(path)? == "first"
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.rename("original", path)?
+        s.verify_object_body("bucket", "key")?
+        s.state.buckets[0].owners.clear()
+        assert s.verify_object_body("bucket", "key").is_err()
+        let _ = s.put_object("bucket", "empty", [], PutOptions.default())?
+        s.verify_object_body("bucket", "empty")?
+        assert s.verify_object_body("bucket", "absent").is_err()
+    }
+}
+
+test "migration stamps remain bound to the verified object and part descriptors" {
+    for which in ["object", "part"] {
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            let s = new_state("filesystem", "stage")
+            s.store_id = new_store_id()?
+            create_bucket(mut s, "bucket")?
+            let upload = create_multipart(mut s, "bucket", "pending", "", [], "", "")?
+            let id = upload.upload_id
+            let meta = empty_meta()
+            meta.bucket = "bucket"
+            meta.key = "key"
+            meta.size = 4
+            meta.etag = etag_for(b"data")
+            std.sys.Fs.make_dir_all(bodies_dir(s.dir))?
+            std.sys.Fs.make_dir_all(parts_dir(s.dir, id))?
+            add_migrated_object("stage", mut s.buckets[0], move meta, b"data")?
+            add_migrated_part(mut s, id, 1, b"part")?
+            s.buckets[0].uploads[0].parts.push(PartEntry {
+                part_number: 1, size: 4, etag: etag_for(b"part"), last_modified: now_rfc3339(), data: [],
+            })
+            let entries = Map.new<str, str>()
+            let text = seal_migration(s, mut entries)?
+            migration_inventory(s, mut entries)
+            let verified = load_state("filesystem", s.dir)?
+            assert verified.persisted == text
+            let rel = if which == "part" { part_path("", id, 1) } else { body_path("", "bucket", "key") }
+            let path = std.path.join(s.dir, rel)
+            let stamp = entries.get(rel)?
+            assert snapshot_stamp(path) == stamp
+            std.sys.Fs.rename(path, "old")?
+            std.sys.write_text(path, if which == "part" { "part" } else { "data" })?
+            assert snapshot_stamp(path) != stamp
+            assert migration_file(path, b"mine").is_err()
+            assert std.sys.Fs.read_text(path)? == std.sys.Fs.read_text("old")?
+            std.sys.Fs.remove(path)?
+            std.sys.Fs.rename("old", path)?
+            assert snapshot_stamp(path) == stamp
+        }
+    }
+}
+
+test "copied object reads check every block without acquiring retirement authority" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let s = body_fixture()?
+        let payload = Vec.filled<u8>(131_085, 55)
+        let _ = put_object(mut s, "bucket", "key", payload, PutOptions.default())?
+        persist_state(mut s)?
+        let _ = put_object(mut s, "bucket", "other", std.bytes.of_str("ok"), PutOptions.default())?
+        persist_state(mut s)?
+        let path = body_path(s.dir, "bucket", "key")
+        std.sys.Fs.rename(path, "owned")?
+        std.sys.Fs.write(path, payload)?
+        for _ in 0..2 {
+            let copy = load_state("filesystem", "data")?
+            let bytes = get_object_range(copy, "bucket", "key", 65_530, 12)?
+            assert bytes.data == Vec.filled<u8>(12, 55)
+            assert get_object_range(copy, "bucket", "key", 131_081, std.u64.MAX)?.data.len() == 4
+            assert get_object_range(copy, "bucket", "key", std.u64.MAX, 1)?.data.is_empty()
+            delete_object(mut copy, "bucket", "key")?
+            assert persist_state(mut copy).is_err()
+            assert std.sys.Fs.read(path)? == payload
+        }
+        payload[131_084] = 11
+        std.sys.Fs.write(path, payload)?
+        assert get_object_range(s, "bucket", "key", 0, 1).is_err()
+        assert get_object(s, "bucket", "key").is_err()
+        assert std.sys.Fs.read(path)? == payload
+    }
+}

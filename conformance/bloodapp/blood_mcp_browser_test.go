@@ -2,11 +2,21 @@ package bloodapp
 
 import (
 	"encoding/base64"
+	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+func checkBloodBrowserRefusal(t *testing.T, process *bloodMCPSession, name string, args map[string]any) {
+	t.Helper()
+	result := bloodMCPRawCall(t, process, name, args)
+	var body bloodMCPView
+	bloodMust(t, json.Unmarshal([]byte(toolResultText(result)), &body), "decode browser refusal")
+	bloodCheck(t, result.IsError && result.StructuredContent == nil && bloodMCPErrorCode(body) != "", "%s refusal=%+v", name, result)
+}
 
 func TestBloodMCPObjectBrowserResources(t *testing.T) {
 	dir := t.TempDir()
@@ -17,6 +27,8 @@ func TestBloodMCPObjectBrowserResources(t *testing.T) {
 	}
 	saved := process.call(t, "stow_object_save", save, false)
 	bloodCheck(t, saved["outcome"] == "committed", "seed save=%+v", saved)
+	checkBloodBrowserRefusal(t, process, "stow_browser", map[string]any{"cursor": strings.Repeat("x", 4097)})
+	checkBloodBrowserRefusal(t, process, "stow_object_mentions", map[string]any{"query": 1})
 	page := process.call(t, "stow_browser", map[string]any{"prefix": "notes/"}, false)
 	bloodCheck(t, page["bucket"] == "objects" && page["truncated"] == false, "browser page=%+v", page)
 	items, _ := page["items"].([]any)
@@ -39,12 +51,16 @@ func TestBloodMCPObjectBrowserResources(t *testing.T) {
 
 func TestBloodMCPWorkspaceBrowserResourceBootstrapsOverview(t *testing.T) {
 	fixture := startBloodWorkspaceMCPFixture(t, "--workspace-files", "--browser")
-	browser := fixture.process.call(t, "stow_workspace_browser", map[string]any{}, false)
-	bloodCheck(t, browser["mode"] == "workspace" && browser["overview_uri"] == "stow://workspaces/"+fixture.wid+"/v1", "workspace browser=%+v", browser)
+	checkBloodBrowserRefusal(t, fixture.process, "stow_workspace_browser", map[string]any{"cursor": ""})
+	launch := bloodMCPRawCall(t, fixture.process, "stow_workspace_browser", map[string]any{})
+	want := map[string]any{"mode": "workspace", "overview_uri": "stow://workspaces/" + fixture.wid + "/v1"}
+	var text map[string]any
+	bloodMust(t, json.Unmarshal([]byte(toolResultText(launch)), &text), "decode browser launch")
+	bloodCheck(t, !launch.IsError && reflect.DeepEqual(launch.StructuredContent, want) && reflect.DeepEqual(text, want), "workspace browser=%+v", launch)
 	resource, err := fixture.process.session.ReadResource(fixture.process.ctx, &mcp.ReadResourceParams{URI: "ui://stow/workspace-browser-v1"})
 	bloodMust(t, err, "read workspace browser UI")
 	bloodCheck(t, len(resource.Contents) == 1, "workspace browser contents=%+v", resource.Contents)
 	html := resource.Contents[0].Text
-	bloodCheck(t, len(html) >= 10000 && strings.Contains(html, "stow-bootstrap") && strings.Contains(html, `"mode":"workspace"`) && strings.Contains(html, fixture.wid), "workspace browser HTML missing bootstrap (len=%d)", len(html))
+	bloodCheck(t, len(html) >= 10000 && strings.Contains(html, "stow-bootstrap") && strings.Contains(html, toolResultText(launch)), "workspace browser HTML missing bootstrap (len=%d)", len(html))
 	fixture.process.close(t)
 }

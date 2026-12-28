@@ -6,53 +6,7 @@ package blood
 #cgo CFLAGS: -I${SRCDIR}/../../../blood/target
 #cgo darwin LDFLAGS: ${SRCDIR}/../../../blood/target/libstow_blood.a
 #cgo linux LDFLAGS: ${SRCDIR}/../../../blood/target/libstow_blood.a -lpthread -ldl -lm
-#include <stdint.h>
-#include <stddef.h>
-#include <stdio.h>
-#include "stow_blood.h"
-
-typedef struct {
-	uint64_t handle;
-	char detail[512];
-} stow_open_result;
-
-static stow_open_result stow_go_open(const uint8_t *kind, size_t kind_len, const uint8_t *dir, size_t dir_len) {
-	stow_open_result result = {0};
-	blood_thread_enter();
-	result.handle = stow_blood_open_with_error(kind, kind_len, dir, dir_len, (uint8_t *)result.detail, sizeof result.detail);
-	if (!result.handle && !result.detail[0]) {
-		int code = blood_cdylib_last_trap();
-		if (code) {
-			snprintf(result.detail, sizeof result.detail, "trap %d: %s", code, blood_last_trap_msg());
-		}
-	}
-	return result;
-}
-
-static int64_t stow_go_call(uint64_t handle, const uint8_t *req, size_t req_len, uint8_t *out, size_t out_len) {
-	blood_thread_enter();
-	return stow_blood_call(handle, req, req_len, out, out_len);
-}
-
-static int64_t stow_go_call_body(uint64_t handle, const uint8_t *req, size_t req_len, const uint8_t *body, size_t body_len, uint8_t *out, size_t out_len) {
-	blood_thread_enter();
-	return stow_blood_call_body(handle, req, req_len, body, body_len, out, out_len);
-}
-
-static int64_t stow_go_get_object(uint64_t handle, const uint8_t *req, size_t req_len, uint8_t *out, size_t out_len) {
-	blood_thread_enter();
-	return stow_blood_get_object(handle, req, req_len, out, out_len);
-}
-
-static int64_t stow_go_get_object_range(uint64_t handle, const uint8_t *req, size_t req_len, uint8_t *out, size_t out_len) {
-	blood_thread_enter();
-	return stow_blood_get_object_range(handle, req, req_len, out, out_len);
-}
-
-static int32_t stow_go_close(uint64_t handle) {
-	blood_thread_enter();
-	return stow_blood_close(handle);
-}
+#include "bridge.h"
 */
 import "C"
 
@@ -63,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"sort"
 	"sync"
 	"time"
@@ -104,30 +59,15 @@ func NewFilesystemStore(dir string) (*Store, error) {
 	return New("filesystem", dir)
 }
 
-func New(kind, dir string) (*Store, error) {
-	kindBytes := []byte(kind)
-	dirBytes := []byte(dir)
-	var kindPtr, dirPtr *C.uint8_t
-	if len(kindBytes) > 0 {
-		kindPtr = (*C.uint8_t)(unsafe.Pointer(&kindBytes[0]))
-	}
-	if len(dirBytes) > 0 {
-		dirPtr = (*C.uint8_t)(unsafe.Pointer(&dirBytes[0]))
-	}
-	result := C.stow_go_open(kindPtr, C.size_t(len(kindBytes)), dirPtr, C.size_t(len(dirBytes)))
-	if result.handle == 0 {
-		return nil, fmt.Errorf("blood: open %s store failed: %s", kind, C.GoString(&result.detail[0]))
-	}
-	return &Store{handle: uint64(result.handle), durableSaves: kind == "filesystem"}, nil
-}
+func ptr(b []byte) *C.uint8_t { return (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(b))) }
 
-func lastTrap() string {
-	code := int32(C.blood_cdylib_last_trap())
-	if code == 0 {
-		return "no trap"
+func New(kind, dir string) (*Store, error) {
+	k, d := []byte(kind), []byte(dir)
+	r := C.stow_go_open(ptr(k), C.size_t(len(k)), ptr(d), C.size_t(len(d)))
+	if r.handle == 0 {
+		return nil, fmt.Errorf("blood: open %s store failed: %s", kind, C.GoString(&r.detail[0]))
 	}
-	msg := C.GoString(C.blood_last_trap_msg())
-	return fmt.Sprintf("trap %d: %s", code, msg)
+	return &Store{handle: uint64(r.handle), durableSaves: kind == "filesystem"}, nil
 }
 
 func (s *Store) Close() error {
@@ -137,10 +77,141 @@ func (s *Store) Close() error {
 		return nil
 	}
 	s.closed = true
-	if C.stow_go_close(C.uint64_t(s.handle)) != 0 {
-		return fmt.Errorf("blood: close store failed: %s", lastTrap())
+	_, err := s.invoke(C.STOW_CLOSE, nil, nil, nil)
+	return err
+}
+
+type dispatchRefusal string
+
+func (e dispatchRefusal) Error() string             { return string(e) }
+func (dispatchRefusal) MutationNotDispatched() bool { return true }
+
+const (
+	jsonOperation    = C.STOW_JSON
+	errReplyBusy     = dispatchRefusal("blood: temporary retained reply slot exhaustion; request not dispatched")
+	errReplyCapacity = dispatchRefusal("blood: insufficient caller capacity for mutation; request not dispatched")
+	errReplyLegacy   = dispatchRefusal("blood: older library refused control size or slot reservation; request not dispatched")
+)
+
+func (s *Store) invoke(op C.enum_stow_op, req, body, out []byte) (int64, error) {
+	r := C.stow_go_invoke(op, C.uint64_t(s.handle), ptr(req), C.size_t(len(req)), ptr(body), C.size_t(len(body)), ptr(out), C.size_t(len(out)))
+	if len(out) >= 4096 && r.status < -C.int64_t(len(out)) && op != C.STOW_TAKE {
+		return int64(r.status), nil
 	}
-	return nil
+	if r.status >= 0 {
+		return int64(r.status), nil
+	}
+	return 0, s.nativeError(op, int64(r.status), C.GoString(&r.detail[0]))
+}
+
+func (s *Store) nativeError(op C.enum_stow_op, status int64, detail string) error {
+	switch status {
+	case -8:
+		s.closed = true
+		return fmt.Errorf("blood: native handle retired after %s; verify outcome before retrying", detail)
+	case -9:
+		s.closed = true
+		return fmt.Errorf("blood: native handle unusable after %s; cleanup unconfirmed", detail)
+	}
+	if detail == "" && op != C.STOW_TAKE && op != C.STOW_CLOSE {
+		switch status {
+		case -4:
+			return errReplyBusy
+		case -5:
+			detail = "reply exceeded planned capacity; outcome uncertain"
+		case -6:
+			return errReplyCapacity
+		case -7:
+			return errReplyLegacy
+		}
+	}
+	if detail == "" {
+		detail = "invalid handle or missing result"
+	}
+	return fmt.Errorf("blood: native operation failed (%d): %s", status, detail)
+}
+
+// Recover only from invalid slice lengths. Heap exhaustion remains fatal.
+func replyBuffer(n int64) (buf []byte) {
+	if n <= 0 || int64(int(n)) != n {
+		return nil
+	}
+	defer func() {
+		if recover() != nil {
+			buf = nil
+		}
+	}()
+	return make([]byte, n)
+}
+
+func (s *Store) receive(op C.enum_stow_op, req, body []byte) ([]byte, error) {
+	var bound int64
+	if op == C.STOW_JSON || op == C.STOW_BODY {
+		var err error
+		bound, err = s.invoke(C.STOW_PLAN, req, nil, nil)
+		if err != nil {
+			return nil, err
+		}
+	}
+	out := replyBuffer(max(4096, bound))
+	if out == nil {
+		return nil, errReplyCapacity
+	}
+	n, err := s.invoke(op, req, body, out)
+	if err != nil {
+		return nil, err
+	}
+	next := C.enum_stow_op(C.STOW_TAKE)
+	if n < 0 {
+		if bound != 0 || n == math.MinInt64 {
+			return nil, errors.New("blood: unexpected reply size; outcome uncertain")
+		}
+		next = op
+		n = -n
+	} else if n <= int64(len(out)) {
+		return out[:n], nil
+	} else {
+		req, body = nil, nil
+	}
+	out = replyBuffer(n)
+	if out == nil {
+		return nil, fmt.Errorf("blood: cannot allocate %d-byte reply after dispatch; verify outcome", n)
+	}
+	got, err := s.invoke(next, req, body, out)
+	if err != nil {
+		return nil, err
+	}
+	if got != n {
+		return nil, fmt.Errorf("blood: reply length changed from %d to %d", n, got)
+	}
+	return out, nil
+}
+
+func (s *Store) controlCall(req, body []byte) ([]byte, error) {
+	if body != nil {
+		return s.receive(C.STOW_BODY, req, body)
+	}
+	return s.receive(jsonOperation, req, nil)
+}
+
+func (s *Store) rawObjectCall(bucket, key string, span *storage.ObjectRange) ([]byte, error) {
+	op := C.enum_stow_op(C.STOW_GET)
+	req := struct {
+		Op     string `json:"op"`
+		Bucket string `json:"bucket"`
+		Key    string `json:"key_b64"`
+		Offset *int64 `json:"offset,omitempty"`
+		Length *int64 `json:"length,omitempty"`
+	}{Op: "get_object", Bucket: bucket, Key: b64Key(key)}
+	if span != nil {
+		op = C.STOW_RANGE
+		req.Op, req.Offset, req.Length = "get_object_range", &span.Offset, &span.Length
+	}
+	payload, err := json.Marshal(req)
+	if err != nil {
+		return nil, fmt.Errorf("blood: encode request: %w", err)
+	}
+	return s.receive(op, payload, nil)
 }
 
 type envelope struct {
@@ -227,35 +298,11 @@ func (s *Store) invokeLocked(req map[string]interface{}, body []byte) (json.RawM
 	if err != nil {
 		return nil, fmt.Errorf("blood: encode request: %w", err)
 	}
-	out := make([]byte, 4096)
-	for {
-		var reqPtr *C.uint8_t
-		if len(payload) > 0 {
-			reqPtr = (*C.uint8_t)(unsafe.Pointer(&payload[0]))
-		}
-		var bodyPtr *C.uint8_t
-		if len(body) > 0 {
-			bodyPtr = (*C.uint8_t)(unsafe.Pointer(&body[0]))
-		}
-		var n int64
-		if body != nil {
-			n = int64(C.stow_go_call_body(C.uint64_t(s.handle), reqPtr, C.size_t(len(payload)), bodyPtr, C.size_t(len(body)), (*C.uint8_t)(unsafe.Pointer(&out[0])), C.size_t(len(out))))
-		} else {
-			n = int64(C.stow_go_call(C.uint64_t(s.handle), reqPtr, C.size_t(len(payload)), (*C.uint8_t)(unsafe.Pointer(&out[0])), C.size_t(len(out))))
-		}
-		if n < 0 {
-			return nil, fmt.Errorf("blood: call failed (%d): %s", n, lastTrap())
-		}
-		if n > int64(len(out)) {
-			out = make([]byte, n)
-			continue
-		}
-		response := out[:n]
-		if trap := int32(C.blood_cdylib_last_trap()); trap != 0 {
-			return nil, fmt.Errorf("blood: call trapped: %s", lastTrap())
-		}
-		return decodeEnvelope(response)
+	response, err := s.controlCall(payload, body)
+	if err != nil {
+		return nil, err
 	}
+	return decodeEnvelope(response)
 }
 
 func (s *Store) callLocked(req map[string]interface{}) (json.RawMessage, error) {
@@ -420,33 +467,6 @@ func (u wireUpload) toStorage() storage.MultipartUpload {
 			ChecksumAlgorithm: u.ChecksumAlgorithm,
 			ChecksumValue:     u.ChecksumValue,
 		},
-	}
-}
-
-func rawObjectCall(handle uint64, payload []byte, ranged bool) ([]byte, error) {
-	var reqPtr *C.uint8_t
-	if len(payload) > 0 {
-		reqPtr = (*C.uint8_t)(unsafe.Pointer(&payload[0]))
-	}
-	out := make([]byte, 4096)
-	for {
-		var n int64
-		if ranged {
-			n = int64(C.stow_go_get_object_range(C.uint64_t(handle), reqPtr, C.size_t(len(payload)), (*C.uint8_t)(unsafe.Pointer(&out[0])), C.size_t(len(out))))
-		} else {
-			n = int64(C.stow_go_get_object(C.uint64_t(handle), reqPtr, C.size_t(len(payload)), (*C.uint8_t)(unsafe.Pointer(&out[0])), C.size_t(len(out))))
-		}
-		if n < 0 {
-			return nil, fmt.Errorf("blood: get failed (%d): %s", n, lastTrap())
-		}
-		if n > int64(len(out)) {
-			out = make([]byte, n)
-			continue
-		}
-		if trap := int32(C.blood_cdylib_last_trap()); trap != 0 {
-			return nil, fmt.Errorf("blood: get trapped: %s", lastTrap())
-		}
-		return out[:n], nil
 	}
 }
 

@@ -66,8 +66,10 @@ part payloads, transfer ownership or destination activation.
 4. **Measure the supported workload.** Record resent bytes, memory, disk usage,
    part sizes and elapsed time under explicit limits. Stow currently buffers
    upload/completion data and is intended for development/testing; do not infer
-   production-scale media suitability from a small fixture. CRC64NVME multipart
-   is explicitly unsupported; select a supported checksum profile deliberately.
+   production-scale media suitability from a small fixture. For CRC64NVME,
+   use [full-object completion](../contracts/compat-contract.md) on direct
+   stores. Verify the retry after a bad digest. Run-through mode refuses
+   completion checksum claims.
 5. **Pilot one actual consumer.** Start with cococlips, which already transfers
    media through its S3 storage adapter. Its current file upload uses a single
    PutObject and its download buffers the full body, so resume would require a

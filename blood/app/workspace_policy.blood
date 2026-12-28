@@ -95,7 +95,7 @@ priv fn wp_policy_canonical(version: u64, sequence: u64, revision: str, issued: 
 /// Returns None when the persisted policy allows a direct capture of wid,
 /// or an error message describing why it does not.
 pub fn ws_policy_authorize(path: str, wid: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
-    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
     if !exists { return Option<str>.Some("no policy revision has been written") }
     let raw: Vec<u8> = match ws_read_bytes(path) { .Some(v) => v, .None => return Option<str>.Some("no policy revision has been written") }
     if raw.len() == 0u64 { return Option<str>.Some("no policy revision has been written") }
@@ -115,7 +115,7 @@ pub fn ws_policy_authorize(path: str, wid: str) -> Option<str> needs { std.sys.F
         .Err(e) => return Option<str>.Some(e),
     }
     if version != 1u64 || integrity.len() != 64u64 { return Option<str>.Some("policy record is damaged") }
-    let canonical: str = wp_policy_canonical(version, sequence, revision.clone(), issued.clone(), expires.clone(), entries.clone())
+    let canonical: str = wp_policy_canonical(version, sequence, revision, issued, expires, entries)
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
     buf.push_str("stow-policy-v1")
     buf.push_byte(0u8)
@@ -123,7 +123,7 @@ pub fn ws_policy_authorize(path: str, wid: str) -> Option<str> needs { std.sys.F
     let digest: [u8; 32] = std.crypto.sha256(buf.view_of())
     if std.enc.hex_str(digest) != integrity { return Option<str>.Some("policy record is damaged") }
     if expires != "0001-01-01T00:00:00Z" && !expires.starts_with("0001-01-01T") {
-        match try { Option<std.time.Timestamp>.Some(std.time.parse_rfc3339(expires.clone())?) } catch { std.Malformed { .. } => Option<std.time.Timestamp>.None } {
+        match try { Option<std.time.Timestamp>.Some(std.time.parse_rfc3339(expires)?) } catch { std.Malformed { .. } => Option<std.time.Timestamp>.None } {
             .Some(ts) => if std.time.wall_ns() > ts.ns { return Option<str>.Some("policy revision is past its freshness deadline") },
             .None => return Option<str>.Some("policy record is damaged"),
         }

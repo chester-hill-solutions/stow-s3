@@ -66,7 +66,13 @@ async function start() {
   // A small single-host admission limit, also bounding expensive password verification.
   let windowStart = 0,
     attempts = 0;
-  async function handle(input, digest) {
+  function canEdit(digest, dir) {
+    const user = store.identity(digest);
+    return user && store.allowed(user, dir, 'save');
+  }
+
+  async function handle(input, digest, signal) {
+    signal.throwIfAborted();
     const { op, dir } = input;
     if (op === 'login') {
       if (Date.now() - windowStart >= 60000) {
@@ -76,12 +82,18 @@ async function start() {
       requireAccess(++attempts <= 20, 'Too many sign-in attempts. Wait one minute.');
       const key = await store.transaction(() => store.login(input));
       store.logout(digest);
+      await files.closeDrafts(canEdit);
       return response({}, 200, key);
     }
     if (op === 'logout') {
       store.logout(digest);
+      await files.closeDrafts(canEdit);
       return response({}, 200, '');
     }
+    const edit = ['observe', 'save', 'resolve', 'discard'].includes(op);
+    // Sessions can expire without a logout or grant change. Reclaim their
+    // observations before admitting the next editor, even across directories.
+    if (edit) await files.closeDrafts(canEdit);
     const user = store.identity(digest);
     if (op === 'profile')
       return response({ user: store.profile(user), editing, workspace: user ? files.workspace : undefined });
@@ -90,9 +102,9 @@ async function start() {
       requireAccess(store.allowed(user, dir, 'read'));
       return response(await files.read(dir, input.uri));
     }
-    if (['observe', 'save', 'resolve'].includes(op)) {
+    if (edit) {
       requireAccess(editing && store.allowed(user, dir, 'save'));
-      return response(await files.edit(input));
+      return response(await files.edit(input, digest, signal));
     }
     requireAccess(store.manager(user));
     requireAccess(
@@ -103,7 +115,9 @@ async function start() {
       requireAccess(dir && dir !== '.', 'Choose a subdirectory to share.');
       await files.read(dir);
     }
-    return response(await store.transaction(() => store.manage(user, input)));
+    const result = await store.transaction(() => store.manage(user, input));
+    if (op === 'role' || op === 'revoke') await files.closeDrafts(canEdit);
+    return response(result);
   }
 
   let tail = Promise.resolve(),
@@ -132,7 +146,7 @@ async function start() {
         if (!body || typeof body.op !== 'string') return response({}, 400);
         if (queued >= 16) return response({ error: 'Busy. Try again shortly.' }, 503);
         queued++;
-        const result = tail.then(() => handle(body, digest));
+        const result = tail.then(() => handle(body, digest, request.signal));
         tail = result
           .then(
             () => {},
@@ -148,6 +162,13 @@ async function start() {
       }
     },
   });
+  async function shutdown() {
+    await server.stop(true);
+    await tail;
+    await files.closeDrafts();
+  }
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
   console.log(`Stow Explorer listening on 127.0.0.1:${server.port} for ${url.origin}`);
 }
 

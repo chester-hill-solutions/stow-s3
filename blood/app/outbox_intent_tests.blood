@@ -1,0 +1,151 @@
+namespace stow_blood;
+
+test "outbox committed deletes hide retained bytes until discarded" {
+    provide { CallerOwnedReplies, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let rt = offline_fixture()?
+        rt.outbox_path = "/cache/outbox.json"
+        let entry = std.json.decode<OutboxEntry>(r#"{"id":"1","operation":"delete","bucket":"bucket","key":"key","prepared":true}"#)?
+        rt.outbox.push(entry)
+        assert outbox_persist(mut rt)
+        assert runthrough_resolve(mut rt, "bucket", "key", false)?.meta.size == 6
+        rt_commit_entry(mut rt.outbox[0], "")
+        assert outbox_persist(mut rt)
+        for head in [true, false] {
+            assert rt_http_read(mut rt, "bucket", "key", head, CopyOptions.default(), "bytes=0-1") is .Err(e) && e.code == "ObjectNotFound"
+        }
+        assert runthrough_resolve(mut rt, "bucket", "key", true) is .Err(e) && e.code == "ObjectNotFound"
+        assert rt.hits == 1 && rt.misses == 0 && rt.entries.len() == 1
+        assert runthrough_discard_outbox(mut rt, "1") is .Removed
+        let part = rt_http_read(mut rt, "bucket", "key", false, CopyOptions.default(), "bytes=0-1")?
+        assert part.status == 206 && response_text(part) == "ab"
+    }
+}
+
+test "outbox admission fences prepared targets across policies and batches" {
+    provide { std.sys.Random.Fixed } {
+        let rt = RunthroughRuntime.disabled()
+        let entry = std.json.decode<OutboxEntry>(r#"{"id":"1","operation":"put","bucket":"bucket","key":"key","prepared":true}"#)?
+        rt.outbox.push(entry)
+        for local_only in [true, false] {
+            assert rt_admit_targets(rt, "bucket", ["other", "key"], local_only) is .Err(e) && e.code == "OperationAborted"
+            assert rt_admit_targets(rt, "bucket", ["other"], local_only).is_ok()
+            assert rt_admit_targets(rt, "other", ["key"], local_only).is_ok()
+        }
+        rt.outbox[0].prepared = false
+        assert rt_admit_targets(rt, "bucket", ["key"], true).is_err()
+        rt.outbox[0].version = "published"
+        assert rt_admit_targets(rt, "bucket", ["key"], true).is_ok()
+    }
+}
+
+test "only committed delete delivery tolerates a missing local bucket" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let rt = RunthroughRuntime.disabled()
+        let entry = std.json.decode<OutboxEntry>(r#"{"id":"1","operation":"delete","bucket":"bucket","key":"key","prepared":true}"#)?
+        let state = Store.shared(Store.open_memory())
+        assert !rt_outbox_due(entry, 0)
+        assert rt_local_version(state, "bucket", "key") is .Err(e) && e.code == "BucketNotFound"
+        rt_commit_entry(mut entry, "")
+        assert rt_send(rt.upstream, state, entry) is .Err(e) && e.code == "InvalidRequest"
+        entry.upstream_absent = true
+        assert rt_send(rt.upstream, state, entry).is_ok()
+        entry.operation = "put"
+        assert rt_send(rt.upstream, state, entry) is .Err(e) && e.code == "BucketNotFound"
+        std.sync.Shared.release_mutex(move state)
+    }
+}
+
+priv fn provenance_retry(reopen: bool, repeat_faults: bool = false) fails { StoreError, std.sys.IoError } {
+    let found = false
+    for edge in 1..=96 {
+        provide { CallerOwnedReplies, std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Process.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+            let config = UpstreamConfig.disabled()
+            config.endpoint = "https://storage.example"
+            config.access_key = "key"
+            config.secret_key = "secret"
+            let rt = RunthroughRuntime.open(config, "cache", 0, 0, 0, false, false)?
+            let entry = ObjectEntry { meta: watch_test_meta("key", "\"A\"", 3), data: std.bytes.of_str("old") }
+            runthrough_cache_put(mut rt, "bucket", "key", entry)?
+            let prior = std.sys.Fs.read(rt.outbox_path)?
+            entry.meta.etag = "\"B\""
+            entry.data = std.bytes.of_str("new")
+            runthrough_cache_put(mut rt, "bucket", "key", entry, true)?
+            assert rt_provenance_state(rt, "bucket", "key") == .Some(("\"A\"", false, false))
+            let opts = CopyOptions.default()
+            std.sim.Disk.faults(std.sim.SimFsFaults { space: 0, eio_at: edge })
+            let first = rt_http_read(mut rt, "bucket", "key", false, opts, "")
+            std.sim.Disk.faults(std.sim.SimFsFaults { space: 0, eio_at: 0 })
+            if first.is_ok() || std.bytes.eq(prior, std.sys.Fs.read(rt.outbox_path)?) { continue }
+            assert first is .Err(err) && err.code == "InternalError"
+            assert rt_provenance_state(rt, "bucket", "key") == .Some(("\"A\"", false, false))
+            found = true
+            let visible = std.sys.Fs.read(rt.outbox_path)?
+            if repeat_faults {
+                // SimDisk counts writes and syncs cumulatively. After the failed
+                // rename fence, fail file sync once and parent sync twice.
+                for offset in [1u64, 3u64, 5u64] {
+                    std.sim.Disk.faults(std.sim.SimFsFaults { space: 0, eio_at: edge + offset })
+                    assert rt_http_read(mut rt, "bucket", "key", false, opts, "") is .Err(e) && e.code == "InternalError"
+                    assert std.bytes.eq(prior, rt.outbox_bytes)
+                }
+                std.sim.Disk.faults(std.sim.SimFsFaults { space: 0, eio_at: 0 })
+            }
+            if reopen {
+                rt = RunthroughRuntime.open(config, "cache", 0, 0, 0, false, false)?
+                opts.source_if_none_match = "\"B\""
+            }
+            let retry = rt_http_read(mut rt, "bucket", "key", false, opts, "")?
+            if reopen { assert retry.status == 304 }
+            else { assert retry.status == 200 && response_text(retry) == "new" && retry.header("ETag") == .Some("\"B\"") }
+            assert rt_provenance_state(rt, "bucket", "key") == .Some(("\"B\"", false, false))
+            assert std.bytes.eq(visible, std.sys.Fs.read(rt.outbox_path)?)
+            std.sim.Disk.crash(0)
+            let after = RunthroughRuntime.open(config, "cache", 0, 0, 0, false, false)?
+            let actual = rt_provenance_state(after, "bucket", "key")
+            assert actual == .Some(("\"B\"", false, false))
+            break
+        }
+    }
+    assert found
+}
+
+test "same runtime outbox retains acknowledged validator" { provenance_retry(false)? }
+test "new runtime outbox retains acknowledged validator" { provenance_retry(true)? }
+
+test "outbox retry refuses repeated file and directory sync failures" { provenance_retry(false, true)? }
+
+test "outbox equal bytes from another writer require both file and name durability" {
+    for seed in 0..8 {
+        let sync_name = seed < 4
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Process.Test } {
+            let rt = RunthroughRuntime.open(UpstreamConfig.disabled(), "cache", 0, 0, 0, false, false)?
+            rt_observe_read(mut rt, "bucket", "key", "B", false)?
+            let other = RunthroughRuntime.open(UpstreamConfig.disabled(), "cache", 0, 0, 0, false, false)?
+            rt_observe_read(mut other, "bucket", "key", "A", false)?
+            assert !op_replace(rt, rt.outbox_bytes)
+            assert std.bytes.eq(std.sys.Fs.read(rt.outbox_path)?, other.outbox_bytes)
+            // Restore the exact bytes cached by rt on a different inode.
+            // SimDisk's whole-file write already syncs data. Leave exactly
+            // one of file data and the renamed directory entry volatile.
+            {
+                let fd = std.sys.Fs.open("cache/tmp", .ReadWriteCreateNoFollow)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.write_all(fd, rt.outbox_bytes)?
+                if !sync_name { std.sys.Fs.sync(fd, .Stable)? }
+            }
+            std.sys.Fs.rename("cache/tmp", rt.outbox_path)?
+            if sync_name { assert sync_store_dir("cache") }
+            let inode = std.sys.Fs.lstat(rt.outbox_path)?.inode
+            rt_observe_read(mut rt, "bucket", "key", "B", false)?
+            assert std.sys.Fs.lstat(rt.outbox_path)?.inode == inode
+            std.sim.Disk.crash(seed % 4)
+            assert std.bytes.eq(std.sys.Fs.read(rt.outbox_path)?, rt.outbox_bytes)
+            assert op_reload(mut other)
+            assert rt_provenance_state(other, "bucket", "key") == .Some(("B", false, false))
+            std.sys.Fs.remove(rt.outbox_path)?
+            assert !op_reload(mut other) && !op_replace(other, other.outbox_bytes)
+            std.sys.Fs.write(rt.outbox_path, [1u8])?
+            assert !op_reload(mut other) && !op_replace(other, other.outbox_bytes)
+        }
+    }
+}

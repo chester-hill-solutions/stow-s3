@@ -1,13 +1,20 @@
 import type { ContentAdapter, ContentHead, ContentPage, ContentProtection, ContentPublication, ContentRecord, ContentUsage, IndexedDbContentOptions } from "./content-types.js";
 export declare class IndexedDbContentAdapter implements ContentAdapter {
     private readonly options;
+    private readonly pending;
+    private readonly writers;
+    acquireWriter(head: string): {
+        token: symbol;
+        release: () => void;
+    };
     private database?;
     private namespace?;
-    private release?;
-    private closed;
+    private connection?;
+    private closing?;
     private readonly quota;
     constructor(options?: IndexedDbContentOptions);
     open(namespace: string): Promise<void>;
+    private connect;
     getHead(name: string): Promise<ContentHead>;
     getRecord(id: string): Promise<ContentRecord | null>;
     listRecords(options?: {
@@ -16,6 +23,7 @@ export declare class IndexedDbContentAdapter implements ContentAdapter {
     }): Promise<ContentPage>;
     getChunk(hash: string): Promise<Uint8Array | null>;
     stageChunk(stageId: string, hash: string, bytes: Uint8Array): Promise<void>;
+    private storeChunk;
     listStages(): Promise<string[]>;
     releaseStage(stageId: string): Promise<void>;
     publish(publication: ContentPublication): Promise<ContentHead>;
@@ -29,6 +37,7 @@ export declare class IndexedDbContentAdapter implements ContentAdapter {
     usage(): Promise<ContentUsage>;
     close(): Promise<void>;
     private run;
+    private resources;
     private checkQuota;
 }
 //# sourceMappingURL=indexeddb-content.d.ts.map

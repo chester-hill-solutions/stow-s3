@@ -1,5 +1,8 @@
+import { workerDiagnostic } from "./worker-diagnostics.js";
+import { byteView } from "./byte-view.js";
+import { workerCloseOutcome } from "./close-consumption.js";
 import { EmbeddedStowError, type EmbeddedBinaryResponse } from "./embedded.js";
-import { isWorkerControl, isWorkerReply, type WorkerEndpoint, type WorkerRequest } from "./worker-protocol.js";
+import { WorkerStreamReceipt, isRecord, isWorkerReply, workerAdmission, workerLimit, workerTransferData, workerResultMetadata, type WorkerEndpoint, type WorkerRequest } from "./worker-protocol.js";
 
 export interface WorkerCallOptions {
   signal?: AbortSignal;
@@ -14,10 +17,14 @@ export interface WorkerHostOptions {
 }
 
 export interface AsyncEmbeddedHost {
+  /** The transport rolls back acquisitions cancelled before receipt. */
+  readonly cancellableAcquisitions?: boolean;
   callBinary(metadata: string, data?: Uint8Array, options?: WorkerCallOptions): Promise<EmbeddedBinaryResponse>;
 }
 
 interface Pending {
+  closeHandle?: number;
+  receipt?: WorkerStreamReceipt;
   bytes: number;
   control: boolean;
   resolve(value: EmbeddedBinaryResponse): void;
@@ -32,6 +39,7 @@ const MAX_PENDING_CONTROLS = 32;
 
 /** Bounds admitted calls instead of retaining an unbounded queue of copied payloads. */
 export class WorkerEmbeddedHost implements AsyncEmbeddedHost {
+  readonly cancellableAcquisitions = true;
   private readonly pending = new Map<number, Pending>();
   private nextId = 1;
   private closed = false;
@@ -40,43 +48,54 @@ export class WorkerEmbeddedHost implements AsyncEmbeddedHost {
   private readonly maxResponseBytes: number;
 
   constructor(private readonly endpoint: WorkerEndpoint, options: WorkerHostOptions = {}) {
-    this.maxInFlight = positiveLimit(options.maxInFlight ?? 4);
-    this.maxInFlightBytes = positiveLimit(options.maxInFlightBytes ?? 64 * 1024 * 1024);
-    this.maxResponseBytes = positiveLimit(options.maxResponseBytes ?? 64 * 1024 * 1024);
+    this.maxInFlight = workerLimit(options.maxInFlight ?? 4);
+    this.maxInFlightBytes = workerLimit(options.maxInFlightBytes);
+    this.maxResponseBytes = workerLimit(options.maxResponseBytes);
     endpoint.addEventListener("message", this.receive);
   }
 
   callBinary(metadata: string, data?: Uint8Array, options: WorkerCallOptions = {}): Promise<EmbeddedBinaryResponse> {
     if (this.closed) return Promise.reject(new EmbeddedStowError("closed", "worker host is closed"));
     if (options.signal?.aborted) return Promise.reject(abortError());
-    const bytes = new TextEncoder().encode(metadata).byteLength + (data?.byteLength ?? 0);
-    const control = isWorkerControl(metadata, data);
-    const admitted = [...this.pending.values()].filter((pending) => pending.control === control);
-    if (admitted.length >= (control ? MAX_PENDING_CONTROLS : this.maxInFlight) ||
-      !control && admitted.reduce((total, pending) => total + pending.bytes, bytes) > this.maxInFlightBytes) {
+    try { if (data !== undefined) data = byteView(data); }
+    catch (error) { return Promise.reject(error); }
+    const { bytes, control, closeHandle } = workerAdmission(metadata, data);
+    let count = 0, total = bytes;
+    for (const pending of this.pending.values()) {
+      if (pending.control !== control) continue;
+      count++;
+      total += pending.bytes;
+    }
+    if (control ? count >= MAX_PENDING_CONTROLS : count >= this.maxInFlight || total > this.maxInFlightBytes) {
       return Promise.reject(new EmbeddedStowError("backpressure", "worker in-flight limit reached"));
     }
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
+      // Snapshot copies at admission. Explicit transfers stay attached until dispatch.
+      data = workerTransferData(data, options.transfer === true ? "transfer" : "copy");
+      const length = data?.byteLength;
       const send = () => {
         pending.state = { kind: "sent" };
         try {
-          const transfer = inputTransfer(data, options.transfer === true);
-          const request: WorkerRequest = { type: "stow-call", id, metadata, data };
-          this.endpoint.postMessage(request, transfer);
+          if (data && (data.byteLength !== length || Reflect.get(ArrayBuffer.prototype, "byteLength", data.buffer) !== length)) {
+            throw new EmbeddedStowError("invalid_transfer", "transferred buffer changed size before dispatch");
+          }
+          const request: WorkerRequest = { type: "stow-call", id, metadata, data, maxResponseBytes: this.maxResponseBytes };
+          this.endpoint.postMessage(request, data ? [data.buffer] : []);
         } catch (error) {
           this.release(id, pending);
           reject(error);
         }
       };
-      const pending: Pending = { bytes, control, resolve, reject, detachAbort: () => undefined, state: { kind: "queued", send } };
+      const pending: Pending = { bytes, control, closeHandle, resolve, reject, detachAbort: () => undefined, state: { kind: "queued", send } };
+      if (options instanceof WorkerStreamReceipt) pending.receipt = options;
       const abort = () => {
         const queued = pending.state.kind === "queued";
         pending.state = { kind: "cancelled" };
         pending.detachAbort();
         reject(abortError());
         if (queued) this.release(id, pending);
-        else try { this.endpoint.postMessage({ type: "stow-cancel", id }); } catch { this.close(); }
+        else this.cancel(id);
       };
       options.signal?.addEventListener("abort", abort, { once: true });
       pending.detachAbort = () => options.signal?.removeEventListener("abort", abort);
@@ -91,26 +110,70 @@ export class WorkerEmbeddedHost implements AsyncEmbeddedHost {
     this.closed = true;
     this.endpoint.removeEventListener("message", this.receive);
     for (const [id, pending] of this.pending) {
+      if (pending.state.kind === "sent") this.cancel(id);
       this.release(id, pending);
       pending.reject(new EmbeddedStowError("closed", "worker host is closed"));
     }
   }
 
   private readonly receive = (event: MessageEvent<unknown>): void => {
-    const reply = event.data;
-    if (!isWorkerReply(reply)) return;
-    const pending = this.pending.get(reply.id);
-    if (pending === undefined) return;
-    this.release(reply.id, pending);
-    if (pending.state.kind === "cancelled") return;
-    if (reply.type === "stow-error") {
-      pending.reject(new EmbeddedStowError(reply.code ?? "worker_error", reply.message));
-    } else if (new TextEncoder().encode(reply.metadata).byteLength + (reply.data?.byteLength ?? 0) > this.maxResponseBytes) {
-      pending.reject(new EmbeddedStowError("payload_limit", "worker response exceeds payload limit"));
-    } else {
-      pending.resolve({ metadata: reply.metadata, data: reply.data });
+    const reply = readReply(event.data);
+    if (!reply) return;
+    const pending = sent(this.pending.get(reply.id));
+    if (!pending) return;
+    // Cancellation may cross a posted receipt. Keep admission until rollback finishes.
+    if (pending.state.kind === "cancelled") {
+      if (reply.type !== "stow-result" || !reply.requiresAck) this.release(reply.id, pending);
+      return;
     }
+    if (reply.type === "stow-error") {
+      this.release(reply.id, pending);
+      const error = new EmbeddedStowError(reply.code ?? "worker_error", reply.message);
+      pending.reject(workerCloseOutcome(error, pending.closeHandle, reply.closedHandle));
+      return;
+    }
+    const data = reply.data && byteView(reply.data);
+    const metadata = workerResultMetadata(reply.metadata, data, this.maxResponseBytes, reply.closedHandle);
+    if (typeof metadata !== "string") {
+      if (reply.requiresAck) this.settle(reply.id, pending, false);
+      else this.release(reply.id, pending);
+      pending.reject(workerCloseOutcome(metadata, pending.closeHandle, reply.closedHandle));
+      return;
+    }
+    if (reply.requiresAck && pending.receipt) {
+      pending.receipt.settle = (accepted) => this.settle(reply.id, pending, accepted);
+    } else {
+      this.release(reply.id, pending);
+      if (reply.requiresAck) {
+        try { this.accept(reply.id); }
+        catch (error) { pending.reject(error); return; }
+      }
+    }
+    pending.resolve(workerCloseOutcome({ metadata, data }, pending.closeHandle, reply.closedHandle));
   };
+
+  private settle(id: number, pending: Pending, accepted: boolean): void {
+    if (pending.state.kind === "cancelled") return;
+    if (this.closed) throw new EmbeddedStowError("closed", "worker host is closed");
+    if (!accepted) {
+      pending.state = { kind: "cancelled" };
+      pending.detachAbort();
+      this.cancel(id);
+      return;
+    }
+    this.release(id, pending);
+    this.accept(id);
+  }
+
+  private accept(id: number): void {
+    try { this.endpoint.postMessage({ type: "stow-accept", id }); }
+    catch (error) { this.cancel(id); throw error; }
+  }
+
+  private cancel(id: number): void {
+    try { this.endpoint.postMessage({ type: "stow-cancel", id }); }
+    catch { if (!this.closed) this.close(); }
+  }
 
   private release(id: number, pending: Pending): void {
     this.pending.delete(id);
@@ -132,17 +195,15 @@ export class WorkerEmbeddedHost implements AsyncEmbeddedHost {
   }
 }
 
-function inputTransfer(data: Uint8Array | undefined, transfer: boolean): Transferable[] {
-  if (!transfer || data === undefined) return [];
-  if (!(data.buffer instanceof ArrayBuffer) || data.byteOffset !== 0 || data.byteLength !== data.buffer.byteLength) {
-    throw new EmbeddedStowError("invalid_transfer", "transferred data must span an ordinary ArrayBuffer");
-  }
-  return [data.buffer];
+function sent(pending?: Pending) {
+  return pending?.state.kind === "queued" ? undefined : pending;
 }
 
-function positiveLimit(value: number): number {
-  if (!Number.isSafeInteger(value) || value < 1) throw new RangeError("worker limits must be positive safe integers");
-  return value;
+function readReply(incoming: unknown) {
+  const reply = isRecord(incoming) && incoming.type === "stow-error"
+    ? { type: "stow-error", id: incoming.id, closedHandle: incoming.closedHandle, ...workerDiagnostic(incoming) }
+    : incoming;
+  return isWorkerReply(reply) ? reply : undefined;
 }
 
 function abortError(): EmbeddedStowError {

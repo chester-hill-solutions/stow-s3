@@ -47,6 +47,41 @@ test("content persistence shares chunks, opens without payload reads, and reads 
   expect(result.next).toBe("first");
 });
 
+test("writer handoff after staging a record rolls back the stale publication", async ({ page }) => {
+  await modules(page);
+  const result = await page.evaluate(async () => {
+    const { IndexedDbContentAdapter } = window.contentTest;
+    const adapter = new IndexedDbContentAdapter({ databaseName: `content-${crypto.randomUUID()}` });
+    await adapter.open("project");
+    const first = adapter.acquireWriter("main");
+    const publish = (writer, id) => adapter.publish({
+      head: "main", expectedGeneration: 0, stageId: "empty", writer: writer.token,
+      record: { id, metadata: new Uint8Array(), contents: [], references: [] },
+    });
+    let next, refusal;
+    const originalPut = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (...args) {
+      const request = originalPut.apply(this, args);
+      if (this.name === "records" && !next) {
+        first.release();
+        next = adapter.acquireWriter("main");
+      }
+      return request;
+    };
+    try { await publish(first, "stale"); }
+    catch (error) { refusal = error.code; }
+    finally { IDBObjectStore.prototype.put = originalPut; }
+    const stale = await adapter.getRecord("stale");
+    const head = await publish(next, "current");
+    next.release();
+    await adapter.close();
+    return { refusal, stale, head };
+  });
+  expect(result).toEqual({
+    refusal: "already_open", stale: null, head: { name: "main", generation: 1, recordId: "current" },
+  });
+});
+
 test("publication rolls back the complete record batch on missing references or CAS conflict", async ({ page }) => {
   await modules(page);
   const result = await page.evaluate(async () => {
@@ -121,6 +156,27 @@ test("quota includes staged content and namespaces have independent usage", asyn
   expect(result.bUsage.physicalBytes).toBe(0);
 });
 
+test("concurrent namespace opens on one adapter retain only the first lock", async ({ page }) => {
+  await modules(page);
+  const result = await page.evaluate(async () => {
+    const { IndexedDbContentAdapter } = window.contentTest;
+    const databaseName = crypto.randomUUID();
+    const adapter = new IndexedDbContentAdapter({ databaseName });
+    const first = adapter.open("first");
+    const second = adapter.open("second").then(() => "opened", (error) => error.code);
+    await first;
+    const competing = await second;
+    await adapter.close();
+    for (const name of ["first", "second"]) {
+      const next = new IndexedDbContentAdapter({ databaseName });
+      await next.open(name);
+      await next.close();
+    }
+    return competing;
+  });
+  expect(result).toBe("already_open");
+});
+
 test("exclusive Web Locks reject a competing tab and release on close", async ({ page, context }) => {
   await modules(page);
   const databaseName = `content-${crypto.randomUUID()}`;
@@ -142,6 +198,42 @@ test("exclusive Web Locks reject a competing tab and release on close", async ({
     const adapter = new IndexedDbContentAdapter({ databaseName });
     await adapter.open("project"); await adapter.close();
   }, databaseName);
+});
+
+test("a stolen Web Lock stops stale publication and preserves the previous head", async ({ page, context }) => {
+  const peer = await context.newPage();
+  const databaseName = `content-${crypto.randomUUID()}`;
+  for (const tab of [page, peer]) await modules(tab);
+  await page.evaluate(async (databaseName) => {
+    const adapter = new window.contentTest.IndexedDbContentAdapter({ databaseName });
+    await adapter.open("project");
+    window.heldContentAdapter = adapter;
+    window.publishHead = (generation) => adapter.publish({
+      head: "main", expectedGeneration: generation,
+      record: { id: `r${generation}`, metadata: Uint8Array.of(1), contents: [], references: [] },
+    });
+    await window.publishHead(0);
+  }, databaseName);
+  await peer.evaluate(async (databaseName) => {
+    await navigator.locks.request(`stow-content:${databaseName}:project`, { steal: true }, () => {});
+    window.heldContentAdapter = new window.contentTest.IndexedDbContentAdapter({ databaseName });
+    await window.heldContentAdapter.open("project");
+  }, databaseName);
+  // Lock loss is delivered asynchronously to the previous tab.
+  await expect.poll(() => page.evaluate(async () => {
+    try { await window.heldContentAdapter.getHead("main"); } catch (error) { return error.code; }
+  })).toBe("closed");
+  expect(await page.evaluate(async () => {
+    let write, close;
+    try { await window.publishHead(1); } catch (error) { write = error.code; }
+    try { await window.heldContentAdapter.close(); } catch (error) { close = error.name; }
+    return { write, close };
+  })).toEqual({ write: "closed", close: "AbortError" });
+  expect(await peer.evaluate(async () => {
+    const head = await window.heldContentAdapter.getHead("main");
+    await window.heldContentAdapter.close();
+    return head;
+  })).toEqual({ name: "main", generation: 1, recordId: "r0" });
 });
 
 test("collection follows retained record references and releases unused assets", async ({ page }) => {

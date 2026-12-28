@@ -271,6 +271,7 @@ interface BrowserProjectOptions {
 
 ```ts
 interface ContentAdapter {
+  acquireWriter(head: string): { token: symbol; release(): void; };
   open(namespace: string): Promise<void>;
   getHead(name: string): Promise<ContentHead>;
   getRecord(id: string): Promise<ContentRecord | null>;
@@ -287,6 +288,20 @@ interface ContentAdapter {
   close(): Promise<void>;
 }
 ```
+
+### ContentAdapter.acquireWriter
+
+Required for ContentObjectHost with WASM.
+
+```ts
+acquireWriter(head: string): { token: symbol; release(): void; }
+```
+
+| Parameter | Type | Required | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `head` | `string` | Yes | — |  |
+
+Returns: `{ token: symbol; release(): void; }`.
 
 ### ContentAdapter.open
 
@@ -508,12 +523,14 @@ interface ContentHead {
 
 ## ContentObjectHost
 
-Host persistence beneath the shared Go object runtime; bytes are never replayed at open.
+Host persistence beneath the shared object runtime; bytes are never replayed at open.
 
 ```ts
 class ContentObjectHost  implements HostObjectStoreBridge {
   checkConditions?: ((metadata: string) => string) | undefined;
   constructor(store: ContentStore, options?: { name?: string | undefined; maxStreams?: number | undefined; });
+  readonly hasWriter: boolean;
+  acquireWriter(): Promise<{ session: ContentObjectHost; opened: (maxBytes?: number | undefined) => void; drain: () => Promise<void>; release: () => void; }>;
   hasActiveStage(stageId: string): boolean;
   call(metadata: string, data: Uint8Array<ArrayBufferLike>): Promise<EmbeddedBinaryResponse>;
 }
@@ -521,8 +538,9 @@ class ContentObjectHost  implements HostObjectStoreBridge {
 
 | Field | Type | Optional | Description |
 | --- | --- | --- | --- |
-| `checkConditions` | `((metadata: string) => string) \| undefined` | Yes | Installed by the Go host-backed runtime to evaluate its shared atomic write predicates. |
+| `checkConditions` | `((metadata: string) => string) \| undefined` | Yes | Installed by the host-backed runtime to evaluate its shared atomic write predicates. |
 | `store` | `ContentStore` | No | Open underlying object or content store supplied by the application. |
+| `hasWriter` | `boolean` | No |  |
 
 ### ContentObjectHost.constructor
 
@@ -538,6 +556,16 @@ constructor(store: ContentStore, options?: { name?: string | undefined; maxStrea
 | `options` | `{ name?: string \| undefined; maxStreams?: number \| undefined; }` | No | {} | Configuration for this operation; the parameter type lists the accepted settings. |
 
 Returns: `ContentObjectHost`.
+
+### ContentObjectHost.acquireWriter
+
+Acquire exclusive backing-store ownership and pin one validated catalogue until opened.
+
+```ts
+acquireWriter(): Promise<{ session: ContentObjectHost; opened: (maxBytes?: number | undefined) => void; drain: () => Promise<void>; release: () => void; }>
+```
+
+Returns: `Promise<{ session: ContentObjectHost; opened: (maxBytes?: number | undefined) => void; drain: () => Promise<void>; release: () => void; }>`.
 
 ### ContentObjectHost.hasActiveStage
 
@@ -608,6 +636,7 @@ interface ContentProtection {
 
 ```ts
 interface ContentPublication {
+  writer?: symbol | undefined;
   head: string;
   expectedGeneration: number;
   record: ContentRecord;
@@ -618,6 +647,7 @@ interface ContentPublication {
 
 | Field | Type | Optional | Description |
 | --- | --- | --- | --- |
+| `writer` | `symbol \| undefined` | Yes |  |
 | `head` | `string` | No |  |
 | `expectedGeneration` | `number` | No | Generation that must still match when publishing. |
 | `record` | `ContentRecord` | No |  |
@@ -820,6 +850,7 @@ interface ContentUsage {
 
 ```ts
 class IndexedDbContentAdapter  implements ContentAdapter {
+  acquireWriter(head: string): { token: symbol; release: () => void; };
   constructor(options?: IndexedDbContentOptions);
   open(namespace: string): Promise<void>;
   getHead(name: string): Promise<ContentHead>;
@@ -837,6 +868,20 @@ class IndexedDbContentAdapter  implements ContentAdapter {
   close(): Promise<void>;
 }
 ```
+
+### IndexedDbContentAdapter.acquireWriter
+
+Required for ContentObjectHost with WASM.
+
+```ts
+acquireWriter(head: string): { token: symbol; release: () => void; }
+```
+
+| Parameter | Type | Required | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `head` | `string` | Yes | — |  |
+
+Returns: `{ token: symbol; release: () => void; }`.
 
 ### IndexedDbContentAdapter.constructor
 

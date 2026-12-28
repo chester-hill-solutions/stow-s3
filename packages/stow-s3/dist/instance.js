@@ -60,6 +60,27 @@ async function* listObjects(client, bucket, prefix) {
             : undefined;
     } while (continuationToken);
 }
+export function cleanupFailure(cause, cleanup, message) {
+    return new AggregateError([cause, cleanup], message, { cause });
+}
+export async function createBucket(config, name, send = async (client, command) => {
+    await client.send(command);
+}) {
+    const client = createStowS3Client(config);
+    try {
+        await send(client, new CreateBucketCommand({ Bucket: name }));
+    }
+    catch (cause) {
+        try {
+            await client.destroy();
+        }
+        catch (cleanup) {
+            throw cleanupFailure(cause, cleanup, "bucket creation and client cleanup both failed");
+        }
+        throw cause;
+    }
+    await client.destroy();
+}
 export function createStowInstance(options) {
     const region = options.region ?? DEFAULT_REGION;
     const s3Config = () => buildAwsSdkV3Config({
@@ -79,15 +100,7 @@ export function createStowInstance(options) {
         dataDir: options.dataDir,
         stop: options.stopProcess,
         awsSdkV3Config: s3Config,
-        createBucket: async (name) => {
-            const client = createClient();
-            try {
-                await client.send(new CreateBucketCommand({ Bucket: name }));
-            }
-            finally {
-                client.destroy();
-            }
-        },
+        createBucket: (name) => createBucket(s3Config(), name),
         emptyBucket: async (name) => {
             const client = createClient();
             try {

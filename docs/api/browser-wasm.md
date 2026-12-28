@@ -102,6 +102,10 @@ class BrowserWorkerEmbeddedHost  extends WorkerEmbeddedHost {
 }
 ```
 
+| Field | Type | Optional | Description |
+| --- | --- | --- | --- |
+| `cancellableAcquisitions` | `true` | No | The transport rolls back acquisitions cancelled before receipt. |
+
 ### BrowserWorkerEmbeddedHost.constructor
 
 function Object() { [native code] }

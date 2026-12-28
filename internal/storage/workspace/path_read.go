@@ -392,10 +392,10 @@ func workspaceFileSaveMarkerPresent(rootPath string) (bool, error) {
 		return false, storage.ErrWorkspaceFileUnsupported
 	}
 	openedInfo, statErr := metadata.Stat()
-	exact, folded, readErr := findWorkspaceFileSaveMarker(metadata)
+	exact, readErr := workspaceJournalMarkers(metadata)
 	closeErr := metadata.Close()
 	finalInfo, finalErr := os.Lstat(metadataPath)
-	if statErr != nil || !os.SameFile(metadataInfo, openedInfo) || finalErr != nil || !os.SameFile(metadataInfo, finalInfo) || readErr != nil || closeErr != nil || folded {
+	if statErr != nil || !os.SameFile(metadataInfo, openedInfo) || finalErr != nil || !os.SameFile(metadataInfo, finalInfo) || readErr != nil || closeErr != nil {
 		return false, storage.ErrWorkspaceFileUnsupported
 	}
 	return exact, nil

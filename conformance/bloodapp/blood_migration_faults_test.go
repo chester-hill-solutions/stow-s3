@@ -46,6 +46,27 @@ func migrationSeed(t *testing.T) (string, string) {
 	return source, filepath.Join(".multipart", u.UploadID)
 }
 
+func TestBloodMigrationBodyOwnership(t *testing.T) {
+	binary := migrationCandidate(t)
+	source, _ := migrationSeed(t)
+	before := migrationSnapshot(t, source)
+	dir := filepath.Join(filepath.Dir(source), "destination")
+	migrateStore(t, binary, source, dir, "")
+	for _, replace := range []bool{true, false} {
+		client, cmd := openBloodBodies(t, dir)
+		bloodCheck(t, bloodClientBody(t, t.Context(), client, "bucket", "key") == "data", "migration changed the body")
+		if replace {
+			bloodClientPut(t, t.Context(), client, "key", "data")
+		} else {
+			bloodMust(t, deleteBloodBody(t, client, "key"), "retire verified destination body")
+		}
+		bloodSignalShutdown(t, cmd, syscall.SIGTERM)
+	}
+	_, err := os.Lstat(bloodBodyFile(dir, "key"))
+	bloodCheck(t, os.IsNotExist(err), "migration retained deleted bytes: %v", err)
+	bloodCheck(t, maps.Equal(before, migrationSnapshot(t, source)), "destination writes changed the migration source")
+}
+
 func editMigrationFile(t *testing.T, path string, edit func([]byte) []byte) {
 	t.Helper()
 	data, err := os.ReadFile(path)
@@ -166,6 +187,49 @@ func TestBloodMigrationRefusesLinksAndLiveSources(t *testing.T) {
 	})
 }
 
+func changeMigrationSource(t *testing.T, source string) {
+	t.Helper()
+	// A backup utility can bypass the advisory lock after the owner
+	// has been read. Even a same-size edit must block publication.
+	editMigrationFile(t, filepath.Join(source, ".stow-owner"), func(raw []byte) []byte {
+		return bytes.Replace(raw, []byte("stow"), []byte("else"), 1)
+	})
+}
+
+func injectMigrationFault(t *testing.T, source, target, body, fault string) string {
+	t.Helper()
+	switch fault {
+	case "staging-file", "staging-dir", "state-collision", "extra-and-incomplete":
+		path := migrationForeignEntry(filepath.Dir(filepath.Dir(body)), fault)
+		bloodMust(t, os.MkdirAll(filepath.Dir(path), 0700), "create stage fixture")
+		bloodMust(t, os.WriteFile(path, []byte("foreign"), 0600), "inject stage member")
+		if fault == "extra-and-incomplete" {
+			bloodMust(t, os.Rename(filepath.Join(source, ".multipart"), filepath.Join(source, ".held")), "interrupt before parts")
+			return "preserve private staging"
+		}
+		return "staging changed"
+	case "swapped-body", "swapped-body-and-source":
+		raw, err := os.ReadFile(body)
+		bloodMust(t, err, "read staged body")
+		bloodMust(t, os.Rename(body, body+".first"), "displace staged body")
+		bloodMust(t, os.WriteFile(body, raw, 0600), "substitute equal bytes")
+		if fault == "swapped-body-and-source" {
+			changeMigrationSource(t, source)
+			return "changed"
+		}
+		return "staging changed"
+	case "concurrent-destination":
+		bloodMust(t, os.Mkdir(target, 0o700), "reserve destination during copy")
+		return "publish destination"
+	case "changed-source":
+		changeMigrationSource(t, source)
+		return "source changed"
+	default:
+		t.Fatalf("unknown migration fault %q", fault)
+		return ""
+	}
+}
+
 // Wait only until at least one body has been staged, before the snapshot is
 // written. A real kill leaves exactly the evidence an operator would see.
 func interruptMigration(t *testing.T, binary, source, target, fault string) string {
@@ -190,28 +254,18 @@ func interruptMigration(t *testing.T, binary, source, target, fault string) stri
 		case <-ctx.Done():
 			t.Fatal("no staged body observed")
 		case <-tick.C:
-			matches, err := filepath.Glob(filepath.Join(filepath.Dir(source), ".stow-migrate-*", "bodies", "*"))
+			matches, err := filepath.Glob(filepath.Join(filepath.Dir(source), ".stow-migrate-*", "bodies", strings.Repeat("?", 64)))
 			bloodMust(t, err, "find staging directory")
-			if len(matches) == 0 {
+			if len(matches) == 0 || (strings.HasPrefix(fault, "swapped-body") && len(matches) < 4) {
 				_, err = os.Stat(target)
 				bloodCheck(t, os.IsNotExist(err), "migration finished before fault injection")
 				continue
 			}
 			var want string
-			switch fault {
-			case "kill":
+			if fault == "kill" {
 				bloodMust(t, cmd.Process.Kill(), "interrupt copy")
-			case "concurrent-destination":
-				bloodMust(t, os.Mkdir(target, 0o700), "reserve destination during copy")
-				want = "publish destination"
-			case "changed-source":
-				// A non-cooperating tool bypassed the advisory lock after
-				// the owner had been read. Even a same-size edit must block publication.
-				path := filepath.Join(source, ".stow-owner")
-				editMigrationFile(t, path, func(raw []byte) []byte {
-					return bytes.Replace(raw, []byte("stow"), []byte("else"), 1)
-				})
-				want = "source changed"
+			} else {
+				want = injectMigrationFault(t, source, target, matches[0], fault)
 			}
 			err = cmd.Wait()
 			bloodCheck(t, err != nil && ctx.Err() == nil, "migration should not publish: %v %s", err, stderr.String())
@@ -221,29 +275,73 @@ func interruptMigration(t *testing.T, binary, source, target, fault string) stri
 	}
 }
 
-func TestBloodMigrationInterruptedPublication(t *testing.T) {
+func migrationInterruptedSeed(t *testing.T) string {
+	t.Helper()
+	source, _ := migrationSeed(t)
+	for i := range 256 {
+		key := hex.EncodeToString([]byte(fmt.Sprintf("json/%d", i)))
+		record := `{"version":1,"data":"YQ==","etag":"\"0cc175b9c0f1b6a831c399e269772661\"","last_modified":"2025-01-02T00:00:00Z","metadata":{"X-Amz-Meta-A":"b"}}`
+		bloodMust(t, os.WriteFile(filepath.Join(source, "buckets/bucket/objects", key), []byte(record), 0o600), "write mixed v1 record")
+	}
+	return source
+}
+
+func TestBloodMigrationRefusesAdditionalStageMembers(t *testing.T) {
 	binary := migrationCandidate(t)
-	for _, fault := range []string{"kill", "concurrent-destination", "changed-source"} {
+	for _, fault := range []string{"staging-file", "staging-dir", "state-collision", "extra-and-incomplete"} {
 		t.Run(fault, func(t *testing.T) {
-			source, _ := migrationSeed(t)
-			parent := filepath.Dir(source)
-			target := filepath.Join(parent, "destination")
-			for i := range 256 {
-				key := hex.EncodeToString([]byte(fmt.Sprintf("json/%d", i)))
-				record := `{"version":1,"data":"YQ==","etag":"\"0cc175b9c0f1b6a831c399e269772661\"","last_modified":"2025-01-02T00:00:00Z","metadata":{"X-Amz-Meta-A":"b"}}`
-				bloodMust(t, os.WriteFile(filepath.Join(source, "buckets/bucket/objects", key), []byte(record), 0o600), "write mixed v1 record")
-			}
+			source := migrationInterruptedSeed(t)
+			target := filepath.Join(filepath.Dir(source), "destination")
 			before := migrationSnapshot(t, source)
 			stage := interruptMigration(t, binary, source, target, fault)
-			if fault != "kill" {
+			if fault == "extra-and-incomplete" {
+				bloodMust(t, os.Rename(filepath.Join(source, ".held"), filepath.Join(source, ".multipart")), "restore multipart directory")
+			}
+			path := migrationForeignEntry(stage, fault)
+			raw, err := os.ReadFile(path)
+			bloodMust(t, err, "inspect unowned stage member")
+			bloodCheck(t, string(raw) == "foreign", "staging collision overwritten")
+			_, err = os.Stat(target)
+			bloodCheck(t, os.IsNotExist(err), "published unverified destination: %v", err)
+			bloodCheck(t, maps.Equal(before, migrationSnapshot(t, source)), "changed source during refusal")
+		})
+	}
+}
+
+func migrationForeignEntry(stage, fault string) string {
+	if fault == "state-collision" {
+		return filepath.Join(stage, "state.json")
+	}
+	if fault == "staging-dir" {
+		return filepath.Join(stage, "unknown", "foreign")
+	}
+	return filepath.Join(stage, "bodies", "unlisted")
+}
+
+func TestBloodMigrationInterruptedPublication(t *testing.T) {
+	binary := migrationCandidate(t)
+	for _, fault := range []string{"kill", "concurrent-destination", "changed-source", "swapped-body", "swapped-body-and-source"} {
+		t.Run(fault, func(t *testing.T) {
+			source := migrationInterruptedSeed(t)
+			target := filepath.Join(filepath.Dir(source), "destination")
+			before := migrationSnapshot(t, source)
+			stage := interruptMigration(t, binary, source, target, fault)
+			if fault != "kill" && !strings.HasPrefix(fault, "swapped-body") {
 				_, err := os.Stat(stage)
 				bloodCheck(t, os.IsNotExist(err), "refusal left staging data: %v", err)
 			}
 			switch fault {
+			case "swapped-body", "swapped-body-and-source":
+				_, err := os.Stat(target)
+				bloodCheck(t, os.IsNotExist(err), "swapped stage published: %v", err)
+				files, err := filepath.Glob(filepath.Join(stage, "bodies", "*.first"))
+				bloodMust(t, err, "inspect preserved evidence")
+				bloodCheck(t, len(files) == 1, "swapped stage was removed")
+				_, err = os.Stat(strings.TrimSuffix(files[0], ".first"))
+				bloodMust(t, err, "preserve substituted body")
 			case "changed-source":
 				_, err := os.Stat(target)
 				bloodCheck(t, os.IsNotExist(err), "changed source published: %v", err)
-				delete(before, ".stow-owner")
 			case "concurrent-destination":
 				entries, err := os.ReadDir(target)
 				bloodMust(t, err, "read concurrent destination")
@@ -260,7 +358,8 @@ func TestBloodMigrationInterruptedPublication(t *testing.T) {
 				bloodSignalShutdown(t, cmd, syscall.SIGTERM)
 			}
 			after := migrationSnapshot(t, source)
-			if fault == "changed-source" {
+			if fault == "changed-source" || fault == "swapped-body-and-source" {
+				delete(before, ".stow-owner")
 				delete(after, ".stow-owner")
 			}
 			bloodCheck(t, maps.Equal(before, after), "interrupted migration changed the source")

@@ -1,0 +1,191 @@
+/// Object observations, guarded saves and durable receipt resolution.
+namespace stow_blood;
+
+priv struct McpObservation {
+    token: str,
+    key: str,
+    guard_absent: bool,
+    fingerprint: str,
+    expires_ns: i64,
+}
+
+pub struct McpObservations {
+    entries: Vec<McpObservation>,
+}
+
+pub fn mcp_observations_empty() -> McpObservations {
+    McpObservations { entries: Vec.new<McpObservation>() }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpReadArgs { key: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpSaveArgs {
+    key: str,
+    data_base64: str,
+    request_key: str,
+    @std.Json(default: true) content_type: str,
+    @std.Json(default: true) observation_token: str,
+    @std.Json(default: true) replace: bool,
+    @std.Json(default: true) metadata: Map<str, str>,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpResolveArgs { key: str, request_key: str }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct McpReleaseArgs { observation_token: str }
+
+priv fn mcp_reap(mut obs: McpObservations, now_ns: i64) {
+    obs.entries.retain { e => e.expires_ns > now_ns }
+}
+
+priv fn mcp_remove_token(mut obs: McpObservations, token: str) {
+    obs.entries.retain { e => e.token != token }
+}
+
+/// The caller checks the observation cap before it touches the object. The
+/// observation table stays exclusively held until the complete reply fits.
+priv fn mcp_retain_observation(mut obs: McpObservations, key: str, move fingerprint: str) -> str needs { std.sys.Random, std.sys.Clock } {
+    let token = random_hex_32()
+    obs.entries.push(McpObservation {
+        token: token.clone(), key: key.clone(), guard_absent: fingerprint == "",
+        fingerprint, expires_ns: std.time.wall_ns() + MCP_OBSERVATION_TTL_NS,
+    })
+    token
+}
+
+priv fn mcp_selected_body(store: Store, config: McpObjectConfig, key: str, selected: ObjectMeta) -> Result<ObjectEntry, str> needs { std.sys.Fs } {
+    if selected.size > config.max_object_bytes { return .Err("payload_too_large") }
+    match store.get_object(config.bucket, key) {
+        .Err(e) => .Err(mcp_map_store_code(e.code)),
+        .Ok(entry) => {
+            if entry.data.len() > config.max_object_bytes { return .Err("payload_too_large") }
+            if entry.data.len() != selected.size || entry.meta.size != selected.size
+                || entry.meta.version_id != selected.version_id || entry.meta.etag != selected.etag {
+                return .Err("unavailable")
+            }
+            .Ok(move entry)
+        },
+    }
+}
+
+priv fn mcp_read_tool(mut store: Store, mut obs: McpObservations, config: McpObjectConfig, args: std.json.Cursor) -> McpObjectReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let input = args.decode<McpReadArgs>() ?? return mcp_refusal("invalid")
+    let key = input.key
+    if validate_key(key).is_err() { return mcp_refusal("invalid") }
+    mcp_reap(mut obs, std.time.wall_ns())
+    if obs.entries.len() >= config.max_observations { return mcp_refusal("observation_full") }
+    let meta = match store.head_object(config.bucket, key) {
+        .Err(e) => {
+            if e.code != "ObjectNotFound" { return mcp_refusal(mcp_map_store_code(e.code)) }
+            return McpObjectReply { token: mcp_retain_observation(mut obs, key, ""), absent: true }
+        },
+        .Ok(value) => value,
+    }
+    let entry = match mcp_selected_body(store, config, key, meta) {
+        .Err(code) => return mcp_refusal(code),
+        .Ok(value) => value,
+    }
+    let encoded = std.enc.base64_str(entry.data, std.enc.Base64.Standard)
+    McpObjectReply {
+        object_json: mcp_object_json(entry.meta, encoded, true),
+        token: mcp_retain_observation(mut obs, key, object_fingerprint(entry.meta, entry.data)),
+    }
+}
+
+priv fn mcp_save_options(mut obs: McpObservations, input: McpSaveArgs) -> Result<PutOptions, str> needs { std.sys.Clock } {
+    let opts = PutOptions.default()
+    opts.request_key = input.request_key.clone()
+    opts.content_type = input.content_type.clone()
+    for key in input.metadata.keys_view() {
+        let value = input.metadata.get(key) ?? return .Err("invalid")
+        opts.metadata.push(MetaPair { key: key.clone(), value })
+    }
+    if input.replace { return .Ok(move opts) }
+    mcp_reap(mut obs, std.time.wall_ns())
+    for e in obs.entries {
+        if e.token != input.observation_token || e.key != input.key { continue }
+        opts.guard_present = true
+        opts.guard_absent = e.guard_absent
+        opts.guard_fingerprint = e.fingerprint.clone()
+        return .Ok(move opts)
+    }
+    .Err("invalid_observation")
+}
+
+priv fn mcp_committed(meta: ObjectMeta, replayed: bool) -> McpObjectReply {
+    McpObjectReply { outcome: "committed", object_json: mcp_object_json(meta, "", false), replayed }
+}
+
+priv fn mcp_receipt(receipt: SaveReceiptResult) -> McpObjectReply {
+    if receipt.error_code != "" { return mcp_refusal(mcp_map_store_code(receipt.error_code), receipt.outcome, true) }
+    if receipt.outcome == "committed" && receipt.has_meta { return mcp_committed(receipt.meta, true) }
+    mcp_refusal("unavailable", receipt.outcome, true)
+}
+
+priv fn mcp_save_tool(mut store: Store, mut obs: McpObservations, config: McpObjectConfig, args: std.json.Cursor) -> McpObjectReply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if config.read_only { return mcp_refusal("denied") }
+    let input = args.decode<McpSaveArgs>() ?? return mcp_refusal("invalid")
+    if input.request_key == "" || validate_key(input.key).is_err() || (input.observation_token != "") == input.replace {
+        return mcp_refusal("invalid")
+    }
+    if input.data_base64.len() > (config.max_object_bytes + 2) / 3 * 4 { return mcp_refusal("payload_too_large") }
+    let data = std.enc.base64_decode_vec(std.bytes.of_str(input.data_base64), std.enc.Base64.Standard) ?? return mcp_refusal("invalid")
+    if data.len() > config.max_object_bytes { return mcp_refusal("payload_too_large") }
+    let opts = match mcp_save_options(mut obs, input) {
+        .Ok(value) => value,
+        .Err(code) => return mcp_refusal(code),
+    }
+    // A replay needs no new quota, even if a later write filled the store.
+    let key = input.key
+    match store.replay_save_request(config.bucket, key, data, opts) {
+        .Ok(receipt) => if receipt.found { return mcp_receipt(receipt) },
+        .Err(e) => return mcp_refusal(mcp_map_store_code(e.code)),
+    }
+    if config.max_bytes > 0 || config.max_objects > 0 {
+        let usage = quota_target(config.bucket, key, .Some(data.len()))
+        match store.over_quota(move usage, config.max_bytes, config.max_objects) {
+            .Err(e) => return mcp_refusal(mcp_map_store_code(e.code)),
+            .Ok(true) => return mcp_refusal("quota_exceeded", "not_committed"),
+            .Ok(false) => {},
+        }
+    }
+    match store.put_object(config.bucket, key, data, opts) {
+        .Ok(meta) => mcp_committed(meta, false),
+        .Err(e) => {
+            let outcome = match e.code {
+                "SaveConflict" | "InvalidKey" | "InvalidBucketName" | "InvalidSaveRequest" |
+                "BucketNotFound" | "SaveRequestFull" | "SaveRequestNotCommitted" => "not_committed",
+                _ => "unknown",
+            }
+            mcp_refusal(mcp_map_store_code(e.code), outcome)
+        },
+    }
+}
+
+priv fn mcp_resolve_tool(store: Store, config: McpObjectConfig, args: std.json.Cursor) -> McpObjectReply {
+    let input = args.decode<McpResolveArgs>() ?? return mcp_refusal("invalid")
+    if validate_key(input.key).is_err() || input.request_key == "" { return mcp_refusal("invalid") }
+    match store.resolve_save_request(config.bucket, input.key, input.request_key) {
+        .Err(e) => mcp_refusal(mcp_map_store_code(e.code)),
+        .Ok(receipt) => mcp_receipt(receipt),
+    }
+}
+
+priv fn mcp_release_tool(mut obs: McpObservations, args: std.json.Cursor) -> McpObjectReply needs { std.sys.Clock } {
+    let input = args.decode<McpReleaseArgs>() ?? return mcp_refusal("invalid")
+    if input.observation_token == "" { return mcp_refusal("invalid") }
+    mcp_reap(mut obs, std.time.wall_ns())
+    mcp_remove_token(mut obs, input.observation_token)
+    McpObjectReply { released: true }
+}
+
+priv fn mcp_capabilities_tool(config: McpObjectConfig) -> McpObjectReply {
+    McpObjectReply { capabilities: mcp_capabilities_json(config) }
+}

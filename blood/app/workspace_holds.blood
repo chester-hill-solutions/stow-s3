@@ -1,90 +1,116 @@
-/// Workspace recovery-hold journal checks shared with the Go registry.
+/// Go's compact recovery journal, internal/storage/workspace/recovery_hold_journal.go.
+/// Validate the whole document before interpreting any state or expiry.
 namespace stow_blood;
 
-priv fn wsh_now_ns() -> i64 needs { std.sys.Clock } {
-    std.time.wall_ns()
+@derive(std.Json)
+priv struct WshReference {
+    workspace_id: str,
+    @std.Json(omit_empty: true) checkpoint_id: Option<str>,
 }
 
-priv fn wsh_expired(raw: str, now_ns: i64) -> bool {
-    if raw == "" || raw.starts_with("0001-01-01T00:00:00") {
-        return false
+@derive(std.Json)
+priv struct WshHold {
+    id: str,
+    owner: str,
+    references: Vec<WshReference>,
+    expires_at: str,
+    meaning: str,
+    state: str,
+    created: str,
+    finished_at: str,
+}
+
+@derive(std.Json)
+priv struct WshJournal {
+    identity: str,
+    version: u64,
+    holds: Vec<WshHold>,
+    checksum: str,
+}
+
+priv fn wsh_valid_references(refs: Vec<WshReference>) -> bool {
+    if refs.is_empty() || refs.len() > 32 { return false }
+    let last_workspace = ""
+    let last_checkpoint = ""
+    for item in refs {
+        let cp = item.checkpoint_id ?? ""
+        if !wca_valid_workspace_id(item.workspace_id) || (item.checkpoint_id.is_some() && !wca_valid_id(cp)) { return false }
+        if item.workspace_id < last_workspace || (item.workspace_id == last_workspace && cp <= last_checkpoint) { return false }
+        last_workspace = item.workspace_id.clone()
+        last_checkpoint = cp.clone()
     }
-    let parsed: Option<std.time.Timestamp> = try { Option<std.time.Timestamp>.Some(std.time.parse_rfc3339(raw)?) }
-        catch { std.Malformed { .. } => Option<std.time.Timestamp>.None }
-    match parsed {
-        .Some(ts) => ts.ns <= now_ns,
-        .None => true,
+    true
+}
+
+/// Go encodes zero time even with omitempty. Every other value must parse;
+/// malformed expiry is never evidence that the hold has ended.
+priv fn wsh_active(h: WshHold, now: i64) -> Option<bool> {
+    let zero = "0001-01-01T00:00:00Z"
+    if !wca_valid_workspace_id(h.id) || !wca_valid_workspace_id(h.owner) || !wsh_valid_references(h.references) { return .None }
+    let created = std.time.parse_rfc3339(h.created) ?? return .None
+    if h.created == zero { return .None }
+    let expired = if h.expires_at == zero { false } else {
+        let until = std.time.parse_rfc3339(h.expires_at) ?? return .None
+        until.ns <= now
+    }
+    let request = "{\"id\":${json_string(h.id)},\"owner\":${json_string(h.owner)},\"references\":${std.json.encode(h.references)},\"expires_at\":${json_string(h.expires_at)}}"
+    if wp_sha256_str(request) != h.meaning { return .None }
+    if h.state == "pending" {
+        if h.finished_at != zero { return .None }
+        return .Some(!expired)
+    }
+    if h.state != "released" && h.state != "discarded" { return .None }
+    let finished = std.time.parse_rfc3339(h.finished_at) ?? return .None
+    if h.finished_at == zero || finished.ns < created.ns { return .None }
+    .Some(false)
+}
+
+priv fn wsh_missing(path: str) -> bool needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.lstat(path)?; false } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => true,
+        std.sys.IoError { .. } => false,
     }
 }
 
-/// Returns the refusal message when a pending, unexpired recovery hold names
-/// the workspace or checkpoint. Corrupt hold state also refuses, fail-closed.
-pub fn ws_recovery_hold_message(registry: str, workspace_id: str, checkpoint_id: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
-    let meta: str = std.path.join(registry, ".stow")
-    let hold_path: str = std.path.join(meta.clone(), "recovery-holds.json")
-    let identity_path: str = std.path.join(meta, "recovery-holds.identity")
-    let hold_exists: bool = try { std.sys.Fs.exists(hold_path.clone())? } catch { std.sys.IoError { .. } => false }
-    let identity_exists: bool = try { std.sys.Fs.exists(identity_path.clone())? } catch { std.sys.IoError { .. } => false }
-    if !hold_exists {
-        if identity_exists {
-            return Option<str>.Some("workspace: recovery hold state unreadable")
-        }
-        return Option<str>.None
+priv fn wsh_load(registry: str) -> Result<Vec<WshHold>, str> needs { std.sys.Fs, std.sys.Clock } {
+    let corrupt = "workspace: recovery hold state unreadable"
+    let meta = std.path.join(registry, ".stow")
+    if ws_directory_present(meta).is_none() { return .Err(corrupt) }
+    let path = std.path.join(meta, "recovery-holds.json")
+    let marker = std.path.join(meta, "recovery-holds.identity")
+    if wsh_missing(path) && wsh_missing(marker) { return .Ok([]) }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 2_097_152) ?? return .Err(corrupt)
+    let identity = std.sys.Fs.read_regular_bounded_nofollow(marker, 32) ?? return .Err(corrupt)
+    let raw = data.to_str() ?? return .Err(corrupt)
+    let doc = std.json.decode<WshJournal>(raw) ?? return .Err(corrupt)
+    let expected = identity.to_str() ?? return .Err(corrupt)
+    if doc.version != 1 || doc.identity.len() != 32 || doc.identity != expected || doc.holds.len() > 256 { return .Err(corrupt) }
+    // The Go writer emits compact JSON in field order. Round-tripping also
+    // rejects extra fields, duplicate keys and noncanonical optional fields.
+    if std.json.encode(doc) != raw || wp_sha256_str(std.json.encode(doc.holds)) != doc.checksum { return .Err(corrupt) }
+    let active: Vec<WshHold> = []
+    let previous = ""
+    let now = std.time.wall_ns()
+    let reserved: u64 = 256
+    for h in doc.holds {
+        if h.id <= previous { return .Err(corrupt) }
+        previous = h.id.clone()
+        let .Some(pending) = wsh_active(h, now) else { return .Err(corrupt) }
+        // Reserve the longest terminal state and nanosecond UTC timestamp.
+        reserved += std.json.encode(h).len() - h.state.len() - h.finished_at.len() + 9 + 30 + 1
+        if reserved > 2_097_152 { return .Err(corrupt) }
+        if pending { active.push(h.clone()) }
     }
-    let text: str = match ws_read_text(hold_path) { .Some(v) => v, .None => return Option<str>.Some("workspace: recovery hold state unreadable") }
-    if text.len > 2097152u64 {
-        return Option<str>.Some("workspace: recovery hold state unreadable")
-    }
-    let bytes: Vec<u8> = std.bytes.of_str(text)
-    let cursor: std.json.Cursor = std.json.Cursor.new(bytes)
-    let identity: str = ws_cursor_str(cursor, "identity") ?? ""
-    let version: u64 = ws_cursor_u64(cursor, "version") ?? 0u64
-    if identity.len() != 32u64 || version != 1u64 {
-        return Option<str>.Some("workspace: recovery hold state unreadable")
-    }
-    let identity_text: str = match ws_read_text(identity_path) { .Some(v) => v, .None => return Option<str>.Some("workspace: recovery hold state unreadable") }
-    if identity_text != identity {
-        return Option<str>.Some("workspace: recovery hold state unreadable")
-    }
-    let holds_field: Option<std.json.Cursor> = try { cursor.opt_field("holds")? } catch { std.json.Bad { .. } => return Option<str>.Some("workspace: recovery hold state unreadable") }
-    let holds_cursor: std.json.Cursor = match holds_field {
-        .Some(v) => v,
-        .None => return Option<str>.Some("workspace: recovery hold state unreadable"),
-    }
-    let now_ns: i64 = wsh_now_ns()
-    loop {
-        let next: Option<std.json.Cursor> = try { holds_cursor.next_elem()? } catch { std.json.Bad { .. } => return Option<str>.Some("workspace: recovery hold state unreadable") }
-        match next {
-            .None => break,
-            .Some(hold) => {
-                let state: str = ws_cursor_str(hold, "state") ?? ""
-                if state != "pending" { continue }
-                let expires: str = ws_cursor_str(hold, "expires_at") ?? ""
-                if wsh_expired(expires, now_ns) { continue }
-                let refs_field: Option<std.json.Cursor> = try { hold.opt_field("references")? } catch { std.json.Bad { .. } => return Option<str>.Some("workspace: recovery hold state unreadable") }
-                let refs: std.json.Cursor = match refs_field {
-                    .Some(v) => v,
-                    .None => return Option<str>.Some("workspace: recovery hold state unreadable"),
-                }
-                loop {
-                    let ref_next: Option<std.json.Cursor> = try { refs.next_elem()? } catch { std.json.Bad { .. } => return Option<str>.Some("workspace: recovery hold state unreadable") }
-                    match ref_next {
-                        .None => break,
-                        .Some(reference) => {
-                            let ref_workspace: str = ws_cursor_str(reference, "workspace_id") ?? ""
-                            let ref_checkpoint: str = ws_cursor_str(reference, "checkpoint_id") ?? ""
-                            if (workspace_id != "" && ref_workspace == workspace_id) || (checkpoint_id != "" && ref_checkpoint == checkpoint_id) {
-                                let hold_id: str = ws_cursor_str(hold, "id") ?? ""
-                                if hold_id == "" {
-                                    return Option<str>.Some("workspace: recovery hold state unreadable")
-                                }
-                                return Option<str>.Some("workspace: retained recovery dependency: ${hold_id}")
-                            }
-                        },
-                    }
-                }
-            },
+    .Ok(active)
+}
+
+priv fn ws_recovery_hold_message(holds: Vec<WshHold>, workspace_id: str, checkpoint_id: str) -> Option<str> {
+    for h in holds {
+        for item in h.references {
+            if item.workspace_id == workspace_id || (checkpoint_id != "" && (item.checkpoint_id ?? "") == checkpoint_id) {
+                return .Some("workspace: retained recovery dependency: ${h.id}")
+            }
         }
     }
-    Option<str>.None
+    .None
 }

@@ -62,6 +62,7 @@ priv fn workspace_spec(verb: str) -> cli.Spec {
 
 priv fn workspace_valid_value(name: str, value: str) -> bool {
     if cli_flag_is_bool(name) { return cli_bool_value(value) is .Some(_) }
+    if name == "team" { return ws_valid_team(value) }
     if name == "timeout" { return wc_duration_ns(value) is .Some(_) }
     if name == "ready-fd" || name == "parent-pid" {
         let n = parse_i64_arg(value, std.i64.MIN)

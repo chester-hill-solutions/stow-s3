@@ -64,6 +64,14 @@ export function FileActions({
         const result = await api<{ text: string; token: string }>(op, { dir, path, key });
         setDraft({ ...result, key });
       } else if (draft) {
+        if (op === 'discard') {
+          // A prior save or an expired editor may already have consumed the handle.
+          await api(op, { dir, path, key: draft.key, token: draft.token });
+          setDraft(undefined);
+          setConflict(false);
+          setUncertain(false);
+          return;
+        }
         if (op === 'save' && new TextEncoder().encode(draft.text).length > 65536) {
           setError('Keep your changes under 64 KiB.');
           return;
@@ -123,11 +131,7 @@ export function FileActions({
                 size="touch"
                 isDisabled={busy}
                 variant="outline"
-                onPress={() => {
-                  setDraft(undefined);
-                  setError('');
-                  setConflict(false);
-                }}
+                onPress={() => act('discard')}
               >
                 Discard draft
               </Button>
@@ -138,10 +142,8 @@ export function FileActions({
             <Button
               size="touch"
               variant="outline"
-              onPress={() => {
-                setDraft(undefined);
-                setUncertain(false);
-              }}
+              isDisabled={busy}
+              onPress={() => act('discard')}
             >
               Close after copying draft and key
             </Button>

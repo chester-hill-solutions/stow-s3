@@ -5302,7 +5302,7 @@ Workspace file editing (opt-in). Save exactly one file using the observation tok
 ```
 ## stow_workspace_inspect
 
-Workspaces. Inspect the configured workspace: identity, working directory, bucket, limits, features and any file-save barrier. Use it before planning work, or when a call reports an unknown workspace state; it does not open or claim the workspace. Returns the same shape workspace prepare and resume print.
+Workspaces. Read the registered workspace ID, directory, bucket, checkpoint limits and file size limit. A successful inspection does not check file-save recovery or confirm that the workspace is ready to resume.
 
 ### Input
 

@@ -46,15 +46,19 @@ export async function serveWorkspace(options: ServeWorkspaceOptions): Promise<Se
 
 function readWorkspaceReady(child: ChildProcess, options: ServeWorkspaceOptions): Promise<WorkspaceJSON> {
   const stream = child.stdio[3] as Readable;
-  let diagnostics = "";
-  child.stderr?.on("data", (chunk: Buffer) => { diagnostics = (diagnostics + chunk.toString()).slice(-65536); });
+  let diagnostics = Buffer.alloc(0);
+  child.stderr?.on("data", (chunk: Buffer) => {
+    diagnostics = Buffer.concat([diagnostics, chunk]).subarray(-65536);
+  });
   return new Promise((resolve, reject) => {
-    let buffer = "";
+    const record = Buffer.alloc(256 * 1024);
+    let size = 0;
     const finish = (error?: Error, ready?: WorkspaceJSON): void => {
       clearTimeout(timer);
       stream.off("data", onData);
       stream.off("end", onEnd);
-      child.off("error", onError);
+      // A failed spawn has no pid and emits its error on the next tick, even after abort.
+      if (child.pid !== undefined) child.off("error", onError);
       child.off("exit", onExit);
       options.signal?.removeEventListener("abort", onAbort);
       if (error) reject(error);
@@ -65,12 +69,13 @@ function readWorkspaceReady(child: ChildProcess, options: ServeWorkspaceOptions)
     const onEnd = (): void => finish(new Error(`workspace readiness ended before a record: ${diagnostics}`));
     const onAbort = (): void => finish(new Error("workspace startup cancelled"));
     const onData = (chunk: Buffer): void => {
-      buffer += chunk.toString();
-      if (buffer.length > 262144) return finish(new Error("workspace readiness exceeds limit"));
-      const newline = buffer.indexOf("\n");
+      const newline = chunk.indexOf("\n");
+      const length = newline < 0 ? chunk.length : newline + 1;
+      if (size + length > record.length) return finish(new Error("workspace readiness exceeds limit"));
+      size += chunk.copy(record, size, 0, length);
       if (newline < 0) return;
       try {
-        const ready = decodeWorkspaceJSON(buffer.slice(0, newline));
+        const ready = decodeWorkspaceJSON(record.toString("utf8", 0, size - 1));
         for (const name of ["workspace_id", "root", "bucket", "endpoint", "region", "access_key_id", "secret_access_key"]) {
           if (typeof ready[name] !== "string" || ready[name] === "") throw new Error(`invalid workspace readiness field ${name}`);
         }

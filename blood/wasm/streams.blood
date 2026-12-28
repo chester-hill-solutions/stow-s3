@@ -1,0 +1,238 @@
+namespace stow_wasm;
+
+priv fn host_start(rt: WasmRuntime, req: WasmRequest) -> Result<str, OpResult> needs { WasmHost } {
+    let start: str = "{\"version\":2,\"op\":\"startPut\",\"bucket\":"
+    start.push(json_str(req.bucket))
+    start.push(",\"key\":")
+    start.push(json_str(req.key))
+    if req.content_type != "" { start.push(",\"contentType\":"); start.push(json_str(req.content_type)) }
+    if req.metadata.len() > 0u64 { start.push(",\"metadata\":"); start.push(std.json.encode(req.metadata)) }
+    if req.if_match != "" { start.push(",\"ifMatch\":"); start.push(json_str(req.if_match)) }
+    if req.if_none_match != "" { start.push(",\"ifNoneMatch\":"); start.push(json_str(req.if_none_match)) }
+    start.push("}")
+    let sr: HostReply = host_call(rt.host_id, start, b"")
+    if !sr.ok { return .Err(op_err(sr.code, sr.message)) }
+    let scur: std.json.Cursor = std.json.Cursor.new(sr.result)
+    let host_token: str = scur.str_or("token", "") ?? ""
+    if host_token == "" { return .Err(op_err("runtime_error", "host upload has no token")) }
+    .Ok(host_token)
+}
+
+priv fn host_chunk(rt: WasmRuntime, host_token: str, offset: u64, data: [u8]) -> HostReply needs { WasmHost } {
+    let wreq: str = "{\"version\":2,\"op\":\"writePut\",\"token\":"
+    wreq.push(json_str(host_token))
+    wreq.push(",\"offset\":${offset}}")
+    host_call(rt.host_id, wreq, data)
+}
+
+priv fn release_request(op: str, token: str) -> str {
+    "{\"version\":2,\"op\":${json_str(op)},\"token\":${json_str(token)}}"
+}
+
+// With no public retry token left, retain only the host cleanup request.
+// Bound pending cleanup by refusing new acquisitions once the queue is full.
+priv fn release_host(mut rt: WasmRuntime, op: str, token: str) -> OpResult needs { WasmHost } {
+    if token == "" { return op_ok_void() }
+    let request = release_request(op, token)
+    let reply = host_call(rt.host_id, request, b"")
+    if !reply.ok { reply = host_call(rt.host_id, request, b"") }
+    if reply.ok { return op_ok_void() }
+    rt.pending_cleanup.push(move request)
+    op_err(reply.code, reply.message)
+}
+
+// Only consumed sessions enter this queue. Retry each original release once;
+// a refusal stays on this handle and never replays the write that failed.
+priv fn retry_host_cleanup(mut rt: WasmRuntime) -> bool needs { WasmHost } {
+    let pending = std.mem.replace(mut rt.pending_cleanup, Vec.new<str>())
+    for request in pending {
+        if !host_call(rt.host_id, request, b"").ok { rt.pending_cleanup.push(request.clone()) }
+    }
+    rt.pending_cleanup.is_empty()
+}
+
+priv fn close_host(mut rt: WasmRuntime) -> OpResult needs { WasmHost } {
+    for i in 0..rt.writes.len() {
+        let token = rt.writes[i].host_token.clone()
+        let _ = release_host(mut rt, "abortPut", token)
+    }
+    for i in 0..rt.reads.len() {
+        let token = rt.reads[i].host_token.clone()
+        let _ = release_host(mut rt, "closeObject", token)
+    }
+    // Give exhausted releases one final attempt before the host drains its
+    // own session. A bridge disposal must never close a caller-owned store.
+    let failed = !retry_host_cleanup(mut rt)
+    let reply = host_call(rt.host_id, "{\"version\":2,\"op\":\"close\"}", b"")
+    rt.closed = true
+    if !reply.ok { return op_err(reply.code, reply.message) }
+    if failed { return op_err("runtime_error", "host stream release failed at close") }
+    op_ok_void()
+}
+
+priv fn check_destination(mut rt: WasmRuntime, bucket: str, key: str, size: i64, if_match: str = "", if_none_match: str = "") -> Result<UsageChange, OpResult> needs { WasmHost } {
+    refresh_usage(mut rt)?
+    let change = UsageChange { bytes: size, objects: 1 }
+    let etag = ""
+    match object_head(rt, bucket, key) {
+        .Ok(meta) => {
+            if rt.usage_objects == 0 || meta.size.to_i64() > rt.usage_bytes {
+                return .Err(op_err("runtime_error", "destination exceeds catalogue usage"))
+            }
+            change.bytes -= meta.size.to_i64()
+            change.objects = 0
+            etag = meta.etag
+        },
+        .Err(e) => { if e.code != "object_not_found" { return .Err(e) } },
+    }
+    // Memory rechecks predicates inside put_object_owned. For a host the
+    // last admission happens after all chunks, just before the callback.
+    if rt.backend == "host" {
+        if stow_blood.check_write_preconditions(if_match, if_none_match, change.objects == 0, etag) is .Err(e) {
+            return .Err(map_store_error(e))
+        }
+    }
+    if change.bytes > rt.max_bytes - rt.reserved_bytes - rt.usage_bytes
+        || change.objects > rt.max_objects - rt.reserved_objects - rt.usage_objects {
+        return .Err(op_err("quota_exceeded", "stow: runtime quota exceeded"))
+    }
+    .Ok(change)
+}
+
+priv fn publish_host(mut rt: WasmRuntime, token: str, bucket: str, key: str, bytes: [u8], if_match: str, if_none_match: str) -> OpResult needs { WasmHost, std.sys.Clock } {
+    let size = bytes.len().to_i64()
+    if check_destination(mut rt, bucket, key, size, if_match, if_none_match) is .Err(e) { return e }
+    let etag: str = stow_blood.etag_for(bytes)
+    let last_modified: str = stow_blood.now_rfc3339()
+    let creq: str = "{\"version\":2,\"op\":\"commitPut\",\"token\":"
+    creq.push(json_str(token))
+    creq.push(",\"size\":${size},\"etag\":")
+    creq.push(json_str(etag))
+    creq.push(",\"lastModified\":")
+    creq.push(json_str(last_modified))
+    creq.push("}")
+    host_publication(host_call(rt.host_id, creq, b""), bucket, key, size, etag)
+}
+
+priv fn put_host(mut rt: WasmRuntime, req: WasmRequest, bytes: [u8]) -> OpResult needs { WasmHost, std.sys.Clock } {
+    if check_destination(mut rt, req.bucket, req.key, bytes.len().to_i64()) is .Err(e) { return e }
+    let token = match host_start(rt, req) {
+        .Ok(value) => value,
+        .Err(e) => return e,
+    }
+    let offset: u64 = 0
+    while offset < bytes.len() {
+        let take = std.num.min(CHUNK_LIMIT, bytes.len() - offset)
+        let reply = host_chunk(rt, token, offset, bytes[offset..offset + take])
+        if !reply.ok {
+            let _ = release_host(mut rt, "abortPut", token)
+            return op_err(reply.code, reply.message)
+        }
+        offset += take
+    }
+    let result = publish_host(mut rt, token, req.bucket, req.key, bytes, req.if_match, req.if_none_match)
+    if !result.ok { let _ = release_host(mut rt, "abortPut", token) }
+    result
+}
+
+priv fn open_write(mut rt: WasmRuntime, req: WasmRequest, mode: u32) -> OpResult needs { WasmHost, std.sys.Random } {
+    let size = req.size ?? -1i64
+    if mode != 2u32 || size < 0 {
+        return op_err("runtime_error", "stream writes require asynchronous dispatch and a non-negative declared size")
+    }
+    if stream_count(rt) >= MAX_STREAMS { return op_err("quota_exceeded", "stow: runtime quota exceeded") }
+    let change = match check_destination(mut rt, req.bucket, req.key, size) {
+        .Ok(value) => value,
+        .Err(e) => return e,
+    }
+    let host_token: str = ""
+    if rt.backend == "host" {
+        host_token = match host_start(rt, req) {
+            .Ok(value) => value,
+            .Err(e) => return e,
+        }
+    }
+    let res_bytes = std.num.max(0i64, change.bytes)
+    rt.reserved_bytes += res_bytes
+    rt.reserved_objects += change.objects
+    let token: str = stow_blood.random_hex_32()
+    let session: WasmWriteSession = WasmWriteSession {
+        token: token.clone(), host_token, data: Vec.new<u8>(), size: size.to_u64(),
+        bucket: req.bucket.clone(), key: req.key.clone(),
+        reserved_bytes: res_bytes, reserved_objects: change.objects,
+        content_type: req.content_type.clone(), metadata: metadata_pairs(req.metadata),
+        if_match: req.if_match.clone(), if_none_match: req.if_none_match.clone(),
+    }
+    rt.writes.push(move session)
+    let out: str = "{\"token\":"
+    out.push(json_str(token))
+    out.push("}")
+    return op_ok_result(out)
+}
+
+// Tokens, not positions, identify writers. Move out only the retiring session.
+priv fn take_writer(mut rt: WasmRuntime, idx: u64) -> WasmWriteSession fails { std.NotFound } {
+    let session = rt.writes.swap_remove(idx)?
+    rt.reserved_bytes -= session.reserved_bytes
+    rt.reserved_objects -= session.reserved_objects
+    session
+}
+
+priv fn reject_chunk(mut rt: WasmRuntime, idx: u64, move error: OpResult) -> OpResult needs { WasmHost } {
+    let session = take_writer(mut rt, idx) ?? return error
+    let _ = release_host(mut rt, "abortPut", session.host_token)
+    error
+}
+
+priv fn write_chunk(mut rt: WasmRuntime, token: str, data: [u8]) -> OpResult needs { WasmHost } {
+    let .Some(idx) = write_session_index(rt, token) else { return op_err("runtime_error", "object write is not open") }
+    let offset = rt.writes[idx].data.len()
+    if data.len() > CHUNK_LIMIT || data.len() > rt.writes[idx].size - offset {
+        return reject_chunk(mut rt, idx, op_err("runtime_error", "stream chunk exceeds bound or declared size"))
+    }
+    if rt.backend == "host" {
+        let reply = host_chunk(rt, rt.writes[idx].host_token, offset, data)
+        if !reply.ok {
+            return reject_chunk(mut rt, idx, op_err(reply.code, reply.message))
+        }
+    }
+    // The host stages each chunk, while the runtime keeps the exact bytes
+    // for the one-shot ETag calculation at commit.
+    rt.writes[idx].data.push_bytes(data)
+    op_ok_void()
+}
+
+priv fn publish_memory(mut rt: WasmRuntime, bucket: str, key: str, move bytes: Vec<u8>, opts: stow_blood.PutOptions) -> OpResult needs { WasmHost, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let size = bytes.len().to_i64()
+    let change = match check_destination(mut rt, bucket, key, size) {
+        .Ok(value) => value,
+        .Err(e) => return e,
+    }
+    let result = stow_blood.put_object_owned(mut rt.memory, bucket, key, move bytes, opts)
+    memory_publication(mut rt, change, move result)
+}
+
+priv fn finish_write(mut rt: WasmRuntime, req: WasmRequest) -> OpResult needs { WasmHost, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    // Only this writer's reservation is released before re-admission.
+    let .Some(idx) = write_session_index(rt, req.token) else {
+        if req.op == "abortObjectWrite" { return op_ok_void() }
+        return op_err("runtime_error", "object write is not open")
+    }
+    let session = take_writer(mut rt, idx) ?? return op_err("runtime_error", "object write is not open")
+    if req.op == "abortObjectWrite" { return release_host(mut rt, "abortPut", session.host_token) }
+    if session.data.len() != session.size {
+        let _ = release_host(mut rt, "abortPut", session.host_token)
+        return op_err("runtime_error", "stream is shorter than declared size")
+    }
+    if rt.backend == "host" {
+        let result = publish_host(mut rt, session.host_token, session.bucket, session.key, session.data, session.if_match, session.if_none_match)
+        if !result.ok { let _ = release_host(mut rt, "abortPut", session.host_token) }
+        return result
+    }
+    let opts = stow_blood.PutOptions.default()
+    opts.content_type = move session.content_type
+    opts.metadata = move session.metadata
+    opts.if_match = move session.if_match
+    opts.if_none_match = move session.if_none_match
+    publish_memory(mut rt, session.bucket, session.key, move session.data, opts)
+}

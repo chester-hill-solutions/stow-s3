@@ -1,0 +1,184 @@
+/// Checkpoint identity and bounded verification shared by whole and range reads.
+namespace stow_blood;
+
+priv fn mcp_reader_identity(dir: std.os.DirFd) -> Option<std.sys.FileId> needs { std.os.Libc } {
+    let st = dir.borrow().fstat() ?? return .None
+    std.sys.stat_meta(st).file_id()
+}
+
+/// The HTTP reactor owns the signal watcher; never consume its shutdown event.
+/// Darwin omits pipe hangups with an empty interest mask. Request write
+/// readiness and distinguish a broken pipe from an ordinary writable one.
+/// EOF on stdin alone must still allow an already submitted read to finish.
+priv enum McpReaderCancel {
+    None,
+    OutputClosed,
+    Shutdown(i32),
+}
+
+priv fn mcp_reader_cancelled(cfg: McpCheckpointConfig) -> bool needs { std.os.Libc } {
+    if std.tasks.scope_cancelled() { return true }
+    let ready = match cfg.cancel {
+        .None => return false,
+        .OutputClosed => {
+            let batch = std.os.poll_batch(1, std.os.POLLOUT)
+            let _ = try { std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), 0)? } catch {
+                std.os.Errno { code } => return code != std.os.EINTR,
+            }
+            return (batch.items[0].revents & (std.os.POLLHUP | std.os.POLLERR)) != 0
+        },
+        .Shutdown(fd) => std.os.term_poll(fd, std.os.POLLIN, 0),
+    }
+    ready != 0 && ready != -std.os.EINTR
+}
+
+priv fn mcp_reader_stopped(cfg: McpCheckpointConfig) -> bool needs { std.sys.Clock, std.os.Libc } {
+    mcp_reader_expired(cfg) || mcp_reader_cancelled(cfg)
+}
+
+priv fn mcp_reader_expired(cfg: McpCheckpointConfig) -> bool needs { std.sys.Clock } {
+    std.sys.Clock.now() >= cfg.deadline || std.time.wall_ns() >= cfg.expires_ns
+}
+
+priv fn mcp_reader_manifest(dir: std.os.DirFd) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    let fd = mcp_reader_open(dir, ["manifest.json"], 0) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    let before = std.sys.Fs.stat_fd(fd) ?? return .None
+    if !(before.kind is .File) || (before.mode & 0o777) != 0o600 || before.len > 4_194_304 { return .None }
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, before.len) ?? return .None
+    let after = std.sys.Fs.stat_fd(fd) ?? return .None
+    if before != after || bytes.len() != before.len { return .None }
+    .Some(bytes.to_str() ?? return .None)
+}
+
+priv fn mcp_reader_verified_manifest(dir: std.os.DirFd, cfg: McpCheckpointConfig) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if cfg.root_id.is_none() || mcp_reader_identity(dir) != cfg.root_id || mcp_reader_stopped(cfg) { return .None }
+    let .Some(raw) = mcp_reader_manifest(dir) else { return .None }
+    if mcp_reader_stopped(cfg) || wp_sha256_str(raw) != cfg.manifest_sha256 { return .None }
+    if mcp_reader_stopped(cfg) { return .None }
+    .Some(move raw)
+}
+
+priv fn mcp_reader_current(registry: str, cfg: McpCheckpointConfig) -> bool needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if mcp_reader_stopped(cfg) { return false }
+    let dir = wc_open_checkpoint(registry, cfg.checkpoint_id) ?? return false
+    defer std.os.DirFd.close_quiet(move dir)
+    mcp_reader_verified_manifest(dir, cfg).is_some()
+}
+
+/// Only validated manifest paths reach this walk. Never block on a FIFO.
+priv fn mcp_reader_open(dir: std.os.DirFd, parts: Vec<str>, i: u64) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno } {
+    if i + 1 == parts.len() {
+        let flags = std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.o_nofollow()
+        return dir.open_at_bytes(std.bytes.of_str(parts[i]), flags, 0)?
+    }
+    let child = dir.open_dir_at_nofollow(parts[i])?
+    defer std.os.DirFd.close_quiet(move child)
+    mcp_reader_open(child, parts, i + 1)?
+}
+
+priv fn mcp_reader_window(dir: std.os.DirFd, cfg: McpCheckpointConfig, file: WcFile, offset: u64, count: u64) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if file.size > 67_108_864 || offset > file.size || count > file.size - offset || count > 65_536 { return .None }
+    let path: str = "files/${file.path}"
+    let parts = path.split("/")
+    let fd = mcp_reader_open(dir, parts, 0) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    let before = std.sys.Fs.stat_fd(fd) ?? return .None
+    if !(before.kind is .File) || before.len != file.size { return .None }
+    // Private checkpoint payloads are read-only. Older checkpoints retain
+    // the workspace permissions recorded in the manifest.
+    let mode = before.mode.to_u64() & 0o777
+    if mode != 0o400 && mode != (file.mode & 0o777) { return .None }
+
+    let digest = std.crypto.Sha256.new()
+    let block = std.bytes.Bytes.with_capacity(65_536)
+    let window = std.bytes.Bytes.with_capacity(count)
+    let pos: u64 = 0
+    loop {
+        if mcp_reader_stopped(cfg) { return .None }
+        block.clear()
+        let limit = std.num.min<u64>(65_536, file.size - pos + 1)
+        let n = std.sys.Fs.read_at(fd, pos, limit, mut block) ?? return .None
+        if mcp_reader_stopped(cfg) || n != block.len() || n > file.size - pos { return .None }
+        if n == 0 { break }
+        let bytes = block.view_of()
+        digest.update(bytes)
+        let first = std.num.max<u64>(offset, pos)
+        let end = std.num.min<u64>(offset + count, pos + n)
+        if first < end { window.push_bytes(bytes[first - pos..end - pos]) }
+        pos += n
+    }
+    if pos != file.size || window.len() != count || std.enc.hex_str(digest.finish()) != file.sha256 { return .None }
+    // fstat alone misses a rename over the original path.
+    let current = mcp_reader_open(dir, parts, 0) ?? return .None
+    defer std.sys.Fs.close_quiet(move current)
+    let after = std.sys.Fs.stat_fd(current) ?? return .None
+    if before != after || mcp_reader_stopped(cfg) { return .None }
+    .Some(std.bytes.Bytes.into_vec(move window))
+}
+
+pub fn mcpwcp_resource_read(registry: str, wid: str, cfg: McpCheckpointConfig, uri: str, id_raw: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if !cfg.active || mcp_reader_stopped(cfg) { return .None }
+    if uri.len() > 2048u64 || uri.contains("?") || uri.contains("#") || uri.contains("\\") { return .None }
+    let prefix: str = "stow://workspaces/${wid}/checkpoints/${cfg.checkpoint_id}/"
+    if !uri.starts_with(prefix) { return .None }
+    let dir = wc_open_checkpoint(registry, cfg.checkpoint_id) ?? return .None
+    defer std.os.DirFd.close_quiet(move dir)
+    let .Some(raw) = mcp_reader_verified_manifest(dir, cfg) else { return .None }
+    let .Ok(manifest) = wca_parse_manifest(raw) else { return .None }
+    if manifest.id != cfg.checkpoint_id || manifest.workspace_id != wid || mcp_reader_stopped(cfg) { return .None }
+    let route = uri[prefix.len()..uri.len()]
+    let limit: u64 = 100
+    loop {
+        if mcp_reader_stopped(cfg) { return .None }
+        let .Some(content) = mcpwcp_route(dir, wid, cfg, manifest.created, manifest.files, route, limit) else { return .None }
+        if mcp_reader_stopped(cfg) { return .None }
+        let response = mcp_reader_encode(id_raw, uri, content)
+        if response.len() <= MCP_MAX_RESPONSE_BYTES {
+            if !mcp_reader_current(registry, cfg) { return .None }
+            return .Some(response)
+        }
+        // A continuation advances by the encoded page count. Never truncate
+        // a file, or return a nonterminal page without a single entry.
+        if !route.starts_with("tree/") || limit == 1 { return .None }
+        limit = limit / 2
+    }
+}
+
+priv fn mcp_reader_encode(id_raw: str, uri: str, content: McpCheckpointContent) -> str {
+    let result: str = "{\"contents\":[{\"uri\":"
+    result.push(json_string(uri))
+    result.push(",\"mimeType\":")
+    result.push(json_string(content.mime_type))
+    if content.is_blob {
+        result.push(",\"blob\":")
+        result.push(json_string(content.blob_b64))
+    } else {
+        result.push(",\"text\":")
+        result.push(json_string(content.text))
+    }
+    result.push("}]}")
+    mcp_simple_result(id_raw, result)
+}
+
+priv fn mcpwcp_route(dir: std.os.DirFd, wid: str, cfg: McpCheckpointConfig, created: str, files: Vec<WcFile>, route: str, limit: u64) -> Option<McpCheckpointContent> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if route == "v1" {
+        return mcpwcp_overview_json(wid, cfg, created)
+    }
+    let parts: Vec<str> = route.split("/")
+    if parts.len() == 2 && parts[0] == "files" {
+        let .Some(name) = mcpwcp_decode_segment(parts[1]) else { return .None }
+        return mcpwcp_file_content(dir, cfg, files, name)
+    }
+    if parts.len() < 3 || parts.len() > 5 || parts[1] != "v1" { return .None }
+    let .Some(name) = mcpwcp_decode_segment(parts[2]) else { return .None }
+    let offset = if parts.len() == 3 { 0u64 } else { mcpwcp_parse_decimal(parts[3]) ?? return .None }
+    if parts[0] == "tree" && parts.len() <= 4 {
+        return mcpwcp_tree_content(wid, cfg, created, files, name, offset, limit)
+    }
+    if parts[0] == "ranges" && parts.len() == 5 {
+        let .Some(length) = mcpwcp_parse_decimal(parts[4]) else { return .None }
+        return mcpwcp_range_content(dir, wid, cfg, created, files, name, offset, length)
+    }
+    .None
+}

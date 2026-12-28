@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -145,6 +147,14 @@ func TestBloodUpstreamWatchPersistsIndexAndPrefetches(t *testing.T) {
 	bloodCheck(t, body == "alpha", "offline prefetched body=%q", body)
 	view := bloodWatchInspect(t, fields2["endpoint"])
 	bloodCheck(t, view.WatchEnabled && view.WatchEntries == 2 && view.CachedKeyCount == 2, "offline watch view=%+v", view)
+	_, err := client2.DeleteBucket(ctx, &s3.DeleteBucketInput{Bucket: aws.String("bucket")})
+	bloodMust(t, err, "delete prefetched bucket")
+	bloodClientCreateBucket(t, ctx, client2, "bucket")
+	_, err = client2.HeadObject(ctx, &s3.HeadObjectInput{Bucket: aws.String("bucket"), Key: aws.String("a.txt")})
+	bloodCheck(t, err != nil, "old cache hit in recreated bucket")
+	view = bloodWatchInspect(t, fields2["endpoint"])
+	bloodCheck(t, view.WatchEntries == 0 && view.CachedKeyCount == 0, "retained old bucket view=%+v", view)
+	bloodCheck(t, bloodClientBody(t, ctx, up, "bucket", "a.txt") == "alpha", "local deletion affected the origin")
 }
 
 func TestBloodUpstreamWatchPrefixScopeAndValidation(t *testing.T) {
@@ -178,6 +188,85 @@ func TestBloodUpstreamWatchPrefixScopeAndValidation(t *testing.T) {
 	cmd.Env = envWithout("STOW_")
 	output, err = cmd.CombinedOutput()
 	bloodCheck(t, err != nil && strings.Contains(string(output), "--upstream-watch-trust requires --upstream-watch"), "trust validation output=%q err=%v", output, err)
+}
+
+func TestBloodUpstreamWatchOfflineScopeChange(t *testing.T) {
+	dir, cache := t.TempDir(), t.TempDir()
+	local, proc := openBloodBodies(t, dir)
+	for _, name := range []string{"bucket", "denied"} {
+		bloodClientCreateBucket(t, t.Context(), local, name)
+	}
+	bloodKillProcess(t, proc)
+	index := filepath.Join(cache, "upstream-index.json")
+	const saved = `{"version":1,"scopes":[
+		{"bucket":"bucket","prefix":"","complete":true,"entries":[{"key":"other/old","last_modified":"2026-01-01T00:00:00Z"}]},
+		{"bucket":"bucket","prefix":"docs/","complete":true,"entries":[{"key":"docs/current","last_modified":"2026-01-01T00:00:00Z"}]},
+		{"bucket":"gone","prefix":"docs/","complete":true,"entries":[{"key":"docs/missing","last_modified":"2026-01-01T00:00:00Z"}]},
+		{"bucket":"denied","prefix":"docs/","complete":true,"entries":[{"key":"docs/filtered","last_modified":"2026-01-01T00:00:00Z"}]}]}`
+	bloodMust(t, os.WriteFile(index, []byte(saved), 0600), "seed watch scopes")
+	var calls atomic.Int64
+	origin := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
+	t.Cleanup(origin.Close)
+	env := append(bloodRunThroughEnv(origin.URL), "STOW_BUCKET=bucket")
+	for range 2 {
+		ready, cmd := startTestBlood(t, env, "serve", "--port=0", "--data-dir", dir, "--cache-dir", cache,
+			"--mode=run-through", "--offline", "--upstream-watch", "--upstream-watch-prefix=docs/", "--admin-token=admin-secret")
+		client := s3TestClient(ready["endpoint"], ready["access_key"], ready["secret_key"])
+		view := bloodWatchInspect(t, ready["endpoint"])
+		root := bloodListKeys(t, t.Context(), client, "bucket")
+		bloodCheck(t, view.WatchEntries == 1 && len(root) == 0, "stale scopes on first request: %+v root=%v", view, root)
+		checkWatchWalk(t, client, &s3.ListObjectsV2Input{Bucket: aws.String("bucket"), Prefix: aws.String("docs/"), MaxKeys: aws.Int32(1)}, []string{"docs/current"})
+		bloodKillProcess(t, cmd)
+	}
+	raw, err := os.ReadFile(index)
+	bloodMust(t, err, "read pruned index")
+	var doc struct {
+		Scopes []struct{ Bucket, Prefix string }
+	}
+	bloodMust(t, json.Unmarshal(raw, &doc), "decode pruned index")
+	bloodCheck(t, len(doc.Scopes) == 1 && doc.Scopes[0].Bucket == "bucket" && doc.Scopes[0].Prefix == "docs/", "pruned scopes=%+v", doc.Scopes)
+	bloodCheck(t, calls.Load() == 0, "offline origin calls=%d", calls.Load())
+}
+
+func TestBloodUpstreamWatchBucketLifetime(t *testing.T) {
+	dir, cache := t.TempDir(), t.TempDir()
+	local, proc := openBloodBodies(t, dir)
+	for _, name := range []string{"bucket", "kept"} {
+		bloodClientCreateBucket(t, t.Context(), local, name)
+	}
+	_, err := local.PutObject(t.Context(), &s3.PutObjectInput{Bucket: aws.String("kept"), Key: aws.String("local"), Body: strings.NewReader("body")})
+	bloodMust(t, err, "seed retained bucket")
+	bloodKillProcess(t, proc)
+	index := filepath.Join(cache, "upstream-index.json")
+	const saved = `{"version":1,"scopes":[
+		{"bucket":"bucket","prefix":"docs/","complete":true,"entries":[{"key":"docs/old","last_modified":"2026-01-01T00:00:00Z"}]},
+		{"bucket":"kept","prefix":"docs/","complete":true,"entries":[{"key":"docs/other","last_modified":"2026-01-01T00:00:00Z"}]}]}`
+	bloodMust(t, os.WriteFile(index, []byte(saved), 0600), "seed bucket scopes")
+	var calls atomic.Int64
+	origin := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
+	t.Cleanup(origin.Close)
+	for i := range 2 {
+		ready, cmd := startTestBlood(t, bloodRunThroughEnv(origin.URL), "serve", "--port=0", "--data-dir", dir,
+			"--cache-dir", cache, "--mode=run-through", "--offline", "--upstream-watch", "--upstream-watch-prefix=docs/")
+		client := s3TestClient(ready["endpoint"], ready["access_key"], ready["secret_key"])
+		walk := func(bucket string, want ...string) {
+			t.Helper()
+			checkWatchWalk(t, client, &s3.ListObjectsV2Input{Bucket: &bucket, Prefix: aws.String("docs/"), MaxKeys: aws.Int32(1)}, want)
+		}
+		if i == 0 {
+			bloodClientCreateBucket(t, t.Context(), client, "bucket")
+			walk("bucket", "docs/old")
+			_, err := client.DeleteBucket(t.Context(), &s3.DeleteBucketInput{Bucket: aws.String("kept")})
+			bloodCheck(t, bloodAPIErrorCode(t, err) == "BucketNotEmpty", "deleted nonempty bucket: %v", err)
+			_, err = client.DeleteBucket(t.Context(), &s3.DeleteBucketInput{Bucket: aws.String("bucket")})
+			bloodMust(t, err, "remove local bucket")
+			bloodClientCreateBucket(t, t.Context(), client, "bucket")
+		}
+		walk("bucket")
+		walk("kept", "docs/other")
+		bloodKillProcess(t, cmd)
+	}
+	bloodCheck(t, calls.Load() == 0, "offline origin calls=%d", calls.Load())
 }
 
 func TestBloodUpstreamWatchTrustSkipsUpstreamHead(t *testing.T) {
@@ -247,4 +336,149 @@ func TestBloodUpstreamWatchPaginatesLargeListing(t *testing.T) {
 		listed += len(page.Contents)
 	}
 	bloodCheck(t, listed == 1001, "paginated listing=%d", listed)
+}
+
+func TestBloodUpstreamWatchWalks(t *testing.T) {
+	origin, creds := startTestUpstream(t)
+	up := s3TestClient(origin, creds.AccessKeyID, creds.SecretAccessKey)
+	ctx := t.Context()
+	bloodClientCreateBucket(t, ctx, up, "bucket")
+	const prefix = "docs/sub/"
+	var keys []string
+	for i := range 14 {
+		key := fmt.Sprintf("%sa%d", prefix, i)
+		if i >= 10 {
+			key = fmt.Sprintf("%sbranch%d/%d", prefix, i%2, i)
+		}
+		keys = append(keys, key)
+		bloodClientPut(t, ctx, up, key, "original")
+	}
+	slices.Sort(keys)
+	bloodClientPut(t, ctx, up, "docs/other", "outside")
+	target, err := url.Parse(origin)
+	bloodMust(t, err, "parse origin")
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	var calls atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		proxy.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	for _, overlap := range []bool{false, true} {
+		for run := range 3 {
+			t.Run(fmt.Sprintf("overlap=%t/run=%d", overlap, run), func(t *testing.T) {
+				args := []string{"serve", "--port", "0", "--data-dir", t.TempDir(), "--cache-dir", t.TempDir(), "--mode", "run-through", "--admin-token", "admin-secret", "--upstream-watch", "--upstream-watch-interval", "100ms", "--upstream-watch-prefix", "docs/"}
+				want := 15
+				if overlap {
+					args = append(args, "--upstream-watch-prefix", prefix)
+					want += len(keys)
+				}
+				for _, offline := range []bool{false, true} {
+					before := calls.Load()
+					if offline {
+						args = append(args, "--offline")
+					}
+					fields, proc := startTestBlood(t, bloodRunThroughEnv(server.URL), args...)
+					client := s3TestClient(fields["endpoint"], fields["access_key"], fields["secret_key"])
+					if !offline {
+						bloodClientCreateBucket(t, ctx, client, "bucket")
+					}
+					bloodWaitUntil(t, 5*time.Second, func() bool {
+						return bloodWatchInspect(t, fields["endpoint"]).WatchEntries == want
+					})
+					for _, width := range []int{1, 2, 3, 8} {
+						for _, delim := range []string{"", "/"} {
+							t.Run(fmt.Sprintf("offline=%t/width=%d/group=%t", offline, width, delim != ""), func(t *testing.T) {
+								expected := keys
+								if delim != "" {
+									expected = append(slices.Clone(keys[:10]), prefix+"branch0/", prefix+"branch1/")
+								}
+								req := &s3.ListObjectsV2Input{Bucket: aws.String("bucket"), Prefix: aws.String(prefix), Delimiter: aws.String(delim), MaxKeys: aws.Int32(int32(width))}
+								checkWatchWalk(t, client, req, expected)
+							})
+						}
+					}
+					bloodKillProcess(t, proc)
+					if offline && calls.Load() != before {
+						t.Fatal("offline listing contacted origin")
+					}
+				}
+			})
+		}
+	}
+}
+
+func checkWatchWalk(t *testing.T, client *s3.Client, req *s3.ListObjectsV2Input, remaining []string) {
+	t.Helper()
+	width := int(aws.ToInt32(req.MaxKeys))
+	for {
+		page, err := client.ListObjectsV2(t.Context(), req)
+		bloodMust(t, err, "list watched page")
+		var got []string
+		for _, obj := range page.Contents {
+			got = append(got, aws.ToString(obj.Key))
+		}
+		for _, group := range page.CommonPrefixes {
+			got = append(got, aws.ToString(group.Prefix))
+		}
+		slices.Sort(got)
+		n := min(width, len(remaining))
+		if !slices.Equal(got, remaining[:n]) || int(aws.ToInt32(page.KeyCount)) != n {
+			t.Fatalf("after %q got %v count %d want %v", aws.ToString(req.ContinuationToken), got, aws.ToInt32(page.KeyCount), remaining[:n])
+		}
+		remaining = remaining[n:]
+		next := ""
+		if len(remaining) > 0 {
+			next = got[n-1]
+		}
+		if aws.ToBool(page.IsTruncated) != (next != "") || aws.ToString(page.NextContinuationToken) != next {
+			t.Fatalf("after %v truncated=%t next=%q want %q", got, aws.ToBool(page.IsTruncated), aws.ToString(page.NextContinuationToken), next)
+		}
+		if next == "" {
+			return
+		}
+		req.ContinuationToken = page.NextContinuationToken
+	}
+}
+
+func TestBloodUpstreamWatchLocalWriteDuringRefresh(t *testing.T) {
+	var written atomic.Bool
+	started := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("list-type") != "2" {
+			http.Error(w, "unexpected request", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/xml")
+		if r.URL.Query().Get("continuation-token") == "" {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			fmt.Fprint(w, `<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>next</NextContinuationToken><Contents><Key>key</Key><Size>8</Size></Contents></ListBucketResult>`)
+			return
+		}
+		if !written.Load() {
+			http.Error(w, "interrupted refresh", http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprint(w, `<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>z</Key><Size>1</Size></Contents></ListBucketResult>`)
+	}))
+	t.Cleanup(server.Close)
+	fields, _ := startTestBlood(t, bloodRunThroughEnv(server.URL), "serve", "--port", "0", "--data-dir", t.TempDir(), "--cache-dir", t.TempDir(), "--mode", "run-through", "--admin-token", "admin-secret", "--upstream-watch", "--upstream-watch-interval", "250ms")
+	client := s3TestClient(fields["endpoint"], fields["access_key"], fields["secret_key"])
+	ctx := t.Context()
+	bloodClientCreateBucket(t, ctx, client, "bucket")
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no refresh")
+	}
+	bloodClientPut(t, ctx, client, "key", "local")
+	written.Store(true)
+	bloodWaitUntil(t, 5*time.Second, func() bool { return bloodWatchInspect(t, fields["endpoint"]).WatchEntries == 2 })
+	page, err := client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: aws.String("bucket"), MaxKeys: aws.Int32(1)})
+	bloodMust(t, err, "list after refresh")
+	bloodCheck(t, len(page.Contents) == 1 && aws.ToInt64(page.Contents[0].Size) == 5 && aws.ToString(page.NextContinuationToken) == "key", "refresh displaced local metadata: %+v", page)
+	bloodCheck(t, bloodClientBody(t, ctx, client, "bucket", "key") == "local", "refresh displaced local bytes")
 }

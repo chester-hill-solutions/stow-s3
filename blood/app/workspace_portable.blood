@@ -15,9 +15,9 @@ pub struct WpCapture {
 
 pub fn wp_digest_identity(bucket: str, key: str) -> str {
     let buf: std.bytes.Bytes = std.bytes.Bytes.new()
-    buf.push_str(bucket.clone())
+    buf.push_str(bucket)
     buf.push_byte(0u8)
-    buf.push_str(key.clone())
+    buf.push_str(key)
     let digest: [u8; 32] = std.crypto.sha256(buf.view_of())
     std.enc.hex_str(digest)
 }
@@ -29,7 +29,7 @@ priv fn wp_derived_content_type(data: Vec<u8>) -> str {
 
 priv fn wp_parse_provenance(root: str, dir: std.os.DirFd) -> Result<str, str> needs { std.sys.Fs, std.os.Libc } {
     let path: str = std.path.join(std.path.join(root, ".stow"), "provenance.json")
-    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
     if !exists { return Result<str, str>.Ok("") }
     let .Some(input) = ws_read_at(dir, [".stow", "provenance.json"], 0, 65536) else { return Result.Err("stow: invalid workspace provenance file") }
     let (raw, _) = input
@@ -47,7 +47,7 @@ priv fn wp_relative_working(root: str, working: str) -> Result<str, str> {
     let prefix: str = "${root}/"
     if working.starts_with(prefix) {
         let rel: str = working[prefix.len..working.len()].clone()
-        if !wca_valid_path(rel.clone()) {
+        if !wca_valid_path(rel) {
             return Result<str, str>.Err("stow: working directory is outside portable workspace")
         }
         return Result<str, str>.Ok(rel)
@@ -67,15 +67,6 @@ pub fn wp_metadata_pairs_equal(left: Vec<MetaPair>, right: Vec<MetaPair>) -> boo
     true
 }
 
-pub fn wp_clone_object(object: WcObject) -> WcObject {
-    WcObject {
-        bucket: object.bucket.clone(), key: object.key.clone(), payload: object.payload.clone(),
-        size: object.size, sha256: object.sha256.clone(), content_type: object.content_type.clone(),
-        metadata: clone_pairs(object.metadata), checksum_algorithm: object.checksum_algorithm.clone(),
-        checksum_value: object.checksum_value.clone(), checksum_type: object.checksum_type.clone(),
-    }
-}
-
 pub fn wp_object_equal(left: WcObject, right: WcObject) -> bool {
     left.bucket == right.bucket && left.key == right.key && left.payload == right.payload &&
         left.size == right.size && left.sha256 == right.sha256 && left.content_type == right.content_type &&
@@ -83,7 +74,26 @@ pub fn wp_object_equal(left: WcObject, right: WcObject) -> bool {
         left.checksum_type == right.checksum_type && wp_metadata_pairs_equal(left.metadata, right.metadata)
 }
 
-pub fn wp_capture(root: str, dir: std.os.DirFd, primary_bucket: str, working: str, include_sensitive: bool, files: Vec<WcFile>) -> Result<WpCapture, str> needs { std.sys.Fs, std.os.Libc } {
+priv fn wp_measure_object(mut object: WcObject, candidate: Option<WsIndexEntry>, data: Vec<u8>, sha: str) -> Result<(), str> {
+    object.sha256 = sha.clone()
+    object.content_type = wp_derived_content_type(data)
+    let .Some(entry) = candidate else { return .Ok(()) }
+    if entry.size != data.len() || ws_content_etag(entry) != etag_for(data.view_of()) { return .Ok(()) }
+    if entry.content_type != "" { object.content_type = entry.content_type.clone() }
+    object.metadata = ws_metadata_pairs(entry.metadata)
+    if !wca_metadata_valid(object.metadata) { return .Err("scan checkpoint inputs: invalid object metadata") }
+    if entry.checksum_algorithm != "" && entry.checksum_value != "" {
+        object.checksum_value = match compute_checksum(entry.checksum_algorithm, data.view_of()) {
+            .Ok(value) => value,
+            .Err(message) => return .Err("scan checkpoint inputs: ${message}"),
+        }
+        object.checksum_algorithm = normalize_algorithm(entry.checksum_algorithm)
+        object.checksum_type = "FULL_OBJECT"
+    }
+    .Ok(())
+}
+
+priv fn wp_capture(root: str, dir: std.os.DirFd, primary_bucket: str, working: str, include_sensitive: bool, mut inputs: WcInputs) -> Result<WpCapture, str> needs { std.sys.Fs, std.os.Libc } {
     let .Some(buckets) = ws_bucket_names(root, primary_bucket) else { return Result.Err("scan checkpoint inputs: invalid bucket directory") }
     let .Some(index) = ws_read_index(root) else { return Result.Err("scan checkpoint inputs: invalid workspace index") }
     let objects: Vec<WcObject> = Vec.new<WcObject>()
@@ -99,74 +109,30 @@ pub fn wp_capture(root: str, dir: std.os.DirFd, primary_bucket: str, working: st
         for key in keys {
             let source = found.get(key) ?? return Result.Err("scan checkpoint inputs: invalid key")
             let normalized: str = key.replace("\\", "/")
-            let forbidden_key: bool = wca_portable_key_forbidden(key.clone()) || (!include_sensitive && wca_sensitive(normalized.clone()))
+            let forbidden_key: bool = wca_portable_key_forbidden(key) || (!include_sensitive && wca_sensitive(normalized))
             if forbidden_key {
                 excluded.push("s3://${bucket}/${key}")
                 continue
             }
-            let .Some(input) = ws_read_at(dir, source.split("/"), 0, std.u64.MAX) else {
-                return Result.Err("scan checkpoint inputs: failed to read \"${key}\"")
-            }
-            let (data, _) = input
-            let digest: [u8; 32] = std.crypto.sha256(data.view_of())
-            let sha: str = std.enc.hex_str(digest)
-            let etag: str = etag_for(data.view_of())
-            let entry_opt = entries.get_view(key)
-            let mut_content_type: str = wp_derived_content_type(data)
-            let mut_metadata: Vec<MetaPair> = Vec.new<MetaPair>()
-            let mut_checksum_algorithm: str = ""
-            let mut_checksum_value: str = ""
-            match entry_opt {
-                .Some(entry) => {
-                    if entry.size == data.len() && ws_content_etag(entry) == etag {
-                        if entry.content_type != "" { mut_content_type = entry.content_type.clone() }
-                        mut_metadata = ws_metadata_pairs(entry.metadata)
-                        if !wca_metadata_valid(mut_metadata.clone()) {
-                            return Result<WpCapture, str>.Err("scan checkpoint inputs: invalid object metadata")
-                        }
-                        if entry.checksum_algorithm != "" && entry.checksum_value != "" {
-                            let computed: Result<str, str> = compute_checksum(entry.checksum_algorithm.clone(), data.view_of())
-                            match computed {
-                                .Ok(value) => {
-                                    mut_checksum_algorithm = normalize_algorithm(entry.checksum_algorithm.clone())
-                                    mut_checksum_value = value
-                                },
-                                .Err(message) => return Result<WpCapture, str>.Err("scan checkpoint inputs: ${message}"),
-                            }
-                        }
-                    }
-                },
-                .None => {},
-            }
-            let mut_payload: str = ""
-            let file_match: bool = bucket == primary_bucket && source == key
-            let mut_file_indexed: bool = false
-            if file_match {
-                for fi in 0..files.len() {
-                    let f: WcFile = files[fi]
-                    if f.path == key && f.sha256 == sha && f.size == data.len() {
-                        mut_file_indexed = true
-                        break
-                    }
-                }
-            }
-            if mut_file_indexed {
-                mut_payload = "files/${key}"
+            let natural = bucket == primary_bucket && source == key && inputs.stamps.contains(source)
+            let payload = if natural {
+                "files/${key}"
             } else {
-                let payload_name: str = wp_digest_identity(bucket, key)
-                mut_payload = "objects/${payload_name}"
-                let duplicate: bool = false
-                for i in 0..payloads.len() { if payloads[i].path == payload_name { duplicate = true } }
-                if !duplicate {
-                    payloads.push(WcFile { path: payload_name.clone(), size: data.len(), mode: 384u64, sha256: sha.clone() })
-                    payload_sources.push(source.clone())
+                let .Some(st) = wc_source_stat(dir, source) else {
+                    return .Err("scan checkpoint inputs: failed to read \"${key}\"")
                 }
+                let name = wp_digest_identity(bucket, key)
+                payloads.push(WcFile { path: name.clone(), size: st.len, mode: 384, sha256: "" })
+                payload_sources.push(source.clone())
+                inputs.stamps.insert(source.clone(), st)
+                "objects/${name}"
             }
-            let mut_checksum_type: str = if mut_checksum_algorithm != "" { "FULL_OBJECT" } else { "" }
+            if inputs.bindings.contains(source) { return .Err("scan checkpoint inputs: duplicate object source") }
+            let .Some(stamp) = inputs.stamps.get_view(source) else { return .Err("scan checkpoint inputs: invalid key") }
+            inputs.bindings.insert(source.clone(), WcBinding { object: objects.len(), entry: entries.remove(key) })
             objects.push(WcObject {
-                bucket: bucket.clone(), key: key.clone(), payload: mut_payload, size: data.len(), sha256: sha.clone(),
-                content_type: mut_content_type, metadata: mut_metadata,
-                checksum_algorithm: mut_checksum_algorithm, checksum_value: mut_checksum_value, checksum_type: mut_checksum_type,
+                bucket: bucket.clone(), key: key.clone(), payload, size: stamp.len, sha256: "",
+                content_type: "", metadata: [], checksum_algorithm: "", checksum_value: "", checksum_type: "",
             })
         }
     }
@@ -231,7 +197,7 @@ priv fn wp_read_object(dir: std.os.DirFd, object: WcObject) -> Result<Vec<u8>, s
     Result.Ok(move bytes)
 }
 
-pub fn wp_restore_objects(registry: str, manifest: WcManifest, root: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+pub fn wp_restore_objects(registry: str, manifest: WcManifest, root: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
     if manifest.version != 2u64 { return Option<str>.None }
     let dir = wc_open_checkpoint(registry, manifest.id) ?? return Option.Some("checkpoint directory unavailable")
     defer std.os.DirFd.close_quiet(move dir)
@@ -253,7 +219,7 @@ pub fn wp_restore_objects(registry: str, manifest: WcManifest, root: str) -> Opt
             metadata: clone_pairs(object.metadata), checksum_algorithm: object.checksum_algorithm.clone(),
             checksum_value: object.checksum_value.clone(),
         }
-        if !ws_write_indexed(root, manifest.primary_bucket, mut index, mut meta, bytes, "") {
+        if !ws_write_indexed(root, manifest.primary_bucket, mut index, mut meta, bytes) {
             return Option.Some("stow: restore object failed: ${object.key}")
         }
     }
@@ -279,12 +245,12 @@ pub fn wp_restore_objects(registry: str, manifest: WcManifest, root: str) -> Opt
     } else { "" }
     let provenance: str = if repositories_raw != "" {
         let value: str = "{\"repositories\":${repositories_raw},\"origin_checkpoint_id\":"
-        value.push(json_string(manifest.id.clone()))
+        value.push(json_string(manifest.id))
         value.push("}")
         value
     } else {
         let value: str = "{\"origin_checkpoint_id\":"
-        value.push(json_string(manifest.id.clone()))
+        value.push(json_string(manifest.id))
         value.push("}")
         value
     }

@@ -69,63 +69,94 @@ pub fn save_meaning(store_id: str, bucket: str, key: str, data: [u8], opts: PutO
     std.enc.hex_str(digest)
 }
 
+/// The v3 snapshot contains terminal receipts. Keep one more encoded copy
+/// in the budget for the pending publication, as with the Go journal.
+priv const MAX_SAVE_ENTRIES: u64 = 1024
+priv const MAX_SAVE_BYTES: u64 = 8 * 1024 * 1024
+priv const MAX_SAVE_ENTRY_BYTES: u64 = 64 * 1024
+
+priv fn persist_save(save: SaveEntry) -> PersistSave {
+    PersistSave {
+        request_key: save.request_key.clone(), bucket: save.bucket.clone(), key: save.key.clone(),
+        meaning: save.meaning.clone(), phase: save.phase.clone(), has_meta: save.has_meta, meta: clone_meta(save.meta),
+    }
+}
+
+priv fn reserve_save(mut s: StoreState, move entry: SaveEntry) -> Result<(), StoreError> {
+    let size = std.json.encode(persist_save(entry)).len()
+    if s.saves.len() >= MAX_SAVE_ENTRIES || size > MAX_SAVE_ENTRY_BYTES || s.save_bytes > MAX_SAVE_BYTES - 2 * size {
+        return .Err(fail_code("SaveRequestFull", "save request retention full"))
+    }
+    s.save_bytes += size
+    s.saves.push(move entry)
+    .Ok(())
+}
+
+priv fn restore_saves(mut s: StoreState, move saves: Vec<PersistSave>) -> Result<(), StoreError> {
+    let seen = std.SecureMap.with_key<str, bool>(s.index_key)
+    s.saves.clear()
+    s.save_bytes = 0
+    for save in saves {
+        let committed = save.phase == "committed"
+        if validate_request_key(save.request_key).is_err() || seen.contains(save.request_key) ||
+            (!committed && save.phase != "not_committed") || !valid_body_name(save.meaning) ||
+            (committed && (!save.has_meta || save.meta.bucket != save.bucket || save.meta.key != save.key)) {
+            return .Err(fail_code("CorruptState", "invalid or duplicate save receipt"))
+        }
+        seen.insert(save.request_key.clone(), true)
+        // Older writers did not enforce these limits. Keep all evidence
+        // resolvable, but never admit another receipt over the bound.
+        let size = std.json.encode(save).len()
+        s.save_bytes = if size > MAX_SAVE_ENTRY_BYTES { MAX_SAVE_BYTES } else { std.num.min<u64>(s.save_bytes + size, MAX_SAVE_BYTES) }
+        s.saves.push(SaveEntry {
+            request_key: save.request_key.clone(), bucket: save.bucket.clone(), key: save.key.clone(),
+            meaning: save.meaning.clone(), phase: save.phase.clone(), has_meta: save.has_meta, meta: clone_meta(save.meta),
+        })
+    }
+    s.confirmed_saves = s.saves.len()
+    .Ok(())
+}
+
+priv fn saved_index(s: StoreState, request_key: str) -> Result<Option<u64>, StoreError> {
+    let index = find_save_entry(s, request_key)
+    if s.reopen_required && index is .Some(i) && i >= s.confirmed_saves {
+        return .Err(fail_code("SaveRequestUnknown", "reopen the store to resolve the interrupted save"))
+    }
+    .Ok(index)
+}
+
+priv fn saved_receipt(save: SaveEntry) -> SaveReceiptResult {
+    SaveReceiptResult {
+        found: true, outcome: save.phase.clone(), replayed: true,
+        has_meta: save.has_meta, meta: clone_meta(save.meta),
+        error_code: if save.phase == "not_committed" { "SaveRequestNotCommitted" } else { "" },
+    }
+}
+
 pub fn replay_save_request(s: StoreState, bucket: str, key: str, data: Vec<u8>, opts: PutOptions) -> Result<SaveReceiptResult, StoreError> {
     validate_request_key(opts.request_key)?
-    let resolved: (str, str) = resolve_put_checksum(opts.compute_checksum, opts.checksum_algorithm, opts.checksum_value, data)?
-    let (algorithm, checksum_value) = resolved
-    let meaning: str = save_meaning(s.store_id, bucket, key, data, opts, algorithm, checksum_value)
-    match find_save_entry(s, opts.request_key) {
-        .Some(si) => {
-            if s.saves[si].meaning != meaning {
-                return Result<SaveReceiptResult, StoreError>.Ok(SaveReceiptResult {
-                    found: true,
-                    outcome: "unknown",
-                    replayed: true,
-                    has_meta: false,
-                    meta: empty_meta(),
-                    error_code: "SaveRequestConflict",
-                })
-            }
-            let phase: str = s.saves[si].phase.clone()
-            let error_code: str = if phase == "not_committed" { "SaveRequestNotCommitted" } else { "" }
-            Result<SaveReceiptResult, StoreError>.Ok(SaveReceiptResult {
-                found: true,
-                outcome: phase,
-                replayed: true,
-                has_meta: s.saves[si].has_meta,
-                meta: clone_meta(s.saves[si].meta),
-                error_code,
-            })
-        },
-        .None => Result<SaveReceiptResult, StoreError>.Ok(SaveReceiptResult {
-            found: false,
-            outcome: "",
-            replayed: false,
-            has_meta: false,
-            meta: empty_meta(),
-            error_code: "",
-        }),
+    let (algorithm, checksum_value) = resolve_put_checksum(opts.compute_checksum, opts.checksum_algorithm, opts.checksum_value, data)?
+    let .Some(i) = saved_index(s, opts.request_key)? else {
+        return .Ok(SaveReceiptResult {
+            found: false, outcome: "", replayed: false, has_meta: false, meta: empty_meta(), error_code: "",
+        })
     }
+    let meaning = save_meaning(s.store_id, bucket, key, data, opts, algorithm, checksum_value)
+    if s.saves[i].meaning != meaning {
+        return .Ok(SaveReceiptResult {
+            found: true, outcome: "unknown", replayed: true, has_meta: false, meta: empty_meta(), error_code: "SaveRequestConflict",
+        })
+    }
+    .Ok(saved_receipt(s.saves[i]))
 }
 
 pub fn resolve_save_request(s: StoreState, bucket: str, key: str, request_key: str) -> Result<SaveReceiptResult, StoreError> {
     validate_request_key(request_key)?
-    match find_save_entry(s, request_key) {
-        .None => Result<SaveReceiptResult, StoreError>.Err(StoreError { code: "SaveRequestNotFound", message: "save request not found" }),
-        .Some(si) => {
-            if s.saves[si].bucket != bucket || s.saves[si].key != key {
-                return Result<SaveReceiptResult, StoreError>.Err(StoreError { code: "SaveRequestConflict", message: "save request meaning conflicts with retained request" })
-            }
-            let phase: str = s.saves[si].phase.clone()
-            let error_code: str = if phase == "not_committed" { "SaveRequestNotCommitted" } else { "" }
-            Result<SaveReceiptResult, StoreError>.Ok(SaveReceiptResult {
-                found: true,
-                outcome: phase,
-                replayed: true,
-                has_meta: s.saves[si].has_meta,
-                meta: clone_meta(s.saves[si].meta),
-                error_code,
-            })
-        },
+    let .Some(i) = saved_index(s, request_key)? else {
+        return .Err(fail_code("SaveRequestNotFound", "save request not found"))
     }
+    if s.saves[i].bucket != bucket || s.saves[i].key != key {
+        return .Err(fail_code("SaveRequestConflict", "save request meaning conflicts with retained request"))
+    }
+    .Ok(saved_receipt(s.saves[i]))
 }

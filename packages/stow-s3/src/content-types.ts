@@ -14,6 +14,7 @@ export interface ContentPage { records: ContentRecord[]; next?: string }
 export interface ContentUsage { physicalBytes: number; chunks: number; records: number; bookkeepingBytes?: number; cacheBytes?: number }
 export interface ContentProtection { name: string; recordIds: string[]; lifetime: "handle" | "durable" }
 export interface ContentPublication {
+  writer?: symbol;
   head: string;
   expectedGeneration: number;
   record: ContentRecord;
@@ -21,6 +22,13 @@ export interface ContentPublication {
   stageId: string;
 }
 export interface ContentAdapter {
+  /**
+   * Required for ContentObjectHost with WASM. Issue a fresh symbol for this
+   * namespace and head across all adapters. At publication, atomically compare
+   * writer and generation: undefined matches only when the head is unowned.
+   * A released token must never match again.
+   */
+  acquireWriter?(head: string): { token: symbol; release(): void };
   open(namespace: string): Promise<void>;
   getHead(name: string): Promise<ContentHead>;
   getRecord(id: string): Promise<ContentRecord | null>;

@@ -249,3 +249,50 @@ test("a slow file sync permits saves and preserves newer pending revisions", asy
   assert.equal(text(await fixture.history.read("draft.txt")), "new");
   assert.equal((await fixture.history.sync("draft.txt")).pending, false);
 });
+
+test("history saves and receipts share pending bytes across buckets before cloning options", async (t) => {
+  const fixture = await setup(); t.after(() => fixture.close());
+  const other = await BrowserFileHistory.open(fixture.store, { remoteBucket: "files", historyBucket: "other" });
+  const options = { get label(): string { throw new Error("cannot clone"); } };
+  await assert.rejects(fixture.history.save("bad", encode("x"), options), /cannot clone/);
+  const pending = fixture.history.saveReceipt("one", encode("x"));
+  const full = new Uint8Array(64 * 1024 * 1024);
+  await assert.rejects(other.save("two", full, options), { code: "backpressure" });
+  await pending;
+  await assert.rejects(other.saveReceipt("two", full, options), /cannot clone/);
+  assert.equal(text(await other.save("two", encode("ok"))), "ok");
+});
+
+test("zero-byte history saves bound both entry points and recover after storage failures", async (t) => {
+  const fixture = await setup(); t.after(() => fixture.close());
+  const { history, store } = fixture;
+  const get = store.getObject;
+  store.getObject = async () => { throw new Error("storage unavailable"); };
+  const empty = new Uint8Array();
+  const failed = Array.from({ length: 256 }, (_, i) => assert.rejects(
+    i % 2 ? history.save("draft", empty) : history.saveReceipt("draft", empty), /storage unavailable/,
+  ));
+  await assert.rejects(history.saveReceipt("draft", empty), { code: "backpressure" });
+  await Promise.all(failed);
+  store.getObject = get;
+  assert.equal(text(await history.save("draft", encode("ok"))), "ok");
+});
+
+test("history captures inherited save fields once before enqueue", async t => {
+  const fixture = await setup();
+  t.after(fixture.close);
+  let reads = 0;
+  const metadata = { purpose: "original" };
+  class Save {
+    get label() { return "first"; }
+    get contentType() { return "text/plain"; }
+    get metadata() { reads++; return metadata; }
+  }
+  const saved = fixture.history.saveReceipt("draft.txt", encode("one"), new Save());
+  metadata.purpose = "changed";
+  const { version } = await saved;
+  assert.equal(reads, 1);
+  assert.equal(version.label, "first");
+  assert.equal(version.contentType, "text/plain");
+  assert.deepEqual(version.metadata, { purpose: "original" });
+});

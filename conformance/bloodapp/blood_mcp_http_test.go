@@ -236,3 +236,83 @@ func TestBloodMCPObjectHTTPExposureRefusals(t *testing.T) {
 		})
 	}
 }
+
+func postObjectRPC(t *testing.T, endpoint, line string, status int) []byte {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(line))
+	bloodMust(t, err, "prepare MCP request")
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	bloodMust(t, err, "send MCP request")
+	defer resp.Body.Close()
+	out, err := io.ReadAll(io.LimitReader(resp.Body, (256<<10)+1))
+	bloodMust(t, err, "read MCP reply")
+	bloodCheck(t, resp.StatusCode == status && len(out) <= 256<<10, "MCP status %d, %d bytes; want %d within budget", resp.StatusCode, len(out), status)
+	if status == http.StatusAccepted {
+		bloodCheck(t, len(out) == 0, "notification produced a reply: %.100s", out)
+	} else {
+		bloodCheck(t, json.Valid(out), "invalid MCP reply: %.100s", out)
+	}
+	return out
+}
+
+func TestBloodMCPObjectHTTPInvalidCall(t *testing.T) {
+	endpoint := startBloodMCPHTTP(t)
+	const save = `"method":"tools/call","params":{"name":"stow_object_save","arguments":{"key":"k","request_key":"r","data_base64":"YQ==","replace":true}}}`
+	postObjectRPC(t, endpoint, `{"jsonrpc":"2.0",`+save, http.StatusAccepted)
+	for _, line := range []string{
+		`{"jsonrpc":"2.0","id":null,` + save,
+		`{"jsonrpc":"2.0","id":1,"\u0069d":2,` + save,
+		`{"jsonrpc":"2.0","id":1,"method":"ping",` + save,
+		`{"jsonrpc":"2.0","id":1,` + save + `{}`,
+		`{"jsonrpc":"2.0","id":"` + strings.Repeat("a", 256<<10) + `",` + save,
+	} {
+		out := postObjectRPC(t, endpoint, line, http.StatusOK)
+		bloodCheck(t, strings.Contains(string(out), `"error":`), "invalid call accepted: %.120s", out)
+	}
+	out := postObjectRPC(t, endpoint, `{"jsonrpc":"2.0","id":"ok","method":"tools/call","params":{"name":"stow_object_read_for_save","arguments":{"key":"k"}}}`, http.StatusOK)
+	bloodCheck(t, strings.Contains(string(out), `"absent":true`), "uncorrelated save mutated store: %.120s", out)
+}
+
+func TestBloodMCPObjectHTTPControlCharacters(t *testing.T) {
+	endpoint := startBloodMCPHTTP(t)
+	const call = `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"stow_object_save","arguments":{"key":"k","request_key":"r","data_base64":"YQ==","metadata":{"note":"\b\f\u0001"},"replace":true}}}`
+	for _, replay := range []bool{false, true} {
+		out := postObjectRPC(t, endpoint, call, http.StatusOK)
+		var reply struct {
+			Result struct {
+				IsError           bool
+				StructuredContent struct {
+					Outcome  string
+					Replayed bool
+					Object   struct{ Metadata map[string]string }
+				}
+			}
+		}
+		bloodMust(t, json.Unmarshal(out, &reply), "decode saved metadata")
+		got := reply.Result.StructuredContent
+		bloodCheck(t, !reply.Result.IsError && got.Outcome == "committed" && got.Replayed == replay &&
+			got.Object.Metadata["note"] == "\b\f\x01", "changed metadata or receipt: %+v", got)
+	}
+}
+
+func TestBloodMCPObjectHTTPStoreLifetime(t *testing.T) {
+	dir := t.TempDir()
+	endpoint := startBloodMCPHTTP(t, "--object-dir", dir)
+	path := filepath.Join(dir, "state.json")
+	// Simulate an inaccessible snapshot while the server owns this store.
+	// Ping must still work. A write must refuse and preserve the previous image.
+	bloodMust(t, os.Rename(path, path+".saved"), "hide snapshot")
+	ping := postObjectRPC(t, endpoint, `{"jsonrpc":"2.0","id":17,"method":"ping"}`, http.StatusOK)
+	bloodCheck(t, strings.Contains(string(ping), `"id":17`), "ping lost its id: %.120s", ping)
+	const save = `{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"stow_object_save","arguments":{"key":"k","request_key":"r","data_base64":"YQ==","replace":true}}}`
+	out := postObjectRPC(t, endpoint, save, http.StatusOK)
+	bloodCheck(t, strings.Contains(string(out), `"isError":true`) && !strings.Contains(string(out), `"outcome":"committed"`), "false commit: %.120s", out)
+	_, err := os.Lstat(path)
+	bloodCheck(t, os.IsNotExist(err), "snapshot recreated: %v", err)
+	bloodMust(t, os.Rename(path+".saved", path), "restore snapshot")
+	retry := postObjectRPC(t, endpoint, save, http.StatusOK)
+	bloodCheck(t, strings.Contains(string(retry), `"outcome":"committed"`) && strings.Contains(string(retry), `"replayed":false`), "retry failed: %.140s", retry)
+}

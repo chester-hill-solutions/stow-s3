@@ -67,7 +67,7 @@ test "wire protocol multipart and filesystem persistence" {
         let temp = std.r#test.TempDir.with_prefix("stow-blood-")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let base: str = std.r#test.TempDir.path(temp)
-        let s: StoreState = new_state("filesystem", base)
+        let s = load_state("filesystem", base)?
         assert ok_data(dispatch(mut s, std.bytes.of_str("{\"op\":\"create_bucket\",\"bucket\":\"uploads\"}")))
         let created: str = dispatch(mut s, std.bytes.of_str("{\"op\":\"create_multipart\",\"bucket\":\"uploads\",\"key\":\"big\",\"content_type\":\"application/json\",\"metadata\":[[\"a\",\"b\"]]}"))
         assert ok_data(created)

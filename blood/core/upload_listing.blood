@@ -1,0 +1,149 @@
+namespace stow_blood;
+
+pub struct ListUploadsResult {
+    pub common_prefixes: Vec<str>,
+    pub uploads: Vec<UploadEntry>,
+    pub prefix: str,
+    pub delimiter: str,
+    pub key_marker: str,
+    pub upload_id_marker: str,
+    pub next_key_marker: str,
+    pub next_upload_id_marker: str,
+    pub max_uploads: u64,
+    pub is_truncated: bool,
+}
+
+/// Keep the store's upload and all staged part bodies borrowed.
+priv fn upload_descriptor(u: UploadEntry) -> UploadEntry {
+    UploadEntry {
+        upload_id: u.upload_id.clone(), bucket: u.bucket.clone(), key: u.key.clone(),
+        initiated: u.initiated.clone(), content_type: u.content_type.clone(),
+        metadata: clone_pairs(u.metadata), checksum_algorithm: u.checksum_algorithm.clone(),
+        checksum_value: u.checksum_value.clone(), parts: [],
+    }
+}
+
+@derive(Copy)
+priv struct UploadPosition {
+    index: u64,
+    instant: Option<i64>,
+}
+
+priv fn upload_instant(text: str) -> Option<i64> {
+    let stamp = std.time.parse_rfc3339(text) ?? return Option.None
+    Option.Some(stamp.ns)
+}
+
+priv fn ordered_uploads(uploads: Vec<UploadEntry>, bucket: str, prefix: str) -> Vec<UploadPosition> {
+    let order: Vec<UploadPosition> = []
+    for i in 0..uploads.len() {
+        if uploads[i].bucket == bucket && uploads[i].key.starts_with(prefix) {
+            order.push(UploadPosition { index: i, instant: upload_instant(uploads[i].initiated) })
+        }
+    }
+    order.sort_by(|a: UploadPosition, b: UploadPosition| -> std.Ordering {
+        let i = a.index
+        let j = b.index
+        if uploads[i].key != uploads[j].key { return uploads[i].key.cmp(uploads[j].key) }
+        if a.instant is .Some(left) {
+            let .Some(right) = b.instant else { return std.Ordering.Less }
+            if left != right { return left.cmp(right) }
+        } else {
+            // Invalid timestamps sort last, retaining their original lexical order.
+            if b.instant.is_some() { return std.Ordering.Greater }
+            if uploads[i].initiated != uploads[j].initiated { return uploads[i].initiated.cmp(uploads[j].initiated) }
+        }
+        uploads[i].upload_id.cmp(uploads[j].upload_id)
+    })
+    order
+}
+
+/// A live key/ID pair identifies a position in the sorted sequence. Zero
+/// means there is no live cursor, including the first page and key-only case.
+priv fn after_live_upload(uploads: Vec<UploadEntry>, order: Vec<UploadPosition>, opts: ListUploadsOptions) -> u64 {
+    if opts.key_marker == "" || opts.upload_id_marker == "" { return 0 }
+    for pos in 0..order.len() {
+        let i = order[pos].index
+        if uploads[i].key == opts.key_marker && uploads[i].upload_id == opts.upload_id_marker {
+            return pos + 1
+        }
+    }
+    0
+}
+
+pub fn list_multipart_uploads(s: StoreState, bucket: str, opts: ListUploadsOptions) -> Result<ListUploadsResult, StoreError> {
+    validate_bucket_name(bucket)?
+    let bi = bucket_index_or_fail(s, bucket)?
+    Result.Ok(upload_page(s.buckets[bi].uploads, bucket, opts))
+}
+
+pub fn upload_page(uploads: Vec<UploadEntry>, bucket: str, opts: ListUploadsOptions) -> ListUploadsResult {
+    let order = ordered_uploads(uploads, bucket, opts.prefix)
+    let start = after_live_upload(uploads, order, opts)
+    let result = ListUploadsResult {
+        uploads: [], common_prefixes: [], prefix: opts.prefix.clone(), delimiter: opts.delimiter.clone(),
+        key_marker: opts.key_marker.clone(), upload_id_marker: opts.upload_id_marker.clone(),
+        next_key_marker: "", next_upload_id_marker: "", is_truncated: false,
+        max_uploads: if opts.max_uploads == 0 || opts.max_uploads > 1000 { 1000 } else { opts.max_uploads },
+    }
+    let last_key = ""
+    let last_id = ""
+    for pos in start..order.len() {
+        let i = order[pos].index
+        let group = common_prefix_for(uploads[i].key, opts.prefix, opts.delimiter)
+        if group != "" {
+            if group <= opts.key_marker || group == last_key { continue }
+        } else if uploads[i].key < opts.key_marker {
+            continue
+        } else if uploads[i].key == opts.key_marker && start == 0 {
+            // A removed marker has no initiation time. Preserve the lexical
+            // lower bound for that key without promising a snapshot.
+            if opts.upload_id_marker == "" || uploads[i].upload_id <= opts.upload_id_marker { continue }
+        }
+        if result.uploads.len() + result.common_prefixes.len() == result.max_uploads {
+            result.is_truncated = true
+            result.next_key_marker = last_key.clone()
+            result.next_upload_id_marker = last_id.clone()
+            break
+        }
+        if group != "" {
+            last_key = group.clone()
+            last_id = ""
+            result.common_prefixes.push(move group)
+        } else {
+            last_key = uploads[i].key.clone()
+            last_id = uploads[i].upload_id.clone()
+            result.uploads.push(upload_descriptor(uploads[i]))
+        }
+    }
+    result
+}
+
+pub fn json_uploads(r: ListUploadsResult) -> str {
+    let out: str = "{"
+    out.push("\"uploads\":[")
+    for i in 0..r.uploads.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(json_upload(r.uploads[i]))
+    }
+    out.push("],\"common_prefixes\":")
+    out.push(json_str_array(r.common_prefixes))
+    out.push(",\"prefix\":")
+    out.push(jstr(r.prefix))
+    out.push(",\"delimiter\":")
+    out.push(jstr(r.delimiter))
+    out.push(",\"key_marker\":")
+    out.push(jstr(r.key_marker))
+    out.push(",\"upload_id_marker\":")
+    out.push(jstr(r.upload_id_marker))
+    out.push(",\"next_key_marker\":")
+    out.push(jstr(r.next_key_marker))
+    out.push(",\"next_upload_id_marker\":")
+    out.push(jstr(r.next_upload_id_marker))
+    out.push(",\"max_uploads\":")
+    out.push("${r.max_uploads}")
+    out.push(",\"is_truncated\":")
+    out.push(if r.is_truncated { "true" } else { "false" })
+    out.push("}")
+    out
+}

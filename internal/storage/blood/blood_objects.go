@@ -60,26 +60,43 @@ func (s *Store) ListBuckets(_ context.Context) ([]storage.BucketInfo, error) {
 	return out, nil
 }
 
-func (s *Store) requestRawLocked(req map[string]interface{}, ranged bool) (*storage.ObjectMeta, []byte, error) {
+func (s *Store) GetObject(ctx context.Context, bucket, key string) (io.ReadCloser, *storage.ObjectMeta, error) {
+	return s.readObject(ctx, bucket, key, nil)
+}
+
+func (s *Store) OpenObjectRange(ctx context.Context, bucket, key string, span storage.ObjectRange) (io.ReadCloser, *storage.ObjectMeta, error) {
+	if span.Offset < 0 || span.Length < 0 {
+		return nil, nil, errors.New("blood: negative object range")
+	}
+	return s.readObject(ctx, bucket, key, &span)
+}
+
+func (s *Store) readObject(ctx context.Context, bucket, key string, span *storage.ObjectRange) (io.ReadCloser, *storage.ObjectMeta, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.closed {
 		return nil, nil, errors.New("blood: store is closed")
 	}
-	payload, err := json.Marshal(req)
-	if err != nil {
-		return nil, nil, fmt.Errorf("blood: encode request: %w", err)
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
 	}
-	response, err := rawObjectCall(s.handle, payload, ranged)
+	response, err := s.rawObjectCall(bucket, key, span)
 	if err != nil {
 		return nil, nil, err
 	}
-	nl := len(response)
-	for i, b := range response {
-		if b == '\n' {
-			nl = i
-			break
-		}
+	meta, data, err := decodeObjectReply(response, span)
+	if err != nil {
+		return nil, nil, err
 	}
-	data, err := decodeEnvelope(response[:nl])
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	return &bytesReadCloser{Reader: bytes.NewReader(data), data: data}, meta, nil
+}
+
+func decodeObjectReply(response []byte, span *storage.ObjectRange) (*storage.ObjectMeta, []byte, error) {
+	header, body, framed := bytes.Cut(response, []byte{'\n'})
+	data, err := decodeEnvelope(header)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -87,53 +104,31 @@ func (s *Store) requestRawLocked(req map[string]interface{}, ranged bool) (*stor
 		Meta    wireMeta `json:"meta"`
 		BodyLen int      `json:"body_len"`
 	}
+	const missingLength = -1
+	resp.Meta.Size, resp.BodyLen = missingLength, missingLength
 	if err := json.Unmarshal(data, &resp); err != nil {
 		return nil, nil, fmt.Errorf("blood: decode get_object: %w", err)
 	}
+	if !framed || resp.BodyLen != len(body) || resp.Meta.Size < 0 {
+		return nil, nil, errors.New("blood: invalid object reply framing")
+	}
+	want := resp.Meta.Size
+	if span != nil {
+		want = min(span.Length, max(0, want-span.Offset))
+	}
+	if want != int64(len(body)) {
+		return nil, nil, errors.New("blood: object reply size differs from selection")
+	}
 	meta := resp.Meta.toStorage()
-	bodyStart := nl + 1
-	if nl >= len(response) || bodyStart+resp.BodyLen > len(response) {
-		return &meta, []byte{}, nil
-	}
-	return &meta, response[bodyStart : bodyStart+resp.BodyLen], nil
+	return &meta, body, nil
 }
 
-func (s *Store) getRawLocked(bucket, key string) (*storage.ObjectMeta, []byte, error) {
-	return s.requestRawLocked(map[string]interface{}{"op": "get_object", "bucket": bucket, "key_b64": b64Key(key)}, false)
-}
-
-func (s *Store) getRawRangeLocked(bucket, key string, offset, length int64) (*storage.ObjectMeta, []byte, error) {
-	if offset < 0 || length < 0 {
-		return nil, nil, fmt.Errorf("blood: negative object range")
-	}
-	return s.requestRawLocked(map[string]interface{}{
-		"op": "get_object_range", "bucket": bucket, "key_b64": b64Key(key),
-		"offset": uint64(offset), "length": uint64(length),
-	}, true)
-}
-
-func (s *Store) OpenObjectRange(_ context.Context, bucket, key string, span storage.ObjectRange) (io.ReadCloser, *storage.ObjectMeta, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	meta, data, err := s.getRawRangeLocked(bucket, key, span.Offset, span.Length)
-	if err != nil {
-		return nil, nil, err
-	}
-	return &bytesReadCloser{Reader: bytes.NewReader(data), data: data}, meta, nil
-}
-
-func (s *Store) PutObject(_ context.Context, bucket, key string, body io.Reader, opts storage.PutOptions) (*storage.ObjectMeta, error) {
-	if _, err := s.call(map[string]interface{}{"op": "put_precheck", "bucket": bucket, "key_b64": b64Key(key)}); err != nil {
-		return nil, err
-	}
-	if body == nil {
-		body = bytes.NewReader(nil)
-	}
-	data, err := readBody(body)
+func (s *Store) PutObject(ctx context.Context, bucket, key string, body io.Reader, opts storage.PutOptions) (*storage.ObjectMeta, error) {
+	pending, err := s.StageObject(ctx, bucket, key, body, opts)
 	if err != nil {
 		return nil, err
 	}
-	return s.putData(bucket, key, data, opts)
+	return pending.Commit(ctx)
 }
 
 type stagedObject struct {
@@ -144,13 +139,12 @@ type stagedObject struct {
 	opts   storage.PutOptions
 }
 
-func (p *stagedObject) Commit(_ context.Context) (*storage.ObjectMeta, error) {
-	return p.store.putData(p.bucket, p.key, p.data, p.opts)
-}
-
 func (p *stagedObject) Abort(context.Context) error { return nil }
 
-func (s *Store) StageObject(_ context.Context, bucket, key string, body io.Reader, opts storage.PutOptions) (storage.StagedObject, error) {
+func (s *Store) StageObject(ctx context.Context, bucket, key string, body io.Reader, opts storage.PutOptions) (storage.StagedObject, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if _, err := s.call(map[string]interface{}{"op": "put_precheck", "bucket": bucket, "key_b64": b64Key(key)}); err != nil {
 		return nil, err
 	}
@@ -190,10 +184,14 @@ func putRequest(op, bucket, key string, opts storage.PutOptions) map[string]inte
 	}
 }
 
-func (s *Store) putData(bucket, key string, data []byte, opts storage.PutOptions) (*storage.ObjectMeta, error) {
+func (p *stagedObject) Commit(ctx context.Context) (*storage.ObjectMeta, error) {
+	s := p.store
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	response, err := s.invokeLocked(putRequest("put_object", bucket, key, opts), data)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	response, err := s.invokeLocked(putRequest("put_object", p.bucket, p.key, p.opts), p.data)
 	if err != nil {
 		return nil, err
 	}
@@ -203,16 +201,6 @@ func (s *Store) putData(bucket, key string, data []byte, opts storage.PutOptions
 	}
 	converted := meta.toStorage()
 	return &converted, nil
-}
-
-func (s *Store) GetObject(_ context.Context, bucket, key string) (io.ReadCloser, *storage.ObjectMeta, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	meta, data, err := s.getRawLocked(bucket, key)
-	if err != nil {
-		return nil, nil, err
-	}
-	return &bytesReadCloser{Reader: bytes.NewReader(data), data: data}, meta, nil
 }
 
 func (s *Store) HeadObject(_ context.Context, bucket, key string) (*storage.ObjectMeta, error) {

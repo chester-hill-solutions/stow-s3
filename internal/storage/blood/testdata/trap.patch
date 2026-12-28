@@ -1,0 +1,47 @@
+--- a/blood/cabi/abi.blood
++++ b/blood/cabi/abi.blood
+@@ -79,2 +79,3 @@
+ pub shareable extern service ReplyBudget {
++    priv fn test_close() = "stow_blood_test_close";
+     priv fn arm(handle: u64, fd: i32, reserved: u32) = "stow_blood_arm";
+@@ -143,2 +144,2 @@
+-priv const MAX_REPLY: u64 = 256 * 1024 * 1024
++priv const MAX_REPLY: u64 = 256 * 1024
+ priv const FIXED_FIELDS: u64 = 1024
+@@ -226,2 +227,4 @@
+             session.reserved = true
++            if capacity == 512u64 { session.pending.reserve(1u64 << 60) }
++            if capacity == 515u64 { ReplyBudget.test_close() }
+         }
+@@ -236,2 +239,3 @@
+     }
++    if capacity == 513u64 { session.pending.reserve(1u64 << 60) }
+     let n = session.pending.len() + session.text.len()
+@@ -258,2 +262,4 @@
+         arm(handle, session)
++        if capacity == 514u64 && op is .Take { ReplyBudget.test_close() }
++        if capacity == 516u64 && op is .Take { session.pending.reserve(1u64 << 60) }
+         let result = execute(mut session, op, req, body, capacity)
+--- a/blood/cabi/budget.c
++++ b/blood/cabi/budget.c
+@@ -68 +68,20 @@
+ __attribute__((used)) static __typeof__(&stow_blood_discard_trapped) const retain_discard = stow_blood_discard_trapped;
++
++#include <pthread.h>
++#include <stdlib.h>
++extern int32_t blood_thread_enter(void);
++extern void blood_thread_leave(void);
++extern int32_t stow_blood_close(uint64_t);
++static void *close_while_borrowed(void *arg) {
++    blood_thread_enter();
++    if (stow_blood_close(*(uint64_t *)arg) != -1) abort();
++    blood_thread_leave();
++    return NULL;
++}
++
++void stow_blood_test_close(void) {
++    pthread_t thread;
++    uint64_t handle = guard.handle;
++    if (pthread_create(&thread, NULL, close_while_borrowed, &handle)) abort();
++    if (pthread_join(thread, NULL)) abort();
++}

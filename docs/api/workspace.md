@@ -114,7 +114,7 @@ Returns: `Promise<Readonly<Record<string, unknown>>>`.
 
 ## decodeWorkspaceJSON
 
-Run the native workspace command contract without invoking a shell.
+
 
 ```ts
 decodeWorkspaceJSON(raw: string): Readonly<Record<string, unknown>>

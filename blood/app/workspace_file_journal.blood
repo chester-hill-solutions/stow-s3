@@ -1,0 +1,161 @@
+/// Durable v1 documents. Field order and omission match Go path_save_journal.go.
+namespace stow_blood;
+
+priv const WFS_ZERO: str = "0001-01-01T00:00:00Z"
+priv const WFS_RECORD_LIMIT: u64 = 65536
+priv const WFS_BYTES: u64 = 8388608
+priv const WFS_COUNT: u64 = 1024
+
+@derive(std.Json)
+priv struct WfsIdentity {
+    integrity: str,
+    version: u64,
+    workspace_id: str,
+    bucket: str,
+    journal_id: str,
+    root_device: u64,
+    root_inode: u64,
+}
+
+@derive(std.Json)
+priv struct WfsProof {
+    root_device: u64,
+    root_inode: u64,
+    parent_device: u64,
+    parent_inode: u64,
+    file_device: u64,
+    file_inode: u64,
+    modified_ns: i64,
+    digest: str,
+    size: u64,
+    mode: u64,
+}
+
+@derive(std.Json)
+priv struct WfsMeta {
+    Bucket: str,
+    Key: str,
+    VersionID: str,
+    Size: u64,
+    ETag: str,
+    ContentType: str,
+    LastModified: str,
+    Metadata: Option<Map<str, str>>,
+    ChecksumAlgorithm: str,
+    ChecksumValue: str,
+}
+
+@derive(std.Json)
+priv struct WfsRecord {
+    integrity: str,
+    version: u64,
+    workspace_id: str,
+    bucket: str,
+    journal_id: str,
+    request_key: str,
+    path: str,
+    meaning: str,
+    phase: str,
+    @std.Json(default: true, omit_empty: true) basis_token_digest: str,
+    @std.Json(omit_empty: true) replace: Option<bool>,
+    pre_file_absent: bool,
+    pre_entry_indexed: bool,
+    @std.Json(omit_empty: true) pre_entry: Option<WsIndexEntry>,
+    planned_entry: WsIndexEntry,
+    payload_digest: str,
+    payload_size: u64,
+    mode: u64,
+    @std.Json(omit_empty: true) published: Option<WfsProof>,
+    @std.Json(omit_empty: true) meta: Option<WfsMeta>,
+}
+
+priv fn wfs_json(text: str) -> str {
+    text.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
+        .replace(" ", "\\u2028").replace(" ", "\\u2029")
+}
+
+priv fn wfs_digest(kind: str, text: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("stow-workspace-file-save-${kind}-v1")
+    buf.push_byte(0)
+    buf.push_str(wfs_json(text))
+    sha256_hex(buf.view_of())
+}
+
+priv fn wfs_encode(move r: WfsRecord) -> str {
+    r.integrity = ""
+    r.integrity = wfs_digest("record", std.json.encode(r))
+    wfs_json(std.json.encode(r))
+}
+
+priv fn wfs_meaning(id: WfsIdentity, path: str, key: str, basis: str, digest: str, size: u64) -> str {
+    let text = "{\"version\":1,\"workspace_id\":${std.json.encode(id.workspace_id)},\"journal_id\":${std.json.encode(id.journal_id)},\"bucket\":${std.json.encode(id.bucket)}"
+    text.push(",\"path\":${std.json.encode(path)},\"request_key\":${std.json.encode(key)},\"operation\":\"save-file-v1\",\"replace\":${basis == ""}")
+    text.push(",\"basis_token_digest\":\"${basis}\",\"payload_digest\":\"${digest}\",\"payload_size\":${size},\"preservation\":\"preserve-indexed-metadata-mode-checksum-v1\"}")
+    wp_sha256_str(wfs_json(text))
+}
+
+priv fn wfs_meta(r: WfsRecord, modified: str) -> WfsMeta {
+    let e = r.planned_entry
+    WfsMeta {
+        Bucket: r.bucket.clone(), Key: r.path.clone(), VersionID: e.version_id.clone(),
+        Size: e.size, ETag: e.etag.clone(), ContentType: e.content_type.clone(),
+        LastModified: modified.clone(), Metadata: e.metadata.clone(),
+        ChecksumAlgorithm: e.checksum_algorithm.clone(), ChecksumValue: e.checksum_value.clone(),
+    }
+}
+
+// The largest representation is committed with all six IDs at maximum width
+// and a signed 20-byte timestamp. Pending and terminal coexist during commit.
+priv fn wfs_reservation(move r: WfsRecord) -> Option<u64> {
+    let n = std.u64.MAX
+    r.phase = "committed"
+    r.planned_entry.modified = "1677-09-21T00:12:43Z"
+    r.published = .Some(WfsProof {
+        root_device: n, root_inode: n, parent_device: n, parent_inode: n, file_device: n, file_inode: n,
+        modified_ns: std.i64.MIN, digest: r.payload_digest.clone(), size: r.payload_size, mode: r.mode,
+    })
+    r.meta = .Some(wfs_meta(r, "1677-09-21T00:12:43.145224192Z"))
+    let size = wfs_encode(move r).len()
+    if size > WFS_RECORD_LIMIT { return .None }
+    .Some(2 * size)
+}
+
+priv fn wfs_key_ok(key: str) -> bool {
+    key != "" && key.len() <= 256 && key.trim() == key
+}
+
+// A pre-entry is part of the sealed Go document. A string the Go time
+// decoder cannot round-trip would invalidate the entire journal on reopen.
+priv fn wfs_valid_modified(text: str) -> bool {
+    if text == WFS_ZERO { return true }
+    let stamp = std.time.parse_rfc3339(text) ?? return false
+    std.time.format_rfc3339(stamp) == text
+}
+
+priv fn wfs_record_ok(r: WfsRecord, id: WfsIdentity) -> bool {
+    if r.version != 1 || r.workspace_id != id.workspace_id || r.bucket != id.bucket || r.journal_id != id.journal_id { return false }
+    if !wfs_key_ok(r.request_key) || !wp_key_natural(r.path) || validate_key(r.path).is_err() { return false }
+    if r.replace != (if r.basis_token_digest.is_empty() { .Some(true) } else { .None }) || (r.replace.is_none() && !wfsb_lower_hex(r.basis_token_digest, 64)) { return false }
+    if r.payload_size > 1048576 || r.mode > 511 || !wfsb_lower_hex(r.payload_digest, 64) { return false }
+    if r.meaning != wfs_meaning(id, r.path, r.request_key, r.basis_token_digest, r.payload_digest, r.payload_size) { return false }
+    if r.pre_entry_indexed != r.pre_entry.is_some() { return false }
+    if r.pre_entry is .Some(pre) { if pre.form != "natural" || !wfs_valid_modified(pre.modified) { return false } }
+    let e = r.planned_entry
+    if e.form != "natural" || e.multipart.is_some() || e.digest != "" || e.content_etag != "" || e.size != r.payload_size { return false }
+    if !wfsb_lower_hex(e.version_id, 32) || !wfsb_valid_etag(e.etag) { return false }
+    if r.phase == "prepared" || r.phase == "publishing" || r.phase == "not_committed" {
+        return e.modified == WFS_ZERO && r.published.is_none() && r.meta.is_none()
+    }
+    let .Some(p) = r.published else { return false }
+    if p.root_device != id.root_device || p.root_inode != id.root_inode || p.parent_device == 0 || p.parent_inode == 0 ||
+        p.file_device == 0 || p.file_inode == 0 || p.digest != r.payload_digest || p.mode != r.mode || p.size != r.payload_size { return false }
+    if e.modified != wfs_seconds(p.modified_ns) { return false }
+    if r.phase == "published" { return r.meta.is_none() }
+    let .Some(meta) = r.meta else { return false }
+    r.phase == "committed" && std.json.encode(meta) == std.json.encode(wfs_meta(r, rfc3339_from_ns(p.modified_ns)))
+}
+
+priv fn wfs_seconds(ns: i64) -> str {
+    rfc3339_from_ns(ns / 1000000000 * 1000000000)
+}

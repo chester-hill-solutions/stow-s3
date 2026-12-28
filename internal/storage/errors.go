@@ -30,3 +30,14 @@ var (
 	ErrWorkspaceFileUnsupported = errors.New("workspace file observation unsupported")
 	ErrWorkspaceFileTooLarge    = errors.New("workspace file exceeds observation limit")
 )
+
+// IsOnly accepts a sentinel through ordinary wrappers. A join or a custom
+// Is match cannot establish absence: another failure may be present.
+func IsOnly(err, sentinel error) bool {
+	for ; err != nil; err = errors.Unwrap(err) {
+		if err == sentinel {
+			return true
+		}
+	}
+	return false
+}

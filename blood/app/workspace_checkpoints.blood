@@ -1,4 +1,4 @@
-/// Workspace checkpoint, archive, delta, handoff and maintenance verbs.
+/// Workspace checkpoint capture, retained payload verification and comparison.
 namespace stow_blood;
 
 priv fn wc_make_dir(path: str) needs { std.sys.Fs } {
@@ -13,11 +13,8 @@ priv fn wc_cp_dir(registry: str, id: str) -> str { std.path.join(std.path.join(r
 
 priv const MAX_CHECKPOINT_MANIFEST: u64 = 16 * 1024 * 1024
 
-priv fn wc_read_document(registry: str, id: str, name: str, maximum: u64) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
-    if !wca_valid_id(id) { return Option.None }
-    let dir = wc_open_checkpoint(registry, id) ?? return Option.None
-    defer std.os.DirFd.close_quiet(move dir)
-    let .Some(input) = ws_read_at(dir, [name.clone()], 0, maximum) else { return Option.None }
+priv fn wc_document_at(dir: std.os.DirFd, name: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    let .Some(input) = ws_read_at(dir, [name.clone()], 0, MAX_CHECKPOINT_MANIFEST) else { return Option.None }
     let (bytes, _) = input
     Option.Some(std.text.from_utf8(bytes) ?? return Option.None)
 }
@@ -26,7 +23,13 @@ priv fn wc_load_manifest(registry: str, id: str) -> Result<WcManifest, str> need
     if !wca_valid_id(id) {
         return Result<WcManifest, str>.Err("stow: invalid checkpoint id \"${id}\"")
     }
-    let text: str = match wc_read_document(registry, id, "manifest.json", MAX_CHECKPOINT_MANIFEST) {
+    let dir = wc_open_checkpoint(registry, id) ?? return .Err("stow: checkpoint not found: ${id}")
+    defer std.os.DirFd.close_quiet(move dir)
+    wc_manifest_at(dir, id)
+}
+
+priv fn wc_manifest_at(dir: std.os.DirFd, id: str) -> Result<WcManifest, str> needs { std.sys.Fs, std.os.Libc } {
+    let text: str = match wc_document_at(dir, "manifest.json") {
         .Some(v) => v,
         .None => return Result<WcManifest, str>.Err("stow: checkpoint not found: ${id}"),
     }
@@ -58,21 +61,6 @@ priv fn wc_read_payload(dir: std.os.DirFd, path: str, size: u64, sha256: str) ->
         return Result.Err("stow: checkpoint payload failed integrity validation: ${path}")
     }
     Result.Ok(move bytes)
-}
-
-priv fn wc_restore_manifest_files(registry: str, manifest: WcManifest, root: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
-    let dir = wc_open_checkpoint(registry, manifest.id) ?? return Option.Some("checkpoint directory unavailable")
-    defer std.os.DirFd.close_quiet(move dir)
-    for f in manifest.files {
-        let bytes = match wc_read_payload(dir, "files/${f.path}", f.size, f.sha256) {
-            .Ok(v) => v,
-            .Err(message) => return Option.Some(message),
-        }
-        let dest = std.path.join(root, f.path)
-        if !ws_write(dest, bytes) { return Option.Some("stow: restore checkpoint file failed: ${f.path}") }
-        wp_set_mode(dest, f.mode)
-    }
-    Option.None
 }
 
 priv fn wc_checkpoint_options_json(parent: str, max_bytes: i64, max_files: i64, include_sensitive: bool, portable: bool) -> str {
@@ -122,26 +110,6 @@ priv fn wc_capture_cancelled() -> bool needs { std.sys.Stdio } {
     false
 }
 
-/// The CLI and MCP copy the same measured inputs. A changed file must not
-/// produce a checkpoint whose manifest describes different bytes.
-priv fn wc_copy_inputs(root: str, dir: std.os.DirFd, dest: WcDestination, files: Vec<WcFile>, payloads: Vec<WcFile>, sources: Vec<str>, deadline: u64) -> Option<str> needs { std.sys.Clock, std.sys.Fs, std.os.Libc } {
-    if payloads.len() != sources.len() { return Option.Some("io_failure") }
-    for i in 0..(files.len() + payloads.len()) {
-        if wc_deadline_expired(deadline) { return Option.Some("cancelled") }
-        let plain = i < files.len()
-        let file = if plain { files[i] } else { payloads[i - files.len()] }
-        let src = if plain { file.path.clone() } else { sources[i - files.len()].clone() }
-        let .Some(input) = ws_read_at(dir, src.split("/"), 0, file.size) else { return Option.Some("workspace_changed") }
-        let (data, _) = input
-        if file.size != data.len() || file.sha256 != wca_sha256(data) { return Option.Some("workspace_changed") }
-        let folder = if plain { "files" } else { "objects" }
-        if !wc_write_checkpoint(dest, "${folder}/${file.path}", data) { return Option.Some("io_failure") }
-    }
-    if !ws_same_root(dir, root) { return Option.Some("workspace_changed") }
-    if wc_deadline_expired(deadline) { return Option.Some("cancelled") }
-    Option.None
-}
-
 priv fn wc_verify_payload(registry: str, manifest: WcManifest) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
     let dir = wc_open_checkpoint(registry, manifest.id) ?? return Option.Some("checkpoint directory unavailable")
     defer std.os.DirFd.close_quiet(move dir)
@@ -182,7 +150,7 @@ priv struct WcReceipt {
 }
 
 /// Publish the manifest last, only after the request receipt is durable.
-priv fn wc_publish_capture(dest: WcDestination, manifest: WcManifest, request_digest: str, options_digest: str) -> Result<(), str> needs { ExclusiveRename, std.sys.Fs, std.os.Libc } {
+priv fn wc_publish_capture(dest: WcDestination, manifest: WcManifest, request_digest: str, options_digest: str, deadline: u64 = 0) -> Result<(), str> needs { std.sys.Clock, ExclusiveRename, std.sys.Fs, std.os.Libc } {
     if request_digest != "" {
         let receipt = WcReceipt {
             version: 1, checkpoint_id: manifest.id.clone(), workspace_id: manifest.workspace_id.clone(),
@@ -190,7 +158,7 @@ priv fn wc_publish_capture(dest: WcDestination, manifest: WcManifest, request_di
         }
         if !wc_write_checkpoint(dest, "receipt.json", std.bytes.of_str(std.json.encode(receipt))) { return .Err("write checkpoint receipt failed") }
     }
-    wc_commit_checkpoint(dest, manifest, wca_manifest_json(manifest))
+    wc_publish_admitted(dest, manifest, wca_manifest_json(manifest)) { wc_deadline_expired(deadline) }
 }
 
 priv fn wc_request_result(manifest: WcManifest, replayed: bool) -> str {
@@ -239,32 +207,58 @@ priv fn wc_request_error(code: str, phase: str, outcome: str) -> str {
     out
 }
 
-priv fn wc_retention_violation(registry: str, workspace_id: str, record: str, new_bytes: u64) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
-    let limits = match ws_limits(record) { .Ok(v) => v, .Err(e) => return Option.Some(e) }
-    let max_count = limits.checkpoints
-    let max_bytes = limits.checkpoint_bytes
-    if max_count == 0u64 && max_bytes == 0u64 { return Option<str>.None }
-    let cp_root: str = std.path.join(registry, "checkpoints")
-    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(cp_root.clone())? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
-    let count: u64 = 0u64
-    let total: u64 = 0u64
-    for entry in entries {
-        let name: str = entry.name.clone()
-        if name.starts_with(".") { continue }
-        if wc_load_manifest(registry, name) is .Ok(m) {
-            if m.workspace_id == workspace_id {
-                count += 1
-                total = std.u64.saturating_add(total, m.bytes)
-            }
-        }
+priv fn wc_replay_request(registry: str, id: str, cp_id: str, digest: str, options_digest: str) -> Result<WcManifest, str> needs { std.sys.Fs, std.os.Libc } {
+    if !wca_valid_id(cp_id) { return .Err("corrupt_checkpoint") }
+    let parent = std.os.DirFd.open_dir_nofollow(std.path.join(registry, "checkpoints")) ?? return .Err("io_failure")
+    defer std.os.DirFd.close_quiet(move parent)
+    let dir = parent.open_dir_at_nofollow(cp_id) ?? return .Err("io_failure")
+    defer std.os.DirFd.close_quiet(move dir)
+    let .Some(text) = wc_document_at(dir, "receipt.json") else { return .Err("corrupt_checkpoint") }
+    let receipt = std.json.decode<WcReceipt>(text) ?? return .Err("corrupt_checkpoint")
+    if receipt.version != 1 { return .Err("corrupt_checkpoint") }
+    if receipt.checkpoint_id != cp_id || receipt.workspace_id != id || receipt.request_digest != digest || receipt.options_digest != options_digest {
+        return .Err("request_conflict")
     }
-    if max_count > 0u64 && count >= max_count {
-        return Option<str>.Some("stow: checkpoint count limit reached (${count} of ${max_count}); remove a checkpoint or raise the workspace limit")
+    let .Ok(manifest) = wc_manifest_at(dir, cp_id) else { return .Err("corrupt_checkpoint") }
+    if manifest.workspace_id != id || wc_verify_payload_at(dir, manifest).is_some() { return .Err("corrupt_checkpoint") }
+    // A previous writer may have renamed the tree but failed to sync its parent.
+    if wc_confirm_name(parent, dir, registry, cp_id).is_err() { return .Err("io_failure") }
+    .Ok(move manifest)
+}
+
+priv fn wc_check_capture_limits(count: u64, bytes: u64, max_files: i64, max_bytes: i64) -> bool needs { std.sys.Stdio } {
+    if max_files > 0 && count.to_i64() > max_files {
+        std.sys.Stdio.eprintln("stow: checkpoint files exceed limit ${max_files}")
+        return false
     }
-    if max_bytes > 0u64 && (total > max_bytes || new_bytes > max_bytes - total) {
-        return Option<str>.Some("stow: checkpoint byte limit exceeded (${total} existing + ${new_bytes} new > ${max_bytes}); remove a checkpoint or raise the workspace limit")
+    if max_bytes > 0 && bytes > max_bytes.to_u64() {
+        std.sys.Stdio.eprintln("stow: checkpoint bytes exceed limit ${max_bytes}")
+        return false
     }
-    Option<str>.None
+    true
+}
+
+priv fn wc_capture_failure(requested: bool, message: str, code: str, phase: str, outcome: str = "not_committed") -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    if requested { print_out("${wc_request_error(code, phase, outcome)}\n") }
+    false
+}
+
+priv fn wc_cli_manifest(registry: str, id: str) -> Option<WcManifest> needs { std.sys.Fs, std.os.Libc, std.sys.Stdio } {
+    match wc_load_manifest(registry, id) {
+        .Ok(manifest) => .Some(move manifest),
+        .Err(message) => { std.sys.Stdio.eprintln(message); .None },
+    }
+}
+
+priv fn wc_cli_limits(args: Vec<str>, start: u64, verb: str) -> Option<(i64, i64)> needs { std.sys.Stdio } {
+    let bytes = ws_flag_i64(args, start, "max-bytes", 0i64)
+    let files = ws_flag_i64(args, start, "max-files", 0i64)
+    if bytes < 0 || files < 0 {
+        std.sys.Stdio.eprintln("workspace ${verb} limits must not be negative")
+        return .None
+    }
+    .Some((bytes, files))
 }
 
 pub fn ws_checkpoint_cmd(args: Vec<str>, start: u64) -> bool needs { ExclusiveRename, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.os.Libc } {
@@ -276,12 +270,9 @@ pub fn ws_checkpoint_cmd(args: Vec<str>, start: u64) -> bool needs { ExclusiveRe
         return false
     }
     let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), ws_flag(args, start, "team"))
-    let record: str = match ws_read_text(ws_record_path(registry, id)) {
-        .Some(v) => v,
-        .None => { std.sys.Stdio.eprintln("workspace not found: ${id}"); return false },
-    }
+    if !wca_valid_workspace_id(id) { std.sys.Stdio.eprintln("workspace: invalid workspace ID"); return false }
     if policy_path != "" {
-        match ws_policy_authorize(policy_path, id.clone()) {
+        match ws_policy_authorize(policy_path, id) {
             .Some(message) => {
                 std.sys.Stdio.eprintln("stow: ${message}")
                 return false
@@ -289,12 +280,12 @@ pub fn ws_checkpoint_cmd(args: Vec<str>, start: u64) -> bool needs { ExclusiveRe
             .None => {},
         }
     }
-    let registry_lock: i32 = ws_lock_registry_mutation(registry.clone())
+    let registry_lock: i32 = ws_lock_registry_mutation(registry)
     if registry_lock < 0i32 {
         std.sys.Stdio.eprintln("workspace: workspace registry is busy")
         return false
     }
-    let capture_lock: i32 = ws_lock_capture(registry.clone(), id.clone())
+    let capture_lock: i32 = ws_lock_capture(registry, id)
     if capture_lock < 0i32 {
         unlock_dir(registry_lock)
         std.sys.Stdio.eprintln("workspace: another capture of this workspace is in progress: ${id}")
@@ -302,205 +293,141 @@ pub fn ws_checkpoint_cmd(args: Vec<str>, start: u64) -> bool needs { ExclusiveRe
     }
     defer unlock_dir(registry_lock)
     defer unlock_dir(capture_lock)
+    let .Some(record) = ws_registered_record(registry, id) else {
+        std.sys.Stdio.eprintln("workspace not found or registration changed")
+        return false
+    }
     let working: str = ws_field(record, "root")
     let parent: str = ws_flag(args, start, "parent")
     if parent != "" {
-        match wc_load_manifest(registry, parent) {
-            .Ok(parent_manifest) => {
-                if parent_manifest.workspace_id != id {
-                    std.sys.Stdio.eprintln("stow: parent checkpoint belongs to a different workspace")
-                    return false
-                }
-            },
-            .Err(e) => { std.sys.Stdio.eprintln("${e}"); return false },
+        let .Some(parent_manifest) = wc_cli_manifest(registry, parent) else { return false }
+        if parent_manifest.workspace_id != id {
+            std.sys.Stdio.eprintln("stow: parent checkpoint belongs to a different workspace")
+            return false
         }
     }
-    let max_bytes: i64 = ws_flag_i64(args, start, "max-bytes", 0i64)
-    let max_files: i64 = ws_flag_i64(args, start, "max-files", 0i64)
-    if max_bytes < 0i64 || max_files < 0i64 {
-        std.sys.Stdio.eprintln("workspace checkpoint limits must not be negative")
-        return false
-    }
+    let .Some(limits) = wc_cli_limits(args, start, "checkpoint") else { return false }
+    let (max_bytes, max_files) = limits
     let include_sensitive: bool = ws_flag_bool(args, start, "include-sensitive")
     let portable: bool = ws_flag_bool(args, start, "portable")
     let request_key: str = ws_flag(args, start, "request-key")
     let resolve_only: bool = ws_flag_bool(args, start, "resolve")
-    let mut_request_cp_id: str = ""
-    let mut_request_digest: str = ""
-    let mut_options_digest: str = ""
-    let request_deadline_ns: u64 = 0u64
-    if request_key != "" || resolve_only {
+    let requested = request_key != "" || resolve_only
+    let (request_cp_id, request_digest, options_digest, request_deadline_ns) = if requested {
         if request_key == "" || request_key.len > 256u64 || std.text.trim(request_key) != request_key {
             std.sys.Stdio.eprintln("stow: checkpoint invalid_request (validate): invalid workspace or request key")
             print_out("${wc_request_error("invalid_request", "validate", "not_committed")}\n")
             return false
         }
-        let timeout_ns: u64 = match wc_duration_ns(ws_flag(args, start, "timeout")) {
-            .Some(value) => value,
-            .None => 0u64,
-        }
+        let timeout_ns = wc_duration_ns(ws_flag(args, start, "timeout")) ?? 0u64
         if timeout_ns == 0u64 {
             std.sys.Stdio.eprintln("capture requests require --request-key and a positive --timeout")
             return false
         }
-        request_deadline_ns = std.time.wall_ns().to_u64() + timeout_ns
+        let deadline = std.time.wall_ns().to_u64() + timeout_ns
         let options = wc_checkpoint_options_json(parent, max_bytes, max_files, include_sensitive, portable)
         let (request_id, digest, options_digest) = wc_request_identity(id, request_key, options)
-        mut_request_cp_id = request_id
-        mut_request_digest = digest
-        mut_options_digest = options_digest
-        let cp_dir: str = wc_cp_dir(registry, mut_request_cp_id.clone())
-        let cp_exists: bool = try { std.sys.Fs.exists(cp_dir.clone())? } catch { std.sys.IoError { .. } => false }
-        if cp_exists {
-            let receipt_text: str = match wc_read_document(registry, mut_request_cp_id, "receipt.json", MAX_CHECKPOINT_MANIFEST) {
-                .Some(v) => v,
-                .None => { print_out("${wc_request_error("corrupt_checkpoint", "resolve", "unknown")}\n"); return false },
+        let .Some(exists) = ws_directory_present(wc_cp_dir(registry, request_id)) else {
+            print_out("${wc_request_error("io_failure", "resolve", "unknown")}\n")
+            return false
+        }
+        if exists {
+            match wc_replay_request(registry, id, request_id, digest, options_digest) {
+                .Ok(manifest) => { print_out("${wc_request_result(manifest, true)}\n"); return true },
+                .Err(code) => {
+                    if code == "request_conflict" {
+                        std.sys.Stdio.eprintln("stow: checkpoint request_conflict (resolve): request identity or options disagree with retained receipt")
+                    }
+                    print_out("${wc_request_error(code, "resolve", "unknown")}\n")
+                    return false
+                },
             }
-            if ws_field(receipt_text, "checkpoint_id") != mut_request_cp_id || ws_field(receipt_text, "workspace_id") != id || ws_field(receipt_text, "request_digest") != mut_request_digest || ws_field(receipt_text, "options_digest") != mut_options_digest {
-                std.sys.Stdio.eprintln("stow: checkpoint request_conflict (resolve): request identity or options disagree with retained receipt")
-                print_out("${wc_request_error("request_conflict", "resolve", "unknown")}\n")
-                return false
-            }
-            let manifest: WcManifest = match wc_load_manifest(registry, mut_request_cp_id.clone()) {
-                .Ok(v) => v,
-                .Err(_) => { print_out("${wc_request_error("corrupt_checkpoint", "resolve", "unknown")}\n"); return false },
-            }
-            if manifest.workspace_id != id {
-                print_out("${wc_request_error("corrupt_checkpoint", "resolve", "unknown")}\n")
-                return false
-            }
-            match wc_verify_payload(registry, manifest) {
-                .Some(_) => { print_out("${wc_request_error("corrupt_checkpoint", "resolve", "unknown")}\n"); return false },
-                .None => {},
-            }
-            print_out("${wc_request_result(manifest, true)}\n")
-            return true
         }
         if resolve_only {
             print_out("${wc_request_not_found()}\n")
             return true
         }
-        if wc_deadline_expired(request_deadline_ns) {
-            return wc_capture_cancelled()
-        }
+        if wc_deadline_expired(deadline) { return wc_capture_cancelled() }
+        (request_id, digest, options_digest, deadline)
+    } else {
+        ("", "", "", 0u64)
     }
-    match ws_file_save_barrier_message(working.clone(), id.clone(), ws_field(record, "bucket")) {
-        .Some(_) => {
-            std.sys.Stdio.eprintln("stow: checkpoint io_failure (capture): unknown save request")
-            if request_key != "" || resolve_only {
-                print_out("${wc_request_error("io_failure", "capture", "not_committed")}\n")
-            }
-            return false
-        },
-        .None => {},
+    if ws_file_save_barrier_message(working, id, ws_field(record, "bucket")) is .Some(_) {
+        return wc_capture_failure(requested, "stow: checkpoint io_failure (capture): unknown save request", "io_failure", "capture")
     }
     let dir = std.os.DirFd.open_dir_nofollow(working) ?? { std.sys.Stdio.eprintln("scan checkpoint inputs: invalid workspace root"); return false }
     defer std.os.DirFd.close_quiet(move dir)
     if !ws_same_root(dir, working) { std.sys.Stdio.eprintln("scan checkpoint inputs: workspace root changed"); return false }
-    let scanned = ws_scan(dir, include_sensitive)
-    let pair: (Vec<WcFile>, Vec<str>) = match scanned {
+    let inputs = wc_inputs()
+    let (files, excluded) = match ws_scan(dir, include_sensitive, mut inputs) {
         .Ok(v) => v,
         .Err(e) => { std.sys.Stdio.eprintln("${e}"); return false },
     }
-    let files: Vec<WcFile> = pair.0
-    let excluded: Vec<str> = pair.1
     if wc_deadline_expired(request_deadline_ns) {
         return wc_capture_cancelled()
     }
     let bytes: u64 = 0u64
-    for f in files { bytes += f.size }
-    if max_files > 0i64 && files.len().to_i64() > max_files {
-        std.sys.Stdio.eprintln("stow: checkpoint files exceed limit ${max_files}")
-        return false
+    for f in files {
+        if f.size > std.u64.MAX - bytes { std.sys.Stdio.eprintln("stow: checkpoint bytes exceed supported limit"); return false }
+        bytes += f.size
     }
-    if max_bytes > 0i64 && bytes > max_bytes.to_u64() {
-        std.sys.Stdio.eprintln("stow: checkpoint bytes exceed limit ${max_bytes}")
-        return false
-    }
-    let sources: Vec<str> = []
-    let mut_payloads: Vec<WcFile> = Vec.new<WcFile>()
-    let mut_objects: Vec<WcObject> = Vec.new<WcObject>()
-    let mut_buckets: Vec<str> = Vec.new<str>()
-    let mut_primary_bucket: str = ws_field(record, "bucket")
-    let mut_working_directory: str = ""
-    let mut_provenance: str = ""
-    if portable {
-        let captured: WpCapture = match wp_capture(working, dir, ws_field(record, "bucket"), ws_field(record, "working_directory"), include_sensitive, files) {
+    if !wc_check_capture_limits(files.len(), bytes, max_files, max_bytes) { return false }
+    let captured = if portable {
+        match wp_capture(working, dir, ws_field(record, "bucket"), ws_field(record, "working_directory"), include_sensitive, mut inputs) {
             .Ok(v) => v,
-            .Err(e) => {
-                std.sys.Stdio.eprintln("${e}")
-                if request_key != "" || resolve_only {
-                    print_out("${wc_request_error("io_failure", "capture", "not_committed")}\n")
-                }
-                return false
-            },
+            .Err(e) => return wc_capture_failure(requested, e, "io_failure", "capture"),
         }
-        mut_payloads = captured.payloads.clone()
-        mut_objects = captured.objects.clone()
-        mut_buckets = captured.buckets.clone()
-        mut_primary_bucket = captured.primary_bucket.clone()
-        mut_working_directory = captured.working_directory.clone()
-        mut_provenance = captured.provenance_json.clone()
-        for item in captured.excluded.clone() { excluded.push(item.clone()) }
-        sources = move captured.payload_sources
-        for p in mut_payloads.clone() {
+    } else {
+        WpCapture {
+            primary_bucket: "", buckets: [], objects: [], payloads: [], payload_sources: [],
+            excluded: [], working_directory: "", provenance_json: "",
+        }
+    }
+    if portable {
+        for item in captured.excluded { excluded.push(item.clone()) }
+        for p in captured.payloads {
             if p.size > std.u64.MAX - bytes { std.sys.Stdio.eprintln("stow: checkpoint bytes exceed supported limit"); return false }
             bytes += p.size
         }
-        if max_files > 0i64 && (files.len() + mut_payloads.len()).to_i64() > max_files {
-            std.sys.Stdio.eprintln("stow: checkpoint files exceed limit ${max_files}")
-            return false
-        }
-        if max_bytes > 0i64 && bytes > max_bytes.to_u64() {
-            std.sys.Stdio.eprintln("stow: checkpoint bytes exceed limit ${max_bytes}")
-            return false
+        if !wc_check_capture_limits(files.len() + captured.payloads.len(), bytes, max_files, max_bytes) { return false }
+    }
+    if wc_retention_violation(registry, id, record, bytes) is .Some(message) {
+        return wc_capture_failure(requested, message, "capacity_exceeded", "admit")
+    }
+    if wc_measure(dir, mut inputs, mut files, mut captured, request_deadline_ns) is .Some(error) {
+        match error {
+            .Cancelled => return wc_capture_cancelled(),
+            .Changed => return wc_capture_failure(requested, "stow: checkpoint workspace_changed (copy): could not copy the measured workspace inputs", "workspace_changed", "copy"),
+            .File(message) => { std.sys.Stdio.eprintln(message); return false },
+            .Portable(message) => return wc_capture_failure(requested, message, "io_failure", "capture"),
         }
     }
-    match wc_retention_violation(registry, id, record, bytes) {
-        .Some(message) => {
-            std.sys.Stdio.eprintln(message)
-            if request_key != "" || resolve_only {
-                print_out("${wc_request_error("capacity_exceeded", "admit", "not_committed")}\n")
-            }
-            return false
-        },
-        .None => {},
-    }
-    let cp_id: str = if mut_request_cp_id != "" { mut_request_cp_id.clone() } else {
+    let cp_id: str = if requested { request_cp_id } else {
         let hexid: str = random_hex_32()
         let short: str = hexid[0u64..24u64].clone()
         "cp_${short}"
     }
     let dest = wc_stage_checkpoint(registry, cp_id) ?? {
-        std.sys.Stdio.eprintln("stow: checkpoint destination already exists or cannot be reserved")
-        if request_key != "" { print_out("${wc_request_error("io_failure", "reserve", "not_committed")}\n") }
-        return false
+        return wc_capture_failure(requested, "stow: checkpoint destination already exists or cannot be reserved", "io_failure", "reserve")
     }
     defer wc_finish(move dest)
-    if wc_copy_inputs(working, dir, dest, files, mut_payloads, sources, request_deadline_ns) is .Some(code) {
+    if wc_copy_inputs(working, dir, dest, files, captured.payloads, captured.payload_sources, inputs, request_deadline_ns) is .Some(code) {
         if code == "cancelled" { return wc_capture_cancelled() }
-        std.sys.Stdio.eprintln("stow: checkpoint ${code} (copy): could not copy the measured workspace inputs")
-        if request_key != "" { print_out("${wc_request_error(code, "copy", "not_committed")}\n") }
-        return false
+        return wc_capture_failure(requested, "stow: checkpoint ${code} (copy): could not copy the measured workspace inputs", code, "copy")
     }
     let created: str = wc_now()
     let manifest: WcManifest = WcManifest {
         version: if portable { 2u64 } else { 1u64 }, id: cp_id.clone(), workspace_id: id.clone(), parent_id: parent.clone(),
         created: created.clone(), files, excluded, bytes,
-        primary_bucket: if portable { mut_primary_bucket.clone() } else { "" },
-        buckets: mut_buckets.clone(),
-        objects: mut_objects.clone(),
-        payloads: mut_payloads.clone(),
-        working_directory: if portable { mut_working_directory.clone() } else { "" },
-        provenance_json: if portable { mut_provenance.clone() } else { "" },
+        primary_bucket: captured.primary_bucket, buckets: captured.buckets, objects: captured.objects,
+        payloads: captured.payloads, working_directory: captured.working_directory, provenance_json: captured.provenance_json,
     }
-    if wc_publish_capture(dest, manifest, mut_request_digest, mut_options_digest) is .Err(message) {
-        std.sys.Stdio.eprintln(message)
+    if wc_publish_capture(dest, manifest, request_digest, options_digest, request_deadline_ns) is .Err(message) {
+        if message == "cancelled" { return wc_capture_cancelled() }
         let outcome = if message == WC_PUBLICATION_UNKNOWN { "unknown" } else { "not_committed" }
-        if request_key != "" { print_out("${wc_request_error("io_failure", "capture", outcome)}\n") }
-        return false
+        return wc_capture_failure(requested, message, "io_failure", "capture", outcome)
     }
-    if mut_request_cp_id != "" {
+    if requested {
         print_out("${wc_request_result(manifest, false)}\n")
         return true
     }
@@ -508,465 +435,18 @@ pub fn ws_checkpoint_cmd(args: Vec<str>, start: u64) -> bool needs { ExclusiveRe
     true
 }
 
-pub fn ws_preview_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    let archive_path: str = ws_flag(args, start, "archive")
-    if archive_path == "" {
-        std.sys.Stdio.eprintln("workspace preview requires --archive")
-        return false
-    }
-    let max_bytes: i64 = ws_flag_i64(args, start, "max-bytes", 0i64)
-    let max_files: i64 = ws_flag_i64(args, start, "max-files", 0i64)
-    if max_bytes < 0i64 || max_files < 0i64 {
-        std.sys.Stdio.eprintln("workspace preview limits must not be negative")
-        return false
-    }
-    match wca_read_archive(archive_path, max_bytes, max_files, true) {
-        .Ok(archive) => { print_out("${wca_preview_json(archive)}\n"); true },
-        .Err(e) => { std.sys.Stdio.eprintln("${e}"); false },
-    }
-}
-
-/// Restore, adopt and MCP handoff must return the same workspace that resume
-/// will open. In particular, an empty working directory may be absent from
-/// the file list and still be the intended starting directory for the caller.
-priv fn wc_restore_new(registry: str, manifest: WcManifest, root: str, owned: bool, fallback_bucket: str = "") -> Result<(str, str, str), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
-    let bucket = if manifest.version == 2 { manifest.primary_bucket.clone() } else { fallback_bucket.clone() }
-    if bucket == "" {
-        let hex = random_hex_32()
-        bucket = "stow-workspace-${hex[0..16]}"
-    }
-    if validate_bucket_name(bucket).is_err() { return .Err("invalid workspace bucket") }
-    if !(ws_directory_present(root) is .Some(false)) {
-        return .Err("stow: prepare destination already exists: ${root}")
-    }
-    let capture = ws_lock_capture(registry, manifest.workspace_id)
-    if capture < 0 { return .Err("workspace: another capture of this workspace is in progress: ${manifest.workspace_id}") }
-    defer unlock_dir(capture)
-    if wc_verify_payload(registry, manifest) is .Some(e) { return .Err(e) }
-    // Reserve the destination exclusively before writing any checkpoint data.
-    std.os.mkdir(root, 0o700) ?? return .Err("stow: create workspace directory failed")
-    let initial = std.sys.Fs.lstat(root) ?? return .Err("stow: workspace directory unavailable")
-    let committed = false
-    defer {
-        if !committed && initial.file_id().is_some() {
-            if (try std.sys.Fs.lstat(root)) is .Ok(current) {
-                if current.file_id() == initial.file_id() {
-                    let _ = try { std.os.remove_all(root)?; true } catch { std.os.Errno { .. } => false }
-                }
-            }
-        }
-    }
-    if wc_restore_manifest_files(registry, manifest, root) is .Some(e) { return .Err(e) }
-    let id = "ws_${random_hex_32()}"
-    let created = wc_now()
-    if !ws_write_stow_identity(root, id, bucket, created, 0, owned) {
-        return .Err("write workspace identity: failed")
-    }
-    if wp_restore_objects(registry, manifest, root) is .Some(e) { return .Err(e) }
-    let working = root.clone()
-    if manifest.version == 2 && manifest.working_directory != "." {
-        working = std.path.join(root, manifest.working_directory)
-        std.sys.Fs.make_dir_all(working) ?? return .Err("stow: create working directory failed")
-        if !(ws_directory_present(working) is .Some(true)) { return .Err("stow: invalid working directory") }
-    }
-    let publication = ws_lock_registry_mutation(registry)
-    if publication < 0 { return .Err("workspace: workspace registry is busy") }
-    defer unlock_dir(publication)
-    let record = ws_record_json_full(id, root, working, bucket, registry, created, created,
-        0, WS_DEFAULT_BYTES, WS_DEFAULT_OBJECTS, 0, 0, owned, 1279)
-    if !ws_write(ws_record_path(registry, id), std.bytes.of_str(record)) {
-        return .Err("register workspace: failed")
-    }
-    committed = true
-    .Ok((id, working, bucket))
-}
-
-priv fn wc_restore_cli(registry: str, manifest: WcManifest, destination: str, team: str, owned: bool, fallback_bucket: str = "") -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc } {
-    let cwd = std.sys.Fs.resolve(".") ?? { std.sys.Stdio.eprintln("working directory unavailable"); return false }
-    let root = std.path.normalize(ws_resolve_path(cwd, destination))
-    let (id, working, bucket) = match wc_restore_new(registry, manifest, root, owned, fallback_bucket) {
-        .Ok(v) => v,
-        .Err(e) => { std.sys.Stdio.eprintln(e); return false },
-    }
-    print_out("${ws_result_extra(id, root, working, bucket, manifest.id, registry, team)}\n")
-    true
-}
-
-pub fn ws_restore_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.os.Libc } {
-    let cp_id: str = ws_flag(args, start, "checkpoint-id")
-    let root: str = ws_flag(args, start, "root")
-    if cp_id == "" || root == "" { std.sys.Stdio.eprintln("workspace restore requires --checkpoint-id and --root"); return false }
-    let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), ws_flag(args, start, "team"))
-    let manifest: WcManifest = match wc_load_manifest(registry, cp_id) {
-        .Ok(v) => v,
-        .Err(e) => { std.sys.Stdio.eprintln("${e}"); return false },
-    }
-    wc_restore_cli(registry, manifest, root, ws_flag(args, start, "team"), true)
-}
-
 pub fn ws_diff_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
     let from_id: str = ws_flag(args, start, "from")
     let to_id: str = ws_flag(args, start, "to")
     if from_id == "" || to_id == "" { std.sys.Stdio.eprintln("workspace diff requires --from and --to"); return false }
     let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), ws_flag(args, start, "team"))
-    let from_manifest: WcManifest = match wc_load_manifest(registry, from_id) {
-        .Ok(v) => v,
-        .Err(e) => { std.sys.Stdio.eprintln("${e}"); return false },
-    }
-    let to_manifest: WcManifest = match wc_load_manifest(registry, to_id) {
-        .Ok(v) => v,
-        .Err(e) => { std.sys.Stdio.eprintln("${e}"); return false },
-    }
+    let .Some(from_manifest) = wc_cli_manifest(registry, from_id) else { return false }
+    let .Some(to_manifest) = wc_cli_manifest(registry, to_id) else { return false }
     if from_manifest.version != 1u64 || to_manifest.version != 1u64 {
         std.sys.Stdio.eprintln("stow: use ComparePortableCheckpoints for portable object checkpoints")
         return false
     }
     let changes = wc_file_changes(from_manifest.files, to_manifest.files)
     print_out("{\"version\":1,\"changes\":${std.json.encode(changes)}}\n")
-    true
-}
-
-pub fn ws_export_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
-    let cp_id: str = ws_flag(args, start, "checkpoint-id")
-    let output: str = ws_flag(args, start, "output")
-    if cp_id == "" || output == "" { std.sys.Stdio.eprintln("workspace export requires --checkpoint-id and --output"); return false }
-    let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), ws_flag(args, start, "team"))
-    let max_bytes: i64 = ws_flag_i64(args, start, "max-bytes", 0i64)
-    let max_files: i64 = ws_flag_i64(args, start, "max-files", 0i64)
-    let include_sensitive: bool = ws_flag_bool(args, start, "include-sensitive")
-    match wca_export_archive(registry, cp_id, output.clone(), max_bytes, max_files, include_sensitive) {
-        .Err(message) => { std.sys.Stdio.eprintln("${message}"); false },
-        .Ok(_) => {
-            let resp: str = "{\"version\":1,\"checkpoint_id\":"
-            resp.push(json_string(cp_id))
-            resp.push(",\"archive\":")
-            resp.push(json_string(output))
-            resp.push("}")
-            print_out("${resp}\n")
-            true
-        },
-    }
-}
-
-pub fn ws_import_cmd(args: Vec<str>, start: u64) -> bool needs { ExclusiveRename, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
-    let input: str = if ws_flag(args, start, "archive") != "" { ws_flag(args, start, "archive") } else { ws_flag(args, start, "input") }
-    if input == "" { std.sys.Stdio.eprintln("workspace import requires --archive"); return false }
-    let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), ws_flag(args, start, "team"))
-    let max_bytes: i64 = ws_flag_i64(args, start, "max-bytes", 0i64)
-    let max_files: i64 = ws_flag_i64(args, start, "max-files", 0i64)
-    let include_sensitive: bool = ws_flag_bool(args, start, "include-sensitive")
-    match wca_import_archive(registry, input, max_bytes, max_files, include_sensitive) {
-        .Ok(manifest) => { print_out("${wca_result_json(manifest)}\n"); true },
-        .Err(e) => { std.sys.Stdio.eprintln("${e}"); false },
-    }
-}
-
-pub fn ws_handoff_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
-    let id: str = ws_flag(args, start, "id")
-    if id == "" { std.sys.Stdio.eprintln("workspace handoff requires --id"); return false }
-    let team: str = ws_flag(args, start, "team")
-    let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), team.clone())
-    match ws_read_text(ws_record_path(registry, id)) {
-        .Some(_) => {},
-        .None => { std.sys.Stdio.eprintln("workspace not found: ${id}"); return false },
-    }
-    let cp_id: str = ws_flag(args, start, "checkpoint-id")
-    let mut_cp_manifest: Option<WcManifest> = Option<WcManifest>.None
-    if cp_id != "" {
-        match wc_load_manifest(registry, cp_id) {
-            .Ok(manifest) => {
-                if manifest.workspace_id != id {
-                    std.sys.Stdio.eprintln("checkpoint belongs to a different workspace")
-                    return false
-                }
-                mut_cp_manifest = Option<WcManifest>.Some(manifest)
-            },
-            .Err(e) => { std.sys.Stdio.eprintln("${e}"); return false },
-        }
-    }
-    let archive: str = ws_flag(args, start, "archive")
-    let output: str = ws_flag(args, start, "output")
-    let version: u64 = if archive != "" { 2u64 } else { 1u64 }
-    let bound_path: str = archive.clone()
-    let bound_sha: str = ""
-    let bound_bytes: u64 = 0u64
-    let bound_files: u64 = 0u64
-    if archive != "" {
-        if cp_id == "" {
-            std.sys.Stdio.eprintln("workspace handoff --archive requires --checkpoint-id")
-            return false
-        }
-        match wca_export_archive(registry, cp_id, archive.clone(), 0i64, 0i64, false) {
-            .Err(message) => { std.sys.Stdio.eprintln("${message}"); return false },
-            .Ok(_) => {},
-        }
-        match ws_read_bytes(archive.clone()) {
-            .Some(raw) => {
-                bound_sha = wca_sha256(raw.view_of())
-                bound_bytes = raw.len()
-            },
-            .None => { std.sys.Stdio.eprintln("read handoff archive: failed"); return false },
-        }
-        match mut_cp_manifest {
-            .Some(manifest) => { bound_files = manifest.files.len() + manifest.payloads.len() },
-            .None => {},
-        }
-        if output != "" {
-            let odir: str = ws_parent(output)
-            let base_dir: str = if odir == "" { "." } else { odir }
-            if base_dir != "." {
-                let prefix: str = "${base_dir}/"
-                if archive.starts_with(prefix) {
-                    bound_path = archive[prefix.len..archive.len()].clone()
-                }
-            }
-        }
-    }
-    let doc: str = "{\"version\":${version},\"workspace_id\":"
-    doc.push(json_string(id))
-    if cp_id != "" {
-        doc.push(",\"checkpoint_id\":")
-        doc.push(json_string(cp_id))
-    }
-    doc.push(",\"registry_dir\":")
-    doc.push(json_string(registry))
-    if team != "" {
-        doc.push(",\"team\":")
-        doc.push(json_string(team))
-    }
-    if archive != "" {
-        doc.push(",\"archive\":{\"path\":")
-        doc.push(json_string(bound_path))
-        doc.push(",\"sha256\":")
-        doc.push(json_string(bound_sha))
-        doc.push(",\"bytes\":${bound_bytes},\"files\":${bound_files}}")
-    }
-    doc.push("}")
-    if output != "" {
-        if !ws_write(output, std.bytes.of_str(doc)) {
-            std.sys.Stdio.eprintln("write handoff reference: failed")
-            return false
-        }
-        return true
-    }
-    print_out("${doc}\n")
-    true
-}
-
-pub fn ws_adopt_cmd(args: Vec<str>, start: u64) -> bool needs { ExclusiveRename, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.os.Libc } {
-    let input: str = if ws_flag(args, start, "handoff") != "" { ws_flag(args, start, "handoff") } else { ws_flag(args, start, "input") }
-    let root: str = ws_flag(args, start, "root")
-    if input == "" || root == "" { std.sys.Stdio.eprintln("workspace adopt requires --handoff and --root"); return false }
-    let doc: str = match ws_read_text(input.clone()) {
-        .Some(v) => v,
-        .None => { std.sys.Stdio.eprintln("read handoff: failed"); return false },
-    }
-    let doc_bytes: Vec<u8> = std.bytes.of_str(doc)
-    let cursor: std.json.Cursor = std.json.Cursor.new(doc_bytes)
-    let version: u64 = ws_cursor_u64(cursor, "version") ?? 0u64
-    let doc_workspace_id: str = ws_cursor_str(cursor, "workspace_id") ?? ""
-    let doc_checkpoint_id: str = ws_cursor_str(cursor, "checkpoint_id") ?? ""
-    let doc_registry_dir: str = ws_cursor_str(cursor, "registry_dir") ?? ""
-    let doc_team: str = ws_cursor_str(cursor, "team") ?? ""
-    if version != 1u64 && version != 2u64 {
-        std.sys.Stdio.eprintln("unsupported handoff reference version ${version}")
-        return false
-    }
-    if doc_workspace_id == "" {
-        std.sys.Stdio.eprintln("invalid handoff reference: no workspace id")
-        return false
-    }
-    if version == 1u64 && doc_registry_dir == "" {
-        std.sys.Stdio.eprintln("invalid handoff reference: no registry directory")
-        return false
-    }
-    let archive_field: Option<std.json.Cursor> = try { cursor.opt_field("archive")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
-    let archive: std.json.Cursor = match archive_field {
-        .Some(v) => v,
-        .None => { std.sys.Stdio.eprintln("stow: handoff archive path is empty"); return false },
-    }
-    let archive_doc_path: str = ws_cursor_str(archive, "path") ?? ""
-    let archive_sha: str = ws_cursor_str(archive, "sha256") ?? ""
-    let archive_bytes_expected: u64 = ws_cursor_u64(archive, "bytes") ?? 0u64
-    if archive_doc_path == "" {
-        std.sys.Stdio.eprintln("stow: handoff archive path is empty")
-        return false
-    }
-    if archive_sha == "" {
-        std.sys.Stdio.eprintln("invalid handoff reference: the archive has no digest")
-        return false
-    }
-    let flag_team: str = ws_flag(args, start, "team")
-    if doc_team != "" && flag_team != "" && doc_team != flag_team {
-        std.sys.Stdio.eprintln("handoff names team \"${doc_team}\" but --team says \"${flag_team}\"")
-        return false
-    }
-    let adopted_team: str = if flag_team != "" { flag_team.clone() } else { doc_team.clone() }
-    let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), adopted_team.clone())
-    let archive_path: str = if archive_doc_path.starts_with("/") {
-        archive_doc_path.clone()
-    } else {
-        let parent: str = ws_parent(input)
-        if parent == "" { archive_doc_path.clone() } else { std.path.join(parent, archive_doc_path.clone()) }
-    }
-    let archive_raw: Option<Vec<u8>> = ws_read_bytes(archive_path.clone())
-    let archive_data: Vec<u8> = match archive_raw {
-        .Some(v) => v,
-        .None => { std.sys.Stdio.eprintln("read handoff archive: failed"); return false },
-    }
-    let archive_digest: str = wca_sha256(archive_data.view_of())
-    if archive_digest != archive_sha {
-        std.sys.Stdio.eprintln("handoff archive ${archive_path} has digest ${archive_digest}, the handoff names ${archive_sha}")
-        return false
-    }
-    if archive_bytes_expected > 0u64 && archive_data.len() != archive_bytes_expected {
-        std.sys.Stdio.eprintln("handoff archive ${archive_path} is ${archive_data.len()} bytes, the handoff names ${archive_bytes_expected}")
-        return false
-    }
-    let expect_sha: str = ws_flag(args, start, "expect-sha256")
-    if expect_sha != "" && archive_digest != expect_sha {
-        std.sys.Stdio.eprintln("stow: handoff archive digest does not match --expect-sha256")
-        return false
-    }
-    let max_bytes: i64 = ws_flag_i64(args, start, "max-bytes", 0i64)
-    let max_files: i64 = ws_flag_i64(args, start, "max-files", 0i64)
-    if max_bytes < 0i64 || max_files < 0i64 {
-        std.sys.Stdio.eprintln("workspace adopt limits must not be negative")
-        return false
-    }
-    let include_sensitive: bool = ws_flag_bool(args, start, "include-sensitive")
-    let manifest: WcManifest = match wca_import_archive(registry, archive_path, max_bytes, max_files, include_sensitive) {
-        .Ok(v) => v,
-        .Err(e) => { std.sys.Stdio.eprintln("${e}"); return false },
-    }
-    if manifest.workspace_id != doc_workspace_id || (doc_checkpoint_id != "" && manifest.id != doc_checkpoint_id) {
-        std.sys.Stdio.eprintln("handoff identity does not match its archive")
-        return false
-    }
-    wc_restore_cli(registry, manifest, root, adopted_team, false, ws_field(doc, "bucket"))
-}
-pub fn ws_collect_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
-    let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), ws_flag(args, start, "team"))
-    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(registry.clone())? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
-    let rows: Vec<(str, str)> = Vec.new<(str, str)>()
-    let now_ns: i64 = std.time.wall_ns()
-    for entry in entries {
-        let name: str = entry.name.clone()
-        if name.starts_with(".") || !name.ends_with(".json") { continue }
-        match ws_read_text(ws_join(registry, name)) {
-            .Some(record) => {
-                let id: str = ws_field(record, "id")
-                if id == "" { continue }
-                let dir: str = ws_field(record, "dir")
-                let ttl: u64 = ws_u64(record, "ttl_seconds")
-                let owned: bool = ws_bool_field(record, "owned")
-                let last_used: str = if ws_field(record, "last_used") != "" { ws_field(record, "last_used") } else { ws_field(record, "created") }
-                let used_ns: i64 = ws_epoch_ns(last_used)
-                let dir_present: bool = try { let st: std.sys.Stat = std.sys.Fs.stat(dir.clone())?; st.kind is std.sys.FileKind.Dir }
-                    catch { std.sys.IoError { .. } => false }
-                let live_probe: i32 = if dir_present { ws_probe_session(dir.clone()) } else { 0i32 }
-                let reason: str = if live_probe < 0i32 {
-                    "unreadable: session lock unavailable"
-                } else if live_probe == 1i32 {
-                    "in-use"
-                } else if !owned {
-                    "adopted"
-                } else if ttl == 0u64 {
-                    "no-ttl"
-                } else if now_ns <= used_ns + ttl.to_i64() * 1_000_000_000i64 {
-                    "not-expired"
-                } else {
-                    "expired"
-                }
-                let removed: bool = false
-                if reason == "expired" {
-                    match ws_remove_registered_workspace(registry, id, dir, true) {
-                        .Ok(_) => { removed = true },
-                        .Err(message) => {
-                            if message.contains("live session") {
-                                reason = "in-use"
-                            } else {
-                                reason = "unreadable: ${message}"
-                            }
-                        },
-                    }
-                }
-                let item: str = "{\"id\":"
-                item.push(json_string(id.clone()))
-                item.push(",\"dir\":")
-                item.push(json_string(dir))
-                item.push(",\"removed\":")
-                item.push(if removed { "true" } else { "false" })
-                item.push(",\"reason\":")
-                item.push(json_string(reason))
-                item.push("}")
-                rows.push((id, item))
-            },
-            .None => {},
-        }
-    }
-    rows.sort_by(|a: (str, str), b: (str, str)| -> std.Ordering { a.0.cmp(b.0) })
-    let out: str = "{\"version\":1,\"results\":["
-    for i in 0..rows.len() {
-        if i > 0u64 { out.push(",") }
-        out.push(rows[i].1.clone())
-    }
-    out.push("]}")
-    print_out("${out}\n")
-    true
-}
-
-pub fn ws_prune_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
-    let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), ws_flag(args, start, "team"))
-    let include_adopted: bool = ws_flag_bool(args, start, "include-adopted")
-    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(registry.clone())? } catch { std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>() }
-    let rows: Vec<(str, str)> = Vec.new<(str, str)>()
-    let removed_count: u64 = 0u64
-    for entry in entries {
-        let name: str = entry.name.clone()
-        if name.starts_with(".") || !name.ends_with(".json") { continue }
-        match ws_read_text(ws_join(registry, name)) {
-            .Some(record) => {
-                let id: str = ws_field(record, "id")
-                if id == "" { continue }
-                let dir: str = ws_field(record, "dir")
-                let owned: bool = ws_bool_field(record, "owned")
-                let present: bool = try { let st: std.sys.Stat = std.sys.Fs.stat(dir.clone())?; st.kind is std.sys.FileKind.Dir }
-                    catch { std.sys.IoError { .. } => false }
-                let reason: str = if present { "present" } else if owned { "pruned" } else if include_adopted { "pruned-adopted" } else { "gone-adopted" }
-                let removed: bool = false
-                if reason == "pruned" || reason == "pruned-adopted" {
-                    match ws_remove_registered_workspace(registry, id, dir, false) {
-                        .Ok(_) => {
-                            removed = true
-                            removed_count += 1u64
-                        },
-                        .Err(message) => {
-                            reason = "unreadable: ${message}"
-                        },
-                    }
-                }
-                let item: str = "{\"id\":"
-                item.push(json_string(id.clone()))
-                item.push(",\"dir\":")
-                item.push(json_string(dir))
-                item.push(",\"removed\":")
-                item.push(if removed { "true" } else { "false" })
-                item.push(",\"reason\":")
-                item.push(json_string(reason))
-                item.push("}")
-                rows.push((id, item))
-            },
-            .None => {},
-        }
-    }
-    rows.sort_by(|a: (str, str), b: (str, str)| -> std.Ordering { a.0.cmp(b.0) })
-    let out: str = "{\"version\":1,\"count\":${rows.len()},\"removed\":${removed_count},\"results\":["
-    for i in 0..rows.len() {
-        if i > 0u64 { out.push(",") }
-        out.push(rows[i].1.clone())
-    }
-    out.push("]}")
-    print_out("${out}\n")
     true
 }

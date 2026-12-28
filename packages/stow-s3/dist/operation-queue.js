@@ -1,5 +1,8 @@
+import { EmbeddedStowError } from "./embedded.js";
+import { PendingBudget } from "./pending-budget.js";
 const owners = new WeakMap();
-export function operationQueues(owner, key) {
+const budgets = new WeakMap();
+export function operationQueues(owner, key, backing = owner) {
     let queues = owners.get(owner);
     if (!queues) {
         queues = new Map();
@@ -7,10 +10,54 @@ export function operationQueues(owner, key) {
     }
     let queue = queues.get(key);
     if (!queue) {
-        queue = { tail: Promise.resolve(), syncTail: Promise.resolve() };
+        let pending = budgets.get(backing);
+        if (!pending) {
+            pending = new PendingBudget();
+            budgets.set(backing, pending);
+        }
+        queue = { tail: Promise.resolve(), syncTail: Promise.resolve(), pending };
         queues.set(key, queue);
     }
     return queue;
+}
+/** Admit descriptors first, then charge the entire payload before taking any copies. */
+export function enqueueSnapshot(queue, items, capture, signal) {
+    const { pending } = queue;
+    const full = () => new EmbeddedStowError("backpressure", "pending snapshot limit reached");
+    if (!pending.reserve(0, items))
+        return Promise.reject(full());
+    let bytes = 0;
+    let operation;
+    const discard = () => {
+        // The queue node still exists. Keep its item charge until it drains.
+        operation = undefined;
+        pending.release(bytes, 0);
+        bytes = 0;
+    };
+    try {
+        operation = capture(size => {
+            if (!pending.reserve(size, 0))
+                throw full();
+            bytes += size;
+        });
+        signal?.throwIfAborted();
+        signal?.addEventListener("abort", discard, { once: true });
+        return enqueueOperation(queue, "tail", async () => {
+            try {
+                signal?.removeEventListener("abort", discard);
+                if (!operation)
+                    throw signal?.reason;
+                return await operation();
+            }
+            finally {
+                pending.release(bytes, items);
+            }
+        });
+    }
+    catch (error) {
+        pending.release(bytes, items);
+        return Promise.reject(error);
+    }
 }
 export function enqueueOperation(queue, slot, operation) {
     const result = queue[slot].then(operation);

@@ -1,6 +1,6 @@
 # Stow MCP browser and plugin
 
-The bucket browser adds read-only browsing to Stow's Go stdio MCP server.
+Stow’s Blood MCP server includes a read-only bucket browser.
 It uses [MCP Apps](https://github.com/modelcontextprotocol/ext-apps)
 and [OpenAI MCP Extensions](https://github.com/openai/mcp-extensions).
 
@@ -115,7 +115,7 @@ using the same directory first.
   --bucket objects --browser --read-only
 ```
 
-The Go executable includes the self-contained UI. Running the server requires no
+The Blood executable includes the self-contained UI. Running the server requires no
 Node process, hosted service, OpenAI API key, or provider credentials. The browser
 never writes objects. The `--read-only` profile also refuses the existing save tool
 and bucket creation. Deliberate writable configurations can use the existing
@@ -161,7 +161,8 @@ and server registration; this package does not deploy one.
 
 Use Node to build the UI or run the configuration helper.
 Dependencies are pinned in the lockfile.
-The pinned Go toolchain produces a deterministic gzip artifact for embedding.
+The Node build compresses the UI and embeds the same gzip bytes in the Blood
+asset. Verification compares the decompressed HTML and checks both copies.
 The MCP resource serves HTML without external assets.
 The HTML and plugin include dependency license texts.
 

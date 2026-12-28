@@ -15,6 +15,33 @@ type quotaStoreView struct{ *Store }
 
 func (s *Store) QuotaStore() storage.Store { return quotaStoreView{Store: s} }
 
+func (view quotaStoreView) ListObjectsV2(ctx context.Context, bucket string, opts storage.ListOptions) (*storage.ListResult, error) {
+	view.mu.RLock()
+	defer view.mu.RUnlock()
+	return view.listPageLocked(ctx, bucket, opts)
+}
+
+// Reconcile even while a managed save is blocked. The native multipart
+// barrier and root checks still apply to every inventory.
+func (view quotaStoreView) ScanObjectUsage(ctx context.Context, bucket string) (storage.ObjectUsage, error) {
+	view.mu.RLock()
+	defer view.mu.RUnlock()
+	objects, err := view.listAll(ctx, bucket)
+	if err != nil {
+		return storage.ObjectUsage{}, err
+	}
+	var usage storage.ObjectUsage
+	for _, info := range objects {
+		if err := usage.Add(info.Size()); err != nil {
+			return storage.ObjectUsage{}, err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return storage.ObjectUsage{}, err
+	}
+	return usage, nil
+}
+
 func (view quotaStoreView) HeadObject(ctx context.Context, bucket, key string) (*storage.ObjectMeta, error) {
 	return view.Store.headObjectForQuota(ctx, bucket, key)
 }
@@ -31,8 +58,8 @@ func (s *Store) headObjectForQuota(ctx context.Context, bucket, key string) (*st
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.closed {
-		return nil, ErrClosed
+	if err := s.checkOpen(); err != nil {
+		return nil, err
 	}
 	if !s.bucketExists(bucket) {
 		return nil, storage.ErrBucketNotFound

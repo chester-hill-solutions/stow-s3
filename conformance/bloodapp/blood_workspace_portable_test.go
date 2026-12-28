@@ -1,8 +1,11 @@
 package bloodapp
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -107,11 +110,19 @@ func TestBloodWorkspacePortableCheckpointRoundTrip(t *testing.T) {
 	bloodCheckPortableMetadata(t, manifest.Objects)
 
 	archive := filepath.Join(base, "checkpoint.tar.gz")
-	bloodRunWorkspaceOK(t, "workspace", "export", "--checkpoint-id", captured.CheckpointID, "--registry-dir", registry, "--output", archive)
-	previewFile, err := os.Open(archive)
-	bloodMust(t, err, "open archive")
-	preview, err := stow.PreviewCheckpointArchive(ctx, previewFile, stow.CheckpointArchiveOptions{})
-	_ = previewFile.Close()
+	export := bloodRunWorkspaceOK(t, "workspace", "export", "--checkpoint-id", captured.CheckpointID, "--registry-dir", registry, "--output", archive)
+	var evidence struct {
+		CheckpointID string `json:"checkpoint_id"`
+		Archive      string `json:"archive"`
+		SHA256       string `json:"sha256"`
+		Bytes        int    `json:"bytes"`
+	}
+	bloodDecodeJSONLine(t, export, &evidence)
+	data, err := os.ReadFile(archive)
+	bloodMust(t, err, "read archive")
+	bloodCheck(t, evidence.CheckpointID == captured.CheckpointID && evidence.Archive == archive &&
+		evidence.Bytes == len(data) && evidence.SHA256 == fmt.Sprintf("%x", sha256.Sum256(data)), "export evidence=%+v", evidence)
+	preview, err := stow.PreviewCheckpointArchive(ctx, bytes.NewReader(data), stow.CheckpointArchiveOptions{})
 	bloodMust(t, err, "preview archive")
 	bloodCheck(t, len(preview.Objects) == 6 && preview.Bytes == captured.Bytes, "preview=%+v", preview)
 	previewOutput := bloodRunWorkspaceOK(t, "workspace", "preview", "--archive", archive)
@@ -324,6 +335,65 @@ func bloodReplaceWithLink(t *testing.T, path string) {
 	bloodMust(t, os.Symlink(other, path), "link to unchanged bytes")
 }
 
+func TestBloodWorkspaceCheckpointDeltaRejectsMalformed(t *testing.T) {
+	registry, wid := prepareBloodWorkspaceFiles(t, map[string]string{"keep": "original"})
+	base := bloodCheckpointID(t, registry, wid)
+	path := filepath.Join(t.TempDir(), "delta.json")
+	args := []string{"workspace", "apply", "--registry-dir", registry, "--base", base, "--delta", path}
+	write := func(doc string) {
+		t.Helper()
+		bloodMust(t, os.WriteFile(path, []byte(doc), 0o600), "write delta")
+	}
+	header := fmt.Sprintf(`{"version":1,"base_id":%q,"target_id":%q,"created":"2026-01-01T00:00:00Z",`, base, base)
+	noop := header + `"changes":null,"files":0,"bytes":0}`
+	change := fmt.Sprintf(`{"path":"x","kind":"added","to":{"path":"x","size":0,"mode":420,"sha256":"%x"}}`, sha256.Sum256(nil))
+	add := header + `"changes":[` + change + `],"files":1,"bytes":0,"content":{"x":""}}`
+	checkpoints := filepath.Join(registry, "checkpoints")
+	for name, doc := range map[string]string{
+		"trailing document": noop + `{}`,
+		"truncated":         noop[:len(noop)-1],
+		"invalid UTF8":      strings.Replace(noop, "2026", "\xff026", 1),
+		"bad created":       strings.Replace(noop, `"2026-01-01T00:00:00Z"`, `true`, 1),
+		"missing changes":   strings.Replace(noop, `"changes":null,`, "", 1),
+		"changes object":    strings.Replace(noop, `null`, `{}`, 1),
+		"missing files":     strings.Replace(noop, `"files":0,`, "", 1),
+		"wrong bytes":       strings.Replace(noop, `"bytes":0`, `"bytes":"0"`, 1),
+		"bad sensitivity":   strings.Replace(noop, `"files"`, `"include_sensitive":null,"files"`, 1),
+		"content array":     strings.Replace(noop, `"files"`, `"content":[],"files"`, 1),
+		"missing content":   strings.Replace(add, `,"content":{"x":""}`, "", 1),
+		"extra content":     strings.Replace(add, `"x":""`, `"x":"","y":""`, 1),
+		"bad content":       strings.Replace(add, `"x":""`, `"x":false`, 1),
+		"duplicate files":   strings.Replace(noop, `"files"`, `"files":0,"files"`, 1),
+		"duplicate content": strings.Replace(add, `"x":""`, `"x":"","\u0078":""`, 1),
+		"duplicate changes": header + `"changes":[` + change + `,` + change + `],"files":2,"bytes":0,"content":{"x":""}}`,
+		"missing mode":      strings.Replace(add, `"mode":420,`, "", 1),
+		"negative mode":     strings.Replace(add, `"mode":420`, `"mode":-1`, 1),
+		"duplicate kind":    strings.Replace(add, `"kind":`, `"kind":"added","k\u0069nd":`, 1),
+		"wrong size":        strings.Replace(add, `"size":0`, `"size":false`, 1),
+		"invalid from":      strings.Replace(add, `"to":`, `"from":{},"to":`, 1),
+		"duplicate mode":    strings.Replace(add, `"mode":`, `"mode":420,"mode":`, 1),
+	} {
+		t.Run(name, func(t *testing.T) {
+			write(doc)
+			before := migrationSnapshot(t, checkpoints)
+			if out, err := runBloodWorkspaceCLI(t, args...); err == nil {
+				t.Errorf("accepted malformed delta: %s", out)
+			}
+			bloodCheck(t, reflect.DeepEqual(before, migrationSnapshot(t, checkpoints)), "malformed delta modified checkpoints")
+		})
+	}
+	for _, doc := range []string{noop, strings.Replace(noop, `null`, `[]`, 1), add} {
+		write(doc)
+		bloodRunWorkspaceOK(t, args...)
+	}
+	sensitive := strings.ReplaceAll(add, `"x"`, `".env"`)
+	write(sensitive)
+	bloodRunWorkspaceFailContains(t, "requires opt-in", append(args, "--include-sensitive")...)
+	write(strings.Replace(sensitive, `"files"`, `"include_sensitive":true,"files"`, 1))
+	bloodRunWorkspaceFailContains(t, "requires opt-in", args...)
+	bloodRunWorkspaceOK(t, append(args, "--include-sensitive")...)
+}
+
 func TestBloodWorkspaceCheckpointDeltaIntegrity(t *testing.T) {
 	binary := os.Getenv("STOW_BLOOD_APP")
 	if binary == "" {
@@ -334,6 +404,9 @@ func TestBloodWorkspaceCheckpointDeltaIntegrity(t *testing.T) {
 	bloodMust(t, os.WriteFile(filepath.Join(fixture.root, "gone"), []byte("old"), 0o600), "create deleted file")
 	bloodMust(t, os.WriteFile(filepath.Join(fixture.root, "same"), []byte("keep"), 0o600), "create retained file")
 	base := bloodCheckpointID(t, registry, fixture.workspace)
+	bloodMust(t, os.WriteFile(filepath.Join(fixture.root, "same"), []byte("local"), 0o600), "edit unrelated file")
+	third := bloodCheckpointID(t, registry, fixture.workspace)
+	bloodMust(t, os.WriteFile(filepath.Join(fixture.root, "same"), []byte("keep"), 0o600), "restore unrelated file")
 	bloodMust(t, os.Remove(filepath.Join(fixture.root, "gone")), "remove deleted file")
 	bloodMust(t, os.WriteFile(filepath.Join(fixture.root, "added"), []byte("new"), 0o600), "add file")
 	bloodMust(t, os.WriteFile(filepath.Join(fixture.root, "seed.txt"), []byte("edit"), 0o600), "update seed")
@@ -354,15 +427,21 @@ func TestBloodWorkspaceCheckpointDeltaIntegrity(t *testing.T) {
 	want, err := stow.CompareCheckpoints(registry, base, target)
 	bloodMust(t, err, "compare checkpoints")
 	bloodCheck(t, reflect.DeepEqual(diff.Changes, want), "diff=%v want=%v", diff.Changes, want)
-	apply := []string{"workspace", "apply", "--registry-dir", registry, "--base", base, "--delta", delta}
+	applyTo := func(id string) []string {
+		return []string{"workspace", "apply", "--registry-dir", registry, "--base", id, "--delta", delta}
+	}
 	var result struct {
 		ID string `json:"checkpoint_id"`
 	}
-	bloodDecodeJSONLine(t, bloodRunWorkspaceOK(t, apply...), &result)
+	bloodDecodeJSONLine(t, bloodRunWorkspaceOK(t, applyTo(base)...), &result)
 	bloodCheckCheckpointModes(t, registry, result.ID)
 	remaining, err := stow.CompareCheckpoints(registry, result.ID, target)
 	bloodMust(t, err, "compare applied checkpoint")
 	bloodCheck(t, len(remaining) == 0, "delta missed changes: %v", remaining)
+	bloodDecodeJSONLine(t, bloodRunWorkspaceOK(t, applyTo(third)...), &result)
+	local, err := os.ReadFile(filepath.Join(registry, "checkpoints", result.ID, "files", "same"))
+	bloodMust(t, err, "read unrelated file")
+	bloodCheck(t, string(local) == "local", "delta overwrote unrelated third-point change")
 
 	bloodReplaceWithLink(t, filepath.Join(registry, "checkpoints", target, "files", "seed.txt"))
 	bloodMust(t, os.Remove(delta), "remove previous output")
@@ -371,7 +450,7 @@ func TestBloodWorkspaceCheckpointDeltaIntegrity(t *testing.T) {
 	bloodReplaceWithLink(t, filepath.Join(registry, "checkpoints", base, "files", "same"))
 	before, err := os.ReadDir(filepath.Join(registry, "checkpoints"))
 	bloodMust(t, err, "enumerate checkpoints")
-	bloodRunWorkspaceFail(t, apply...)
+	bloodRunWorkspaceFail(t, applyTo(base)...)
 	after, err := os.ReadDir(filepath.Join(registry, "checkpoints"))
 	bloodMust(t, err, "enumerate after apply")
 	bloodCheck(t, len(before) == len(after), "failed apply retained a partial checkpoint")

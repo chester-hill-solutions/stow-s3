@@ -115,5 +115,9 @@ func (s *Store) checkRootIdentity() error {
 	if !actual.IsDir() || !os.SameFile(s.rootIdentity, actual) {
 		return fmt.Errorf("workspace: root identity changed")
 	}
+	// Only the native workspace owner can finish a multipart publication.
+	if _, err := os.Lstat(InternalPath(s.root, multipartCompletion)); !errors.Is(err, os.ErrNotExist) {
+		return storage.ErrWorkspaceFileBlocked
+	}
 	return nil
 }

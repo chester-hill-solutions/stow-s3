@@ -6,19 +6,17 @@
  * when they do.
  */
 export declare const STOW_OWNER_MARKER = ".stow-owner";
-/** A directory stow did not create is never deleted on a caller's behalf. */
+/** A reset was refused by the marker or protected-path checks. */
 export declare class StowOwnershipError extends Error {
     readonly dataDir: string;
     readonly code = "ownership";
     constructor(dataDir: string, reason: string);
 }
 /**
- * Delete a stow data directory that stow created, and nothing else.
- *
- * A directory that does not exist is already in the requested state, so that is
- * not an error. A directory that exists without the ownership marker is
- * refused: there is no evidence stow put it there, and a recursive delete is
- * not a recoverable mistake.
+ * Recursively delete the requested directory after path and marker checks.
+ * A missing directory needs no reset. The marker records initialization only.
+ * Reset can delete unrelated files and active data. Use a dedicated directory
+ * only after stopping all users and verifying that every file is disposable.
  */
 export declare function resetOwnedData(dataDir: string): Promise<void>;
 //# sourceMappingURL=ownership.d.ts.map

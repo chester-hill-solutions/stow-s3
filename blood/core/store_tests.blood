@@ -48,7 +48,7 @@ test "bucket and object lifecycle" {
         assert create_bucket(mut s, "alpha").is_ok()
         assert create_bucket(mut s, "alpha").is_err()
         assert head_bucket(s, "alpha").is_ok()
-        assert list_buckets(s).len() == 1u64
+        assert list_buckets(s)?.len() == 1u64
         let data: Vec<u8> = std.bytes.of_str("hello")
         let meta: ObjectMeta = try { put_object(mut s, "alpha", "dir/one.txt", data, put_opt())? } catch { StoreError { .. } => blank_meta() }
         assert meta.etag == "\"5d41402abc4b2a76b9719d911017c592\""
@@ -184,6 +184,6 @@ test "hash indexes survive swap removal and reindexing" {
         assert abort_multipart(mut s, first.upload_id).is_ok()
         assert get_multipart(s, first.upload_id).is_err()
         assert get_multipart(s, second.upload_id).is_ok()
-        assert list_buckets(s).len() == 2u64
+        assert list_buckets(s)?.len() == 2u64
     }
 }

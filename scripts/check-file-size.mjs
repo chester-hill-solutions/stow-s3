@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 import { readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
-import { join, relative, resolve } from "node:path";
-import { readPreviousBaseline } from "./baseline-history.mjs";
-import { compareIdentities, expandedKeys } from "./ratchet.mjs";
+import { basename, join, relative, resolve, sep } from "node:path";
+import { readPreviousBaseline, readPreviousFile, resolveBaselineRef } from "./baseline-history.mjs";
+import { compareIdentities } from "./ratchet.mjs";
 
 const repoRoot = resolve(import.meta.dirname, "..");
 const baselinePath = resolve(repoRoot, "scripts/baselines/file-size.json");
@@ -15,54 +15,65 @@ const baselinePath = resolve(repoRoot, "scripts/baselines/file-size.json");
 const roots = JSON.parse(readFileSync(resolve(repoRoot, "config/scan-roots.json"), "utf8")).size;
 const maximum = 500;
 const violations = [];
+const inherited = [];
+const generated = new Set([".blood", ".stow", "target"].map((name) => join(repoRoot, "blood", name)));
 
 function visit(path) {
   const stat = statSync(path);
   if (stat.isDirectory()) {
-    if (["node_modules", "dist", "coverage"].includes(path.split("/").at(-1))) return;
+    if (generated.has(path) || ["node_modules", "dist", "coverage"].includes(basename(path))) return;
     for (const entry of readdirSync(path)) visit(join(path, entry));
     return;
   }
-  if (!/\.(go|ts|mjs|py)$/.test(path) || path.endsWith(".d.ts")) return;
+  if (!/\.(go|ts|tsx|mjs|py|blood)$/.test(path) || path.endsWith(".d.ts")) return;
   const lines = readFileSync(path, "utf8").split("\n").length;
-  if (lines > maximum) violations.push({ identity: `${relative(repoRoot, path)}:${lines}`, lines });
+  if (lines <= maximum) return;
+  const file = relative(repoRoot, path).split(sep).join("/");
+  if (file.endsWith(".blood")) inherited.push({ file, lines });
+  else violations.push({ identity: `${file}:${lines}`, lines });
 }
 for (const root of roots) {
   const path = resolve(repoRoot, root);
-  try { if (statSync(path).isDirectory()) visit(path); } catch { /* missing optional root */ }
+  if (statSync(path, { throwIfNoEntry: false })?.isDirectory()) visit(path);
 }
 violations.sort((a, b) => a.identity.localeCompare(b.identity));
 
-if (process.argv.includes("--baseline")) {
-  writeFileSync(baselinePath, `${JSON.stringify({ maximum, violations }, null, 2)}\n`);
-  console.log(`Wrote ${baselinePath}: ${violations.length} oversized files`);
-  process.exit(0);
-}
 const baseline = JSON.parse(readFileSync(baselinePath, "utf8"));
 let previous = null;
 try {
-  previous = readPreviousBaseline(repoRoot, "scripts/baselines/file-size.json");
+  const ref = resolveBaselineRef(repoRoot);
+  previous = readPreviousBaseline(repoRoot, "scripts/baselines/file-size.json", ref);
+  // Blood predates coverage by this gate. A shrinking file automatically
+  // tightens its own ceiling; a new path cannot inherit another's size.
+  for (const { file, lines } of inherited) {
+    const prior = readPreviousFile(repoRoot, file, ref);
+    const ceiling = Math.max(maximum, prior?.split("\n").length ?? 0);
+    if (lines > ceiling) {
+      console.error(`Blood file grew past its ceiling: ${file}:${lines} > ${ceiling}`);
+      process.exitCode = 1;
+    }
+  }
 } catch (error) {
   console.error(error.message);
   process.exit(2);
 }
-const expanded = expandedKeys(
-  { maximum: baseline.maximum, entries: (baseline.violations ?? []).length },
-  previous ? { maximum: previous.maximum, entries: (previous.violations ?? []).length } : null,
-  ["maximum", "entries"],
-);
-if (expanded.length) {
-  console.error(`File-size baseline expanded: ${expanded.join(", ")}`);
+const allowed = baseline.violations.map((item) => item.identity);
+const expanded = compareIdentities(allowed, (previous?.violations ?? []).map((item) => item.identity));
+if (baseline.maximum !== maximum || (previous && maximum > previous.maximum) || expanded.added.length) {
+  console.error(`File-size baseline expanded or invalid: maximum ${baseline.maximum}; new entries: ${expanded.added.join(", ")}`);
   process.exit(1);
 }
 const { added, stale } = compareIdentities(
   violations.map((item) => item.identity),
-  (baseline.violations ?? []).map((item) => item.identity),
+  allowed,
 );
-if (added.length || stale.length) {
+const update = process.argv.includes("--baseline");
+if (added.length || (!update && stale.length)) {
   console.error("File-size ratchet violation");
   for (const item of added) console.error(`  new oversized file: ${item}`);
   for (const item of stale) console.error(`  stale baseline entry: ${item}`);
-  process.exit(1);
+  process.exitCode = 1;
 }
-console.log(`File-size ratchet OK (${violations.length} baseline entries; maximum ${maximum} lines)`);
+if (process.exitCode) process.exit(process.exitCode);
+if (update) writeFileSync(baselinePath, `${JSON.stringify({ maximum, violations }, null, 2)}\n`);
+console.log(`File-size ratchet OK (${violations.length} baseline entries; ${inherited.length} inherited Blood files; maximum ${maximum} lines)`);

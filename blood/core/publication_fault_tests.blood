@@ -1,0 +1,218 @@
+namespace stow_blood;
+
+/// SimDisk tears dirty file data and rolls back unsynced directory operations
+/// independently. No failure hooks or alternate paths in production code.
+priv fn overwrite_target() -> Result<(), StoreError> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let state = load_state("filesystem", "data")?
+    let _ = put_object(mut state, "bucket", "key", std.bytes.of_str("replacement"), PutOptions.default())?
+    persist_state(mut state)
+}
+
+priv fn verified_outcome() -> Result<str, StoreError> needs { std.sys.Fs, std.sys.Random } {
+    let after = load_state("filesystem", "data")?
+    let obj = get_object(after, "bucket", "key")?
+    if std.bytes.eq(obj.data, "first") || std.bytes.eq(obj.data, "replacement") {
+        if obj.meta.size == obj.data.len() && obj.meta.etag == etag_for(obj.data) {
+            return .Ok(obj.meta.etag)
+        }
+    }
+    .Err(publication_error())
+}
+
+/// Emulate a different process on each reopen. Random.Fixed would give every
+/// attempt the same ID even when the first one never reached the snapshot.
+priv layer ReopenEntropy(value: u8): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } { Vec.filled<u8>(n, value) }
+}
+
+priv fn legacy_snapshot() -> str {
+    let meta = empty_meta()
+    meta.bucket = "bucket"
+    meta.key = "key"
+    meta.size = 5
+    meta.etag = etag_for(b"first")
+    let inline = PersistObject { meta, data: "Zmlyc3Q=", file_owner: "", staged_sha256: "", body_sha256: "" }
+    let bucket = PersistBucket { name: "bucket", created: "", objects: [inline], uploads: [] }
+    std.json.encode(PersistState { version: 2, store_id: "", buckets: [bucket], saves: [], retired_uploads: [], publication: "" })
+}
+
+priv layer OverwriteTarget(legacy: bool): std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn setup() fails { std.sys.IoError } {
+        if legacy {
+            std.sys.Fs.make_dir_all("data")?
+            std.sys.Fs.write_durable(state_path("data"), legacy_snapshot(), .Stable)?
+            return
+        }
+        if body_fixture().is_err() { fail std.sys.io(.Invalid, "fixture") }
+    }
+    fn run() fails { std.sys.IoError } {
+        if overwrite_target().is_err() { fail std.sys.io(.Invalid, "replace") }
+    }
+    fn verify() -> bool {
+        let .Ok(expected) = provide { ReopenEntropy(1) } { verified_outcome() } else { return false }
+        let .Ok(actual) = provide { ReopenEntropy(2) } { verified_outcome() } else { return false }
+        if expected != actual { return false }
+        let resumed = overwrite_target().is_ok()
+        resumed && verified_outcome().ok() == .Some(etag_for(b"replacement"))
+    }
+}
+
+test "a power cut either side of every write, sync and namespace change preserves one version" {
+    for legacy in [false, true] {
+        let sweep = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, OverwriteTarget(legacy) } {
+            std.sim.sim_fs_cut_sweep()?
+        }
+        assert sweep.baseline()
+        assert sweep.checks() > 2 * sweep.edges() && sweep.edges() > 8
+        if !sweep.passed() { dbg(sweep.first_bad()) }
+        assert sweep.passed()
+    }
+}
+
+test "binding an empty store ID preserves inline bytes and does not publish a body" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("data")?
+        let path = state_path("data")
+        let original = legacy_snapshot().replace("\"store_id\":\"\"", "\"other\":\"\", \"store_id\" : \"\"")
+        std.sys.write_text(path, original)?
+        let first = provide { ReopenEntropy(1) } { load_state("filesystem", "data")? }
+        let second = provide { ReopenEntropy(2) } { load_state("filesystem", "data")? }
+        assert first.store_id != "" && first.store_id == second.store_id
+        assert first.snapshot_owner == second.snapshot_owner
+        assert std.sys.Fs.read_text(path)? == original.replace("\"store_id\" : \"\"", "\"store_id\" : \"${first.store_id}\"")
+        assert std.bytes.eq(get_object(second, "bucket", "key")?.data, "first")
+        assert !store_entry_exists(stage_dir("data"))?
+        assert !store_entry_exists(body_path("data", "bucket", "key"))?
+    }
+}
+
+test "a raw filesystem state cannot reserve bodies before it has a durable identity" {
+    for id in ["", "in-memory-only"] {
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            let s = new_state("filesystem", "data")
+            s.store_id = id.clone()
+            create_bucket(mut s, "bucket")?
+            let _ = put_object(mut s, "bucket", "key", [3u8], PutOptions.default())?
+            assert persist_state(mut s).is_err()
+            assert !store_entry_exists(stage_dir("data"))?
+            assert !store_entry_exists(state_path("data"))?
+        }
+    }
+}
+
+test "failed writes, reorders and exhausted space leave one recoverable version" {
+    for fault in 0..3 {
+        let failures: u64 = 0
+        for op in 1..=64 {
+            provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+                let _ = body_fixture()?
+                std.sim.Disk.faults(std.sim.SimFsFaults {
+                    space: if fault == 0 { op * 150 } else { 0 },
+                    eio_at: if fault == 1 { op } else { 0 },
+                    short_write_at: if fault == 2 { op } else { 0 },
+                    drop_dirty_on_sync_eio: true,
+                })
+                let written = overwrite_target().is_ok()
+                std.sim.Disk.faults(std.sim.SimFsFaults { space: 0, eio_at: 0 })
+                if !written { failures += 1 }
+                let after = verified_outcome()?
+                if written { assert after == etag_for(b"replacement") }
+                assert verified_outcome()? == after
+                assert !store_entry_exists(intent_path("data"))?
+                assert std.sys.Fs.list(stage_dir("data"))?.is_empty()
+            }
+        }
+        assert failures > 0
+    }
+}
+
+test "empty keyed saves require a durable root before resolution after a failed metadata fence" {
+    let observed = false
+    // SimDisk fault indices include setup. Find the metadata fence by its outcome.
+    for edge in 1..=64 {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let s = body_fixture()?
+            let opts = PutOptions.default()
+            opts.request_key = "empty-write"
+            let _ = put_object(mut s, "bucket", "empty", [], opts)?
+            std.sim.Disk.faults(std.sim.SimFsFaults { space: 0, eio_at: edge })
+            let result = persist_state(mut s)
+            std.sim.Disk.faults(std.sim.SimFsFaults { space: 0, eio_at: 0 })
+            if result.is_ok() || !s.reopen_required { continue }
+            assert !store_entry_exists(intent_path(s.dir))?
+            assert resolve_save_request(s, "bucket", "empty", "empty-write").is_err()
+            std.sim.Disk.faults(std.sim.SimFsFaults { space: 0, eio_at: edge + 1 })
+            assert load_state("filesystem", s.dir).is_err()
+            std.sim.Disk.faults(std.sim.SimFsFaults { space: 0, eio_at: 0 })
+            let reopened = load_state("filesystem", s.dir)?
+            let receipt = resolve_save_request(reopened, "bucket", "empty", "empty-write")?
+            assert receipt.outcome == "committed"
+            std.sim.Disk.crash(0)
+            let again = load_state("filesystem", s.dir)?
+            assert resolve_save_request(again, "bucket", "empty", "empty-write")?.outcome == "committed"
+            assert replay_save_request(again, "bucket", "empty", [], opts)?.replayed
+            observed = true
+        }
+    }
+    assert observed
+}
+
+/// Find the failed directory sync by the visible unlink. The old snapshot
+/// has no publication digest, so reopening alone cannot prove durability.
+priv fn rollback_then_commit(reopen: bool, fail_fence: bool) fails { StoreError } {
+    let observed = false
+    for edge in 1..=64 {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let s = load_state("filesystem", "data")?
+            create_bucket(mut s, "bucket")?
+            persist_state(mut s)?
+            let writer = load_state("filesystem", "data")?
+            let _ = put_object(mut s, "bucket", "key", [1u8], PutOptions.default())?
+            let plan = body_plan(s, .None)?
+            let _ = reserve_bodies(s.dir, mut plan)?
+            std.sim.Disk.faults(std.sim.SimFsFaults { space: 0, eio_at: edge })
+            let result = load_state("filesystem", "data")
+            std.sim.Disk.faults(std.sim.SimFsFaults { space: 0, eio_at: 0 })
+            if result.is_ok() || store_entry_exists(intent_path("data"))? { continue }
+            observed = true
+            if reopen { writer = load_state("filesystem", "data")? }
+            if fail_fence {
+                create_bucket(mut writer, "second")?
+                std.sim.Disk.faults(std.sim.SimFsFaults { space: 0, eio_at: edge + 1 })
+                let saved = persist_state(mut writer)
+                std.sim.Disk.faults(std.sim.SimFsFaults { space: 0, eio_at: 0 })
+                assert saved is .Err(e) && e.code == "IoError"
+                assert snapshot_stamp(state_path("data")) == s.snapshot_owner
+                assert head_bucket(writer, "second").is_err()
+            }
+            create_bucket(mut writer, "second")?
+            persist_state(mut writer)?
+            std.sim.Disk.crash(0)
+            assert !store_entry_exists(intent_path("data"))?
+            let after = load_state("filesystem", "data")?
+            assert get_object(after, "bucket", "key").is_err()
+            assert head_bucket(after, "second").is_ok()
+        }
+    }
+    assert observed
+}
+
+test "metadata commit fences rollback on a reopened writer" { rollback_then_commit(true, false)? }
+
+test "metadata commit fences rollback on an already open writer" { rollback_then_commit(false, false)? }
+
+test "failed rollback fence prevents metadata commit and allows retry" { rollback_then_commit(false, true)? }
+
+test "metadata commit permits missing parts and rejects a non-directory" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = load_state("filesystem", "data")?
+        create_bucket(mut s, "bucket")?
+        persist_state(mut s)?
+        assert !store_entry_exists("data/parts")?
+        std.sys.write_text("data/parts", "foreign")?
+        create_bucket(mut s, "second")?
+        assert persist_state(mut s) is .Err(e) && e.code == "IoError"
+        assert head_bucket(s, "second").is_err()
+        assert std.sys.Fs.read_text("data/parts")? == "foreign"
+    }
+}

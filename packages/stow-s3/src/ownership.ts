@@ -11,7 +11,7 @@ import { join, resolve, sep } from "node:path";
  */
 export const STOW_OWNER_MARKER = ".stow-owner";
 
-/** A directory stow did not create is never deleted on a caller's behalf. */
+/** A reset was refused by the marker or protected-path checks. */
 export class StowOwnershipError extends Error {
   readonly code = "ownership";
 
@@ -38,13 +38,8 @@ function isAncestorOrSelf(candidate: string, protectedDir: string): boolean {
 }
 
 /**
- * Reject paths whose deletion would destroy a developer's own work even if a
- * marker somehow existed there.
- *
- * The ownership marker is the primary defense and this is the backstop: it costs
- * nothing, and it is the layer that still holds when a marker has been copied,
- * a gitignore has hidden the real contents, or a caller has guessed a path
- * another stow process once used.
+ * Check the resolved path spelling against home and the working directory.
+ * This check cannot detect aliases or determine who is using the directory.
  */
 function assertNotProtectedPath(dataDir: string): void {
   const target = resolve(dataDir);
@@ -73,12 +68,10 @@ async function exists(path: string): Promise<boolean> {
 }
 
 /**
- * Delete a stow data directory that stow created, and nothing else.
- *
- * A directory that does not exist is already in the requested state, so that is
- * not an error. A directory that exists without the ownership marker is
- * refused: there is no evidence stow put it there, and a recursive delete is
- * not a recoverable mistake.
+ * Recursively delete the requested directory after path and marker checks.
+ * A missing directory needs no reset. The marker records initialization only.
+ * Reset can delete unrelated files and active data. Use a dedicated directory
+ * only after stopping all users and verifying that every file is disposable.
  */
 export async function resetOwnedData(dataDir: string): Promise<void> {
   assertNotProtectedPath(dataDir);

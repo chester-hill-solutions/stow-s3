@@ -1,78 +1,39 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { takeCompleteRecords } from "../src/ready-framing.ts";
+import { createReadyFramer } from "../src/ready-framing.ts";
 import { StowProtocolError } from "../src/ready.ts";
 
-/**
- * A pipe delivers a record in arbitrarily sized pieces, so the reader must
- * accumulate until it sees the terminating newline. This exercises the
- * production function rather than a restatement of it, so a change to the
- * reader that reintroduced mid-record parsing would fail here.
- */
 describe("readiness record framing", () => {
-  it("does not treat an unterminated fragment as a complete record", () => {
-    const full = '{"protocolVersion":1,"endpoint":"http://127.0.0.1:1","region":"eu-west-2"}\n';
-    // Every possible single split point must leave the tail unparsed. This is
-    // the regression: the trailing element used to be handed to the parser.
-    for (let at = 1; at < full.length; at += 1) {
-      const first = full.slice(0, at);
-      const { records, rest } = takeCompleteRecords(first);
-      assert.equal(records.length, 0, `split at ${at} produced a record from an incomplete buffer`);
-      assert.equal(rest, first, `split at ${at} lost data`);
+  it("waits for LF at every byte split, including inside UTF-8 and CRLF", () => {
+    const text = '{"version":"é🦦"}';
+    const full = Buffer.from(`${text}\r\n`);
+    for (let at = 1; at < full.length; at++) {
+      const frame = createReadyFramer();
+      assert.equal(frame(full.subarray(0, at)), undefined);
+      assert.equal(frame(full.subarray(at)), text);
     }
   });
 
-  it("reassembles a record delivered one byte at a time", () => {
-    const record = '{"protocolVersion":1,"endpoint":"http://127.0.0.1:1"}\n';
-    let buffer = "";
-    let parsed: string | undefined;
-    for (const byte of record) {
-      buffer += byte;
-      const framed = takeCompleteRecords(buffer);
-      buffer = framed.rest;
-      const complete = framed.records.find((candidate) => candidate.trim().length > 0);
-      if (complete !== undefined) {
-        parsed = complete;
-      }
+  it("reassembles one byte at a time and stops at the first nonblank record", () => {
+    const frame = createReadyFramer();
+    const text = '{"protocolVersion":1}';
+    for (const byte of Buffer.from(`\n \r\n${text}`)) {
+      assert.equal(frame(Buffer.from([byte])), undefined);
     }
-    assert.equal(parsed, record.trimEnd(), "the record should emerge only once complete");
+    assert.equal(frame(Buffer.from("\nother\n")), text);
   });
 
-  it("recovers records after each newline, not before it", () => {
-    const buffer = '{"protocolVersion":1}\n{"protocolVersion":2}\n';
-    const { records, rest } = takeCompleteRecords(buffer);
-    assert.equal(rest, "");
-    assert.deepEqual(records, ['{"protocolVersion":1}', '{"protocolVersion":2}']);
+  it("rejects an unterminated line once there is no room for LF", () => {
+    const frame = createReadyFramer();
+    assert.equal(frame(Buffer.alloc(256 * 1024 - 1, 32)), undefined);
+    assert.throws(() => frame(Buffer.from(" ")), { code: "protocol_mismatch" });
   });
 
-  it("keeps a CRLF record intact", () => {
-    const buffer = '{"protocolVersion":1}\r\n{"protocolVersion":2}\r\n';
-    const { records } = takeCompleteRecords(buffer);
-    assert.deepEqual(records, ['{"protocolVersion":1}', '{"protocolVersion":2}']);
-  });
-
-  it("carries a record split across a CRLF pair", () => {
-    // The terminator itself can be split, which is why the split is on the
-    // whole buffer rather than per chunk.
-    let buffer = '{"a":1}\r';
-    const first = takeCompleteRecords(buffer);
-    assert.deepEqual(first.records, []);
-    assert.equal(first.rest, '{"a":1}\r');
-    buffer += "\n";
-    assert.deepEqual(takeCompleteRecords(buffer).records, ['{"a":1}']);
-  });
-
-  it("reports a parse failure rather than escaping it", () => {
-    // The bug: parseReadyMessage threw inside a stream 'data' callback, so the
-    // rejection never reached the promise and startup hung until the timeout.
-    let settled: "none" | "rejected" = "none";
-    try {
-      JSON.parse("{not json");
-    } catch {
-      settled = "rejected";
-    }
-    assert.equal(settled, "rejected", "a malformed record must produce a rejection, not a silent hang");
+  it("checks incomplete UTF-8 only when the line ends", () => {
+    const frame = createReadyFramer();
+    assert.equal(frame(Buffer.from([0xe2])), undefined);
+    assert.throws(() => frame(Buffer.from("\n")), { code: "protocol_mismatch" });
   });
 });
 

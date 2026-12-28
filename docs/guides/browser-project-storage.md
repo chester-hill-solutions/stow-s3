@@ -12,8 +12,10 @@ The npm package provides:
 - `/worker`: asynchronous object operations and bounded streams;
 - `/browser-wasm`: memory and persistent WASM worker loaders.
 
-Install these APIs with `npm install @chester-hill-solutions/stow-s3@0.4.4`.
-The package includes its WASM assets. Standalone GitHub downloads contain the native server.
+**Version scope:** The limits below apply to the SDK built from this checkout.
+Check your SDK version before relying on them. The published 0.4.4 package
+predates these changes, and the [RC5 native download](../releases/v0.5.0-rc.5.md)
+does not update your JavaScript client.
 
 ## A project with reusable assets
 
@@ -54,6 +56,10 @@ await persistence.close();
 ```
 
 The application supplies `photoChunks`, `editedDocument` and `consume`.
+This single-use example shows cleanup after successful operations.
+In an application, close the project even if an operation fails. If
+`project.close()` cannot release a read pin, keep the adapter open and
+retry the close before shutting down persistence.
 Run the project API in an application worker to keep metadata work off the UI thread.
 The WASM worker loader below runs the shared object runtime in a dedicated worker.
 
@@ -68,6 +74,52 @@ It reads, hashes and stages only overlapping chunks.
 The application implements insertions and format-specific edits.
 Use an atomic multi-file commit for related layers, tiles or assets.
 
+## Sizing a commit
+
+`commit()` admits up to **64 MiB of buffered changes and 256 slots** across
+active and queued commits. Projects using the same adapter object share
+these counters, even through different `ContentStore` wrappers. Ordering
+is narrower: the same store object and head share a queue. Separate adapter
+objects or independently loaded SDK copies do not share these counters.
+
+Each batch costs one slot per started group of 256 changes, at least one.
+Deletes and streamed puts count as changes. A 257-change batch needs two
+slots; 65,536 changes occupy all 256. The SDK counts every `Uint8Array`
+in `put` and `replaceRange`, including repeated views, before copying any
+payload. Passing the same 40 MiB array twice fails with `backpressure` even
+on an idle queue. Reducing cache size or increasing disk quota won't help.
+
+A queued abort releases the captured bytes immediately. The slot charge
+and rejection can wait until that queue entry runs. Active work holds its
+charge until settlement. If cancellation races publication, check project
+status before resubmitting.
+
+For a large `put`, supply an async iterable like `photoChunks` above. The
+project retains the source until use. Yield bounded chunks and leave each
+unchanged until the next pull or the end of iteration. Project input does
+not have the Worker's 256 KiB message limit.
+
+### Direct staging and IndexedDB
+
+The following limits apply independently of project admission. Both include
+active work, charge one slot even for empty inputs and reject saturation
+with `BrowserPersistenceError` code `quota_exceeded`.
+
+| Operation | Ordinary allowance | One operation on an idle queue |
+| --- | --- | --- |
+| `ContentStore.stage()` across stores sharing an adapter object | 64 MiB, 256 slots | Up to the larger of 64 MiB and `chunkBytes` |
+| `IndexedDbContentAdapter.stageChunk()` per adapter instance | 64 MiB, 256 slots | A larger chunk can fit up to `quotaBytes`; every chunk must fit that quota |
+
+`stage()` snapshots a supplied byte array after admission. For an iterable
+it reserves one rechunking buffer (`chunkBytes`, default 1 MiB) before
+pulling. The producer's own buffers and total stream length are outside
+that byte count. The adapter checks physical storage separately.
+
+A failed direct stage with an automatically assigned ID attempts to release
+its chunks. If you supply `stageId`, you own cleanup even on failure.
+Release abandoned stages before collection. A failed project commit
+attempts its own release; inspect both errors if cleanup also fails.
+
 ## Shared Blood runtime in a persistent worker
 
 ```ts
@@ -75,47 +127,65 @@ import { AsyncEmbeddedStow } from "@chester-hill-solutions/stow-s3/worker";
 import { loadBrowserPersistentWasmHost } from "@chester-hill-solutions/stow-s3/browser-wasm";
 
 const host = loadBrowserPersistentWasmHost({ maxInFlightBytes: 1024 ** 2 });
-const runtime = await AsyncEmbeddedStow.openPersistent(host, {
-  namespace: "tool-assets",
-  databaseName: "tool-storage",
-  maxBytes: 1024 ** 3,
-  physicalQuotaBytes: 2 * 1024 ** 3,
-  cacheBytes: 8 * 1024 ** 2,
-});
 try {
-  await runtime.createBucket("assets");
-  await runtime.putObjectStream("assets", "photo", photoChunks, { size: photoSize });
-  const reader = await runtime.getObjectStream("assets", "photo");
+  const runtime = await AsyncEmbeddedStow.openPersistent(host, {
+    namespace: "tool-assets",
+    databaseName: "tool-storage",
+    maxBytes: 1024 ** 3,
+    physicalQuotaBytes: 2 * 1024 ** 3,
+    cacheBytes: 8 * 1024 ** 2,
+  });
   try {
-    for await (const chunk of reader.chunks) await consume(chunk);
+    // Create the bucket once, on a fresh store.
+    await runtime.createBucket("assets");
+    await runtime.putObjectStream("assets", "photo", photoChunks, { size: photoSize });
+    const reader = await runtime.getObjectStream("assets", "photo");
+    try {
+      for await (const chunk of reader.chunks) await consume(chunk);
+    } finally {
+      await reader.close();
+    }
   } finally {
-    await reader.close();
+    await runtime.close();
   }
 } finally {
-  await runtime.close();
   host.close();
 }
 ```
 
+This single-use example terminates the worker in `finally`, including
+when runtime close is refused. To retry a refused close, keep the host
+alive until the runtime closes or you deliberately choose termination
+and recovery.
+
 This profile reports `backend: "host"`.
-The Blood runtime checks lifecycle, logical quotas, authorization and write conditions.
+Blood checks the open handle, stream token, logical quotas and write conditions.
+Enforce your application's access policy separately.
 Opening loads object metadata, without copying all payloads into a second memory store.
 Reads pin immutable content until the reader finishes.
-Writes reserve quota, stage outside the runtime mutex, and recheck admission before atomic publication.
+Streamed writes reserve logical growth and stage chunks in host storage.
+Each handle also reserves the full declared sizes of simultaneous uploads,
+including replacements. In this example two 600 MiB writers exceed the
+1 GiB grant even with 2 GiB of physical quota. The second open fails with
+`quota_exceeded` before pulling its source. Wait for a confirmed commit
+or abort before counting that capacity as available again.
 Declare the exact stream size. Short or oversized streams cannot publish.
 
-Bridge messages carry metadata separately from bytes, with at most 256 KiB per stream transfer.
-Ordinary calls preserve input buffers. Explicitly transferred ArrayBuffers detach from the caller.
-Worker request and response limits also apply. A reserved cleanup call allows stream abort or close.
+Stream messages carry up to 256 KiB of payload plus metadata. Chunks do
+not shrink to fit smaller worker limits. Ordinary calls preserve input
+buffers. Explicitly transferred `ArrayBuffer`s detach on dispatch.
 
-Complete-object methods allocate their result. WASM calls still copy bytes across the memory boundary.
-Cancellation can stop queued work or abort staged streams.
-A started mutation can commit before cancellation or a lost reply reaches the caller.
-Host-store reset is unsupported; authorized object deletion remains available.
+Complete-object methods allocate their result. Streamed writes still hold
+the full payload in WASM for the ETag. Limit concurrent writes and allow
+for copies across the WASM boundary. Cancellation can skip queued work or
+abort staged streams. A started mutation may commit before the caller
+receives an error. See [worker limits and cleanup](browser-worker-runtime.md#sizing-requests-and-replies).
+Host-store reset is unsupported. Individual objects can be deleted.
 
 ## Local commits, retention and recovery
 
-A save stages all referenced content, then atomically publishes the file manifest and history state.
+A save stages new content and references unchanged chunks. It publishes
+the file manifest and history state atomically.
 A failed save preserves the previous head.
 Undo/redo selects retained revisions. Saving after undo removes the redo branch.
 
@@ -130,7 +200,9 @@ It stores reachability marks in IndexedDB and processes one revision descriptor 
 Marking and removal share a transaction. Quota or abort failures preserve prior records and usage.
 Collection does not load all payloads or history into memory.
 
-Reads protect content for the handle's lifetime.
+Ordinary reads run on the project queue. Streams pin a revision until
+completion, early exit, abort or project close. Retry `project.close()` if
+releasing a pin fails.
 The next exclusive opener clears protections from dead handles; durable protections remain.
 Inspect recovery with `listStages()` and `listProtections()`.
 Release abandoned stage IDs explicitly before collection. Stow does not resume or publish them automatically.
@@ -184,7 +256,7 @@ Reading the legacy stages temporarily incurs that profile's full-replay memory c
 
 - 100 document edits stage 1,192 additional payload bytes.
 - Retained content and revision descriptors account for 1,093,367,162 bytes, about 1.8% above the original asset size.
-- Opening and listing after restart read zero payload chunks.
+- After closing and reopening the project and adapter, opening and listing read zero payload chunks.
 - A four-byte range reads one 1 MiB chunk; the cache holds 1 MiB under an 8 MiB configured limit.
 - Reopening took about 6.8 ms on the measured host; timings are environment observations, not API promises.
 - The supported main-thread long-task observer recorded zero long tasks during the storage workload. This excludes an application's rendering work.

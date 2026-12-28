@@ -201,6 +201,35 @@ if (process.argv[2] !== '--uat')
     assert.equal(existsSync(registry), false);
   });
 
+if (process.argv[2] !== '--uat')
+  test('A failed export preserves the seeded directory and its saved version', (t) => {
+    const tmp = mkdtempSync(join(tmpdir(), 'stow-export-'));
+    t.after(() => rmSync(tmp, { recursive: true, force: true }));
+    const registry = join(tmp, 'registry');
+    const root = join(tmp, 'work');
+    const manifest = join(tmp, 'manifest.json');
+    mkdirSync(join(tmp, 'source', 'nested'), { recursive: true });
+    writeFileSync(join(tmp, 'source', 'nested', 'note.txt'), 'saved');
+    writeFileSync(manifest, JSON.stringify({
+      version: 1, registry_dir: registry, root, working_directory: 'inputs',
+      inputs: [{ source: './source', destination: 'inputs' }],
+    }));
+    const prepared = command('prepare', '--manifest', manifest);
+    assert.equal(realpathSync(prepared.working_directory), realpathSync(join(root, 'inputs')));
+    const note = join(root, 'inputs', 'nested', 'note.txt');
+    assert.equal(readFileSync(note, 'utf8'), 'saved');
+    const scope = ['--registry-dir', registry];
+    const saved = command('checkpoint', '--id', prepared.workspace_id, ...scope);
+    writeFileSync(note, 'later edit');
+    const args = ['export', '--checkpoint-id', saved.checkpoint_id, ...scope, '--output'];
+    assert.throws(() => command(...args, tmp), { status: 1 });
+    assert.equal(readFileSync(note, 'utf8'), 'later edit');
+    assert.equal(readFileSync(join(tmp, 'source', 'nested', 'note.txt'), 'utf8'), 'saved');
+    const archive = join(tmp, 'saved.tar.gz');
+    command(...args, archive);
+    assert.equal(command('preview', '--archive', archive).checkpoint_id, saved.checkpoint_id);
+  });
+
 async function contract(t) {
   const { url, seed, registry } = await fixture(t, 'contract');
   const endpoint = new URL('/read', url);
@@ -218,6 +247,12 @@ async function contract(t) {
   const history = await (await post({ op: 'history', workspace })).json();
   assert.equal(history.items.length, 2);
   assert.equal(history.partial, false);
+  const uri = `stow://workspaces/${workspace}/tree-pages/v1/Lg`;
+  const read = async (uri) => (await post({ op: 'read', workspace, uri })).json();
+  assert.ok((await read(uri)).result.contents.length);
+  const unsupported = await read(`${uri}?unsupported=true`);
+  assert.ok(unsupported.error);
+  assert.equal(unsupported.result, undefined);
 }
 
 async function tabTo(page, target) {

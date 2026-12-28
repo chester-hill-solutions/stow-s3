@@ -6,5 +6,5 @@ Package {
     name: "stow_cabi"
     caps: [.Clock, .Fs, .Random]
     deps: [Dep { name: "stow_core", caps: [.Clock, .Fs, .Random] }]
-    ffi: Ffi { symbols: ["stow_blood_*"] }
+    ffi: Ffi { symbols: ["stow_blood_*"], common: Link { c_sources: ["budget.c"] } }
 }

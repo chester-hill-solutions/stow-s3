@@ -1,6 +1,6 @@
 # Planning index and disposition register
 
-**Index updated:** 2026-11-14. This register classifies current guides, retained
+**Index updated:** 2026-12-27. This register classifies current guides, retained
 designs and historical records; it is not an implementation backlog. The
 September 29 reconciliation outcomes below remain a dated snapshot. Retired work
 orders now live under [history](../history/README.md).
@@ -32,6 +32,7 @@ and deferred boundary together. Existing contracts and ADRs remain normative.
 | Document | Current disposition |
 | --- | --- |
 | [storage-foundation-plan.md](storage-foundation-plan.md) | **Sole scope, ordering, status and dispatch authority.** W01–W28, dependencies, acceptance and legacy traceability. |
+| [blood-release-acceptance.md](blood-release-acceptance.md) | **Verification reference** for the [Blood release sequence](storage-foundation-plan.md#blood-release-sequence). Reproduction cases, compatibility decisions, Railway measurements, candidate checks and rollback. |
 | [workspace-resource-plan.md](../design/workspace-resource-plan.md) | **Frozen design and dated execution reference.** Workspace detail maps to canonical W23–W28; the canonical plan owns all current status and next work. |
 | [aboiteau-native-consumer.md](../design/aboiteau-native-consumer.md) | **Named consumer requirements and dated evidence reference.** Requirements map to canonical W items; no independent queue or status authority. |
 | [browser-project-plan.md](../design/browser-project-plan.md) | **Completed ADR 0019 implementation record.** Current maintenance and release status route to the canonical plan; usage is [browser-project-storage.md](../guides/browser-project-storage.md). |

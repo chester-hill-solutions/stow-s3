@@ -1,10 +1,27 @@
 package storage
 
 import (
+	"math"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestObjectUsageRejectsInvalidTotals(t *testing.T) {
+	for _, tc := range []struct {
+		usage ObjectUsage
+		size  int64
+	}{
+		{ObjectUsage{}, -1},
+		{ObjectUsage{Bytes: 1}, math.MaxInt64},
+		{ObjectUsage{Objects: math.MaxInt64}, 0},
+	} {
+		got := tc.usage
+		if err := got.Add(tc.size); err == nil || got != tc.usage {
+			t.Fatalf("add %d to %+v: got %+v, %v", tc.size, tc.usage, got, err)
+		}
+	}
+}
 
 func TestValidBucketName(t *testing.T) {
 	valid := []string{"abc", "a-b", "-abc", "abc-", "a_b", "a.b"}

@@ -1,3 +1,4 @@
+import { runInNewContext } from "node:vm";
 import { deferred } from "./deferred.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -93,6 +94,72 @@ test("stream pins survive pruning and GC until the reader releases them", async 
   assert.equal((await adapter.usage()).chunks, 2);
 });
 
+async function assertReaderReleased(adapter: MemoryContentAdapter) {
+  assert.deepEqual(await adapter.listProtections(), []);
+  assert.equal((await adapter.collect()).chunks, 4);
+}
+
+async function separateProjects() {
+  const { adapter, project: writer } = await fixture(2);
+  const store = new ContentStore(adapter, { chunkBytes: 4, cacheBytes: 0 });
+  const project = await BrowserProject.open(store, { projectId: "example", maxVersions: 2 });
+  const write = (value: string) => writer.commit([{ type: "put", key: "file", data: bytes(value) }]);
+  await write("aaaaAAAA");
+  return { adapter, project, write };
+}
+
+test("a stream uses the revision it pins across a separate store's publication and collection", async () => {
+  const { adapter, project, write } = await separateProjects();
+  const getHead = adapter.getHead.bind(adapter);
+  adapter.getHead = async name => {
+    const head = await getHead(name);
+    adapter.getHead = getHead;
+    await write("bbbbBBBB");
+    return head;
+  };
+  const reader = project.stream("file")[Symbol.asyncIterator]();
+  try {
+    const first = await reader.next();
+    await write("ccccCCCC");
+    await write("ddddDDDD");
+    await adapter.collect();
+    const second = await reader.next();
+    assert.deepEqual(first.value, bytes("aaaa"));
+    assert.deepEqual(second.value, bytes("AAAA"));
+  } finally { await reader.return?.(); }
+  await assertReaderReleased(adapter);
+});
+
+test("collection before pinning rejects even with a shared first chunk and leaves no protection", async () => {
+  const { adapter, project, write } = await separateProjects();
+  const protect = adapter.protect.bind(adapter);
+  adapter.protect = async (...args) => {
+    adapter.protect = protect;
+    await write("aaaaBBBB");
+    await write("ccccCCCC");
+    await adapter.collect();
+    await protect(...args);
+  };
+  const reader = project.stream("file")[Symbol.asyncIterator]();
+  try { await assert.rejects(reader.next(), { code: "corrupt" }); }
+  finally { await reader.return?.(); }
+  await assertReaderReleased(adapter);
+});
+
+test("a failed pin reply or missing file leaves no project reader behind", async () => {
+  const { adapter, project } = await separateProjects();
+  const protect = adapter.protect.bind(adapter);
+  adapter.protect = async (...args) => {
+    adapter.protect = protect;
+    await protect(...args);
+    throw new Error("lost pin reply");
+  };
+  await assert.rejects(project.stream("file")[Symbol.asyncIterator]().next(), /lost pin reply/);
+  assert.deepEqual(await adapter.listProtections(), []);
+  await assert.rejects(project.stream("missing")[Symbol.asyncIterator]().next(), { code: "not_found" });
+  assert.deepEqual(await adapter.listProtections(), []);
+});
+
 test("slow publication permits local edits and acknowledges only its captured revision", async () => {
   const { project, remote } = await fixture();
   await project.commit([{ type: "put", key: "doc", data: bytes("one") }]);
@@ -175,4 +242,174 @@ test("migration tokens are own data properties even when named __proto__", async
   await project.commit([{ type: "put", key: "doc", data: bytes("two") }], { migrationToken: "__proto__" });
   assert.equal((await project.status()).versions.length, 1);
   assert.equal(new TextDecoder().decode(await project.read("doc")), "one");
+});
+
+test("commit honors inherited settings and rejects an inherited abort before touching a stream", async () => {
+  const { project } = await fixture();
+  const controller = new AbortController();
+  let signals = 0, labels = 0, tokens = 0;
+  class Settings {
+    get signal() { signals++; return controller.signal; }
+    get label() { return "change-" + ++labels; }
+    get migrationToken() { return "token-" + ++tokens; }
+  }
+  const status = await project.commit([], new Settings());
+  controller.abort();
+  let pulled = false;
+  async function* source() { pulled = true; yield bytes("x"); }
+  await assert.rejects(project.commit([{ type: "put", key: "doc", data: source() }], new Settings()), { name: "AbortError" });
+  assert.equal(pulled, false);
+  assert.equal(signals, 2);
+  assert.equal(status.versions[0]?.label, "change-1");
+  assert.equal(await project.migrationProgress("token-1"), status.currentVersionId);
+});
+
+test("project captures inherited change fields once and snapshots bytes and metadata at submission", async () => {
+  const { project } = await fixture();
+  const data = bytes("abcd"), edit = bytes("X"), metadata = { tag: "original" };
+  const reads = new Set<string>();
+  function once<T>(field: string, value: T): T {
+    assert.ok(!reads.has(field), field);
+    reads.add(field);
+    return value;
+  }
+  class Put {
+    get type() { return once("type", "put" as const); }
+    get key() { return once("key", "doc"); }
+    get data() { return once("put", data); }
+    get metadata() { return once("metadata", metadata); }
+    get contentType() { return once("contentType", "text/plain"); }
+  }
+  class Range {
+    readonly type = "replaceRange";
+    key = "doc";
+    get offset() { return once("offset", 1); }
+    get data() { return once("range", edit); }
+  }
+  const commit = project.commit([new Put(), new Range()]);
+  data.fill(0);
+  edit.fill(0);
+  metadata.tag = "later";
+  await commit;
+  assert.deepEqual(await project.read("doc"), bytes("aXcd"));
+  const [file] = await project.listFiles();
+  assert.equal(file?.contentType, "text/plain");
+  assert.equal(file?.metadata?.tag, "original");
+});
+
+test("project admission counts repeated puts and ranges before copying a batch", async () => {
+  const { project } = await fixture();
+  const data = new Uint8Array(1024 * 1024);
+  class Put {
+    readonly type = "put";
+    key = "asset";
+    get data() { return data; }
+  }
+  let pulled = false;
+  async function* source() { pulled = true; yield data; }
+  const metadata = { get unexpected(): string { throw new Error("copied before admission"); } };
+  await assert.rejects(project.commit([
+    { type: "put", key: "stream", data: source(), metadata },
+    ...Array.from({ length: 64 }, () => new Put()),
+    { type: "replaceRange", key: "asset", offset: 0, get data() { return data; } },
+  ]), { code: "backpressure" });
+  assert.equal(pulled, false);
+  const remove = { type: "delete" as const, key: "unused" };
+  await assert.rejects(project.commit(Array.from({ length: 65_537 }, () => remove)), { code: "backpressure" });
+  await project.commit(Array.from({ length: 512 }, () => remove));
+  assert.equal((await project.status()).versions.length, 1);
+});
+
+test("projects share adapter bytes and release queued aborts but hold active work until settlement", async () => {
+  const { project, adapter } = await fixture();
+  const other = await BrowserProject.open(new ContentStore(adapter), { projectId: "other" });
+  const gate = adapter.pauseHeadReads();
+  const active = new AbortController();
+  const queued = new AbortController();
+  const put = { type: "put" as const, key: "doc", data: bytes("x") };
+  const running = assert.rejects(project.commit([put], { signal: active.signal }), { name: "AbortError" });
+  await gate.entered;
+  const waiting = assert.rejects(project.commit([put], { signal: queued.signal }), { name: "AbortError" });
+  // Fail capture at the exact boundary without allocating the full snapshot.
+  const data = new Uint8Array(1024 * 1024);
+  const probe = (remaining: number) => other.commit([
+    { ...put, data: new Uint8Array(), metadata: { get check(): string { throw new Error("admitted"); } } },
+    ...Array.from({ length: 63 }, () => ({ ...put, data })),
+    { ...put, data: data.subarray(0, data.length - remaining) },
+  ]);
+  try {
+    await assert.rejects(probe(1), { code: "backpressure" });
+    queued.abort();
+    await assert.rejects(probe(1), /admitted/);
+    active.abort();
+    await assert.rejects(probe(0), { code: "backpressure" });
+  } finally {
+    active.abort();
+    queued.abort();
+    gate.resume();
+    await Promise.all([running, waiting]);
+  }
+  await assert.rejects(probe(0), /admitted/);
+  await other.commit([put]);
+  assert.deepEqual(await other.read("doc"), put.data);
+});
+
+test("empty project commits bound cancelled queue entries and recover after drain", async () => {
+  const { project } = await fixture();
+  const cancelled = Array.from({ length: 256 }, () => {
+    const controller = new AbortController();
+    const done = assert.rejects(project.commit([], { signal: controller.signal }), { name: "AbortError" });
+    controller.abort();
+    return done;
+  });
+  await assert.rejects(project.commit([]), { code: "backpressure" });
+  await Promise.all(cancelled);
+  await project.commit([]);
+  assert.equal((await project.status()).versions.length, 1);
+});
+
+test("foreign byte views are charged and captured like local project and stage inputs", async () => {
+  const { project, store } = await fixture();
+  const view: Uint8Array = runInNewContext("new Uint8Array(1024 * 1024)");
+  const put = { type: "put", key: "k", data: view } as const;
+  const metadata = { get unexpected(): never { throw new Error("copied before admission"); } };
+  await assert.rejects(project.commit([
+    { ...put, data: new Uint8Array(), metadata }, ...Array.from({ length: 65 }, () => put),
+  ]), { code: "backpressure" });
+  const small = view.subarray(0, 1);
+  small[0] = 7;
+  const saving = project.commit([{ ...put, data: small }]);
+  const staging = store.stage(small);
+  small[0] = 9;
+  await saving;
+  assert.deepEqual(await project.read("k"), Uint8Array.of(7));
+  const staged = await staging;
+  assert.deepEqual(await store.readRange(staged.content), Uint8Array.of(7));
+  await store.adapter.releaseStage(staged.stageId);
+  async function* foreignChunks() { yield small; }
+  await project.commit([{ ...put, data: foreignChunks() }]);
+  assert.deepEqual(await project.read("k"), Uint8Array.of(9));
+});
+
+test("stream read failure remains primary if releasing the revision fails", async () => {
+  const { adapter, project } = await separateProjects();
+  const read = new Error("read failed");
+  const unpin = new Error("unpin failed");
+  adapter.getChunk = async () => { throw read; };
+  const protect = adapter.protect.bind(adapter);
+  adapter.protect = async (...args) => {
+    if (!args[1].length) {
+      adapter.protect = protect;
+      throw unpin;
+    }
+    await protect(...args);
+  };
+  await assert.rejects(project.stream("file")[Symbol.asyncIterator]().next(), error => {
+    assert.ok(error instanceof AggregateError);
+    assert.deepEqual(error.errors, [read, unpin]);
+    assert.equal(error.cause, read);
+    return true;
+  });
+  await project.close();
+  assert.deepEqual(await adapter.listProtections(), []);
 });

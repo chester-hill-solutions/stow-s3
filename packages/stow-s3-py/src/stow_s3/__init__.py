@@ -2,8 +2,8 @@
 
 A session is a disposable, fully isolated S3 endpoint. It starts a native server
 as a child process, reports the endpoint and credentials over a versioned
-readiness channel rather than on stdout, and guarantees the server is gone when
-the session closes.
+readiness channel rather than on stdout, and attempts bounded server shutdown
+when the session closes.
 
     from stow_s3 import with_session
 
@@ -99,6 +99,7 @@ __all__ = [
     "export_workspace_checkpoint",
     "handoff_workspace",
     "import_workspace_checkpoint",
+    "list_workspaces",
     "open_session",
     "parse_ready_message",
     "prepare_workspace",

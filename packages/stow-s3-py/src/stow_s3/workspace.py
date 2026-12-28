@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import selectors
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
@@ -10,6 +12,7 @@ from pathlib import Path
 from .bin import require_stow_binary
 
 WorkspaceJSON = dict[str, object]
+_MAX_OUTPUT_BYTES = 16 * 1024 * 1024
 
 
 class WorkspaceCommandError(RuntimeError):
@@ -23,6 +26,37 @@ class WorkspaceCommandError(RuntimeError):
         self.stderr = stderr
 
 
+def _capture_workspace(argv: list[str]) -> subprocess.CompletedProcess[str]:
+    """Drain both pipes concurrently, limiting each independently in bytes."""
+    streams = {"stdout": bytearray(), "stderr": bytearray()}
+    with selectors.DefaultSelector() as ready, subprocess.Popen(
+        argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    ) as child:
+        try:
+            ready.register(child.stdout, selectors.EVENT_READ, "stdout")
+            ready.register(child.stderr, selectors.EVENT_READ, "stderr")
+            while ready.get_map():
+                for key, _ in ready.select():
+                    target = streams[key.data]
+                    block = os.read(key.fd, min(65536, _MAX_OUTPUT_BYTES + 1 - len(target)))
+                    if not block:
+                        ready.unregister(key.fd)
+                    elif len(target) + len(block) > _MAX_OUTPUT_BYTES:
+                        raise ValueError(f"workspace {key.data} exceeds limit")
+                    else:
+                        target.extend(block)
+            status = child.wait()
+        except BaseException:
+            # Popen.__exit__ closes both pipes and reaps even on overflow or cancellation.
+            child.kill()
+            raise
+    return subprocess.CompletedProcess(
+        argv, status,
+        stdout=streams["stdout"].decode() if status == 0 else "",
+        stderr=streams["stderr"].decode(errors="replace"),
+    )
+
+
 def _run_workspace_command(*args: str) -> subprocess.CompletedProcess[str]:
     """Run a workspace CLI command directly, without a shell, and check it succeeded.
 
@@ -32,12 +66,7 @@ def _run_workspace_command(*args: str) -> subprocess.CompletedProcess[str]:
     """
 
     command = ("workspace", *args)
-    result = subprocess.run(
-        [require_stow_binary().path, *command],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+    result = _capture_workspace([require_stow_binary().path, *command])
     if result.returncode != 0:
         raise WorkspaceCommandError(command, result.returncode, result.stderr)
     return result
@@ -54,7 +83,11 @@ def _decode_workspace_json(raw: str) -> WorkspaceJSON:
 
 
 def _read_workspace_json(path: str) -> WorkspaceJSON:
-    return _decode_workspace_json(Path(path).read_text())
+    with Path(path).open("rb") as document:
+        data = document.read(_MAX_OUTPUT_BYTES + 1)
+    if len(data) > _MAX_OUTPUT_BYTES:
+        raise ValueError("workspace document exceeds limit")
+    return _decode_workspace_json(data.decode())
 
 
 def run_workspace_command(*args: str) -> WorkspaceJSON:

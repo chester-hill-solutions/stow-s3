@@ -1,0 +1,158 @@
+namespace stow_blood;
+
+/// Refuse payload reads by inode, leaving registry and index I/O untouched.
+priv layer WcDenyPayload(inode: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn read_some_max(fd: std.os.Fd, mut into: std.bytes.Bytes, maximum: u64) -> u64 fails { std.sys.IoError } {
+        if std.sys.Fs.stat_fd(fd)?.inode == inode { fail std.sys.io(.Denied, "payload read before admission") }
+        std.sys.Fs.read_some_max(fd, mut into, maximum)?
+    }
+    fn read_at(fd: std.os.Fd, offset: u64, length: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        if std.sys.Fs.stat_fd(fd)?.inode == inode { fail std.sys.io(.Denied, "payload read before admission") }
+        std.sys.Fs.read_at(fd, offset, length, mut into)?
+    }
+    ..
+}
+
+test "checkpoint admission rejects size and count before reading any payload" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-admit-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = std.r#test.TempDir.path(temp)
+        let registry = "${base}/registry"
+        let root = "${base}/owner"
+        let wid = "workspace"
+        let created = "2026-01-01T00:00:00Z"
+        assert ws_write_stow_identity(root, wid, "workspace", created, 0, true)
+        let record = ws_record_json_full(wid, root, root, "workspace", registry, created, created, 0, 1024, 8, 0, 0, true, 1279)
+        assert ws_write(ws_record_path(registry, wid), std.bytes.of_str(record))
+        assert ws_write("${root}/note", b"payload")
+        let inode = std.sys.Fs.lstat("${root}/note")?.inode
+        let args = std.bytes.of_str(r#"{"request_key":"probe"}"#)
+        provide { WcDenyPayload(inode) } {
+            let denied = mcpwc_create_or_resolve(registry, wid, 1024, 10, 0, std.json.Cursor.new(args), false)
+            assert denied.contains("scan checkpoint inputs failed")
+            let size = mcpwc_create_or_resolve(registry, wid, 1, 10, 0, std.json.Cursor.new(args), false)
+            assert size.contains("checkpoint bytes exceed limit 1")
+            provide { std.sys.Stdio.Capture } {
+                assert !ws_checkpoint_cmd(["--registry-dir", registry.clone(), "--id", wid.clone(), "--max-bytes", "1"], 0)
+                assert std.sys.Stdio.Capture.stderr_text()?.contains("checkpoint bytes exceed limit 1")
+            }
+            let limited = ws_record_json_full(wid, root, root, "workspace", registry, created, created, 0, 1024, 8, 1, 0, true, 1279)
+            assert ws_write(ws_record_path(registry, wid), std.bytes.of_str(limited))
+            let retention = mcpwc_create_or_resolve(registry, wid, 1024, 10, 0, std.json.Cursor.new(args), false)
+            assert retention.contains("checkpoint byte limit exceeded")
+            provide { std.sys.Stdio.Capture } {
+                assert !ws_checkpoint_cmd(["--registry-dir", registry.clone(), "--id", wid.clone(), "--portable"], 0)
+                assert std.sys.Stdio.Capture.stderr_text()?.contains("checkpoint byte limit exceeded")
+            }
+            assert ws_write("${root}/second", b"b")
+            let count = mcpwc_create_or_resolve(registry, wid, 1, 1, 0, std.json.Cursor.new(args), false)
+            assert count.contains("checkpoint files exceed limit 1")
+        }
+    }
+}
+
+/// Change the name after bytes were delivered from the opened descriptor.
+/// The log is outside the workspace and records only nonempty source reads.
+priv fn wc_observe_read(fd: std.os.Fd, n: u64, inode: u64, root: str, change: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    if n == 0 || std.sys.Fs.stat_fd(fd)?.inode != inode { return }
+    let log = "${root}/../reads"
+    let prior = std.sys.Fs.read_text(log) ?? ""
+    std.sys.write_text(log, "${prior}x")?
+    if prior != "" { return }
+    match change {
+        "growth" => std.sys.write_text("${root}/note", "payload+")?,
+        "rename" => std.sys.Fs.rename("${root}/../replacement", "${root}/note")?,
+        "link" => {
+            let dir = std.os.DirFd.open_dir_nofollow(root) ?? fail std.sys.io(.Invalid, "test directory")
+            defer std.os.DirFd.close_quiet(move dir)
+            dir.link_at_bytes(b"note", dir, b"link", 0) ?? fail std.sys.io(.Invalid, "test hard link")
+        },
+        _ => {},
+    }
+}
+
+priv layer WcObservePayload(inode: u64, root: str, change: str): std.sys.Fs needs { std.sys.Fs, std.os.Libc } {
+    fn read_some_max(fd: std.os.Fd, mut into: std.bytes.Bytes, maximum: u64) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Fs.read_some_max(fd, mut into, maximum)?
+        wc_observe_read(fd, n, inode, root, change)?
+        n
+    }
+    fn read_at(fd: std.os.Fd, offset: u64, length: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let n = std.sys.Fs.read_at(fd, offset, length, mut into)?
+        wc_observe_read(fd, n, inode, root, change)?
+        n
+    }
+    ..
+}
+
+test "checkpoint CLI and MCP share portable measurements and refuse growth rename and link races" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc, ExclusiveRename } {
+        for cli in [true, false] {
+            for change in ["growth", "rename", "link", "stable"] {
+                let temp = std.r#test.TempDir.with_prefix("stow-capture-")?
+                defer std.r#test.TempDir.close_quiet(move temp)
+                let base = std.r#test.TempDir.path(temp)
+                let registry = "${base}/registry"
+                let root = "${base}/owner"
+                let wid = "workspace"
+                let created = "2026-01-01T00:00:00Z"
+                assert ws_write_stow_identity(root, wid, "workspace", created, 0, true)
+                let record = ws_record_json_full(wid, root, root, "workspace", registry, created, created, 0, 1024, 8, 0, 0, true, 1279)
+                assert ws_write(ws_record_path(registry, wid), std.bytes.of_str(record))
+                assert ws_write("${root}/note", b"payload")
+                assert ws_write("${base}/replacement", b"payload")
+                let inode = std.sys.Fs.lstat("${root}/note")?.inode
+                let stable = change == "stable"
+                provide { WcObservePayload(inode, root, change), std.sys.Stdio.Capture } {
+                    if cli {
+                        let argv: Vec<str> = ["--registry-dir", registry.clone(), "--id", wid.clone(), "--portable", "--max-bytes", "7", "--request-key", "probe", "--timeout", "10s"]
+                        assert ws_checkpoint_cmd(argv, 0) == stable
+                        if !stable { assert std.sys.Stdio.Capture.stderr_text()?.contains("workspace_changed") }
+                    } else {
+                        let args = std.bytes.of_str(r#"{"request_key":"probe"}"#)
+                        let reply = mcpwc_create_or_resolve(registry, wid, 7, 10, 0, std.json.Cursor.new(args), false)
+                        if stable { assert reply.contains("committed") } else { assert reply.contains("workspace_changed") }
+                    }
+                }
+                let reads = std.sys.Fs.read_text("${base}/reads")?
+                assert reads == (if stable { "xx" } else { "x" })
+                let entries = std.sys.Fs.list("${registry}/checkpoints") ?? []
+                assert entries.len() == (if stable { 1u64 } else { 0u64 })
+            }
+        }
+    }
+}
+
+test "checkpoint admission counts portable payloads before either source is read" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-portable-admit-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = std.r#test.TempDir.path(temp)
+        let registry = "${base}/registry"
+        let root = "${base}/owner"
+        let wid = "workspace"
+        let created = "2026-01-01T00:00:00Z"
+        assert ws_write_stow_identity(root, wid, "workspace", created, 0, true)
+        let record = ws_record_json_full(wid, root, root, "workspace", registry, created, created, 0, 1024, 8, 7, 0, true, 1279)
+        assert ws_write(ws_record_path(registry, wid), std.bytes.of_str(record))
+        assert ws_write("${root}/note", b"payload")
+        assert ws_write("${root}/.stow/buckets/secondary/other", b"b")
+        let args = std.bytes.of_str(r#"{"request_key":"probe"}"#)
+        for source in ["note", ".stow/buckets/secondary/other"] {
+            let inode = std.sys.Fs.lstat("${root}/${source}")?.inode
+            provide { WcDenyPayload(inode) } {
+                let count = mcpwc_create_or_resolve(registry, wid, 7, 1, 0, std.json.Cursor.new(args), false)
+                assert count.contains("checkpoint files exceed limit 1")
+                let size = mcpwc_create_or_resolve(registry, wid, 7, 2, 0, std.json.Cursor.new(args), false)
+                assert size.contains("checkpoint bytes exceed limit 7")
+                let retention = mcpwc_create_or_resolve(registry, wid, 8, 2, 0, std.json.Cursor.new(args), false)
+                assert retention.contains("checkpoint byte limit exceeded")
+                provide { std.sys.Stdio.Capture } {
+                    assert !ws_checkpoint_cmd(["--registry-dir", registry.clone(), "--id", wid.clone(), "--portable", "--max-files", "1", "--max-bytes", "7"], 0)
+                    assert std.sys.Stdio.Capture.stderr_text()?.contains("checkpoint files exceed limit 1")
+                }
+            }
+        }
+    }
+}

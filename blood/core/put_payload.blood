@@ -1,0 +1,96 @@
+/// An admitted payload owns its bytes through PUT preparation.
+/// There is no constructor taking a digest and no mutable byte view. Taking
+/// ownership of the vector also discards any digest cached for this value.
+namespace stow_blood;
+
+pub struct PutPayload {
+    priv data: Vec<u8>,
+    priv digest: Option<[u8; 32]> = .None,
+}
+
+pub fn PutPayload.new(move data: Vec<u8>) -> PutPayload { PutPayload { data } }
+pub fn PutPayload.len(body: PutPayload) -> u64 { body.data.len() }
+pub fn PutPayload.view_of(body: PutPayload) -> [u8] { body.data.view_of() }
+pub fn PutPayload.into_vec(move body: PutPayload) -> Vec<u8> { move body.data }
+
+/// Hash the caller's immutable view on demand. Keep bytes only after the
+/// consumer has accepted them and indicated it needs an owned payload.
+pub fn PutPayload.admit<T, E>(bytes: [u8], check: (() -> [u8; 32]) -> Result<(T, bool), E>) -> Result<(T, PutPayload), E> {
+    let digest: Option<[u8; 32]> = .None
+    let (value, keep) = check(|| -> [u8; 32] { payload_digest(bytes, mut digest) })?
+    let body = if keep { PutPayload { data: bytes.to_vec(), digest } } else { PutPayload.new([]) }
+    .Ok((value, body))
+}
+
+pub fn PutPayload.sha256(mut body: PutPayload) -> [u8; 32] {
+    payload_digest(body.data, mut body.digest)
+}
+
+priv fn payload_digest(bytes: [u8], mut cached: Option<[u8; 32]>) -> [u8; 32] {
+    if cached is .Some(digest) { return digest }
+    let digest = std.crypto.sha256(bytes)
+    cached = .Some(digest)
+    digest
+}
+
+priv struct PutDigests {
+    md5: [u8; 16],
+    checksum: Result<(str, str), StoreError>,
+}
+
+/// The bytes and options cannot change after hashing. Preparation observes
+/// no store state. Quotas and conditions are checked during publication.
+pub struct PreparedPut {
+    priv body: PutPayload,
+    priv opts: PutOptions,
+    priv digests: PutDigests,
+}
+
+pub fn prepare_put(move data: Vec<u8>, move opts: PutOptions) -> PreparedPut {
+    PutPayload.prepare(PutPayload.new(move data), move opts)
+}
+
+pub fn PutPayload.prepare(move body: PutPayload, move opts: PutOptions) -> PreparedPut {
+    let digests = PutDigests {
+        md5: std.crypto.md5(body.data),
+        checksum: put_checksum(opts.compute_checksum, opts.checksum_algorithm, opts.checksum_value, body.data, body.digest),
+    }
+    PreparedPut { body, opts, digests }
+}
+
+pub fn PreparedPut.md5(put: PreparedPut) -> [u8; 16] { put.digests.md5 }
+
+pub fn put_prepared_object(mut s: StoreState, bucket: str, key: str, move put: PreparedPut) -> Result<ObjectMeta, StoreError> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let PreparedPut { body, opts, digests } = move put
+    commit_put(mut s, bucket, key, move body.data, opts, .Some(digests))
+}
+
+priv struct VersionDigest {
+    bucket: str,
+    key: str,
+    version: str,
+    digest: [u8; 32],
+}
+
+/// Only this combined path can reuse a request hash for publication: no
+/// caller can edit StoreState between installing the bytes and staging them.
+/// A save replay can return an earlier version, so it does not carry a hash.
+pub fn publish_prepared_object(mut s: StoreState, bucket: str, key: str, move put: PreparedPut) -> Result<ObjectMeta, StoreError> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let signed: Option<[u8; 32]> = if put.opts.request_key == "" { put.body.digest } else { .None }
+    let meta = put_prepared_object(mut s, bucket, key, move put)?
+    let proof: Option<VersionDigest> = match signed {
+        .Some(digest) => .Some(VersionDigest {
+            bucket: bucket.clone(), key: key.clone(), version: meta.version_id.clone(), digest,
+        }),
+        .None => .None,
+    }
+    persist_version(mut s, proof)?
+    .Ok(move meta)
+}
+
+priv fn publication_digest(obj: ObjectEntry, proof: Option<VersionDigest>) -> str {
+    if proof is .Some(p) && p.bucket == obj.meta.bucket && p.key == obj.meta.key && p.version == obj.meta.version_id {
+        return std.enc.hex_str(p.digest)
+    }
+    std.enc.hex_str(std.crypto.sha256(obj.data))
+}

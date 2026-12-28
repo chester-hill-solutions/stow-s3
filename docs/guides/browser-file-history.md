@@ -6,6 +6,11 @@ A stage is a saved version of one file.
 Your application supplies networking and credentials.
 The browser API does not run an HTTP S3 server.
 
+**Version scope:** The limits below apply to the SDK built from this checkout.
+Check your SDK version before relying on them. The published 0.4.4 package
+predates these changes, and the [RC5 native download](../releases/v0.5.0-rc.5.md)
+does not update your JavaScript client.
+
 ## Opening and editing
 
 Start with an open browser store and a host-configured AWS SDK `S3Client`:
@@ -31,8 +36,11 @@ const status = await files.sync("notes.md");
 // status.pending is false only after the selected version is confirmed remotely.
 ```
 
-`read()` returns local bytes without a network request.
-On a miss, it fetches the remote object and records its ETag for later writes.
+When a history record exists, `read()` reads the selected local revision.
+If the record is absent, even after earlier edits, `read()` tries to fetch
+the remote object and start a new history with its bytes and ETag.
+If you expected local history, preserve the store and your draft before
+calling `read()`.
 `save()` makes no network request. A new offline file expects the remote key to be absent.
 Sync reports a conflict if that key already exists.
 
@@ -44,8 +52,46 @@ Sync reports a conflict if that key already exists.
 - the confirmed remote ETag;
 - whether an uncertain write needs reconciliation.
 
-Wait for the save promise before marking an edit as saved.
-The application owns unsaved input buffers.
+## Pacing saves
+
+Wait for the save promise before marking that edit as saved. If the editor
+has changed again, keep the newer draft marked as unsaved. Use the edit
+sequence or request identity to match a completion. The user may have
+typed the same text twice with a different edit in between. Disable Undo,
+Redo, Sync and remote adoption while a draft is unsaved. Keep editing
+disabled until the first read finishes.
+
+`save()` and `saveReceipt()` share **64 MiB and 256 saves** in progress or
+waiting across all histories and buckets on the same `BrowserEmbeddedStow`
+object. The SDK counts the visible input bytes each time, even if two saves
+use the same view. An empty save still needs one slot. A full queue rejects
+with `EmbeddedStowError` code `backpressure` before copying the input.
+Wait for outstanding work to settle before trying again. A single file over
+64 MiB cannot fit this queue; consider a [streamed project put](browser-project-storage.md#sizing-a-commit).
+
+Both methods copy admitted bytes and options at submission. Use
+`saveReceipt()` when you already have the draft and need only the version
+and status. It skips reading the committed file back:
+
+```ts
+const draftBytes = new TextEncoder().encode("Second draft");
+const { version, status: saved } = await files.saveReceipt("notes.md", draftBytes);
+```
+
+`maxVersions` controls committed history. The underlying browser store and
+IndexedDB adapter also check their own pending write limits. Their
+`quota_exceeded` can mean pending work, a batch too large to fit, or a
+storage quota. Allow room for both the stage and its state record.
+
+For autosave, wait for the active save before encoding the next draft.
+If only the latest draft matters, replace the pending draft as the user
+types. If every edit must be retained for undo, bound the number of
+pending drafts and their encoded bytes. When the queue fills, pause
+editing at the end of composition or provide another bounded way to
+preserve edits. Making a field read-only mid-composition can save part
+of a word. Your application controls that pause.
+
+## Retained stages
 
 `maxVersions` defaults to 50 and must be at least 2.
 A save after undo removes the redo branch. Stages beyond the retention limit are released.
@@ -55,9 +101,18 @@ if it differs from the last confirmed remote stage.
 ## Commit and recovery contract
 
 `BrowserEmbeddedStow.writeBatch()` commits the stage bytes, cursor, retention changes and state record in one transaction.
-WASM quota or IndexedDB failures restore the previous committed state.
-A save resolves only after the durable commit.
-Invalid or missing history records cause an error; Stow does not fetch remote data over local edits.
+If quota or persistence prevents a commit, the store tries to restore its
+last committed snapshot. If restoration fails, stop using that instance
+and reopen the store.
+
+Keep the draft when a save fails. A save resolves only after commit, but
+`save()` can fail while reading back a version it already committed.
+If the outcome is unclear, check the selected version and retained history
+before submitting the draft again. Repeating a committed save creates a
+new version and may displace an undo point.
+
+A malformed record fails to load. If a record refers to missing revision
+bytes, reading that revision fails. Neither error triggers a remote fetch.
 
 Before uploading, sync persists the selected revision, remote condition and a random receipt.
 It uses `If-Match` for existing files or `If-None-Match: *` for new files.
@@ -75,13 +130,18 @@ Sync resolves that attempt before uploading a later stage.
 Sync skips intermediate stages that have not been attempted.
 
 A `FileHistoryError` with code `conflict` preserves local stages.
-Call `adoptRemote()` to add the current remote bytes as a confirmed stage.
+Before calling `adoptRemote()`, export any redo versions and older edits
+you need. Adoption appends the remote bytes after the selected version
+as a confirmed stage. It drops the redo branch and can evict older versions
+to meet the retention limit.
 Undo can then select a retained local edit. Its next sync uses the newly observed remote ETag.
 Resolve an uncertain attempt with `sync()` before adoption.
 Remote deletions cannot currently be adopted; retain or export local data.
 
-Operations run in arrival order across history instances sharing a store and history bucket.
-Wait for operations, then close the store and WASM host through their own APIs.
+Instances sharing a store and history bucket serialize local edits.
+Sync calls run in a separate queue. A local edit can finish during an
+upload and remain pending. Await both editing and sync operations before
+closing the store and WASM host through their own APIs.
 Do not edit the dedicated history bucket outside this API.
 Keep the namespace's remote endpoint and account configuration stable.
 
@@ -135,30 +195,37 @@ competing tabs, lost remote responses, failed acknowledgements, and conflicting
 writers. The local suite uses a private native S3 fixture; the direct-provider
 CORS case runs only in the live profile.
 
-With an authenticated Railway CLI, run `npm run test:browser:railway`. The runner
-defaults to the existing `stow-conformance` bucket in `stow-conformance-scratch`.
-Other Railway resources can be selected with `--project`, `--environment` and
-`--bucket` IDs. Retrieve/build source artifacts before invoking it; CI performs
-these build steps explicitly.
+Run the live profile only with authorization for a dedicated disposable
+bucket and exclusive control of its CORS configuration. Save the full
+rule set first. Check the effective endpoint, account and bucket before
+starting: `STOW_BROWSER_REMOTE_CONFIG` supplies credentials and the target
+in place of the Railway CLI lookup, even if you pass project or bucket IDs.
+The runner can change CORS before it prints the bucket name.
 
-The runner keeps bucket credentials in a temporary mode-0600 file and supplies
-them to the host process. Browser direct-access tests receive scoped 60-second
-presigned requests, with conditional and metadata headers included in the
-signature. Each run uses a fresh `stow-browser-tests/<UUID>/` prefix. Only objects
-under that prefix are removed; cleanup reads the prefix back to verify it is empty.
+For CLI lookup, authenticate the Railway CLI and verify the default
+`stow-conformance` bucket in `stow-conformance-scratch` or select
+`--project`, `--environment` and `--bucket` IDs. Prepare the build artifacts
+first, then run `bun run test:browser:railway` from the package directory.
 
-Direct tests temporarily add a CORS rule for `http://127.0.0.1:4180`, with explicit
-conditional/metadata headers and exposed ETag/receipt fields. Railway requires a
-positive CORS cache age. The runner verifies OPTIONS and PUT responses before starting Chromium. It removes its own rule
-afterward, preserves unrelated rules, and waits for removal to appear on readback.
-Credentials are removed even when qualification fails. Live traces are disabled
-and signed URLs are redacted from browser diagnostics.
+The runner writes a temporary mode-0600 credentials file for the host.
+The browser receives scoped 60-second presigned requests. The fresh
+`stow-browser-tests/<UUID>/` prefix limits object cleanup only. Adding
+the rule for `http://127.0.0.1:4180` replaces the bucket-wide CORS
+configuration. Cleanup reads the current rules and may replace or delete
+the configuration. Concurrent changes can be lost. Readback checks only
+that the run's rule ID is absent.
 
-Browser reports are written to `.cache/browser-test-results/`; redacted live
-receipts live separately in `.cache/browser-live-receipts/` so a concurrent local
-browser run cannot erase them. A filtered diagnostic run is labelled
-`partial-pass`, and setup/cleanup failures produce a nonzero exit. A provider
-receipt records the testing bucket, run ID, selected tests and cleanup outcomes;
+Check the process exit and the run-specific receipt in
+`.cache/browser-live-receipts/`. Even a `passed` test can have cleanup
+errors. Require exit zero and `cleaned`, `corsRestored` and
+`credentialsRemoved` all true. Compare the full rules with your saved
+copy, verify the prefix is empty and confirm the temporary credentials
+file is gone. After failure or interruption, reconcile all three even
+if no receipt exists. The runner attempts to remove its temporary copy;
+you remain responsible for any input credentials file.
+
+Browser reports go to `.cache/browser-test-results/`. A filtered success
+is a `partial-pass`. The live receipt covers the selected Chromium tests;
 it does not certify the optional large workload or other browsers.
 
 The normal CI workflow runs Chromium against a private fixture. The manual

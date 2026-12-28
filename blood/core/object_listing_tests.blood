@@ -1,0 +1,51 @@
+namespace stow_blood;
+
+test "local pages copy only selected descriptors and count one distinct successor" {
+    let opts = ListOptions.default()
+    opts.prefix = "a/"
+    opts.delimiter = "/"
+    opts.max_keys = 2
+    let window = object_window(opts)
+    for i in 0..2000 {
+        window_offer(mut window, opts, "a/c/${i}", i)
+        assert window.keys.len() < 6
+    }
+    window_offer(mut window, opts, "unrelated", 2000)
+    window_offer(mut window, opts, "a/b", 2001)
+    let page = window_page(move window, opts, false) { i =>
+        assert i == 2001
+        let meta = empty_meta()
+        meta.key = "a/b"
+        meta
+    }
+    assert page.key_count == 2 && !page.is_truncated && page.next_continuation_token == ""
+    assert page.objects.len() == 1 && page.objects[0].key == "a/b"
+    assert page.common_prefixes == ["a/c/"]
+}
+
+test "a local cursor folds interleaved names across multiple windows" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let s = new_state("memory", "")
+        create_bucket(mut s, "bucket")?
+        let opts = ListOptions.default()
+        opts.max_keys = 2
+        opts.prefix = "dir/"
+        opts.delimiter = "/"
+        opts.start_after = "dir/0"
+        for key in ["zip", "dir/z", "dir/y/0", "dir/b/1", "dir/c", "dir/b/0", "dir/y/1",
+            "dir/e", "dir/j", "dir/a", "dir/y/4", "dir/0", "dir/0/end", "dir/a0", "dir/1"] {
+            let _ = put_object(mut s, "bucket", key, std.bytes.of_str(key), PutOptions.default())?
+        }
+        let count: u64 = 0
+        for marker in ["dir/1", "dir/a0", "dir/c", "dir/j", ""] {
+            let page = list_objects(s, "bucket", opts)?
+            assert page.is_truncated == (marker != "")
+            assert page.next_continuation_token == marker
+            assert page.key_count == 2
+            for item in page.objects { assert item.etag == etag_for(std.bytes.of_str(item.key)) }
+            count += page.key_count
+            opts.continuation_token = page.next_continuation_token.clone()
+        }
+        assert count == 10
+    }
+}

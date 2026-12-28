@@ -27,6 +27,11 @@ bytes. Workspace removal already takes the matching workspace exclusion before
 its callback. Capture continues to use separate locks and is not blocked by a
 saved-view attachment. Readers never acquire the registry/capture gate afterward.
 
+In a mixed MCP session, an independent checkpoint tool can try the registry
+and capture gates without waiting. Contention returns `unavailable` to the
+tool. Neither a refusal nor a successful capture releases the saved view.
+Use `--resources-only` to exclude those operations from the session.
+
 These are ephemeral OS leases, independent of durable recovery holds. They consume
 no recovery journal rows; process death releases them. Every reader has a fixed
 absolute lifetime, default/max five minutes (callers may narrow it). An expiry
@@ -90,7 +95,11 @@ literal paths. Unsupported safe-open/lock platforms refuse.
 
 `--workspace-files --checkpoint-id CHECKPOINT_ID` selects this saved view instead
 of the mutable file view. It still requires `--workspace-id` and registry. Existing
-flags/defaults are unchanged; `--resources-only` still advertises no tools/prompts.
+flags/defaults are unchanged; `--resources-only` advertises no tools/prompts
+and refuses direct `tools/call` requests. For a saved view, the five-minute
+lease starts before the first lock acquisition. Idle stdio and HTTP sessions
+release their leases without waiting for another request. A request timeout
+can shorten a read but cannot extend the lease.
 The selected profile refuses `--browser`; no W25 UI work is included. Normal mode
 may retain the existing checkpoint tools, without adding a file/range tool.
 
@@ -113,6 +122,19 @@ no separate directory observation cache or cursor journal. Continuations advance
 by the actual encoded page count, at most 100 entries and 256 KiB for the complete
 encoded MCP result. The existing eight-read admission and min(timeout,10s) deadline
 apply, further narrowed by the reader expiry. No empty nonterminal page is valid.
+
+The native server checks for cancellation between read blocks, including
+closed stdio output and a pending HTTP shutdown signal. It dispatches one
+request at a time, so a later MCP cancellation notification cannot interrupt
+an active read. The request deadline applies through the first stdio write
+or HTTP response handoff. The reactor exposes no first-byte callback.
+
+Stdio allows up to ten seconds to write a saved-view session's frame. If
+output stalls after a frame begins, the connection closes; discard any
+incomplete frame. HTTP uses a ten-second write timeout for resources-only
+saved views and the existing thirty-second default for mixed sessions.
+A blocked syscall, a frame in progress or a queued response can finish
+after the request deadline.
 
 JSON overview/tree/range bodies use `version:1`, `workspace_id`, `checkpoint_id`,
 `view:"checkpoint files"`, `manifest_sha256`, `created_at` and `expires_at` where

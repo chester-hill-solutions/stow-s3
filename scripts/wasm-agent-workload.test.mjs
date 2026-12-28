@@ -31,7 +31,7 @@ const run = promisify(execFile);
 const here = dirname(fileURLToPath(import.meta.url));
 
 async function measure() {
-  const { stdout } = await run(process.execPath, [join(here, "wasm-agent-workload.mjs")], {
+  const { stdout } = await run(process.execPath, ["--experimental-vm-modules", join(here, "wasm-agent-workload.mjs")], {
     cwd: join(here, ".."),
     maxBuffer: 8 * 1024 * 1024,
   });

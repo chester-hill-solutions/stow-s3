@@ -13,13 +13,17 @@ namespace stow_blood;
 
 @derive(std.Json)
 pub struct PersistObject {
+    @std.Json(default: true, omit_empty: true) body_sha256: str,
     meta: ObjectMeta,
     data: str,
+    @std.Json(default: true, omit_empty: true) file_owner: str,
     @std.Json(default: true, omit_empty: true) staged_sha256: str,
 }
 
 @derive(std.Json)
 pub struct PersistPart {
+    @std.Json(default: true, omit_empty: true) body_sha256: str,
+    @std.Json(default: true, omit_empty: true) file_owner: str,
     part_number: u64,
     etag: str,
     size: u64,
@@ -67,6 +71,7 @@ pub struct PersistState {
     buckets: Vec<PersistBucket>,
     saves: Vec<PersistSave>,
     @std.Json(default: true, omit_empty: true) retired_uploads: Vec<str>,
+    @std.Json(default: true, omit_empty: true) publication: str,
 }
 
 pub fn state_path(dir: str) -> str {
@@ -77,14 +82,18 @@ pub fn bodies_dir(dir: str) -> str {
     std.path.join(dir, "bodies")
 }
 
-pub fn body_path(dir: str, bucket: str, key: str) -> str {
+priv fn body_name(bucket: str, key: str) -> str {
     let material: str = "${bucket.clone()}|${key.clone()}"
     let digest: [u8; 32] = std.crypto.sha256(std.bytes.of_str(material))
-    std.path.join(bodies_dir(dir), std.enc.hex_str(digest))
+    std.enc.hex_str(digest)
+}
+
+pub fn body_path(dir: str, bucket: str, key: str) -> str {
+    std.path.join(bodies_dir(dir), body_name(bucket, key))
 }
 
 pub fn parts_dir(dir: str, upload_id: str) -> str {
-    std.path.join(std.path.join(dir, "parts"), upload_id.clone())
+    std.path.join(std.path.join(dir, "parts"), upload_id)
 }
 
 pub fn part_path(dir: str, upload_id: str, part_number: u64) -> str {
@@ -92,15 +101,7 @@ pub fn part_path(dir: str, upload_id: str, part_number: u64) -> str {
 }
 
 pub fn read_object_body(dir: str, bucket: str, key: str, expected_size: u64) -> Result<Vec<u8>, StoreError> needs { std.sys.Fs } {
-    if std.os.target() is .Wasm {
-        return Result<Vec<u8>, StoreError>.Err(StoreError { code: "IoError", message: "filesystem storage is unavailable on wasm" })
-    }
-    if expected_size == 0 { return .Ok([]) }
-    if !store_directory(bodies_dir(dir)) { return .Err(fail_code("IoError", "invalid body directory")) }
-    let path = body_path(dir, bucket, key)
-    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, expected_size) ?? return .Err(fail_code("IoError", "failed to read stored object"))
-    if bytes.len() != expected_size { return .Err(fail_code("CorruptState", "stored object size differs from metadata")) }
-    .Ok(std.bytes.Bytes.into_vec(move bytes))
+    file_window(dir, bucket, key, expected_size, 0, expected_size, "")
 }
 
 pub fn read_part_body(dir: str, upload_id: str, part_number: u64, expected_size: u64) -> Result<Vec<u8>, StoreError> needs { std.sys.Fs } {
@@ -117,8 +118,16 @@ pub fn read_part_body(dir: str, upload_id: str, part_number: u64, expected_size:
 }
 
 pub fn read_object_range(dir: str, bucket: str, key: str, expected_size: u64, offset: u64, length: u64) -> Result<Vec<u8>, StoreError> needs { std.sys.Fs } {
-    if std.os.target() is .Wasm { return .Err(fail_code("IoError", "filesystem storage is unavailable on wasm")) }
     if offset >= expected_size || length == 0 { return .Ok([]) }
+    file_window(dir, bucket, key, expected_size, offset, length, "")
+}
+
+/// Writers publish metadata before installing new canonical files. Check
+/// the snapshot after pinning the descriptor to prevent pairing old metadata
+/// with a newer version's bytes. No retirement authority is acquired here.
+priv fn file_window(dir: str, bucket: str, key: str, expected_size: u64, offset: u64, length: u64, snapshot: str, owner: str = "", digest: str = "") -> Result<Vec<u8>, StoreError> needs { std.sys.Fs } {
+    if std.os.target() is .Wasm { return .Err(fail_code("IoError", "filesystem storage is unavailable on wasm")) }
+    if expected_size == 0 && owner == "" { return .Ok([]) }
     if !store_directory(bodies_dir(dir)) { return .Err(fail_code("IoError", "invalid body directory")) }
     let path = body_path(dir, bucket, key)
     let err = fail_code("CorruptState", "stored object size differs from metadata")
@@ -126,190 +135,26 @@ pub fn read_object_range(dir: str, bucket: str, key: str, expected_size: u64, of
     defer std.sys.Fs.close_quiet(move fd)
     let st = std.sys.Fs.stat_fd(fd) ?? return .Err(err)
     if !(st.kind is .File) || st.len != expected_size { return .Err(err) }
+    if snapshot != "" && snapshot_stamp(state_path(dir)) != snapshot { return .Err(reopen_error()) }
+    if (owner != "" || digest != "") && (owner == "" || body_stamp(st) != owner) {
+        if st.nlink != 1 { return .Err(publication_error()) }
+        let bytes = verified_slice(fd, st, digest, offset, length) ?? return .Err(publication_error())
+        return .Ok(move bytes)
+    }
+    if offset >= expected_size || length == 0 { return .Ok([]) }
+    if offset == 0 && length >= expected_size {
+        let bytes = std.sys.Fs.read_regular_bounded_fd(fd, expected_size) ?? return .Err(err)
+        if bytes.len() != expected_size || (std.sys.Fs.stat_fd(fd) ?? return .Err(err)) != st { return .Err(err) }
+        return .Ok(std.bytes.Bytes.into_vec(move bytes))
+    }
     let data = std.sys.Fs.read_exact_at(fd, offset, std.num.min(length, expected_size - offset)) ?? return .Err(err)
+    if (std.sys.Fs.stat_fd(fd) ?? return .Err(err)) != st { return .Err(err) }
     .Ok(move data)
 }
 
 priv fn store_directory(path: str) -> bool needs { std.sys.Fs } {
     let st = std.sys.Fs.lstat(path) ?? return false
     st.kind is .Dir
-}
-
-/// The metadata rename is the commit point. A failed metadata write must
-/// leave the old bytes intact, even when replacing an existing key/part.
-/// A successful rename can be replayed after an interrupted publication.
-priv struct StagedBody {
-    path: str,
-    digest: str,
-    size: u64,
-}
-
-priv fn stage_body(mut staged: Vec<StagedBody>, path: str, data: [u8]) -> Result<str, StoreError> needs { std.sys.Fs } {
-    let digest = std.enc.hex_str(std.crypto.sha256(data))
-    let next = "${path}.next-${digest}"
-    std.sys.Fs.write_durable(next, data, .Stable) ?? return .Err(fail_code("IoError", "failed to stage body"))
-    staged.push(StagedBody { path: path.clone(), digest: digest.clone(), size: data.len() })
-    .Ok(move digest)
-}
-
-priv fn publish_body(body: StagedBody, recovering: bool) -> bool needs { std.sys.Fs } {
-    let parent = std.path.parent(body.path) ?? return false
-    if !store_directory(parent) { return false }
-    let next = "${body.path}.next-${body.digest}"
-    if recovering {
-        if body.digest.len() != 64 { return false }
-        let _ = std.enc.hex_decode_vec(body.digest) ?? return false
-        // If the rename was interrupted, only the descriptor's exact body
-        // may be published. If the stage vanished, require the matching
-        // canonical file: equal length alone cannot distinguish versions.
-        let pending = try { let _ = std.sys.Fs.lstat(next)?; true } catch {
-            std.sys.IoError { kind: .NotFound, .. } => false,
-            std.sys.IoError { .. } => return false,
-        }
-        let path = if pending { next.clone() } else { body.path.clone() }
-        let data = std.sys.Fs.read_regular_bounded_nofollow(path, body.size) ?? return false
-        if data.len() != body.size || std.enc.hex_str(std.crypto.sha256(data.view_of())) != body.digest { return false }
-        if !pending { return true }
-    }
-    std.sys.Fs.rename(next, body.path) ?? return false
-    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent)) ?? return false
-    true
-}
-
-pub fn persist_state(mut s: StoreState) -> Result<(), StoreError> needs { std.sys.Fs } {
-    if s.kind != "filesystem" { return .Ok(()) }
-    if std.os.target() is .Wasm { return .Err(fail_code("IoError", "filesystem storage is unavailable on wasm")) }
-    if s.reopen_required { return .Err(reopen_error()) }
-    let staged: Vec<StagedBody> = []
-    let saved = persist_files(mut s, mut staged)
-    if saved is .Err(_) && !s.reopen_required {
-        for file in staged {
-            let _ = try std.sys.Fs.remove("${file.path}.next-${file.digest}")
-        }
-        // Decode only on error. Keep the last confirmed metadata, since the
-        // very file we failed to replace might be unreadable or missing.
-        if s.persisted != "" {
-            s.reopen_required = true
-            let previous = std.json.decode<PersistState>(s.persisted) ?? return .Err(reopen_error())
-            restore_snapshot(mut s, move previous, false)?
-            s.reopen_required = false
-        }
-    }
-    saved
-}
-
-priv fn persist_files(mut s: StoreState, mut staged: Vec<StagedBody>) -> Result<(), StoreError> needs { std.sys.Fs } {
-    try { std.sys.Fs.make_dir_all(bodies_dir(s.dir))? }
-    catch { std.sys.IoError { .. } => return Result<(), StoreError>.Err(StoreError { code: "IoError", message: "failed to create body directory" }) }
-    if !store_directory(bodies_dir(s.dir)) { return .Err(fail_code("IoError", "invalid body directory")) }
-    let buckets: Vec<PersistBucket> = Vec.new<PersistBucket>()
-    for bi in 0..s.buckets.len() {
-        let objects: Vec<PersistObject> = Vec.new<PersistObject>()
-        for oi in 0..s.buckets[bi].objects.len() {
-            let body_len: u64 = s.buckets[bi].objects[oi].data.len()
-            let staged_sha256 = ""
-            if body_len > 0u64 {
-                let path: str = body_path(s.dir, s.buckets[bi].name, s.buckets[bi].objects[oi].meta.key)
-                staged_sha256 = stage_body(mut staged, path, s.buckets[bi].objects[oi].data)?
-                s.buckets[bi].objects[oi].data.clear()
-            }
-            objects.push(PersistObject {
-                meta: clone_meta(s.buckets[bi].objects[oi].meta),
-                data: "", staged_sha256,
-            })
-        }
-        let uploads: Vec<PersistUpload> = Vec.new<PersistUpload>()
-        for ui in 0..s.buckets[bi].uploads.len() {
-            let parts: Vec<PersistPart> = Vec.new<PersistPart>()
-            for pi in 0..s.buckets[bi].uploads[ui].parts.len() {
-                let body_len: u64 = s.buckets[bi].uploads[ui].parts[pi].data.len()
-                let empty = s.buckets[bi].uploads[ui].parts[pi].size == 0
-                let staged_sha256 = ""
-                if body_len > 0u64 || empty {
-                    let pdir: str = parts_dir(s.dir, s.buckets[bi].uploads[ui].upload_id)
-                    let root = std.path.join(s.dir, "parts")
-                    let err = fail_code("IoError", "invalid multipart directory")
-                    std.sys.Fs.make_dir_all(root) ?? return .Err(err)
-                    if !store_directory(root) { return .Err(err) }
-                    std.sys.Fs.make_dir_all(pdir) ?? return .Err(err)
-                    if !store_directory(pdir) { return .Err(err) }
-                    let path: str = part_path(s.dir, s.buckets[bi].uploads[ui].upload_id, s.buckets[bi].uploads[ui].parts[pi].part_number)
-                    staged_sha256 = stage_body(mut staged, path, s.buckets[bi].uploads[ui].parts[pi].data)?
-                    s.buckets[bi].uploads[ui].parts[pi].data.clear()
-                }
-                parts.push(PersistPart {
-                    part_number: s.buckets[bi].uploads[ui].parts[pi].part_number,
-                    etag: s.buckets[bi].uploads[ui].parts[pi].etag.clone(),
-                    size: s.buckets[bi].uploads[ui].parts[pi].size,
-                    last_modified: s.buckets[bi].uploads[ui].parts[pi].last_modified.clone(),
-                    data: "", staged_sha256,
-                })
-            }
-            uploads.push(PersistUpload {
-                upload_id: s.buckets[bi].uploads[ui].upload_id.clone(),
-                bucket: s.buckets[bi].uploads[ui].bucket.clone(),
-                key: s.buckets[bi].uploads[ui].key.clone(),
-                initiated: s.buckets[bi].uploads[ui].initiated.clone(),
-                content_type: s.buckets[bi].uploads[ui].content_type.clone(),
-                metadata: clone_pairs(s.buckets[bi].uploads[ui].metadata),
-                checksum_algorithm: s.buckets[bi].uploads[ui].checksum_algorithm.clone(),
-                checksum_value: s.buckets[bi].uploads[ui].checksum_value.clone(),
-                parts,
-            })
-        }
-        buckets.push(PersistBucket {
-            name: s.buckets[bi].name.clone(),
-            created: s.buckets[bi].created.clone(),
-            objects,
-            uploads,
-        })
-    }
-    let saves: Vec<PersistSave> = Vec.new<PersistSave>()
-    for si in 0..s.saves.len() {
-        saves.push(PersistSave {
-            request_key: s.saves[si].request_key.clone(),
-            bucket: s.saves[si].bucket.clone(),
-            key: s.saves[si].key.clone(),
-            meaning: s.saves[si].meaning.clone(),
-            phase: s.saves[si].phase.clone(),
-            has_meta: s.saves[si].has_meta,
-            meta: clone_meta(s.saves[si].meta),
-        })
-    }
-    let document = PersistState { version: 3u64, store_id: s.store_id.clone(), buckets, saves, retired_uploads: s.retired_uploads.clone() }
-    let text = std.json.encode(document)
-    let path = state_path(s.dir)
-    let bytes = std.bytes.of_str(text)
-    let synced = try { std.sys.Fs.write_durable(path, bytes, .Stable)?; true } catch {
-        std.sys.IoError { .. } => false,
-    }
-    if !synced {
-        // A failed directory sync can occur after rename. Leave a visible
-        // commit and its prepared outbox intent for recovery on reopen.
-        let err = fail_code("IoError", "failed to persist store state")
-        let raw = std.sys.Fs.read_regular_bounded_nofollow(path, bytes.len()) ?? return .Err(err)
-        if !std.bytes.eq(raw.view_of(), bytes) { return .Err(err) }
-    }
-    s.persisted = text
-    for body in staged {
-        if !publish_body(body, false) { s.reopen_required = true; return .Err(reopen_error()) }
-    }
-    if !synced { s.reopen_required = true; return .Err(reopen_error()) }
-    if !s.retired_uploads.is_empty() { reclaim_parts(mut s) }
-    Result<(), StoreError>.Ok(())
-}
-
-/// A state snapshot commits the upload removal before any staged data can
-/// disappear. Only those explicitly retired IDs may be reclaimed on reopen.
-priv fn reclaim_parts(mut s: StoreState) needs { std.sys.Fs } {
-    if !store_directory(std.path.join(s.dir, "parts")) { return }
-    let retry: Vec<str> = []
-    for id in s.retired_uploads {
-        try { std.sys.Fs.remove_tree(parts_dir(s.dir, id))? } catch {
-            std.sys.IoError { .. } => retry.push(id.clone()),
-        }
-    }
-    s.retired_uploads = move retry
 }
 
 /// Account for every staged file before accepting requests. The v2 inline
@@ -329,6 +174,7 @@ priv fn valid_part_inventory(s: StoreState, publishing: Set<str>) -> bool needs 
         if !(st.kind is std.sys.FileKind.Dir) { return false }
         let dirs = std.sys.Fs.list(root) ?? return false
         for dir in dirs {
+            if dir.name == INTENT && dir.kind is .File { continue }
             if !(dir.kind is std.sys.FileKind.Dir) { return false }
             if find_upload_loc(s, dir.name).is_none() && !s.retired_uploads.contains(dir.name) { return false }
         }
@@ -377,12 +223,14 @@ priv fn valid_part_inventory(s: StoreState, publishing: Set<str>) -> bool needs 
     count == s.upload_bucket.len()
 }
 
+priv const STORE_OWNER_MARKER: str = "{\"owner\":\"stow\",\"version\":1}\n"
+
 priv fn write_owner_marker(dir: str) needs { std.sys.Fs } {
     if std.os.target() is .Wasm { return }
     let path: str = std.path.join(dir, ".stow-owner")
-    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { std.sys.IoError { .. } => false }
+    let exists: bool = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
     if exists { return }
-    let _ = try { std.sys.Fs.write_atomic(path, std.bytes.of_str("{\"owner\":\"stow\",\"version\":1}\n"))?; true }
+    let _ = try { std.sys.Fs.write_atomic(path, std.bytes.of_str(STORE_OWNER_MARKER))?; true }
         catch { std.sys.IoError { .. } => false }
 }
 
@@ -435,25 +283,36 @@ pub fn load_state(kind: str, dir: str) -> Result<StoreState, StoreError> needs {
         return Result<StoreState, StoreError>.Err(StoreError { code: "InvalidBackend", message: "filesystem storage is unavailable on wasm" })
     }
     let pending_path: str = std.path.join(dir, ".save-pending.json")
-    let has_pending: bool = try { std.sys.Fs.exists(pending_path)? } catch { std.sys.IoError { .. } => false }
-    state.pending_unknown = has_pending
+    state.pending_unknown = store_entry_exists(pending_path)?
     let path: str = state_path(dir)
     let exists = store_entry_exists(path)?
     let guarded = check_store_layout(dir, exists)?
     if !exists {
-        for name in [".stow-owner", "bodies", "parts", ".save-pending.json"] {
+        for name in [".stow-owner", "bodies", "parts", ".stow-stages", ".save-pending.json"] {
             if store_entry_exists(std.path.join(dir, name))? {
                 return Result.Err(fail_code("CorruptState", "missing state.json for an existing store"))
             }
         }
         try { std.sys.Fs.make_dir_all(dir)? }
         catch { std.sys.IoError { .. } => return Result<StoreState, StoreError>.Err(StoreError { code: "IoError", message: "failed to create data directory" }) }
-        state.store_id = random_hex_32()
+        state.store_id = new_store_id()?
         persist_state(mut state)?
         protect_store(dir, guarded)?
         return Result<StoreState, StoreError>.Ok(state)
     }
+    let lock = std.path.join(dir, ".stow-publication.lock")
+    std.sys.Fs.with_lock(lock, .ExclusiveNonBlocking) {
+        read_snapshot(move state, guarded)
+    } ?? return .Err(publication_error())
+}
+
+priv fn read_snapshot(move state: StoreState, guarded: bool) -> Result<StoreState, StoreError> needs { std.sys.Fs, std.sys.Random } {
+    let dir = state.dir.clone()
+    let path = state_path(dir)
+    state.snapshot_owner = snapshot_stamp(path)
+    if state.snapshot_owner == "" { return .Err(publication_error()) }
     let raw = std.sys.Fs.read_regular_bounded_nofollow(path, std.u64.MAX) ?? return Result.Err(fail_code("IoError", "failed to read store state"))
+    if state.snapshot_owner != snapshot_stamp(path) { return .Err(publication_error()) }
     let text = raw.to_str() ?? return Result.Err(fail_code("CorruptState", "store state is not UTF-8"))
     let document: PersistState = try { std.json.decode<PersistState>(text)? }
     catch { std.json.Bad { .. } => return Result<StoreState, StoreError>.Err(StoreError { code: "CorruptState", message: "store state is not valid JSON" }) }
@@ -461,12 +320,14 @@ pub fn load_state(kind: str, dir: str) -> Result<StoreState, StoreError> needs {
         return Result<StoreState, StoreError>.Err(StoreError { code: "CorruptState", message: "unsupported store state version" })
     }
     state.store_id = document.store_id.clone()
-    if state.store_id == "" {
-        state.store_id = random_hex_32()
-    }
+    if state.store_id == "" && store_entry_exists(intent_path(dir))? { return .Err(reopen_error()) }
+    // A metadata-only save has no body journal. Its last directory sync
+    // may have failed after rename. Fence every reopen under the same lock
+    // before exposing any receipt or reconciling the body namespace.
+    if !sync_store_dir(dir) { return .Err(reopen_error()) }
     state.persisted = text
     restore_snapshot(mut state, move document, true)?
-    if !state.retired_uploads.is_empty() { reclaim_parts(mut state) }
+    if state.store_id == "" && !state.pending_unknown { bind_store_id(mut state)? }
     protect_store(dir, guarded)?
     Result<StoreState, StoreError>.Ok(state)
 }
@@ -474,34 +335,28 @@ pub fn load_state(kind: str, dir: str) -> Result<StoreState, StoreError> needs {
 priv fn restore_snapshot(mut state: StoreState, move document: PersistState, recovering: bool) -> Result<(), StoreError> needs { std.sys.Fs } {
     let staged: Vec<StagedBody> = []
     let publishing: Set<str> = Set.new()
-    state.saves.clear()
+    state.retiring.clear()
+    state.part_owners.clear()
     state.buckets.clear()
-    for si in 0..document.saves.len() {
-        let ps: PersistSave = document.saves[si]
-        state.saves.push(SaveEntry {
-            request_key: ps.request_key.clone(),
-            bucket: ps.bucket.clone(),
-            key: ps.key.clone(),
-            meaning: ps.meaning.clone(),
-            phase: ps.phase.clone(),
-            has_meta: ps.has_meta,
-            meta: clone_meta(ps.meta),
-        })
-    }
+    restore_saves(mut state, move document.saves)?
     for bi in 0..document.buckets.len() {
         let pb: PersistBucket = document.buckets[bi]
+        let owners = std.SecureMap.with_key<str, BodyProof>(state.index_key)
         let objects: Vec<ObjectEntry> = Vec.new<ObjectEntry>()
         for oi in 0..pb.objects.len() {
             let po: PersistObject = pb.objects[oi]
             if recovering && po.staged_sha256 != "" {
                 let path = body_path(state.dir, pb.name, po.meta.key)
-                staged.push(StagedBody { path, digest: po.staged_sha256.clone(), size: po.meta.size })
+                staged.push(StagedBody { path, owner: po.file_owner.clone(), digest: po.staged_sha256.clone(), size: po.meta.size })
             }
             let body: Vec<u8> = if po.data != "" {
                 try { std.enc.base64_decode_vec(po.data, std.enc.Base64.Standard)? }
                 catch { std.Malformed { .. } => return Result<(), StoreError>.Err(StoreError { code: "CorruptState", message: "object body is not valid base64" }) }
             } else {
                 Vec.new<u8>()
+            }
+            if po.file_owner != "" || po.staged_sha256 != "" || po.body_sha256 != "" {
+                owners.insert(po.meta.key.clone(), stored_proof(po.file_owner, po.staged_sha256, po.body_sha256))
             }
             objects.push(ObjectEntry { data: body, meta: clone_meta(po.meta) })
         }
@@ -515,7 +370,7 @@ priv fn restore_snapshot(mut state: StoreState, move document: PersistState, rec
                     validate_upload_id(pu.upload_id)?
                     let path = part_path(state.dir, pu.upload_id, pp.part_number)
                     let _ = publishing.insert(path.clone())
-                    staged.push(StagedBody { path, digest: pp.staged_sha256.clone(), size: pp.size })
+                    staged.push(StagedBody { path, owner: pp.file_owner.clone(), digest: pp.staged_sha256.clone(), size: pp.size })
                 }
                 let body: Vec<u8> = if pp.data != "" {
                     try { std.enc.base64_decode_vec(pp.data, std.enc.Base64.Standard)? }
@@ -523,6 +378,7 @@ priv fn restore_snapshot(mut state: StoreState, move document: PersistState, rec
                 } else {
                     Vec.new<u8>()
                 }
+                if body.is_empty() { state.part_owners.insert(part_name(pu.upload_id, pp.part_number), stored_proof(pp.file_owner, pp.staged_sha256, pp.body_sha256)) }
                 parts.push(PartEntry {
                     part_number: pp.part_number,
                     etag: pp.etag.clone(),
@@ -549,7 +405,7 @@ priv fn restore_snapshot(mut state: StoreState, move document: PersistState, rec
             created: pb.created.clone(),
             objects,
             uploads,
-            object_index: std.SecureMap.with_key<str, u64>(index_key),
+            owners, object_index: std.SecureMap.with_key<str, u64>(index_key),
             upload_index: std.SecureMap.with_key<str, u64>(index_key),
         })
     }
@@ -567,11 +423,29 @@ priv fn restore_snapshot(mut state: StoreState, move document: PersistState, rec
             if obj.meta.bucket != bucket.name { return .Err(fail_code("CorruptState", "invalid object owner")) }
         }
     }
+    // An old ID without a durable file inventory cannot authorize cleanup.
+    for id in state.retired_uploads {
+        if validate_upload_id(id).is_err() || find_upload_loc(state, id).is_some() || store_entry_exists(parts_dir(state.dir, id))? {
+            return .Err(fail_code("CorruptState", "unverified retired multipart upload"))
+        }
+    }
+    state.retired_uploads.clear()
+    let pending = pending_bodies(state, document.publication)?
+    if pending is .Some((plan, true)) {
+        for folder in plan.folders {
+            if folder.retiring { state.retired_uploads.push(folder.upload.clone()) }
+        }
+    }
     if !valid_part_inventory(state, publishing) {
         return .Err(fail_code("CorruptState", "invalid multipart upload state; check state.json and parts"))
     }
+    if pending is .Some((plan, committed)) {
+        recover_bodies(state, plan, committed, staged)?
+        state.retired_uploads.clear()
+        if committed { return .Ok(()) }
+    }
     for body in staged {
-        if !publish_body(body, true) {
+        if !recover_descriptor(body) {
             if publishing.contains(body.path) { return .Err(fail_code("CorruptState", "multipart publication requires recovery")) }
             return .Err(reopen_error())
         }

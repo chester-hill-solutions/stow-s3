@@ -1,0 +1,239 @@
+/// Durable commit and in-memory rollback for filesystem mutations.
+namespace stow_blood;
+
+/// A matching file stamp authorizes normal reads and retirement. A verified
+/// digest can establish the bytes of a copy, never its right to be retired.
+priv struct BodyProof {
+    owner: str = "",
+    digest: str = "",
+}
+
+priv fn stored_proof(owner: str, staged: str, prior: str) -> BodyProof {
+    BodyProof {
+        owner: owner.clone(),
+        digest: if staged != "" { staged.clone() } else { prior.clone() },
+    }
+}
+
+/// The metadata rename is the commit point. A failed metadata write must
+/// leave the old bytes intact, even when replacing an existing key/part.
+/// A successful rename can be replayed after an interrupted publication.
+priv struct StagedBody {
+    path: str,
+    owner: str,
+    digest: str,
+    size: u64,
+}
+
+/// A v2/v3 writer may have been interrupted after publishing a .next digest
+/// but before the final rename. Recheck its entire body in bounded blocks.
+priv fn recover_descriptor(body: StagedBody) -> bool needs { std.sys.Fs } {
+    let parent = std.path.parent(body.path) ?? return false
+    if !store_directory(parent) || !valid_body_name(body.digest) { return false }
+    let next = "${body.path}.next-${body.digest}"
+    if !(store_entry_exists(next).ok() ?? return false) {
+        return matches_body(body.path, body.size, body.digest)
+    }
+    // An unowned sibling cannot be renamed or discarded, even when its
+    // bytes happen to match. Preserve both names for offline recovery.
+    let st = std.sys.Fs.lstat(next) ?? return false
+    if body.owner == "" || stamp_with_links(st, st.nlink) != body.owner ||
+        !matches_body(next, body.size, body.digest) { return false }
+    if !(store_entry_exists(body.path).ok() ?? return false) {
+        if body_stamp(st) == "" { return false }
+        std.sys.Fs.link_os(std.path.OsPath.from_str(next), std.path.OsPath.from_str(body.path)) ?? return false
+    }
+    let current = std.sys.Fs.lstat(body.path) ?? return false
+    if body_identity(st) == "" || body_identity(current) != body_identity(st) || current.nlink != 2 ||
+        !sync_store_dir(parent) { return false }
+    std.sys.Fs.remove(next) ?? return false
+    sync_store_dir(parent)
+}
+
+pub fn persist_state(mut s: StoreState) -> Result<(), StoreError> needs { std.sys.Fs } {
+    persist_version(mut s, .None)
+}
+
+priv fn persist_version(mut s: StoreState, proof: Option<VersionDigest>) -> Result<(), StoreError> needs { std.sys.Fs } {
+    if s.kind != "filesystem" { return .Ok(()) }
+    if std.os.target() is .Wasm { return .Err(fail_code("IoError", "filesystem storage is unavailable on wasm")) }
+    if s.reopen_required { return .Err(reopen_error()) }
+    let lock = std.path.join(s.dir, ".stow-publication.lock")
+    let saved = try {
+        if s.persisted == "" { std.sys.Fs.make_dir_all(s.dir)? }
+        std.sys.Fs.with_lock(lock, .ExclusiveNonBlocking) { persist_locked(mut s, proof) }?
+    } catch { std.sys.IoError { .. } => Result<(), StoreError>.Err(publication_error()) }
+    if saved is .Err(_) && !s.reopen_required && s.persisted != "" {
+        // Roll back from the last confirmed image, even when the attempted
+        // replacement failed because the on-disk snapshot disappeared.
+        s.reopen_required = true
+        let previous = std.json.decode<PersistState>(s.persisted) ?? return .Err(reopen_error())
+        restore_snapshot(mut s, move previous, false)?
+        s.reopen_required = false
+    }
+    saved
+}
+
+priv fn persist_locked(mut s: StoreState, proof: Option<VersionDigest>) -> Result<(), StoreError> needs { std.sys.Fs } {
+    let path = state_path(s.dir)
+    if s.persisted == "" {
+        if store_entry_exists(path)? { return .Err(publication_error()) }
+    } else {
+        let current = snapshot_stamp(path)
+        if current == "" { return .Err(publication_error()) }
+        if current != s.snapshot_owner {
+            s.reopen_required = true
+            return .Err(reopen_error())
+        }
+    }
+    ensure_store_directory(bodies_dir(s.dir), s.dir)?
+    if store_entry_exists(intent_path(s.dir))? { return .Err(reopen_error()) }
+    let plan = body_plan(s, proof)?
+    let saved = persist_files(mut s, mut plan)
+    if saved is .Err(_) && !s.reopen_required {
+        if !finish_bodies(s.dir, plan, false) { s.reopen_required = true }
+        if s.reopen_required { return .Err(reopen_error()) }
+    }
+    saved
+}
+
+/// Build metadata from borrowed state. Only the bodies named in this
+/// publication acquire new ownership stamps. A rollback restores both maps.
+priv fn snapshot_bucket(s: StoreState, bucket: BucketEntry, plan: BodyPlan, mut index: u64) -> Result<PersistBucket, StoreError> needs { std.sys.Fs } {
+    let objects: Vec<PersistObject> = []
+    for obj in bucket.objects {
+        let proof = std.SecureMap.get_cloned_str(bucket.owners, obj.meta.key) ?? BodyProof {}
+        let staged_sha256 = ""
+        if !obj.data.is_empty() {
+            let file = plan.incoming[index]
+            proof.owner = fill_stage(s.dir, file, obj.data)?
+            staged_sha256 = file.digest.clone()
+            index += 1
+        }
+        objects.push(PersistObject { meta: clone_meta(obj.meta), data: "", staged_sha256, file_owner: proof.owner, body_sha256: proof.digest })
+    }
+    let uploads: Vec<PersistUpload> = []
+    for upload in bucket.uploads {
+        let parts: Vec<PersistPart> = []
+        for part in upload.parts {
+            let name = part_name(upload.upload_id, part.part_number)
+            let proof = std.SecureMap.get_cloned_str(s.part_owners, name) ?? BodyProof {}
+            let staged_sha256 = ""
+            if incoming_part(s, name, part) {
+                let file = plan.incoming[index]
+                proof.owner = fill_stage(s.dir, file, part.data)?
+                staged_sha256 = file.digest.clone()
+                index += 1
+            }
+            parts.push(PersistPart {
+                part_number: part.part_number, etag: part.etag.clone(), size: part.size,
+                last_modified: part.last_modified.clone(), data: "", staged_sha256,
+                file_owner: proof.owner, body_sha256: proof.digest,
+            })
+        }
+        uploads.push(PersistUpload {
+            upload_id: upload.upload_id.clone(), bucket: upload.bucket.clone(), key: upload.key.clone(),
+            initiated: upload.initiated.clone(), content_type: upload.content_type.clone(),
+            metadata: clone_pairs(upload.metadata), checksum_algorithm: upload.checksum_algorithm.clone(),
+            checksum_value: upload.checksum_value.clone(), parts,
+        })
+    }
+    .Ok(PersistBucket { name: bucket.name.clone(), created: bucket.created.clone(), objects, uploads })
+}
+
+priv fn snapshot_document(s: StoreState, plan: BodyPlan, move publication: str) -> Result<PersistState, StoreError> needs { std.sys.Fs } {
+    let index: u64 = 0
+    let buckets: Vec<PersistBucket> = []
+    for bucket in s.buckets { buckets.push(snapshot_bucket(s, bucket, plan, mut index)?) }
+    if index != plan.incoming.len() { return .Err(publication_error()) }
+    let saves: Vec<PersistSave> = []
+    for save in s.saves { saves.push(persist_save(save)) }
+    .Ok(PersistState { version: 3, store_id: s.store_id.clone(), buckets, saves, retired_uploads: [], publication })
+}
+
+priv fn finish_snapshot(mut s: StoreState, document: PersistState) {
+    for bi in 0..s.buckets.len() {
+        let bucket: view PersistBucket = document.buckets[bi]
+        for oi in 0..bucket.objects.len() {
+            let row: view PersistObject = bucket.objects[oi]
+            if row.staged_sha256 == "" { continue }
+            s.buckets[bi].owners.insert(row.meta.key.clone(), stored_proof(row.file_owner, row.staged_sha256, row.body_sha256))
+            s.buckets[bi].objects[oi].data = []
+        }
+        for ui in 0..bucket.uploads.len() {
+            let upload: view PersistUpload = bucket.uploads[ui]
+            for pi in 0..upload.parts.len() {
+                let row: view PersistPart = upload.parts[pi]
+                if row.staged_sha256 == "" { continue }
+                s.part_owners.insert(part_name(upload.upload_id, row.part_number), stored_proof(row.file_owner, row.staged_sha256, row.body_sha256))
+                s.buckets[bi].uploads[ui].parts[pi].data = []
+            }
+        }
+    }
+    s.confirmed_saves = s.saves.len()
+    s.retiring.clear()
+    s.retired_uploads.clear()
+    s.reopen_required = false
+}
+
+priv fn new_store_id() -> Result<str, StoreError> needs { std.sys.Random } {
+    let id = random_hex_32()
+    if id.len() != 32 { return .Err(fail_code("IoError", "cannot generate a store identity")) }
+    .Ok(move id)
+}
+
+/// Bind the validated snapshot under the publication lock before a journal
+/// can refer to this ID. Preserve all other bytes, including inline v2 bodies
+/// and fields unknown to this reader. Only a later mutation migrates bodies.
+priv fn bind_store_id(mut s: StoreState) -> Result<(), StoreError> needs { std.sys.Fs, std.sys.Random } {
+    let field = std.json.Cursor.new(s.persisted).field("store_id") ?? return .Err(publication_error())
+    let raw = field.raw() ?? return .Err(publication_error())
+    if !std.bytes.eq(raw, b"\"\"") || snapshot_stamp(state_path(s.dir)) != s.snapshot_owner { return .Err(publication_error()) }
+    let at = field.offset() + 1
+    s.store_id = new_store_id()?
+    let text = "${s.persisted[0..at]}${s.store_id}${s.persisted[at..s.persisted.len()]}"
+    replace_snapshot(mut s, move text, false)
+}
+
+priv fn replace_snapshot(mut s: StoreState, move text: str, journaled: bool) -> Result<(), StoreError> needs { std.sys.Fs } {
+    let path = state_path(s.dir)
+    // A failed rollback can leave an unlink visible but not durable, even
+    // to an already open writer. Under the lock, reserve_bodies has fenced
+    // the new intent for a journaled commit. Otherwise fence its absence.
+    if !journaled {
+        let parts = std.path.join(s.dir, "parts")
+        if store_entry_exists(parts)? && (!store_directory(parts) || !sync_store_dir(parts)) {
+            return .Err(publication_error())
+        }
+    }
+    let synced = try { std.sys.Fs.write_durable(path, text, .Stable)?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !synced {
+        // Only roll back if the previous metadata still owns this path.
+        // A post-rename error leaves all stages for a locked reopen.
+        if s.snapshot_owner != "" && snapshot_stamp(path) == s.snapshot_owner {
+            return .Err(fail_code("IoError", "failed to persist store state"))
+        }
+        s.reopen_required = true
+        return .Err(reopen_error())
+    }
+    s.persisted = move text
+    s.snapshot_owner = snapshot_stamp(path)
+    if s.snapshot_owner == "" {
+        s.reopen_required = true
+        return .Err(reopen_error())
+    }
+    .Ok(())
+}
+
+priv fn persist_files(mut s: StoreState, mut plan: BodyPlan) -> Result<(), StoreError> needs { std.sys.Fs } {
+    let publication = reserve_bodies(s.dir, mut plan)?
+    let document = snapshot_document(s, plan, move publication)?
+    if !plan.incoming.is_empty() && !sync_store_dir(stage_dir(s.dir)) { return .Err(publication_error()) }
+    replace_snapshot(mut s, std.json.encode(document), plan.before != "")?
+    s.reopen_required = true
+    if !finish_bodies(s.dir, plan, true) { return .Err(reopen_error()) }
+    finish_snapshot(mut s, document)
+    .Ok(())
+}

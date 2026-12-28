@@ -2,7 +2,9 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"io"
+	"math"
 )
 
 // Store is the core object storage interface: the object model, and nothing else.
@@ -111,6 +113,15 @@ type PutChecksumStore interface {
 }
 
 type ObjectUsage struct{ Bytes, Objects int64 }
+
+func (u *ObjectUsage) Add(size int64) error {
+	if size < 0 || u.Bytes > math.MaxInt64-size || u.Objects == math.MaxInt64 {
+		return errors.New("invalid object usage")
+	}
+	u.Bytes += size
+	u.Objects++
+	return nil
+}
 
 // ObjectUsageStore scans one bucket's object accounting without paginated rescans.
 type ObjectUsageStore interface {

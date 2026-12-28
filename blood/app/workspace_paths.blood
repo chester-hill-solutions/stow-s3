@@ -89,22 +89,37 @@ priv fn ws_resolve_key(root: str, primary: str, bucket: str, index: WsIndex, key
 /// descriptor before reading also avoids following a replacement symlink
 /// between the scan and the copy, or blocking on a FIFO.
 priv fn ws_read_at(dir: std.os.DirFd, parts: Vec<str>, i: u64, maximum: u64) -> Option<(Vec<u8>, std.sys.Stat)> needs { std.sys.Fs, std.os.Libc } {
-    if i >= parts.len() { return Option.None }
+    let result = provide { CallerOwnedReplies } { ws_read_regular_at(dir, parts, i, maximum) ?? return .None }
+    .Some(move result)
+}
+
+// Only ENOENT from component traversal proves absence. A failed open, stat
+// or bounded read must not authorize a conditional replacement.
+priv fn ws_open_leaf(dir: std.os.DirFd, parts: Vec<str>, i: u64) -> std.os.Fd needs { std.os.Libc } fails { std.os.Errno, std.sys.IoError } {
+    if i >= parts.len() { fail std.sys.io(.Invalid, "invalid workspace path or file") }
     let name = parts[i]
-    if name == "" || name == "." || name == ".." { return Option.None }
+    if name == "" || name == "." || name == ".." { fail std.sys.io(.Invalid, "invalid workspace path or file") }
     if i + 1 != parts.len() {
-        let child = dir.open_dir_at_nofollow(name) ?? return Option.None
+        let child = dir.open_dir_at_nofollow(name)?
         defer std.os.DirFd.close_quiet(move child)
-        return ws_read_at(child, parts, i + 1, maximum)
+        return ws_open_leaf(child, parts, i + 1)?
     }
     let flags = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_NONBLOCK
-    let fd = dir.open_at_bytes(std.bytes.of_str(name), flags, 0u32) ?? return Option.None
+    dir.open_at_bytes(std.bytes.of_str(name), flags, 0u32)?
+}
+
+@derive(Copy)
+priv struct DownloadBusy {}
+
+priv fn ws_read_regular_at(dir: std.os.DirFd, parts: Vec<str>, i: u64, maximum: u64) -> (Vec<u8>, std.sys.Stat) needs { DownloadWindow, std.sys.Fs, std.os.Libc } fails { DownloadBusy, std.os.Errno, std.sys.IoError } {
+    let fd = ws_open_leaf(dir, parts, i)?
     defer std.sys.Fs.close_quiet(move fd)
-    let st = std.sys.Fs.stat_fd(fd) ?? return Option.None
-    if !(st.kind is std.sys.FileKind.File) || st.len > maximum { return Option.None }
-    let data = std.sys.Fs.read_regular_bounded_fd(fd, st.len) ?? return Option.None
-    if data.len() != st.len { return Option.None }
-    Option.Some((std.bytes.Bytes.into_vec(move data), st))
+    let st = std.sys.Fs.stat_fd(fd)?
+    if !(st.kind is std.sys.FileKind.File) || st.len > maximum { fail std.sys.io(.Invalid, "invalid workspace path or file") }
+    if !DownloadWindow.reserve(st.len) { fail DownloadBusy {} }
+    let data = std.sys.Fs.read_regular_bounded_fd(fd, st.len)?
+    if data.len() != st.len { fail std.sys.io(.Invalid, "invalid workspace path or file") }
+    (std.bytes.Bytes.into_vec(move data), st)
 }
 
 /// Remove only the selected leaf and its empty natural parents, stopping at
@@ -132,14 +147,23 @@ priv fn ws_same_root(dir: std.os.DirFd, root: str) -> bool needs { std.sys.Fs, s
     ws_dir_matches(dir, id)
 }
 
-priv fn ws_read_object(ctx: WsServeCtx, index: WsIndex, key: str, rel: str) -> Option<ObjectEntry> needs { std.sys.Fs, std.os.Libc } {
-    let dir = std.os.DirFd.open_dir_nofollow(ctx.root) ?? return Option.None
+priv fn ws_read_object(ctx: WsServeCtx, index: WsIndex, key: str, rel: str) -> Option<ObjectEntry> needs { std.sys.Fs, std.os.Libc } fails { DownloadBusy, std.sys.IoError } {
+    provide { CallerOwnedReplies } { ws_select_object(ctx, index, key, rel)? }
+}
+
+priv fn ws_select_object(ctx: WsServeCtx, index: WsIndex, key: str, rel: str) -> Option<ObjectEntry> needs { DownloadWindow, std.sys.Fs, std.os.Libc } fails { DownloadBusy, std.sys.IoError } {
+    let dir = std.os.DirFd.open_dir_nofollow(ctx.root) ?? fail std.sys.io(.Invalid, "workspace unavailable")
     defer std.os.DirFd.close_quiet(move dir)
-    if !ws_dir_matches(dir, ctx.root_id) { return Option.None }
-    let .Some(result) = ws_read_at(dir, rel.split("/"), 0, std.u64.MAX) else { return Option.None }
-    let (data, st) = result
+    if !ws_dir_matches(dir, ctx.root_id) { fail std.sys.io(.Invalid, "workspace changed") }
+    let (data, st) = try { ws_read_regular_at(dir, rel.split("/"), 0, std.u64.MAX)? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return .None }
+            fail std.sys.io(.Invalid, "workspace file unavailable")
+        },
+        _ => ?,
+    }
     let meta = ws_s3_meta_for(index, ctx.bucket, key, data, st.modified.ns)
-    Option.Some(ObjectEntry { data, meta })
+    .Some(ObjectEntry { data, meta })
 }
 
 priv fn ws_bucket_names(root: str, primary: str) -> Option<Vec<str>> needs { std.sys.Fs } {

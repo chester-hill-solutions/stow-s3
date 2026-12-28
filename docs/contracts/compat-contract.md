@@ -100,6 +100,18 @@ completion claim, so it refuses one rather than verifying it. Existing multipart
 is unchanged.
 
 <!-- repo-only:start -->
+The native and workspace servers accept an algorithm declaration at multipart
+initiation. Send digest values with the part or at completion. A digest supplied
+at initiation is refused before an upload ID is issued. Completion checks any
+per-part XML checksum against that part's bytes during assembly. A refused
+completion leaves the upload available for correction and retry.
+
+These servers require checksum claims on writes to be sent as headers, not
+query parameters. COPY cannot verify an explicit checksum against the bytes
+it will publish. Omit checksum declarations, digest headers and Content-MD5
+on COPY; otherwise the request is refused before copying. Ordinary COPY and
+its source conditions are unchanged.
+
 [ADR 0024](../adr/0024-multipart-checksums-are-object-state.md) records the decision.
 <!-- repo-only:end -->
 
@@ -206,7 +218,13 @@ Unsupported selectors such as `versions`, `cors`, `ownershipControls`,
 `publicAccessBlock` and `policyStatus` return S3 XML errors instead of listing.
 An explicitly supplied `list-type` other than `2` is refused.
 
-**V2 required response fields:** `Name`, `Prefix`, `KeyCount`, `MaxKeys`, `IsTruncated`, `Contents[]` (when non-empty: `Key`, `LastModified`, `ETag`, `Size`, `StorageClass` = `STANDARD`), optional `CommonPrefixes[]` (`Prefix`), `ContinuationToken` (echo if sent), `NextContinuationToken` (if truncated), `Delimiter`, `EncodingType`.
+**V2 required response fields:** `Name`, `Prefix`, `KeyCount`, `MaxKeys`, `IsTruncated`, `Contents[]` (when non-empty: `Key`, `LastModified` when known, `ETag`, `Size`, `StorageClass` = `STANDARD`), optional `CommonPrefixes[]` (`Prefix`), `ContinuationToken` (echo if sent), `NextContinuationToken` (if truncated), `Delimiter`, `EncodingType`.
+
+For both LIST versions, retain local object times and known origin times.
+The Blood server in this checkout omits `LastModified` when the upstream
+omits it. Reopened watch rows preserve supplied dates. A restored cache-only
+row has only a local insertion time, so it omits the origin date. An empty
+XML date can cause the SDK to reject the entire page.
 
 **V2 pagination contract:**
 - Default `max-keys` = 1000; server MAY use a lower internal page size but MUST honor `IsTruncated` + `NextContinuationToken` semantics.
@@ -237,6 +255,13 @@ An explicitly supplied `list-type` other than `2` is refused.
 - `UploadPart` MAY accept `Content-MD5` for validation; mismatch → `400 Bad Request`.
 - Incomplete uploads do not appear in `ListObjectsV2` until completed.
 - Aborted or expired uploads MUST NOT leave ghost objects.
+- List pending uploads by key, initiation time and upload ID. Pass both returned
+  markers unchanged to resume after a live upload. A key marker alone skips
+  the entire key. A delimiter group counts as one result.
+- If the marked upload disappears, the same-key filter compares IDs lexically.
+  IDs do not encode initiation order. A walk across concurrent changes can
+  therefore skip or repeat uploads. For a complete inventory, stop mutations
+  and restart the listing from the beginning.
 
 ### 1.5 Presigned URLs
 

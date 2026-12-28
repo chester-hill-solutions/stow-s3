@@ -1,3 +1,6 @@
+import { enableWorkerReads } from "./wasm-wire.js";
+import type { AsyncEmbeddedHost, WorkerCallOptions } from "./worker-host.js";
+import { observeClose } from "./close-consumption.js";
 import { ContentObjectHost } from "./content-object-host.js";
 import { ContentStore } from "./content-store.js";
 import { EmbeddedStowError, type EmbeddedBinaryResponse } from "./embedded.js";
@@ -10,22 +13,26 @@ import { isContentMaintenance, maintainWorkerContent, type WorkerContentSession 
 const sessions = new Map<number, WorkerContentSession>();
 const loading = loadBrowserWasmBridge();
 void loading.catch(() => undefined);
+enableWorkerReads(callBinary);
 serveEmbeddedWorker(globalThis as typeof globalThis & WorkerEndpoint, Promise.resolve({ callBinary }));
 
-async function callBinary(metadata: string, data?: Uint8Array): Promise<EmbeddedBinaryResponse> {
+async function callBinary(metadata: string, data?: Uint8Array, options?: WorkerCallOptions): Promise<EmbeddedBinaryResponse> {
   const bridge = await loading;
   const request: unknown = JSON.parse(metadata);
   if (!isRecord(request)) throw new EmbeddedStowError("invalid_request", "expected request metadata");
   if (request.op === "openHost") return openPersistent(bridge, request);
   if (isContentMaintenance(request.op)) return maintainWorkerContent(sessions, request);
   if (request.op === "close" && typeof request.handle === "number") {
-    try { return await bridge.callBinaryAsync(metadata, data); } finally {
-      const session = sessions.get(request.handle);
-      sessions.delete(request.handle);
-      await session?.adapter.close();
-    }
+    const handle = request.handle;
+    return observeClose(handle, bridge.callBinaryAsync(metadata, data), async (id) => {
+      const session = sessions.get(id);
+      if (!session) return;
+      sessions.delete(id);
+      await session.adapter.close();
+    }, "forward");
   }
-  return bridge.callBinaryAsync(metadata, data);
+  const dispatch: AsyncEmbeddedHost["callBinary"] = bridge.callBinaryAsync;
+  return dispatch(metadata, data, options);
 }
 
 async function openPersistent(bridge: BrowserWasmBridge, request: Record<string, unknown>): Promise<EmbeddedBinaryResponse> {

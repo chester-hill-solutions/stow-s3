@@ -1,12 +1,14 @@
+import { batchSlots, PendingBudget } from "./pending-budget.js";
 import { BrowserPersistenceError, validatePersistenceNamespace, } from "./browser-types.js";
 import { clearNamespace, commitChanges, openDatabase, readNamespace, } from "./indexeddb-store.js";
-import { normalizeChange, normalizeSnapshot } from "./persistence-format.js";
+import { prepareChange, normalizeSnapshot } from "./persistence-format.js";
 const DEFAULT_DATABASE_NAME = "chs-stow";
 const DEFAULT_MANIFEST_STORE = "manifest";
 const DEFAULT_BUCKET_STORE = "buckets";
 const DEFAULT_OBJECT_STORE = "objects";
 const activeNamespaces = new Set();
 export class IndexedDbPersistenceAdapter {
+    pending = new PendingBudget();
     factory;
     databaseName;
     manifestStoreName;
@@ -83,12 +85,29 @@ export class IndexedDbPersistenceAdapter {
     async commit(namespace, expectedGeneration, changes) {
         const { database } = this.resourcesFor(namespace);
         validateGeneration(expectedGeneration);
-        const normalizedChanges = changes.map(normalizeChange);
+        const count = changes.length;
+        const items = batchSlots(count);
+        const full = () => new BrowserPersistenceError("quota_exceeded", "pending persistence limit reached");
+        if (!this.pending.reserve(0, items))
+            throw full();
+        let bytes = 0;
+        const charge = (size) => {
+            if (!this.pending.reserve(size, 0))
+                throw full();
+            bytes += size;
+        };
         try {
-            return await commitChanges(database, namespace, expectedGeneration, normalizedChanges, this.stores);
+            const batch = [];
+            for (let i = 0; i < count; i++)
+                batch.push(prepareChange(changes[i], charge));
+            const normalized = batch.map(capture => capture());
+            return await commitChanges(database, namespace, expectedGeneration, normalized, this.stores);
         }
         catch (error) {
             throw mapAdapterError(error);
+        }
+        finally {
+            this.pending.release(bytes, items);
         }
     }
     async clear(namespace, expectedGeneration) {

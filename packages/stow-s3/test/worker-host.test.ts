@@ -1,59 +1,17 @@
+import "./worker-read-limits.js";
+import "./worker-buffers.js";
+import "./worker-diagnostics.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { AsyncEmbeddedStow } from "../dist/async-embedded.js";
-import { EmbeddedStowError, type EmbeddedBinaryResponse } from "../dist/embedded.js";
+import { type EmbeddedBinaryResponse } from "../dist/embedded.js";
 import { WorkerEmbeddedHost, type AsyncEmbeddedHost } from "../dist/worker-host.js";
 import { serveEmbeddedWorker } from "../dist/worker-server.js";
-import type { WorkerEndpoint } from "../dist/worker-protocol.js";
+import { isRecord, workerMetadata } from "../dist/worker-protocol.js";
 import { loadNodeWasmHost } from "../dist/node-wasm-host.js";
-
-class Endpoint implements WorkerEndpoint {
-  readonly listeners = new Set<(event: MessageEvent<unknown>) => void>();
-  peer?: Endpoint;
-
-  postMessage(message: unknown, transfer: Transferable[] = []): void {
-    const data: unknown = structuredClone(message, { transfer });
-    queueMicrotask(() => {
-      const event = new MessageEvent<unknown>("message", { data });
-      for (const listener of this.peer?.listeners ?? []) listener(event);
-    });
-  }
-
-  addEventListener(_type: "message", listener: (event: MessageEvent<unknown>) => void): void { this.listeners.add(listener); }
-  removeEventListener(_type: "message", listener: (event: MessageEvent<unknown>) => void): void { this.listeners.delete(listener); }
-}
-
-function pair(): [Endpoint, Endpoint] {
-  const client = new Endpoint();
-  const server = new Endpoint();
-  client.peer = server;
-  server.peer = client;
-  return [client, server];
-}
-
-function response(result: unknown, data?: Uint8Array): EmbeddedBinaryResponse {
-  return { metadata: JSON.stringify({ version: 2, ok: true, result }), data };
-}
-
-test("worker binary transport preserves default buffers and explicitly transfers whole buffers", async () => {
-  const [client, server] = pair();
-  const stop = serveEmbeddedWorker(server, Promise.resolve({ callBinary: async (_metadata: string, data?: Uint8Array) => response({}, data) }));
-  const host = new WorkerEmbeddedHost(client);
-  try {
-    const retained = new Uint8Array([0, 255, 7]);
-    assert.deepEqual((await host.callBinary("{}", retained)).data, retained);
-    assert.equal(retained.byteLength, 3);
-    const transferred = new Uint8Array([1, 2, 3]);
-    const result = await host.callBinary("{}", transferred, { transfer: true });
-    assert.equal(transferred.byteLength, 0);
-    assert.deepEqual(result.data, new Uint8Array([1, 2, 3]));
-    await assert.rejects(host.callBinary("{}", retained.subarray(1), { transfer: true }), hasCode("invalid_transfer"));
-  } finally {
-    host.close();
-    stop();
-  }
-});
+import { response, hasCode, checkReaderSlots, pair, workerConnection } from "./wasm-host-fixture.js";
+import { deferred } from "./deferred.js";
 
 test("cancelled calls retain their admission lease until the worker finishes", async () => {
   const [client, server] = pair();
@@ -175,6 +133,7 @@ test("cleanup controls have a bounded reserved lane when normal admission is ful
     await delay(0);
     await assert.rejects(host.callBinary("{}"), hasCode("backpressure"));
     assert.equal((await host.callBinary(JSON.stringify({ op: "abortObjectWrite", token: "token" }))).metadata, response(null).metadata);
+    assert.equal((await host.callBinary(JSON.stringify({ op: "releaseObservation", observationToken: "token" }))).metadata, response(null).metadata);
     host.close();
     await closed;
   } finally {
@@ -227,78 +186,48 @@ test("async streams split large input into bounded owned transfers and close rea
   }
 });
 
-function hasCode(code: string): (error: unknown) => boolean {
-  return (error) => error instanceof EmbeddedStowError && error.code === code;
-}
-
-test("concurrent stream closes release every real WASM reader slot", async () => {
+test("concurrent stream closes release every real WASM reader slot after undelivered acquisitions", async () => {
   const wasm = await loadNodeWasmHost();
   const [client, server] = pair();
-  const stop = serveEmbeddedWorker(server, Promise.resolve({
+  const bridge = Promise.resolve({
     callBinary: (metadata: string, data?: Uint8Array) => wasm.callBinaryAsync(metadata, data),
+  });
+  const stop = serveEmbeddedWorker(server, bridge);
+  const [limitedClient, limitedServer] = pair();
+  const stopLimited = serveEmbeddedWorker(limitedServer, bridge);
+  const limited = new WorkerEmbeddedHost(limitedClient, { maxResponseBytes: 1 });
+  const abort = new AbortController();
+  let decline = false;
+  const rollback = new Promise<void>((resolve) => client.addEventListener("message", ({ data }) => {
+    if (!decline || typeof data !== "object" || !data || !("type" in data)) return;
+    if (data.type === "stow-result") abort.abort();
+    if (data.type === "stow-error") resolve();
   }));
   const host = new WorkerEmbeddedHost(client);
   const runtime = await AsyncEmbeddedStow.open(host);
   try {
     await runtime.createBucket("assets");
     await runtime.putObject("assets", "key", new Uint8Array([1, 2, 3]));
+    const request = (op: string) => JSON.stringify({ version: 2, handle: runtime.handle, op, bucket: "assets", key: "key", size: 3 });
+    for (const op of ["openObjectRead", "openObjectWrite"]) {
+      await assert.rejects(limited.callBinary(request(op)), hasCode("payload_limit"));
+    }
+    // Abort after the worker posted a valid token but before the client accepts it.
+    decline = true;
+    await assert.rejects(host.callBinary(request("openObjectRead"), undefined, { signal: abort.signal }), hasCode("cancelled"));
+    await rollback;
+    decline = false;
     for (let round = 0; round < 2; round++) {
-      const readers = [];
-      for (let index = 0; index < 16; index++) readers.push(await runtime.getObjectStream("assets", "key"));
-      await Promise.all(readers.flatMap((reader) => [reader.close(), reader.close()]));
+      await checkReaderSlots(runtime, "key");
     }
   } finally {
+    limited.close();
+    stopLimited();
     await runtime.close();
     host.close();
     stop();
     await wasm.close();
   }
-});
-
-function streamRuntime(cleanup: () => Promise<void>, calls: unknown[] = []): AsyncEmbeddedStow {
-  return AsyncEmbeddedStow.attach({
-    callBinary: async (metadata: string) => {
-      const request: Record<string, unknown> = JSON.parse(metadata);
-      calls.push(request.op);
-      if (request.op === "openObjectRead") return response({ token: "read", object: { bucket: "assets", key: "key", size: 1, etag: "etag" } });
-      if (request.op === "closeObjectRead") await cleanup();
-      if (request.op === "readObjectChunk") return response({ eof: true }, new Uint8Array([7]));
-      return response(null);
-    },
-  }, 1, { backend: "memory", maxBytes: 1024, maxObjects: 16, persistent: false, multipart: false, upstream: false });
-}
-
-test("failed stream cleanup remains visible and can be retried", async () => {
-  let closes = 0;
-  const runtime = streamRuntime(async () => {
-    if (closes++ === 0) throw new EmbeddedStowError("backpressure", "busy");
-  });
-  const reader = await runtime.getObjectStream("assets", "key");
-  await assert.rejects(reader.close(), hasCode("backpressure"));
-  const chunks: Uint8Array[] = [];
-  for await (const chunk of reader.chunks) chunks.push(chunk);
-  assert.deepEqual(chunks, [new Uint8Array([7])]);
-  await reader.close();
-  assert.equal(closes, 2);
-  await runtime.close();
-});
-
-test("stream close shares pending and completed cleanup and stops new reads", async () => {
-  let finishClose: () => void = () => undefined;
-  const gate = new Promise<void>((resolve) => { finishClose = resolve; });
-  const calls: unknown[] = [];
-  const runtime = streamRuntime(() => gate, calls);
-  const reader = await runtime.getObjectStream("assets", "key");
-  const first = reader.close();
-  assert.equal(reader.close(), first);
-  const iterator = reader.chunks[Symbol.asyncIterator]();
-  const next = iterator.next();
-  finishClose();
-  await first;
-  assert.equal((await next).done, true);
-  assert.equal(reader.close(), first);
-  assert.deepEqual(calls, ["openObjectRead", "closeObjectRead"]);
-  await runtime.close();
 });
 
 function cleanupQueue(afterFirst: () => Promise<EmbeddedBinaryResponse>) {
@@ -369,3 +298,185 @@ test("cancelling undispatched cleanup immediately frees every reserved slot", as
     stop();
   }
 });
+
+async function withWorker(maxBytes: number, run: (runtime: AsyncEmbeddedStow) => Promise<void>) {
+  const wasm = await loadNodeWasmHost();
+  const { host, close } = workerConnection(wasm);
+  try {
+    const runtime = await AsyncEmbeddedStow.open(host, { maxBytes });
+    await runtime.createBucket("assets");
+    await run(runtime);
+    await runtime.close();
+  } finally {
+    close();
+    await wasm.close();
+  }
+}
+
+test("Worker rechecks replacement quota and retires read and write streams on reset", async () => {
+  await withWorker(10, async (runtime) => {
+    const seven = new Uint8Array(7).fill(7);
+    await runtime.putObject("assets", "a", seven);
+    async function* replacement() {
+      yield seven.subarray(0, 1);
+      await runtime.deleteObject("assets", "a");
+      await runtime.putObject("assets", "b", seven);
+      yield seven.subarray(1);
+    }
+    await assert.rejects(runtime.putObjectStream("assets", "a", replacement(), { size: 7 }), { code: "quota_exceeded" });
+    assert.deepEqual((await runtime.listObjects("assets")).objects.map(({ key }) => key), ["b"]);
+    assert.deepEqual((await runtime.getObject("assets", "b")).data, seven);
+    assert.deepEqual(await runtime.usage(), { bytes: 7, objects: 1 });
+    const reader = await runtime.getObjectStream("assets", "b");
+    async function* interrupted() {
+      yield Uint8Array.of(1);
+      await runtime.reset();
+      await runtime.createBucket("assets");
+    }
+    await assert.rejects(runtime.putObjectStream("assets", "c", interrupted(), { size: 1 }), { code: "runtime_error" });
+    await assert.rejects(reader.chunks[Symbol.asyncIterator]().next(), { code: "runtime_error" });
+    assert.deepEqual(await runtime.usage(), { bytes: 0, objects: 0 });
+  });
+});
+
+for (const size of [1024, 262_144, 262_145, 524_288, 524_289, 1_048_583]) {
+  for (const kind of ["buffer", "buffer-view", "array", "array-view", "iterable", "pooled", "cancel"]) {
+    test(`Worker stream retains ${kind} input at ${size} bytes`, async () => {
+      await withWorker(size, async (runtime) => {
+        const offset = kind.endsWith("-view") ? 13 : 0;
+        const length = size + 2 * offset;
+        const backing = kind.startsWith("array") ? new Uint8Array(length)
+          : kind === "pooled" ? Buffer.allocUnsafe(length) : Buffer.alloc(length);
+        for (let i = 0; i < length; i++) backing[i] = i % 251;
+        const original = new Uint8Array(backing);
+        const part = backing.subarray(offset, offset + size);
+        const abort = new AbortController();
+        async function* parts() {
+          yield part.subarray(0, 127);
+          if (kind === "cancel") abort.abort();
+          yield part.subarray(127);
+        }
+        const source = kind === "cancel" || kind === "iterable" ? parts() : part;
+        const write = runtime.putObjectStream("assets", "key", source, { size, signal: abort.signal });
+        if (kind === "cancel") {
+          await assert.rejects(write, { name: "AbortError" });
+          assert.deepEqual(await runtime.usage(), { bytes: 0, objects: 0 });
+        } else {
+          await write;
+          assert.deepEqual((await runtime.getObject("assets", "key")).data, original.subarray(offset, offset + size));
+        }
+        assert.deepEqual(new Uint8Array(backing), original);
+        await runtime.putObjectStream("assets", "key", Uint8Array.of(7), { size: 1 });
+        assert.deepEqual((await runtime.getObject("assets", "key")).data, Uint8Array.of(7));
+      });
+    });
+  }
+}
+
+async function withGrant(
+  run: (runtime: AsyncEmbeddedStow, ...endpoints: ReturnType<typeof pair>) => Promise<void>,
+  onClose?: () => void,
+) {
+  const wasm = await loadNodeWasmHost();
+  const [client, server] = pair();
+  const host = new WorkerEmbeddedHost(client, { maxInFlight: 1 });
+  const stop = serveEmbeddedWorker(server, Promise.resolve({
+    callBinary: async (metadata: string, data?: Uint8Array) => {
+      const { op } = workerMetadata(metadata);
+      if (op === "closeObjectRead" || op === "abortObjectWrite") onClose?.();
+      return wasm.callBinaryAsync(metadata, data);
+    },
+  }));
+  const runtime = await AsyncEmbeddedStow.open(host, { maxBytes: 2 });
+  try {
+    await runtime.createBucket("assets");
+    await runtime.putObject("assets", "base", Uint8Array.of(1));
+    await run(runtime, client, server);
+  } finally {
+    await runtime.close();
+    host.close();
+    stop();
+    await wasm.close();
+  }
+}
+
+for (const operation of ["get", "put"]) {
+  const open = (runtime: AsyncEmbeddedStow, signal: AbortSignal) => operation === "get"
+    ? runtime.getObjectStream("assets", "base", { signal })
+    : runtime.putObjectStream("assets", "new", Uint8Array.of(2), { size: 1, signal });
+  test(`public ${operation} cancels a held Worker grant before delivery`, { timeout: 5000 }, async () => {
+    await withGrant(async (runtime, client, server) => {
+      const held = deferred();
+      const rolledBack = deferred();
+      const acknowledge = deferred();
+      const post = server.postMessage.bind(server);
+      let forward: (() => void) | undefined;
+      let cancels = 0;
+      server.addEventListener("message", ({ data }) => {
+        if (isRecord(data) && data.type === "stow-cancel") cancels++;
+      });
+      server.postMessage = (message, transfer) => {
+        if (isRecord(message) && message.type === "stow-result" && message.requiresAck && !forward) {
+          forward = () => post(message, transfer);
+          held.resolve();
+          return;
+        }
+        if (isRecord(message) && message.type === "stow-error") {
+          rolledBack.resolve();
+          void acknowledge.promise.then(() => post(message, transfer));
+          return;
+        }
+        post(message, transfer);
+      };
+      const abort = new AbortController();
+      const opening = open(runtime, abort.signal);
+      await held.promise;
+      abort.abort();
+      await assert.rejects(opening, (error) => error === abort.signal.reason);
+      await rolledBack.promise;
+      assert.equal(cancels, 1);
+      assert.ok(forward);
+      forward();
+      await assert.rejects(runtime.usage(), hasCode("backpressure"));
+      acknowledge.resolve();
+      await new Promise<void>((resolve) => client.addEventListener("message", () => resolve()));
+      await runtime.putObjectStream("assets", "new", Uint8Array.of(2), { size: 1 });
+      await checkReaderSlots(runtime, "base");
+    });
+  });
+
+  for (const late of [false, true]) {
+    test(`${operation}: ${late ? "late decline after runtime close" : "abort after host receipt survives refused cleanup"}`, { timeout: 5000 }, async () => {
+      let closes = 0;
+      await withGrant(async (runtime, client, server) => {
+        const abort = new AbortController();
+        const held = deferred();
+        const rollback = deferred();
+        const post = server.postMessage.bind(server);
+        server.postMessage = (message, transfer) => {
+          if (late && isRecord(message) && message.requiresAck) return held.resolve();
+          post(message, transfer);
+        };
+        client.addEventListener("message", ({ data }) => {
+          if (isRecord(data) && data.requiresAck) abort.abort(new Error("cancel stream"));
+          if (isRecord(data) && data.type === "stow-error") rollback.resolve();
+        });
+        const opening = open(runtime, abort.signal);
+        if (late) {
+          await held.promise;
+          await runtime.close();
+          abort.abort();
+        }
+        await assert.rejects(opening, (error) => error === abort.signal.reason);
+        await rollback.promise;
+        assert.equal(closes, late ? 0 : 2);
+        if (!late) {
+          await runtime.putObjectStream("assets", "new", Uint8Array.of(2), { size: 1 });
+          await checkReaderSlots(runtime, "base");
+        }
+      }, () => {
+        if (++closes === 1 && !late) throw new Error("one refused cleanup");
+      });
+    });
+  }
+}

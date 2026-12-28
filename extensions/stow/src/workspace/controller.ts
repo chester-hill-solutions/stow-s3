@@ -1,6 +1,5 @@
+import { attachedUris, attachmentUpdate } from '../composer';
 import type {
-  ComposerContext,
-  ComposerContent,
   ComposerExtension,
   ResourceContent,
   WorkspaceApp,
@@ -10,8 +9,6 @@ import type {
   WorkspacePage,
   WorkspaceState,
 } from './types';
-
-const attachmentLimit = 10;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
@@ -84,10 +81,6 @@ function parseContent(value: unknown): ResourceContent | undefined {
   const blob = typeof value.blob === 'string' ? value.blob : undefined;
   const mimeType = typeof value.mimeType === 'string' ? value.mimeType : undefined;
   return text === undefined && blob === undefined ? undefined : { text, blob, mimeType };
-}
-
-function parseComposer(value: ComposerContext | null | undefined): ComposerContent {
-  return Array.isArray(value?.content) ? value.content : [];
 }
 
 export class WorkspaceController {
@@ -225,26 +218,22 @@ export class WorkspaceController {
   }
 
   reconcileComposer(): void {
-    const content = parseComposer(this.composer?.getCurrent());
-    this.publish({ selectedUris: new Set(content.flatMap(item => item.type === 'resource_link' && typeof item.uri === 'string' ? [item.uri] : [])) });
+    this.publish({ selectedUris: attachedUris(this.composer?.getCurrent()) });
   }
 
   async toggleAttachment(entry: WorkspaceEntry, checked: boolean): Promise<void> {
     if (!this.composer || this.attachmentBusy) return;
-    const content = parseComposer(this.composer.getCurrent());
-    const refs = content.filter(item => item.type === 'resource_link');
-    const selected = new Map(refs.map(item => [item.uri, item]));
-    if (checked) selected.set(entry.uri, { type: 'resource_link', uri: entry.uri, name: entry.name, mimeType: 'application/octet-stream', size: entry.size });
-    else selected.delete(entry.uri);
-    if (selected.size > attachmentLimit) {
+    const update = attachmentUpdate(this.composer.getCurrent(), {
+      type: 'resource_link', uri: entry.uri, name: entry.name, mimeType: 'application/octet-stream', size: entry.size,
+    }, checked);
+    if (!update) {
       this.publish({ message: 'Attach up to 10 file references at a time.' });
       return;
     }
-    const updatedContent = [...content.filter(item => item.type !== 'resource_link'), ...selected.values()];
     this.attachmentBusy = true;
     this.publish({ attachmentBusy: true, message: 'Updating composer references…' });
     try {
-      await this.composer.update({ content: updatedContent });
+      await this.composer.update(update);
       this.reconcileComposer();
       this.publish({ message: 'Composer references updated.' });
     } catch {

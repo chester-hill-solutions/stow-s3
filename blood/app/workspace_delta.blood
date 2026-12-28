@@ -9,11 +9,6 @@ priv struct WdChange {
     @std.Json(omit_empty: true) to: Option<WcFile>,
 }
 
-priv struct WdContent {
-    path: str,
-    data: Vec<u8>,
-}
-
 priv fn wd_file_matches(a: WcFile, b: WcFile) -> bool {
     a.path == b.path && a.size == b.size && a.mode == b.mode && a.sha256 == b.sha256
 }
@@ -42,32 +37,6 @@ priv fn wc_file_changes(before: Vec<WcFile>, after: Vec<WcFile>) -> Vec<WdChange
     changes
 }
 
-priv fn wd_parse_file(cursor: std.json.Cursor) -> Option<WcFile> {
-    let path: str = match ws_cursor_str(cursor, "path") { .Some(v) => v, .None => return Option<WcFile>.None }
-    let sha: str = match ws_cursor_str(cursor, "sha256") { .Some(v) => v, .None => return Option<WcFile>.None }
-    let size: u64 = ws_cursor_u64(cursor, "size") ?? 0u64
-    let mode: u64 = ws_cursor_u64(cursor, "mode") ?? 420u64
-    if !wca_valid_path(path) || !wca_valid_sha(sha) || mode > 511u64 {
-        return Option<WcFile>.None
-    }
-    Option<WcFile>.Some(WcFile { path, size, mode, sha256: sha })
-}
-
-priv fn wd_key_str(f: std.json.Field) -> Option<str> {
-    try { Option<str>.Some(f.key_str()?) } catch { std.json.Bad { .. } => Option<str>.None }
-}
-
-priv fn wd_value_str(value: std.json.Cursor) -> Option<str> {
-    try { Option<str>.Some(value.as_str()?) } catch { std.json.Bad { .. } => Option<str>.None }
-}
-
-priv fn wd_content_lookup(entries: Vec<WdContent>, path: str) -> Option<Vec<u8>> {
-    for entry in entries {
-        if entry.path == path { return Option<Vec<u8>>.Some(entry.data.clone()) }
-    }
-    Option<Vec<u8>>.None
-}
-
 pub fn wd_delta_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
     let from_id: str = ws_flag(args, start, "from")
     let to_id: str = ws_flag(args, start, "to")
@@ -84,11 +53,11 @@ pub fn wd_delta_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.
     }
     let include_sensitive: bool = ws_flag_bool(args, start, "include-sensitive")
     let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), ws_flag(args, start, "team"))
-    let base: WcManifest = match wc_load_manifest(registry.clone(), from_id.clone()) {
+    let base: WcManifest = match wc_load_manifest(registry, from_id) {
         .Ok(v) => v,
         .Err(e) => { std.sys.Stdio.eprintln("${e}"); return false },
     }
-    let target: WcManifest = match wc_load_manifest(registry.clone(), to_id.clone()) {
+    let target: WcManifest = match wc_load_manifest(registry, to_id) {
         .Ok(v) => v,
         .Err(e) => { std.sys.Stdio.eprintln("${e}"); return false },
     }
@@ -138,9 +107,9 @@ pub fn wd_delta_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.
     }
     let created: str = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
     let doc: str = "{\"version\":1,\"base_id\":"
-    doc.push(json_string(from_id.clone()))
+    doc.push(json_string(from_id))
     doc.push(",\"target_id\":")
-    doc.push(json_string(to_id.clone()))
+    doc.push(json_string(to_id))
     doc.push(",\"created\":")
     doc.push(json_string(created))
     doc.push(",\"changes\":")
@@ -155,7 +124,7 @@ pub fn wd_delta_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.
         doc.push(",\"include_sensitive\":true")
     }
     doc.push("}")
-    let exists: bool = try { std.sys.Fs.exists(output.clone())? } catch { std.sys.IoError { .. } => false }
+    let exists: bool = try { std.sys.Fs.exists(output)? } catch { std.sys.IoError { .. } => false }
     if exists {
         std.sys.Stdio.eprintln("delta destination already exists: ${output}")
         return false
@@ -177,6 +146,149 @@ pub fn wd_delta_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.
     result.push(",\"files\":${change_count},\"bytes\":${content_bytes}}")
     print_out("${result}\n")
     true
+}
+
+priv const WD_TOTALS: str = "stow: delta content or totals disagree with changes"
+priv const WD_BAD_DOC: str = "stow: parse delta: invalid document"
+
+@derive(std.Json)
+priv struct WdHeader {
+    version: u64,
+    base_id: str,
+    target_id: str,
+    created: str,
+    files: u64,
+    bytes: u64,
+    @std.Json(default: true) include_sensitive: bool,
+}
+
+priv struct WdDelta {
+    changes: std.SecureMap<str, WdChange>,
+    contents: std.SecureMap<str, Vec<u8>>,
+}
+
+priv fn wd_valid_side(path: str, side: Option<WcFile>) -> bool {
+    let .Some(file) = side else { return true }
+    file.path == path && file.mode <= 511 && file.size <= std.i64.MAX.to_u64() && wca_valid_sha(file.sha256)
+}
+
+priv fn wd_changes(cursor: std.json.Cursor, count: u64) -> Result<std.SecureMap<str, WdChange>, str> needs { std.sys.Random } {
+    let changes = std.SecureMap.new<str, WdChange>() ?? return .Err("stow: delta index initialization failed")
+    let items = cursor
+    let kind = items.kind() ?? return .Err(WD_BAD_DOC)
+    // Go emits a nil slice for a diff with no changes.
+    if kind is .Null && count == 0 { return .Ok(move changes) }
+    loop {
+        let next = items.next_elem() ?? return .Err(WD_BAD_DOC)
+        let .Some(item) = next else { break }
+        if changes.len() >= count { return .Err(WD_TOTALS) }
+        let change = item.decode<WdChange>() ?? return .Err("stow: invalid delta change")
+        if !wca_valid_path(change.path) || changes.contains(change.path) {
+            return .Err("stow: unsafe or repeated delta path")
+        }
+        let valid = match change.kind {
+            "added" => change.from is .None && change.to is .Some(_),
+            "deleted" => change.from is .Some(_) && change.to is .None,
+            "changed" => change.from is .Some(_) && change.to is .Some(_),
+            _ => false,
+        }
+        if !valid { return .Err("stow: invalid delta change") }
+        if !wd_valid_side(change.path, change.from) || !wd_valid_side(change.path, change.to) {
+            return .Err("stow: invalid delta metadata")
+        }
+        let path = change.path.clone()
+        changes.insert(move path, move change)
+    }
+    if changes.len() != count { return .Err(WD_TOTALS) }
+    .Ok(move changes)
+}
+
+priv fn wd_contents(cursor: Option<std.json.Cursor>, changes: std.SecureMap<str, WdChange>, total: u64, sensitive: bool) -> Result<std.SecureMap<str, Vec<u8>>, str> needs { std.sys.Random } {
+    let contents = std.SecureMap.new<str, Vec<u8>>() ?? return .Err("stow: delta index initialization failed")
+    let remaining = total
+    if cursor is .Some(object) {
+        let fields = object
+        loop {
+            let next = fields.next_field() ?? return .Err(WD_BAD_DOC)
+            let .Some(field) = next else { break }
+            let path = field.key_str() ?? return .Err("stow: parse delta: bad key")
+            if contents.contains(path) { return .Err("stow: repeated delta content \"${path}\"") }
+            let .Some(change) = changes.get_view(path) else { return .Err("stow: unreferenced delta content \"${path}\"") }
+            let .Some(file) = change.to else { return .Err("stow: deleted path \"${path}\" carries content") }
+            let encoded = field.value.as_str() ?? return .Err("stow: parse delta: bad content")
+            if encoded.len() > std.enc.base64_encoded_len(remaining, .Standard) { return .Err(WD_TOTALS) }
+            let data = std.enc.base64_decode_vec(std.bytes.of_str(encoded), .Standard) ?? return .Err("stow: parse delta: bad base64 content")
+            if data.len() > remaining { return .Err(WD_TOTALS) }
+            if data.len() != file.size || wca_sha256(data.view_of()) != file.sha256 {
+                return .Err("stow: checkpoint content \"${path}\" disagrees with manifest")
+            }
+            if wca_sensitive(path) && !sensitive { return .Err("stow: sensitive delta path \"${path}\" requires opt-in") }
+            remaining -= data.len()
+            contents.insert(move path, move data)
+        }
+    }
+    if remaining != 0 { return .Err(WD_TOTALS) }
+    for change in changes.values_view() {
+        if change.to is .Some(_) && !contents.contains(change.path) {
+            return .Err("stow: delta carries no content for \"${change.path}\"")
+        }
+    }
+    .Ok(move contents)
+}
+
+priv fn wd_decode(data: [u8], allow_sensitive: bool) -> Result<WdDelta, str> needs { std.sys.Random } {
+    let doc = std.json.Cursor.new(data)
+    let header = doc.decode<WdHeader>() ?? return .Err(WD_BAD_DOC)
+    if header.version != 1 {
+        return .Err("delta refused: this build does not speak the document's version (delta document version is not supported)")
+    }
+    if !wca_valid_id(header.base_id) || !wca_valid_id(header.target_id) { return .Err("stow: invalid delta checkpoint IDs") }
+    let _ = std.time.parse_rfc3339(header.created) ?? return .Err(WD_BAD_DOC)
+    if header.files > 100_000 || header.bytes > 16_777_216 { return .Err(WD_TOTALS) }
+
+    // Decode collections separately so each allocation is bounded by the verified header.
+    let fields = std.json.Cursor.new(data)
+    let decoded: Option<std.SecureMap<str, WdChange>> = .None
+    let seen_content = false
+    while (fields.next_field() ?? return .Err(WD_BAD_DOC)) is .Some(field) {
+        if field.key_eq("changes") {
+            if decoded.is_some() { return .Err(WD_BAD_DOC) }
+            decoded = .Some(wd_changes(field.value, header.files)?)
+        } else if field.key_eq("content") {
+            if seen_content { return .Err(WD_BAD_DOC) }
+            seen_content = true
+        }
+    }
+    if !fields.at_end() { return .Err(WD_BAD_DOC) }
+    let .Some(changes) = decoded else { return .Err(WD_BAD_DOC) }
+    let content: Option<std.json.Cursor> = if seen_content { doc.opt_field("content") ?? return .Err(WD_BAD_DOC) } else { .None }
+    let contents = wd_contents(content, changes, header.bytes, allow_sensitive && header.include_sensitive)?
+    .Ok(WdDelta { changes, contents })
+}
+
+/// The receiving checkpoint can be a third point. Only changed paths must agree.
+priv fn wd_apply_files(base: Vec<WcFile>, changes: std.SecureMap<str, WdChange>) -> Result<Vec<WcFile>, str> needs { std.sys.Random } {
+    let files = std.SecureMap.new<str, WcFile>() ?? return .Err("stow: delta index initialization failed")
+    for f in base { files.insert(f.path.clone(), f.clone()) }
+    let conflict = "delta refused: the base has diverged from the delta"
+    for change in changes.values_view() {
+        let existing = files.get_view(change.path)
+        if change.from is .Some(old) {
+            let .Some(current) = existing else {
+                return .Err("${conflict} (\"${change.path}\" is marked ${change.kind} but the target does not have it)")
+            }
+            if !wd_file_matches(current, old) {
+                return .Err("${conflict} (\"${change.path}\" precondition mismatch)")
+            }
+        } else if existing is .Some(_) {
+            return .Err("${conflict} (\"${change.path}\" is marked added but the target already has it)")
+        }
+        if change.to is .Some(next) { files.insert(change.path.clone(), next.clone()) }
+        else { let _ = files.remove(change.path) }
+    }
+    let out = files.values()
+    out.sort_by { a, b => a.path.cmp(b.path) }
+    .Ok(move out)
 }
 
 pub fn wd_apply_cmd(args: Vec<str>, start: u64) -> bool needs { ExclusiveRename, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc } {
@@ -203,151 +315,9 @@ pub fn wd_apply_cmd(args: Vec<str>, start: u64) -> bool needs { ExclusiveRename,
             return false
         }
     }
-    let text: str = std.text.from_utf8_lossy(data.view_of())
-    let doc_bytes: Vec<u8> = std.bytes.of_str(text)
-    let cursor: std.json.Cursor = std.json.Cursor.new(doc_bytes)
-    let version: u64 = ws_cursor_u64(cursor, "version") ?? 0u64
-    if version != 1u64 {
-        std.sys.Stdio.eprintln("delta refused: this build does not speak the document's version (delta document version is not supported)")
-        return false
-    }
-    let doc_base: str = ws_cursor_str(cursor, "base_id") ?? ""
-    let doc_target: str = ws_cursor_str(cursor, "target_id") ?? ""
-    if !wca_valid_id(doc_base) || !wca_valid_id(doc_target) {
-        std.sys.Stdio.eprintln("stow: invalid delta checkpoint IDs")
-        return false
-    }
-    let doc_include_sensitive: bool = try { cursor.bool_or("include_sensitive", false)? } catch { std.json.Bad { .. } => false }
-    let declared_files: u64 = ws_cursor_u64(cursor, "files") ?? 0u64
-    let declared_bytes: u64 = ws_cursor_u64(cursor, "bytes") ?? 0u64
-    let changes: Vec<WdChange> = Vec.new<WdChange>()
-    let changes_field: Option<std.json.Cursor> = try { cursor.opt_field("changes")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
-    match changes_field {
-        .None => {},
-        .Some(start_cursor) => {
-            let arr: std.json.Cursor = start_cursor
-            loop {
-                let next: Option<std.json.Cursor> = try { arr.next_elem()? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
-                match next {
-                    .None => break,
-                    .Some(item) => {
-                        let cpath: str = ws_cursor_str(item, "path") ?? ""
-                        let kind: str = ws_cursor_str(item, "kind") ?? ""
-                        let from_opt: Option<WcFile> = Option<WcFile>.None
-                        let to_opt: Option<WcFile> = Option<WcFile>.None
-                        let from_field: Option<std.json.Cursor> = try { item.opt_field("from")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
-                        match from_field {
-                            .Some(fc) => from_opt = wd_parse_file(fc),
-                            .None => {},
-                        }
-                        let to_field: Option<std.json.Cursor> = try { item.opt_field("to")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
-                        match to_field {
-                            .Some(tc) => to_opt = wd_parse_file(tc),
-                            .None => {},
-                        }
-                        if !wca_valid_path(cpath) {
-                            std.sys.Stdio.eprintln("stow: unsafe or repeated delta path")
-                            return false
-                        }
-                        let valid: bool = true
-                        if kind == "added" {
-                            valid = from_opt is .None && to_opt is .Some(_)
-                        } else if kind == "deleted" {
-                            valid = from_opt is .Some(_) && to_opt is .None
-                        } else if kind == "changed" {
-                            valid = from_opt is .Some(_) && to_opt is .Some(_)
-                        } else {
-                            valid = false
-                        }
-                        if !valid {
-                            std.sys.Stdio.eprintln("stow: invalid delta change")
-                            return false
-                        }
-                        match from_opt {
-                            .Some(f) => if f.path != cpath { std.sys.Stdio.eprintln("stow: invalid delta metadata"); return false },
-                            .None => {},
-                        }
-                        match to_opt {
-                            .Some(t) => if t.path != cpath { std.sys.Stdio.eprintln("stow: invalid delta metadata"); return false },
-                            .None => {},
-                        }
-                        for existing in changes {
-                            if existing.path == cpath {
-                                std.sys.Stdio.eprintln("stow: unsafe or repeated delta path")
-                                return false
-                            }
-                        }
-                        changes.push(WdChange { path: cpath, kind, from: from_opt, to: to_opt })
-                    },
-                }
-            }
-        },
-    }
-    if changes.len() > 100000u64 || declared_files != changes.len() {
-        std.sys.Stdio.eprintln("stow: delta content or totals disagree with changes")
-        return false
-    }
-    let contents: Vec<WdContent> = Vec.new<WdContent>()
-    let content_field: Option<std.json.Cursor> = try { cursor.opt_field("content")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
-    match content_field {
-        .None => {},
-        .Some(start_cursor) => {
-            let obj: std.json.Cursor = start_cursor
-            loop {
-                let next: Option<std.json.Field> = try { obj.next_field()? } catch { std.json.Bad { .. } => Option<std.json.Field>.None }
-                match next {
-                    .None => break,
-                    .Some(field) => {
-                        let key: str = match wd_key_str(field) { .Some(v) => v, .None => { std.sys.Stdio.eprintln("stow: parse delta: bad key"); return false } }
-                        let encoded: str = match wd_value_str(field.value) { .Some(v) => v, .None => { std.sys.Stdio.eprintln("stow: parse delta: bad content"); return false } }
-                        let decoded: Vec<u8> = try { std.enc.base64_decode_vec(std.bytes.of_str(encoded), std.enc.Base64.Standard)? } catch { std.Malformed { .. } => { std.sys.Stdio.eprintln("stow: parse delta: bad base64 content"); return false } }
-                        contents.push(WdContent { path: key, data: decoded })
-                    },
-                }
-            }
-        },
-    }
-    let total_content: u64 = 0u64
-    for c in contents { total_content += c.data.len() }
-    if total_content > 16777216u64 || total_content != declared_bytes {
-        std.sys.Stdio.eprintln("stow: delta content or totals disagree with changes")
-        return false
-    }
-    let referenced: Vec<str> = Vec.new<str>()
-    for change in changes {
-        match change.to {
-            .Some(t) => {
-                referenced.push(change.path.clone())
-                let bytes: Option<Vec<u8>> = wd_content_lookup(contents, change.path.clone())
-                match bytes {
-                    .Some(v) => {
-                        if v.len() != t.size || wca_sha256(v.view_of()) != t.sha256 {
-                            std.sys.Stdio.eprintln("stow: checkpoint content \"${change.path}\" disagrees with manifest")
-                            return false
-                        }
-                    },
-                    .None => { std.sys.Stdio.eprintln("stow: delta carries no content for \"${change.path}\""); return false },
-                }
-                if wca_sensitive(change.path.clone()) && (!doc_include_sensitive || !include_sensitive) {
-                    std.sys.Stdio.eprintln("stow: sensitive delta path \"${change.path}\" requires opt-in")
-                    return false
-                }
-            },
-            .None => {
-                if wd_content_lookup(contents, change.path.clone()) is .Some(_) {
-                    std.sys.Stdio.eprintln("stow: deleted path \"${change.path}\" carries content")
-                    return false
-                }
-            },
-        }
-    }
-    for c in contents {
-        let used: bool = false
-        for r in referenced { if r == c.path { used = true; break } }
-        if !used {
-            std.sys.Stdio.eprintln("stow: unreferenced delta content \"${c.path}\"")
-            return false
-        }
+    let delta = match wd_decode(data.view_of(), include_sensitive) {
+        .Ok(v) => v,
+        .Err(e) => { std.sys.Stdio.eprintln(e); return false },
     }
     let registry_lock = ws_lock_registry_mutation(registry)
     if registry_lock < 0 { std.sys.Stdio.eprintln("workspace: workspace registry is busy"); return false }
@@ -363,29 +333,10 @@ pub fn wd_apply_cmd(args: Vec<str>, start: u64) -> bool needs { ExclusiveRename,
     let capture_lock = ws_lock_capture(registry, base.workspace_id)
     if capture_lock < 0 { std.sys.Stdio.eprintln("workspace: another capture of this workspace is in progress"); return false }
     defer unlock_dir(capture_lock)
-    let files = Map.new<str, WcFile>()
-    for f in base.files { files.insert(f.path.clone(), f.clone()) }
-    for change in changes {
-        let existing = files.lookup(change.path)
-        if change.from is .Some(old) {
-            let .Some(current) = existing else {
-                std.sys.Stdio.eprintln("delta refused: the base has diverged from the delta (\"${change.path}\" is marked ${change.kind} but the target does not have it)")
-                return false
-            }
-            if !wd_file_matches(current, old) {
-                std.sys.Stdio.eprintln("delta refused: the base has diverged from the delta (\"${change.path}\" precondition mismatch)")
-                return false
-            }
-        } else if existing is .Some(_) {
-            std.sys.Stdio.eprintln("delta refused: the base has diverged from the delta (\"${change.path}\" is marked added but the target already has it)")
-            return false
-        }
-        if change.to is .Some(next) { files.insert(change.path.clone(), next.clone()) }
-        else { let _ = files.remove(change.path) }
+    let out_files = match wd_apply_files(base.files, delta.changes) {
+        .Ok(v) => v,
+        .Err(e) => { std.sys.Stdio.eprintln(e); return false },
     }
-    let out_files: Vec<WcFile> = []
-    for key in files.keys_view() { out_files.push(files.get(key) ?? return false) }
-    out_files.sort_by { a, b => a.path.cmp(b.path) }
     let hexid = random_hex_32()
     let new_id = "cp_${hexid[0..24]}"
     let dest = wc_stage_checkpoint(registry, new_id) ?? {
@@ -393,7 +344,7 @@ pub fn wd_apply_cmd(args: Vec<str>, start: u64) -> bool needs { ExclusiveRename,
         return false
     }
     defer wc_finish(move dest)
-    match wd_publish(registry, base, dest, out_files, contents) {
+    match wd_publish(registry, base, dest, move out_files, delta.contents) {
         .Ok(manifest) => { print_out("${wca_result_json(manifest)}\n"); true },
         .Err(message) => {
             std.sys.Stdio.eprintln(message)
@@ -402,23 +353,28 @@ pub fn wd_apply_cmd(args: Vec<str>, start: u64) -> bool needs { ExclusiveRename,
     }
 }
 
-priv fn wd_publish(registry: str, base: WcManifest, dest: WcDestination, files: Vec<WcFile>, contents: Vec<WdContent>) -> Result<WcManifest, str> needs { ExclusiveRename, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+priv fn wd_publish(registry: str, base: WcManifest, dest: WcDestination, move files: Vec<WcFile>, contents: std.SecureMap<str, Vec<u8>>) -> Result<WcManifest, str> needs { ExclusiveRename, std.sys.Fs, std.sys.Clock, std.os.Libc } {
     let dir = wc_open_checkpoint(registry, base.id) ?? return Result.Err("stow: base checkpoint unavailable")
     defer std.os.DirFd.close_quiet(move dir)
     let total: u64 = 0
     for f in files {
         if f.size > std.i64.MAX.to_u64() - total { return Result.Err("stow: checkpoint size overflow") }
         total += f.size
+    }
+    wc_admit_checkpoint(registry, base.workspace_id, total)?
+    for f in files {
         // Delta content was verified against change.to before staging.
-        let bytes = match wd_content_lookup(contents, f.path) {
-            .Some(v) => v,
-            .None => wc_read_payload(dir, "files/${f.path}", f.size, f.sha256)?,
+        let written = if contents.get_view(f.path) is .Some(bytes) {
+            wc_write_checkpoint(dest, "files/${f.path}", bytes.view_of())
+        } else {
+            let bytes = wc_read_payload(dir, "files/${f.path}", f.size, f.sha256)?
+            wc_write_checkpoint(dest, "files/${f.path}", bytes)
         }
-        if !wc_write_checkpoint(dest, "files/${f.path}", bytes) { return Result.Err("stow: stage delta files failed") }
+        if !written { return .Err("stow: stage delta files failed") }
     }
     let manifest = WcManifest {
         version: 1, id: dest.name.clone(), workspace_id: base.workspace_id.clone(), parent_id: base.id.clone(),
-        created: wc_now(), files: files.clone(), excluded: [], bytes: total, primary_bucket: "", buckets: [],
+        created: wc_now(), files, excluded: [], bytes: total, primary_bucket: "", buckets: [],
         objects: [], payloads: [], working_directory: "", provenance_json: "",
     }
     wc_publish_capture(dest, manifest, "", "")?

@@ -70,8 +70,4 @@ export type WorkspaceApp = {
   readServerResource: (params: { uri: string }) => Promise<{ contents: ResourceContent[] }>;
 };
 
-export type ComposerContext = Exclude<OpenAIModelContextHostState, null>;
-export type ComposerContent = NonNullable<ComposerContext['content']>;
-export type ComposerExtension = OpenAIModelContext;
-import type { OpenAIModelContext, OpenAIModelContextHostState } from '@openai/mcp-extensions/app';
-
+export type { OpenAIModelContext as ComposerExtension } from '@openai/mcp-extensions/app';

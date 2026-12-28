@@ -1,0 +1,156 @@
+/// Select the S3 operation once, before authorization of a workspace
+/// operation, admission, journal preparation or object mutation.
+namespace stow_blood;
+
+@derive(Copy)
+priv enum S3Op {
+    ListBuckets, HeadBucket, BucketLocation, ListObjects, CreateBucket, DeleteBucket,
+    GetObject, HeadObject, PutObject, CopyObject, DeleteObject, DeleteObjects,
+    ListUploads, ListParts, CreateUpload, UploadPart, CompleteUpload, AbortUpload,
+}
+
+priv struct S3Route {
+    op: S3Op,
+    upload_id: str = "",
+    part_number: u64 = 0,
+}
+
+// A part number can qualify one upload ID. Other operation markers are
+// mutually exclusive. Case aliases and repetitions are errors, including
+// encoded names, so an ambiguous DELETE cannot default to DeleteObject.
+priv enum S3Marker { Default, ListV2, Location, Batch, Uploads, Upload }
+
+priv struct S3Selectors {
+    marker: S3Marker = .Default,
+    upload_id: str = "",
+    part_number: u64 = 0,
+}
+
+priv fn s3_selectors(method: http.Method, query: str, bucket: str, key: str) -> Result<S3Selectors, http.Response> {
+    let q = S3Selectors {}
+    if query == "" { return .Ok(q) }
+    let resource = resource_of(bucket, key)
+    if query.contains(";") || (query.contains("%") && !valid_s3_query(query)) {
+        return .Err(error_response(400, "InvalidArgument", "Malformed query string", resource))
+    }
+    for part in query.split("&") {
+        let eq = part.find("=") ?? part.len()
+        let name = decode_form(part[0..eq])
+        let lower = std.text.ascii_lower_str(name)
+        // A signed query field is not a verified checksum header.
+        if !(method is .Get || method is .Head) && (lower.starts_with("x-amz-checksum-") || lower == "x-amz-sdk-checksum-algorithm" || lower == "content-md5" || lower == "x-amz-trailer") {
+            return .Err(error_response(501, "NotImplemented", "Checksum query parameters are unsupported", resource))
+        }
+        if unsupported_marker(lower) {
+            return .Err(error_response(501, "NotImplemented", "operation is not implemented", resource))
+        }
+        if lower == "versionid" { return .Err(error_response(400, "InvalidArgument", "versionId is not supported", resource)) }
+        if lower == "partnumber" {
+            let raw = if eq < part.len() { decode_form(part[eq + 1..part.len()]) } else { "" }
+            let number = std.num.parse_u64(raw) ?? 0u64
+            if name != "partNumber" || q.part_number != 0 || number == 0 || number > 10000 {
+                return .Err(error_response(400, "InvalidArgument", "Invalid part number", resource))
+            }
+            q.part_number = number
+            continue
+        }
+        let expected = match lower {
+            "uploadid" => "uploadId",
+            "uploads" | "delete" | "location" | "list-type" => lower,
+            _ => continue,
+        }
+        if name != expected || !(q.marker is .Default) {
+            return .Err(error_response(400, "InvalidArgument", "Ambiguous operation selector", resource))
+        }
+        if name == "uploadId" {
+            if eq < part.len() { q.upload_id = decode_form(part[eq + 1..part.len()]) }
+            if q.upload_id == "" || key == "" { return .Err(error_response(404, "NoSuchUpload", "multipart upload not found", resource)) }
+            q.marker = .Upload
+        } else if name == "list-type" {
+            if eq == part.len() || decode_form(part[eq + 1..part.len()]) != "2" {
+                return .Err(error_response(400, "InvalidArgument", "list-type must be 2 when supplied", resource))
+            }
+            q.marker = .ListV2
+        } else if name == "uploads" { q.marker = .Uploads }
+        else if name == "delete" { q.marker = .Batch }
+        else { q.marker = .Location }
+    }
+    .Ok(q)
+}
+
+priv fn unsupported_marker(name: str) -> bool {
+    match name {
+        "versioning" | "versions" | "acl" | "policy" | "policystatus" | "lifecycle" |
+        "replication" | "notification" | "cors" | "publicaccessblock" | "ownershipcontrols" |
+        "tagging" | "website" | "logging" | "accelerate" | "requestpayment" | "encryption" |
+        "object-lock" | "inventory" | "metrics" | "analytics" | "intelligent-tiering" | "select" => true,
+        _ => false,
+    }
+}
+
+priv fn s3_route(req: http.Request, query: str, bucket: str, key: str) -> Result<S3Route, http.Response> {
+    let q = s3_selectors(req.head.method, query, bucket, key)?
+    let method = req.head.method
+    let copy = header_present(req, "x-amz-copy-source")
+    let range = header_present(req, "x-amz-copy-source-range")
+    if (copy || range) && !(method is .Put) {
+        return .Err(error_response(400, "InvalidArgument", "Copy requires PUT", resource_of(bucket, key)))
+    }
+    if (q.upload_id != "" && copy) || range {
+        return .Err(error_response(501, "NotImplemented", "Multipart and ranged copy are not implemented", resource_of(bucket, key)))
+    }
+    let op = s3_operation(q, method, bucket, key, copy)?
+    if check_s3_headers(req, op, bucket, key) is .Some(resp) { return .Err(resp) }
+    .Ok(S3Route { op, upload_id: q.upload_id, part_number: q.part_number })
+}
+
+priv fn s3_operation(q: S3Selectors, method: http.Method, bucket: str, key: str, copy: bool) -> Result<S3Op, http.Response> {
+    if q.marker is .Default && q.part_number == 0 {
+        if bucket == "" {
+            if method is .Get { return .Ok(.ListBuckets) }
+        } else if key == "" {
+            if method is .Head { return .Ok(.HeadBucket) }
+            if method is .Get { return .Ok(.ListObjects) }
+            if method is .Put && !copy { return .Ok(.CreateBucket) }
+            if method is .Delete { return .Ok(.DeleteBucket) }
+        } else {
+            if method is .Head { return .Ok(.HeadObject) }
+            if method is .Get { return .Ok(.GetObject) }
+            if method is .Delete { return .Ok(.DeleteObject) }
+            if method is .Put { return if copy { .Ok(.CopyObject) } else { .Ok(.PutObject) } }
+        }
+        return .Err(unsupported_route(bucket, key))
+    }
+    if q.part_number != 0 {
+        if q.marker is .Upload && method is .Put { return .Ok(.UploadPart) }
+    } else if q.marker is .Upload {
+        if method is .Get { return .Ok(.ListParts) }
+        if method is .Head { return .Ok(.HeadObject) }
+        if method is .Delete { return .Ok(.AbortUpload) }
+        if method is .Post { return .Ok(.CompleteUpload) }
+    } else if key != "" {
+        if q.marker is .Uploads && method is .Post { return .Ok(.CreateUpload) }
+    } else if bucket != "" {
+        if q.marker is .ListV2 && method is .Get { return .Ok(.ListObjects) }
+        if q.marker is .Location && method is .Get { return .Ok(.BucketLocation) }
+        if q.marker is .Uploads && method is .Get { return .Ok(.ListUploads) }
+        if q.marker is .Uploads && method is .Head { return .Ok(.HeadBucket) }
+        if q.marker is .Batch && method is .Post { return .Ok(.DeleteObjects) }
+        if q.marker is .Batch && method is .Delete {
+            return .Err(error_response(501, "NotImplemented", "The requested operation is not implemented", resource_of(bucket, key)))
+        }
+    }
+    .Err(error_response(400, "InvalidArgument", "Incompatible operation selectors", resource_of(bucket, key)))
+}
+
+priv fn valid_s3_query(query: str) -> bool {
+    let bytes = std.enc.percent_decode_form_bytes(query) ?? return false
+    std.bytes.is_valid_utf8(bytes)
+}
+
+/// The Go dispatcher treats an unrecognized root or bucket POST as a bad
+/// request, and an unsupported object method as MethodNotAllowed.
+priv fn unsupported_route(bucket: str, key: str) -> http.Response {
+    if key == "" { return error_response(400, "InvalidRequest", "Invalid request", resource_of(bucket, key)) }
+    error_response(405, "MethodNotAllowed", "Method not allowed", resource_of(bucket, key))
+}

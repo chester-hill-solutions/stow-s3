@@ -1,0 +1,165 @@
+/// One workspace session owns the tree. Keep the upload and its quota
+/// reservation until the exact object and index entry are durable. A crash
+/// between their renames is resolved by the original staged file identity.
+namespace stow_blood;
+
+priv const WS_COMPLETION: str = ".multipart-completion"
+priv const WS_COMPLETION_LIMIT: u64 = 2 * 1024 * 1024
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WsPartOwner {
+    number: u64,
+    owner: str,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WsCompletion {
+    version: u64 = 1,
+    integrity: str = "",
+    workspace: str,
+    root: str,
+    upload: str,
+    directory: str,
+    files: Vec<WsPartOwner>,
+    object: Option<WsCompletedObject>,
+    @std.Json(omit_empty: true) settled: Option<bool> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct WsCompletedObject {
+    meta: ObjectMeta,
+    relative: str,
+    identity: str,
+    digest: str,
+    content_etag: str,
+    previous_file: str,
+    previous_entry: str,
+}
+
+priv fn ws_completion_path(root: str) -> str {
+    std.path.join(std.path.join(root, ".stow"), WS_COMPLETION)
+}
+
+priv fn ws_result_stage(root: str, meta: ObjectMeta) -> str {
+    std.path.join(root, ".stow/.complete-${meta.version_id}")
+}
+
+priv fn ws_part_member(dir: str, number: u64) -> str {
+    std.path.join(dir, if number == 0 { "upload.json" } else { "part-${number}" })
+}
+
+/// Only the owner document and the enumerated, canonical part names can
+/// be retired. An unrecognized entry must never disappear in a tree sweep.
+priv fn ws_retirement(root: str, workspace: str, upload: UploadEntry) -> Option<WsCompletion> needs { std.sys.Fs } {
+    let dir = ws_s3_part_dir(root, upload.upload_id)
+    let directory = dir_identity(dir)
+    let identity = dir_identity(root)
+    let listing = std.sys.Fs.list_lossless(dir) ?? return .None
+    if directory == "" || identity == "" || !listing.invalid.is_empty() ||
+        listing.entries.len() != upload.parts.len() + 1 { return .None }
+    let owner = snapshot_stamp(ws_part_member(dir, 0))
+    if owner == "" { return .None }
+    let files: Vec<WsPartOwner> = [WsPartOwner { number: 0, owner }]
+    for part in upload.parts {
+        let stamp = snapshot_stamp(ws_part_member(dir, part.part_number))
+        if stamp == "" { return .None }
+        files.push(WsPartOwner { number: part.part_number, owner: stamp })
+    }
+    .Some(WsCompletion {
+        workspace: workspace.clone(), root: identity, upload: upload.upload_id.clone(),
+        directory, files, object: .None,
+    })
+}
+
+priv fn ws_members_match(dir: str, plan: WsCompletion, partial: bool) -> bool needs { std.sys.Fs } {
+    if dir_identity(dir) != plan.directory { return false }
+    let names = Set.new<u64>()
+    let found: u64 = 0
+    for member in plan.files {
+        if member.owner == "" || member.number > 10000 || !names.insert(member.number) { return false }
+        let path = ws_part_member(dir, member.number)
+        if partial && !(store_entry_exists(path).ok() ?? return false) { continue }
+        if snapshot_stamp(path) != member.owner { return false }
+        found += 1
+    }
+    let list = std.sys.Fs.list_lossless(dir) ?? return false
+    names.contains(0) && list.invalid.is_empty() && list.entries.len() == found
+}
+
+priv fn ws_record_completion(root: str, mut plan: WsCompletion) -> bool needs { std.sys.Fs } {
+    let path = ws_completion_path(root)
+    if store_entry_exists(path).ok() ?? return false { return false }
+    if !ws_members_match(ws_s3_part_dir(root, plan.upload), plan, false) { return false }
+    ws_write_completion(path, mut plan)
+}
+
+priv fn ws_write_completion(path: str, mut plan: WsCompletion) -> bool needs { std.sys.Fs } {
+    plan.integrity = wp_sha256_str(std.json.encode(plan))
+    let raw = std.json.encode(plan)
+    if raw.len() > WS_COMPLETION_LIMIT { return false }
+    std.sys.Fs.write_durable(path, raw, .Stable) ?? return false
+    true
+}
+
+priv fn ws_clear_completion(root: str, plan: WsCompletion) -> bool needs { std.sys.Fs } {
+    let path = ws_completion_path(root)
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, WS_COMPLETION_LIMIT) ?? return false
+    if !std.bytes.eq(raw.view_of(), std.json.encode(plan)) { return false }
+    // Clear all recovery authority durably before unlink. If the final
+    // directory fence fails, a power cut can resurrect only this receipt.
+    let internal = std.path.join(root, ".stow")
+    if plan.settled == .Some(true) {
+        if !sync_store_dir(internal) { return false }
+    } else {
+        let settled = WsCompletion {
+            workspace: plan.workspace.clone(), root: plan.root.clone(),
+            upload: plan.upload.clone(), directory: plan.directory.clone(),
+            files: [], object: .None, settled: .Some(true),
+        }
+        if !ws_write_completion(path, mut settled) { return false }
+    }
+    std.sys.Fs.remove(path) ?? return false
+    sync_store_dir(internal)
+}
+
+/// A successful rename commits the abort. An error inspecting the old
+/// name cannot turn a refused rename into a committed operation.
+priv fn ws_displace_upload(root: str, plan: WsCompletion) -> bool needs { std.sys.Fs, std.os.Libc, ExclusiveRename } {
+    if !ws_members_match(ws_s3_part_dir(root, plan.upload), plan, false) { return false }
+    let meta = std.os.DirFd.open_dir_nofollow(std.path.join(root, ".stow")) ?? return false
+    defer std.os.DirFd.close_quiet(move meta)
+    let parent = meta.open_dir_at_nofollow("multipart") ?? return false
+    defer std.os.DirFd.close_quiet(move parent)
+    publish_new_entry(parent, plan.upload, meta, "finished-${plan.upload}")
+}
+
+priv fn ws_retire_upload(root: str, plan: WsCompletion) -> bool needs { std.sys.Fs, std.os.Libc, ExclusiveRename } {
+    if store_entry_exists(ws_s3_part_dir(root, plan.upload)).ok() ?? return false {
+        if !ws_displace_upload(root, plan) { return false }
+    }
+    ws_finish_retirement(root, plan)
+}
+
+/// Fence both directories before removing even one verified member.
+priv fn ws_finish_retirement(root: str, plan: WsCompletion) -> bool needs { std.sys.Fs } {
+    if store_entry_exists(ws_s3_part_dir(root, plan.upload)).ok() != .Some(false) { return false }
+    let internal = std.path.join(root, ".stow")
+    let retired = std.path.join(internal, "finished-${plan.upload}")
+    if !sync_store_dir(internal) || !sync_store_dir(ws_s3_upload_dir(root)) { return false }
+    if store_entry_exists(retired).ok() ?? return false {
+        if !ws_members_match(retired, plan, true) { return false }
+        for member in plan.files {
+            let path = ws_part_member(retired, member.number)
+            if !(store_entry_exists(path).ok() ?? return false) { continue }
+            if snapshot_stamp(path) != member.owner { return false }
+            std.sys.Fs.remove(path) ?? return false
+        }
+        if !sync_store_dir(retired) || dir_identity(retired) != plan.directory { return false }
+        std.sys.Fs.remove(retired) ?? return false
+        if !sync_store_dir(internal) { return false }
+    }
+    ws_clear_completion(root, plan)
+}

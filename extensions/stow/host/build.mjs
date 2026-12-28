@@ -1,7 +1,6 @@
 import { build } from 'esbuild';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
-import { mkdirSync } from 'node:fs';
 
 // Match Explorer's sibling-source workflow. Only the two built files and Bun are needed on the host.
 export async function buildHost(root, page, hash) {
@@ -11,7 +10,6 @@ export async function buildHost(root, page, hash) {
   for (const name of ['auth', 'auth-d1', 'validation', 'security-headers']) {
     alias[`@chester-hill-solutions/${name}`] = resolve(packages, name, 'src');
   }
-  mkdirSync(resolve(root, '../../bin'), { recursive: true });
   await build({
     absWorkingDir: root,
     entryPoints: ['host/server.mjs'],
@@ -21,7 +19,7 @@ export async function buildHost(root, page, hash) {
     alias,
     bundle: true,
     external: ['bun:sqlite'],
-    outfile: '../../bin/stow-host.mjs',
+    outfile: process.env.STOW_HOST_BUNDLE ?? '../../bin/stow-host.mjs',
     define: { HOST_HTML: JSON.stringify(page), HOST_SHA: JSON.stringify(hash) },
   });
 }

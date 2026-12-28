@@ -1,3 +1,6 @@
+import { EmbeddedStowError } from "./embedded.js";
+import { PendingBudget } from "./pending-budget.js";
+import { byteView } from "./byte-view.js";
 import { openIndexedDatabase } from "./indexeddb-lifecycle.js";
 
 const DATABASE_VERSION = 1;
@@ -82,6 +85,7 @@ interface Continuation {
 }
 
 export class IndexedDbAdapter {
+  private readonly pending = new PendingBudget();
   private readonly database: IDBDatabase;
   private readonly now: () => number;
   private closed = false;
@@ -220,7 +224,7 @@ export class IndexedDbAdapter {
     });
   }
 
-  private write(
+  private async write(
     bucket: string,
     key: string,
     data: Uint8Array,
@@ -228,7 +232,16 @@ export class IndexedDbAdapter {
     condition: AdapterCondition | undefined,
   ): Promise<AdapterObjectMetadata> {
     this.assertOpen();
-    const bytes = new Uint8Array(data).buffer;
+    const view = byteView(data);
+    const size = view.byteLength;
+    if (!this.pending.reserve(size)) throw new EmbeddedStowError("backpressure", "pending write limit reached");
+    try { return await this.publish(bucket, key, new Uint8Array(view).buffer, options, condition && { ifMatch: condition.ifMatch, ifAbsent: condition.ifAbsent }); }
+    finally { this.pending.release(size); }
+  }
+
+  private publish(
+    bucket: string, key: string, bytes: ArrayBuffer, options: AdapterPutOptions, condition: AdapterCondition | undefined,
+  ): Promise<AdapterObjectMetadata> {
     const contentType = options.contentType ?? "";
     const metadata = { ...options.metadata };
     return digest(bytes).then((etag) => new Promise<AdapterObjectMetadata>((resolve, reject) => {

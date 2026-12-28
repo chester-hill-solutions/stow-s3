@@ -16,8 +16,14 @@ export interface LoadedCatalog {
 }
 export declare class ContentObjectCatalog {
     readonly store: ContentStore;
-    private readonly headName;
+    readonly headName: string;
+    private writer?;
+    private pinned?;
     constructor(store: ContentStore, headName: string);
+    acquireWriter(): Promise<{
+        opened: () => void;
+        release: () => void;
+    }>;
     load(): Promise<LoadedCatalog>;
     requireBucket(catalog: ObjectCatalog, bucket: string): void;
     entry(catalog: ObjectCatalog, bucket: string, key: string): CatalogEntry;

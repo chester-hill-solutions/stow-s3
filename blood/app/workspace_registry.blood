@@ -1,0 +1,377 @@
+/// Standing registry capacity is independent of capture authorization.
+/// See internal/storage/workspace/admission.go and pkg/stow/registry_policy.go.
+namespace stow_blood;
+
+@derive(std.Json)
+priv struct WsRegistration {
+    id: str, dir: str, bucket: str, created: str,
+    @std.Json(default: true) last_used: str,
+    @std.Json(default: true) ttl_seconds: i64,
+    owned: bool,
+}
+
+@derive(std.Json)
+priv struct WsRootIdentity {
+    version: u64, workspace_id: str, bucket: str, owned: bool,
+}
+
+priv fn ws_registration_identity(r: WsRegistration) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    let .Some(root) = ws_root_id(r.dir) else { return .None }
+    if wfs_manifest_owner(r.dir, r.id, r.bucket) != .Some(r.owned) { return .None }
+    .Some(root)
+}
+
+priv fn wfs_manifest_owner(root: str, wid: str, bucket: str) -> Option<bool> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(root, ".stow/manifest.json"), 1_048_576) ?? return .None
+    let m = std.json.decode_bytes<WsRootIdentity>(data.view_of()) ?? return .None
+    if m.version != 3 || m.workspace_id != wid || m.bucket != bucket { return .None }
+    .Some(m.owned)
+}
+
+priv struct WsLimits {
+    bytes: u64,
+    objects: u64,
+    multipart: u64,
+    checkpoint_bytes: u64,
+    checkpoints: u64,
+}
+
+/// Go persists signed 64-bit limits. Missing and zero storage limits take
+/// the embedded runtime defaults; malformed values must never lift a cap.
+priv fn ws_limit(c: std.json.Cursor, field: str, fallback: u64 = 0) -> Result<u64, str> {
+    let .Some(n) = ws_cursor_u64(c, field) else { return Result.Err("workspace: invalid ${field}") }
+    ws_checked_limit(n, field, fallback)
+}
+
+priv fn ws_checked_limit(n: u64, field: str, fallback: u64 = 0) -> Result<u64, str> {
+    if n > std.i64.MAX.to_u64() { return Result.Err("workspace: invalid ${field}") }
+    Result.Ok(if n == 0 { fallback } else { n })
+}
+
+priv fn ws_limits(record: str, recover_file_saves: bool = false) -> Result<WsLimits, str> {
+    let data = std.bytes.of_str(record)
+    let c = std.json.Cursor.new(data)
+    // Only explicit file recovery narrows the legacy multipart default.
+    let multipart_default = if recover_file_saves { 1u64 } else { DEFAULT_MAX_MULTIPART_UPLOADS }
+    Result.Ok(WsLimits {
+        bytes: ws_limit(c, "max_bytes", WS_DEFAULT_BYTES)?,
+        objects: ws_limit(c, "max_objects", WS_DEFAULT_OBJECTS)?,
+        multipart: ws_limit(c, "max_multipart_uploads", multipart_default)?,
+        checkpoint_bytes: ws_limit(c, "max_checkpoint_bytes")?,
+        checkpoints: ws_limit(c, "max_checkpoints")?,
+    })
+}
+
+priv struct WsRegistryPolicy {
+    version: i64 = 1,
+    max_workspaces: u64 = 0,
+    max_checkpoints: u64 = 0,
+    max_checkpoint_bytes: u64 = 0,
+}
+
+/// Go's encoding/json matches tagged fields case-insensitively, in order.
+priv fn ws_json_key(name: str) -> str { ws_lower(name.replace("ſ", "s").replace("K", "k")) }
+
+/// A null integer leaves its current value intact. Check the entire document.
+priv fn ws_parse_registry_policy(data: [u8]) -> Result<WsRegistryPolicy, str> {
+    let invalid = "workspace: invalid registry policy"
+    let p = WsRegistryPolicy {}
+    let cursor = std.json.Cursor.new(data)
+    loop {
+        let field = cursor.next_field() ?? return .Err(invalid)
+        let .Some(entry) = field else { break }
+        let name = entry.key_str() ?? return .Err(invalid)
+        let key = ws_json_key(name)
+        if key != "version" && key != "max_workspaces" && key != "max_checkpoints" && key != "max_checkpoint_bytes" { continue }
+        if (try entry.value.as_null()).is_ok() { continue }
+        let value = entry.value.as_i64() ?? return .Err(invalid)
+        if value < 0 { return .Err(invalid) }
+        match key {
+            "version" => p.version = value,
+            "max_workspaces" => p.max_workspaces = value.to_u64(),
+            "max_checkpoints" => p.max_checkpoints = value.to_u64(),
+            _ => p.max_checkpoint_bytes = value.to_u64(),
+        }
+    }
+    if !cursor.at_end() || p.version != 1 { return .Err(invalid) }
+    .Ok(p)
+}
+
+priv fn ws_registry_policy(registry: str) -> Result<WsRegistryPolicy, str> needs { std.sys.Fs } {
+    let path = std.path.join(registry, ".stow/policy.json")
+    let invalid = "workspace: invalid registry policy"
+    let st = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return .Ok(WsRegistryPolicy {}),
+        std.sys.IoError { .. } => return .Err(invalid),
+    }
+    if !(st.kind is .File) { return .Err(invalid) }
+    let data = std.sys.Fs.read(path) ?? return .Err(invalid)
+    ws_parse_registry_policy(data)
+}
+
+priv fn ws_registry_entries(path: str) -> Result<Vec<std.sys.DirEntry>, str> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list_lossless(path)? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return .Ok([]),
+        std.sys.IoError { .. } => return .Err("workspace: cannot read registry usage"),
+    }
+    if !entries.invalid.is_empty() { return .Err("workspace: cannot read registry usage") }
+    .Ok(entries.entries)
+}
+
+/// An ordinary child workspace may itself have a .json directory name.
+priv fn ws_registry_record_entry(entry: std.sys.DirEntry) -> bool {
+    !(entry.kind is .Dir) && entry.name.ends_with(".json")
+}
+
+priv struct WsBound {
+    limit: u64,
+    used: u64,
+}
+
+priv fn ws_registry_bound(registry: str, requested: u64) -> Result<WsBound, str> needs { std.sys.Fs } {
+    let policy = ws_registry_policy(registry)?
+    let limit = policy.max_workspaces
+    if requested > 0 && (limit == 0 || requested < limit) { limit = requested }
+    let used: u64 = 0
+    let entries = ws_registry_entries(registry)?
+    for entry in entries {
+        if !ws_registry_record_entry(entry) { continue }
+        if limit > 0 {
+            let id = entry.name[0..entry.name.len()-5]
+            if !(entry.kind is .File) || !wca_valid_workspace_id(id) { return .Err("workspace: invalid registry entry") }
+            let .Some((_, record)) = ws_read_registration(registry, id) else { return .Err("workspace: invalid registry entry") }
+            if ws_limits(record).is_err() { return .Err("workspace: invalid registry entry") }
+        }
+        used += 1
+    }
+    .Ok(WsBound { limit, used })
+}
+
+priv fn ws_available_bound(registry: str, requested: u64) -> Result<WsBound, str> needs { std.sys.Fs } {
+    let bound = ws_registry_bound(registry, requested)?
+    let limit = bound.limit
+    if limit > 0 && bound.used >= limit {
+        return .Err("stow: workspace registry bound reached (${limit}); destroy a workspace before preparing another")
+    }
+    .Ok(bound)
+}
+
+/// Accounting and cleanup must agree with the editor on legacy aliases.
+/// Read the registration independently of its root: prune handles missing roots.
+priv fn ws_read_registration(registry: str, id: str) -> Option<(WsRegistration, str)> needs { std.sys.Fs } {
+    if !wca_valid_workspace_id(id) { return .None }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(ws_record_path(registry, id), 1_048_576) ?? return .None
+    let record = std.json.decode_bytes<WsRegistration>(data.view_of()) ?? return .None
+    if record.id != id { return .None }
+    let text = data.to_str() ?? return .None
+    if ws_field(text, "root") != record.dir || ws_field(text, "workspace_id") != id ||
+        ws_field(text, "bucket") != record.bucket { return .None }
+    .Some((record, text))
+}
+
+priv fn ws_registered_record(registry: str, id: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some((record, text)) = ws_read_registration(registry, id) else { return .None }
+    if ws_registration_identity(record).is_none() { return .None }
+    .Some(move text)
+}
+
+/// Hold the creation gate from destination preflight through publication or
+/// rollback. Prepare must still be able to build a provisional root while
+/// another process holds the mutation lock. Always take creation first.
+priv fn ws_lock_creation(registry: str, root: str, wait: bool = false) -> Result<i32, str> needs { std.sys.Fs } {
+    // Creating the lock itself can materialize a reserved destination.
+    if ws_reserved_root(registry, root) { return .Err("workspace: reserved registry directory") }
+    let busy = "workspace: workspace registry is busy"
+    let parent = std.path.join(registry, ".stow/capture-locks")
+    std.sys.Fs.make_dir_all(parent) ?? return .Err(busy)
+    let file = std.sys.Fs.open(std.path.join(parent, "creation.lock"), .ReadWriteCreateNoFollow) ?? return .Err(busy)
+    let mode = if wait { std.os.FlockMode.Exclusive } else { std.os.FlockMode.ExclusiveNonBlocking }
+    std.sys.Fs.lock(file, mode) ?? { std.sys.Fs.close_quiet(move file); return .Err(busy) }
+    .Ok(std.os.into_raw(move file))
+}
+
+/// Admission and removal allow siblings of registry metadata. Never operate
+/// inside a checkpoint or lock tree, even through an aliased parent.
+priv fn ws_reserved_root(registry: str, root: str) -> bool needs { std.sys.Fs } {
+    let parent = std.path.parent(root) ?? return true
+    let leaf = ws_lower(std.path.file_name(root) ?? return true)
+    let ancestor = if ws_directory_present(root) == .Some(false) { parent.clone() } else { root.clone() }
+    for name in ["checkpoints", ".stow", "capture-locks"] {
+        // Missing metadata still owns its name, including through a registry alias.
+        if leaf == name && ws_directory_present(registry) != .Some(false) {
+            let .Some(base) = ws_cleanup_identity(std.path.join(registry, ".")) else { return true }
+            let .Some(container) = ws_cleanup_identity(std.path.join(parent, ".")) else { return true }
+            if container == base { return true }
+        }
+        let path = std.path.join(registry, name)
+        if ws_directory_present(path) == .Some(false) { continue }
+        let .Some(identity) = ws_cleanup_identity(path) else { return true }
+        if ws_contains_directory(identity, ancestor) { return true }
+    }
+    false
+}
+
+priv struct WsDirectory {
+    path: str,
+    identity: std.sys.FileId,
+}
+
+priv const WS_OVERLAP: str = "workspace: overlapping registry or workspace"
+
+/// Both admission and removal protect live peers, including legacy aliases.
+/// A missing peer has no directory to protect and remains prunable.
+priv fn ws_check_peers(registry: str, owner: str, refusal: str, overlaps: (std.sys.FileId, str) -> bool) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    let ids = ws_registry_ids(registry)?
+    let now = std.time.wall_ns()
+    for id in ids {
+        if id == owner { continue }
+        let .Some(peer) = ws_candidate(registry, id, now) else { return .Err("workspace: unreadable registry entry") }
+        let path = peer.record.dir
+        if ws_directory_present(path) == .Some(false) { continue }
+        let st = std.sys.Fs.stat(path) ?? return .Err(refusal.clone())
+        let .Some(identity) = st.file_id() else { return .Err(refusal.clone()) }
+        if overlaps(identity, path) { return .Err(refusal.clone()) }
+    }
+    .Ok(())
+}
+
+/// Before mkdir only the parent exists. Check it before seeding or publishing
+/// an adopted checkpoint; publication repeats the test in both directions.
+priv fn ws_admit_workspace(registry: str, requested: u64, root: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    let _ = ws_available_bound(registry, requested)?
+    let parent = std.path.parent(root) ?? return .Err("stow: invalid workspace parent")
+    if ws_reserved_root(registry, root) { return .Err("workspace: reserved registry directory") }
+    ws_check_peers(registry, "", WS_OVERLAP) { identity, _ => ws_contains_directory(identity, parent) }
+}
+
+/// Recheck both directions under the mutation lock, including legacy peers.
+priv fn ws_require_disjoint(registry: str, owner: str, targets: Vec<WsDirectory>, refusal: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    ws_check_peers(registry, owner, refusal) { identity, path =>
+        for target in targets {
+            if ws_contains_directory(target.identity, path) || ws_contains_directory(identity, target.path) { return true }
+        }
+        false
+    }
+}
+
+/// Only prepare may wait. Restore and adoption already hold both gates.
+priv fn ws_register_new(registry: str, id: str, record: str, requested: u64, initial: std.sys.Stat) -> Result<WsBound, str> needs { std.sys.Fs, std.sys.Clock } {
+    let lock = ws_lock_registry_mutation(registry, true)
+    if lock < 0 { return .Err("workspace: workspace registry is busy") }
+    defer unlock_dir(lock)
+    ws_register_locked(registry, id, record, requested, initial)
+}
+
+priv fn ws_register_locked(registry: str, id: str, record: str, requested: u64, initial: std.sys.Stat) -> Result<WsBound, str> needs { std.sys.Fs, std.sys.Clock } {
+    let bound = ws_available_bound(registry, requested)?
+    let registration = std.json.decode<WsRegistration>(record) ?? return .Err("workspace: invalid registration")
+    let .Some(identity) = initial.file_id() else { return .Err("workspace: provisional root or identity changed") }
+    if ws_reserved_root(registry, registration.dir) || ws_contains_directory(identity, registry) {
+        return .Err("workspace: reserved registry directory")
+    }
+    ws_require_disjoint(registry, "", [WsDirectory { path: registration.dir.clone(), identity }], WS_OVERLAP)?
+    if registration.id != id || ws_registration_identity(registration) != .Some(identity) {
+        return .Err("workspace: provisional root or identity changed")
+    }
+    let path = ws_record_path(registry, id)
+    if !(ws_directory_present(path) is .Some(false)) || !ws_write(path, std.bytes.of_str(record)) {
+        return .Err("register workspace: failed")
+    }
+    bound.used += 1
+    .Ok(bound)
+}
+
+priv struct WcUsage {
+    count: u64 = 0,
+    bytes: u64 = 0,
+}
+
+/// Caller holds registry mutation and capture through publication. Imports
+/// and deltas may refer to a workspace absent from this registry.
+priv fn wc_admit_checkpoint(registry: str, id: str, new_bytes: u64, expected: str = "") -> Result<(), str> needs { std.sys.Fs, std.os.Libc } {
+    let policy = ws_registry_policy(registry)?
+    let limits = ws_registered_limits(registry, id, expected)?
+    if policy.max_checkpoints == 0 && policy.max_checkpoint_bytes == 0 && limits.checkpoints == 0 && limits.checkpoint_bytes == 0 {
+        return .Ok(())
+    }
+    let all = WcUsage {}
+    let local = WcUsage {}
+    let entries = ws_registry_entries(std.path.join(registry, "checkpoints"))?
+    for entry in entries {
+        let name = entry.name
+        if !(entry.kind is .Dir) || name.starts_with(".checkpoint-") || name.starts_with(".import-") || name.starts_with(".stow-checkpoint-") { continue }
+        let .Ok(m) = wc_load_manifest(registry, name) else { return .Err("stow: invalid retained checkpoint ${name}") }
+        if m.bytes > std.i64.MAX.to_u64() - all.bytes { return .Err("stow: retained checkpoint accounting overflow") }
+        all.count += 1
+        all.bytes += m.bytes
+        if m.workspace_id == id {
+            local.count += 1
+            local.bytes += m.bytes
+        }
+    }
+    let bytes = policy.max_checkpoint_bytes
+    if (policy.max_checkpoints > 0 && all.count >= policy.max_checkpoints) || (bytes > 0 && (all.bytes > bytes || new_bytes > bytes - all.bytes)) {
+        return .Err("registry checkpoint retention limit exceeded")
+    }
+    if limits.checkpoints > 0 && local.count >= limits.checkpoints {
+        return .Err("stow: checkpoint count limit reached (${local.count} of ${limits.checkpoints}); remove a checkpoint or raise the workspace limit")
+    }
+    let cap = limits.checkpoint_bytes
+    if cap > 0 && (local.bytes > cap || new_bytes > cap - local.bytes) {
+        return .Err("stow: checkpoint byte limit exceeded (${local.bytes} existing + ${new_bytes} new > ${cap}); remove a checkpoint or raise the workspace limit")
+    }
+    .Ok(())
+}
+
+priv fn wc_retention_violation(registry: str, id: str, record: str, bytes: u64) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    wc_admit_checkpoint(registry, id, bytes, record).err()
+}
+
+priv fn ws_registered_limits(registry: str, id: str, expected: str) -> Result<WsLimits, str> needs { std.sys.Fs } {
+    if !wca_valid_workspace_id(id) { return .Err("workspace: invalid workspace ID") }
+    let path = ws_record_path(registry, id)
+    let st = try { std.sys.Fs.lstat(path)? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
+            if expected != "" { return .Err("workspace: registry entry changed") }
+            return ws_limits("{}")
+        },
+        std.sys.IoError { .. } => return .Err("workspace: unreadable registry entry"),
+    }
+    if !(st.kind is .File) { return .Err("workspace: invalid registry entry") }
+    let .Some((_, record)) = ws_read_registration(registry, id) else { return .Err("workspace: invalid registry entry") }
+    if expected != "" && record != expected { return .Err("workspace: registry entry changed") }
+    ws_limits(record)
+}
+
+priv fn ws_refresh_record(registry: str, path: str, original: str, updated: str) -> Result<WsBound, str> needs { std.sys.Fs } {
+    let lock = ws_lock_registry_mutation(registry)
+    if lock < 0 { return .Err("workspace: workspace registry is busy") }
+    defer unlock_dir(lock)
+    let bound = ws_registry_bound(registry, 0)?
+    if ws_read_text(path) != .Some(original.clone()) { return .Err("workspace: registry entry changed") }
+    if !ws_write(path, std.bytes.of_str(updated)) { return .Err("workspace: failed to update registry") }
+    .Ok(bound)
+}
+
+/// Seeding runs outside the mutation lock. A different registration can
+/// claim part of this tree before admission fails, even on a seed error.
+priv fn ws_cleanup_prepare(registry: str, root: str, initial: std.sys.Stat) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc } {
+    let .Some(identity) = initial.file_id() else { return }
+    let lock = ws_lock_registry_mutation(registry, true)
+    if lock < 0 { return }
+    defer unlock_dir(lock)
+    if ws_reserved_root(registry, root) { return }
+    let target = WsDirectory { path: root.clone(), identity }
+    if ws_require_removable(registry, "", [target]).is_err() { return }
+    ws_cleanup_root(root, initial)
+}
+
+/// Both prepare and restore reserve a new root exclusively. Never remove a
+/// replacement at the same path when admission fails.
+priv fn ws_cleanup_root(root: str, initial: std.sys.Stat) needs { std.sys.Fs, std.os.Libc } {
+    if initial.file_id().is_none() { return }
+    let current = std.sys.Fs.lstat(root) ?? return
+    if current.file_id() == initial.file_id() {
+        std.os.remove_all(root) ?? ()
+    }
+}

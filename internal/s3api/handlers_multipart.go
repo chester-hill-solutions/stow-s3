@@ -245,7 +245,12 @@ func (s *Server) handleListMultipartUploads(ctx context.Context, w http.Response
 			Initiated: formatTime(upload.Initiated),
 		})
 	}
+	prefixes := make([]commonPrefix, len(result.CommonPrefixes))
+	for i, prefix := range result.CommonPrefixes {
+		prefixes[i].Prefix = prefix
+	}
 	writeXML(w, r, http.StatusOK, listMultipartUploadsResult{
+		CommonPrefixes:     prefixes,
 		Xmlns:              xmlNS,
 		Bucket:             bucket,
 		KeyMarker:          result.KeyMarker,

@@ -88,6 +88,8 @@ func TestCustomStoreBatchDeletePreservesFailurePrefix(t *testing.T) {
 		{"precondition", fmt.Errorf("delete: %w", ErrPreconditionFailed), storage.ErrPreconditionFailed},
 		{"bucket", ErrBucketNotFound, storage.ErrBucketNotFound},
 		{"cancellation", context.Canceled, context.Canceled},
+		{"joined-missing", errors.Join(ErrObjectNotFound, cause), cause},
+		{"joined-storage-missing", errors.Join(storage.ErrObjectNotFound, cause), cause},
 		{"committed", errors.Join(ErrMutationCommitted, ErrObjectNotFound), ErrMutationCommitted},
 	} {
 		t.Run(test.name, func(t *testing.T) {
