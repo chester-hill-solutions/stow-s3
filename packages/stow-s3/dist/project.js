@@ -11,7 +11,7 @@ import { ProjectError } from "./project-types.js";
 export class BrowserProject {
     storage;
     queue;
-    closed = false;
+    lifecycle = { kind: "open" };
     readers = new Set();
     get retentionLimit() { return this.storage.maxVersions; }
     constructor(storage, queue) {
@@ -32,7 +32,7 @@ export class BrowserProject {
         });
     }
     commit(changes, options = {}) {
-        if (this.closed)
+        if (this.lifecycle.kind !== "open")
             return Promise.reject(new ProjectError("closed", "project is closed"));
         const { signal } = options;
         if (signal?.aborted)
@@ -41,7 +41,7 @@ export class BrowserProject {
         const count = changes.length;
         return enqueueSnapshot(this.queue, batchSlots(count), reserve => {
             const captured = captureChanges(changes, count, reserve);
-            if (this.closed)
+            if (this.lifecycle.kind !== "open")
                 throw new ProjectError("closed", "project is closed");
             return this.commitCaptured.bind(this, captured, settings);
         }, settings.signal);
@@ -75,34 +75,40 @@ export class BrowserProject {
             throw error;
         }
     }
-    read(key) {
-        return this.enqueue(async () => {
-            const file = await this.file(key);
-            if (file.content.size > this.storage.maxReadBytes)
-                throw new ProjectError("read_too_large", "use stream or readRange for this file");
-            return this.storage.store.readRange(file.content);
-        });
-    }
+    read(key) { return this.materialize(key); }
     readRange(key, start, end) {
+        return this.materialize(key, start, end);
+    }
+    materialize(key, start = 0, end) {
         return this.enqueue(async () => {
-            if (end - start > this.storage.maxReadBytes)
+            if (end !== undefined && end - start > this.storage.maxReadBytes)
                 throw new ProjectError("read_too_large", "requested range exceeds the materialization limit");
-            return this.storage.store.readRange((await this.file(key)).content, start, end);
+            const { file, release } = await this.openReader(key);
+            let bytes;
+            try {
+                if (end === undefined && file.content.size > this.storage.maxReadBytes)
+                    throw new ProjectError("read_too_large", "use stream or readRange for this file");
+                bytes = await this.storage.store.readRange(file.content, start, end);
+            }
+            catch (error) {
+                try {
+                    await release();
+                }
+                catch (cleanup) {
+                    throw withCleanup(error, cleanup);
+                }
+                throw error;
+            }
+            await release();
+            return bytes;
         });
     }
     async *stream(key, options = {}) {
         const { signal } = options;
-        const { file, release } = await this.enqueue(async () => {
-            signal?.throwIfAborted();
-            const loaded = await this.storage.load();
-            const revisionId = this.storage.current(loaded.state);
-            if (!revisionId)
-                throw new ProjectError("not_found", "project has no files");
-            return this.openReader(key, revisionId, signal);
-        });
+        const { file, release } = await this.enqueue(() => this.openReader(key, signal));
         const check = () => {
             signal?.throwIfAborted();
-            if (this.closed)
+            if (this.lifecycle.kind !== "open")
                 throw new ProjectError("closed", "project is closed");
         };
         let failure;
@@ -124,7 +130,11 @@ export class BrowserProject {
             });
         }
     }
-    async openReader(key, revisionId, signal) {
+    async openReader(key, signal) {
+        signal?.throwIfAborted();
+        const revisionId = this.storage.current((await this.storage.load()).state);
+        if (!revisionId)
+            throw new ProjectError("not_found", "project has no files");
         const protection = crypto.randomUUID();
         // A paused generator may never enter finally. Abort and close join the
         // same release; a refused unpin remains available for a subsequent close.
@@ -180,7 +190,7 @@ export class BrowserProject {
         });
     }
     sync() {
-        if (this.closed)
+        if (this.lifecycle.kind !== "open")
             return Promise.reject(new ProjectError("closed", "project is closed"));
         const { remote, remoteBucket } = this.storage.options;
         if (!remote || !remoteBucket)
@@ -188,13 +198,21 @@ export class BrowserProject {
         return enqueueOperation(this.queue, "syncTail", () => syncProject(this.storage, remote, remoteBucket, (operation) => this.schedule(operation)));
     }
     /** Closing ends this project's readers, including iterators paused at yield. */
-    async close() {
-        this.closed = true;
+    close() {
+        if (this.lifecycle.kind === "closed" || this.lifecycle.kind === "closing")
+            return this.lifecycle.completion;
+        const completion = this.drain().then(() => { this.lifecycle = { kind: "closed", completion }; }, (error) => { this.lifecycle = { kind: "retry" }; throw error; });
+        this.lifecycle = { kind: "closing", completion };
+        return completion;
+    }
+    async drain() {
         await Promise.all([this.queue.tail, this.queue.syncTail]);
         const results = await Promise.allSettled(Array.from(this.readers, release => release()));
-        for (const result of results)
-            if (result.status === "rejected")
-                throw result.reason;
+        const failures = results.flatMap(result => result.status === "rejected" ? [result.reason] : []);
+        if (failures.length > 1)
+            throw new AggregateError(failures, "reader releases failed", { cause: failures[0] });
+        if (failures.length)
+            throw failures[0];
     }
     move(direction) {
         return this.enqueue(async () => {
@@ -207,7 +225,7 @@ export class BrowserProject {
         });
     }
     async file(key, revisionId) {
-        const manifest = await this.storage.manifest(revisionId ?? this.storage.current((await this.storage.load()).state));
+        const manifest = await this.storage.manifest(revisionId);
         const file = manifest.files.find((file) => file.key === key);
         if (!file)
             throw new ProjectError("not_found", `project file ${key} is missing`);
@@ -232,7 +250,7 @@ export class BrowserProject {
         files.set(change.key, { ...file, content });
     }
     enqueue(operation) {
-        if (this.closed)
+        if (this.lifecycle.kind !== "open")
             return Promise.reject(new ProjectError("closed", "project is closed"));
         return this.schedule(operation);
     }

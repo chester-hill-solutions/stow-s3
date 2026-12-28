@@ -83,14 +83,14 @@ priv fn runthrough_mutation(mut rt: RunthroughRuntime, state: std.sync.Shared<st
     if action is .Refuse {
         return error_response(403u16, "AccessDenied", "Access Denied: live writes are not permitted by this environment", resource)
     }
-    let operation = match info.route.op {
+    let journal_name = match info.route.op {
         .DeleteObject | .DeleteObjects => "delete",
         .CompleteUpload => "multipart_complete",
         .PutObject => "put",
         .CopyObject => "copy",
         _ => return dispatch_local(state, config, move info),
     }
-    if operation == "multipart_complete" && (info.checksum_value != "" || info.checksum_type != "") {
+    if info.route.op is .CompleteUpload && (info.checksum_value != "" || info.checksum_type != "") {
         return error_response(501u16, "NotImplemented", "run-through multipart checksum claims are unsupported", resource)
     }
     // A prior interrupted commit must not trigger an upstream probe, create
@@ -109,44 +109,40 @@ priv fn runthrough_mutation(mut rt: RunthroughRuntime, state: std.sync.Shared<st
             let .Some(raw) = op_read(rt.outbox_path) else { return store_error_response(journal_error(), resource) }
             if !op_refresh(mut rt, move raw) { return store_error_response(journal_error(), resource) }
             if rt_admit_targets(rt, bucket, targets, true) is .Err(e) { return store_error_response(e, resource) }
-            rt_publish(mut rt, state, config, move info, operation, targets, [])
+            rt_publish(mut rt, state, config, move info, targets, [])
         }) ?? store_error_response(journal_error(), resource)
     }
-    match rt_prepare(mut rt, state, operation, bucket, targets, info.source) {
-        .Ok(ids) => rt_publish(mut rt, state, config, move info, operation, targets, ids),
+    match rt_prepare(mut rt, state, journal_name, bucket, targets, info.source) {
+        .Ok(ids) => rt_publish(mut rt, state, config, move info, targets, ids),
         .Err(err) => store_error_response(err, resource),
     }
 }
 
-priv fn rt_publish(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mutex<StoreState>>, config: StowAppConfig, move info: S3Request, operation: str, targets: Vec<str>, ids: Vec<str>) -> http.Response needs { DownloadWindow, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.sys.Process } {
+priv fn rt_publish(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mutex<StoreState>>, config: StowAppConfig, move info: S3Request, targets: Vec<str>, ids: Vec<str>) -> http.Response needs { DownloadWindow, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.sys.Process } {
     let resource = resource_of(info.bucket, info.key)
     let bucket = info.bucket.clone()
     // A deletion must not reveal a stale cache copy. A replacement is
     // authoritative once published, so retain cached bytes through all
     // validation and any failure before the local commit.
-    if operation == "delete" {
+    let deleting = info.route.op is .DeleteObject || info.route.op is .DeleteObjects
+    if deleting {
         if rt_invalidate_deletes(mut rt, bucket, targets) is .Err(e) {
-            if !ids.is_empty() && !rt_finish(mut rt, state, ids, false) { return store_error_response(journal_error(), resource) }
+            if !ids.is_empty() && !rt_finish(mut rt, state, ids, .Unchanged) { return store_error_response(journal_error(), resource) }
             return store_error_response(e, resource)
         }
     }
-    let response = dispatch_local(state, config, move info)
-    let committed = response.status >= 200 && response.status < 300
-    if committed && operation != "delete" && rt_remove_entry(mut rt, bucket, targets[0]).is_err() {
+    let local = dispatch_store(state, config, move info)
+    let committed = local.publication is .Confirmed
+    if committed && !deleting && rt_remove_entry(mut rt, bucket, targets[0]).is_err() {
         // Leave the prepared version for retry, which invalidates again
         // before sending it. Readers already prefer this local object.
         return committed_error(resource)
     }
-    if !committed && !ids.is_empty() && state.with_mutex(|mut local: StoreState| -> bool { local.reopen_required }) {
-        // Metadata may already have been renamed. Startup will reconcile
-        // the prepared record against the version it actually opens.
-        return response
-    }
-    if !ids.is_empty() && !rt_finish(mut rt, state, ids, committed) {
+    if !ids.is_empty() && !rt_finish(mut rt, state, ids, local.publication) {
         if committed { return committed_error(resource) }
         return store_error_response(journal_error(), resource)
     }
-    response
+    move local.response
 }
 
 priv fn committed_error(resource: str) -> http.Response {

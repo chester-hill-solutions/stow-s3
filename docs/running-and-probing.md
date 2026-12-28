@@ -58,7 +58,7 @@ per request body by default. Each uploaded part has its own limit.
 This flag does not limit downloads. Cold run-through reads have a separate
 [upstream response limit](guides/run-through.md#cache-limits-and-expiration).
 Oversized request bodies normally return `400 EntityTooLarge`. If a chunk-size line arrives separately after the request
-headers and exceeds the parser's buffer bound, Blood 0.0.22 returns HTTP `413`
+headers and exceeds the parser's buffer bound, Blood 0.0.26 returns HTTP `413`
 and closes the connection. Clients should handle both responses and reduce
 the request size before retrying.
 

@@ -56,24 +56,25 @@ export class WorkerEmbeddedHost implements AsyncEmbeddedHost {
 
   callBinary(metadata: string, data?: Uint8Array, options: WorkerCallOptions = {}): Promise<EmbeddedBinaryResponse> {
     if (this.closed) return Promise.reject(new EmbeddedStowError("closed", "worker host is closed"));
-    if (options.signal?.aborted) return Promise.reject(abortError());
-    try { if (data !== undefined) data = byteView(data); }
-    catch (error) { return Promise.reject(error); }
+    let signal: AbortSignal | undefined;
+    let transfer: boolean;
+    let receipt: WorkerStreamReceipt | undefined;
+    try {
+      signal = options.signal;
+      if (signal?.aborted) return Promise.reject(abortError());
+      transfer = options.transfer === true;
+      if (options instanceof WorkerStreamReceipt) receipt = options;
+      if (data !== undefined) data = byteView(data);
+    } catch (error) { return Promise.reject(error); }
+    // Option getters may have submitted work, closed the host or cancelled.
+    if (signal?.aborted) return Promise.reject(abortError());
+    if (this.closed) return Promise.reject(new EmbeddedStowError("closed", "worker host is closed"));
     const { bytes, control, closeHandle } = workerAdmission(metadata, data);
-    let count = 0, total = bytes;
-    for (const pending of this.pending.values()) {
-      if (pending.control !== control) continue;
-      count++;
-      total += pending.bytes;
-    }
-    if (control ? count >= MAX_PENDING_CONTROLS : count >= this.maxInFlight || total > this.maxInFlightBytes) {
-      return Promise.reject(new EmbeddedStowError("backpressure", "worker in-flight limit reached"));
-    }
+    if (this.full(bytes, control)) return Promise.reject(new EmbeddedStowError("backpressure", "worker in-flight limit reached"));
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       // Snapshot copies at admission. Explicit transfers stay attached until dispatch.
-      data = workerTransferData(data, options.transfer === true ? "transfer" : "copy");
-      const length = data?.byteLength;
+      let length: number | undefined;
       const send = () => {
         pending.state = { kind: "sent" };
         try {
@@ -88,7 +89,7 @@ export class WorkerEmbeddedHost implements AsyncEmbeddedHost {
         }
       };
       const pending: Pending = { bytes, control, closeHandle, resolve, reject, detachAbort: () => undefined, state: { kind: "queued", send } };
-      if (options instanceof WorkerStreamReceipt) pending.receipt = options;
+      pending.receipt = receipt;
       const abort = () => {
         const queued = pending.state.kind === "queued";
         pending.state = { kind: "cancelled" };
@@ -97,12 +98,31 @@ export class WorkerEmbeddedHost implements AsyncEmbeddedHost {
         if (queued) this.release(id, pending);
         else this.cancel(id);
       };
-      options.signal?.addEventListener("abort", abort, { once: true });
-      pending.detachAbort = () => options.signal?.removeEventListener("abort", abort);
       this.pending.set(id, pending);
-      if (control) this.dispatchControl();
-      else send();
+      try {
+        data = workerTransferData(data, transfer ? "transfer" : "copy");
+        length = data?.byteLength;
+        pending.detachAbort = () => signal?.removeEventListener("abort", abort);
+        signal?.addEventListener("abort", abort, { once: true });
+        if (!this.pending.has(id)) return;
+        if (signal?.aborted) return abort();
+        if (control) this.dispatchControl();
+        else send();
+      } catch (error) {
+        this.release(id, pending);
+        reject(error);
+      }
     });
+  }
+
+  private full(bytes: number, control: boolean) {
+    let count = 0, total = bytes;
+    for (const pending of this.pending.values()) {
+      if (pending.control !== control) continue;
+      count++;
+      total += pending.bytes;
+    }
+    return control ? count >= MAX_PENDING_CONTROLS : count >= this.maxInFlight || total > this.maxInFlightBytes;
   }
 
   close(): void {

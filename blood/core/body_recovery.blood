@@ -62,13 +62,13 @@ priv fn valid_plan(s: StoreState, plan: BodyPlan, committed: bool) -> bool needs
     let staged = Set.new<str>()
     let retiring = Set.new<str>()
     for file in plan.incoming {
-        if !valid_storage_name(file.name) || !valid_body_name(file.digest) || file.identity == "" ||
-            file.slot > MAX_BODY_RECORDS || !staged.insert(file.name.clone()) { return false }
-        if file.name.len() != 64 && !folders.contains(file.name[0..32]) { return false }
+        if !valid_body_name(file.digest) || file.identity == "" ||
+            file.slot > MAX_BODY_RECORDS || !staged.insert(file.name.raw.clone()) { return false }
+        if file.name.part is .Some((id, _)) && !folders.contains(id) { return false }
     }
     for file in plan.retiring {
-        if !valid_storage_name(file.name) || file.owner == "" || !retiring.insert(file.name.clone()) { return false }
-        if file.name.len() != 64 && !folders.contains(file.name[0..32]) { return false }
+        if file.owner == "" || !retiring.insert(file.name.raw.clone()) { return false }
+        if file.name.part is .Some((id, _)) && !folders.contains(id) { return false }
     }
     if !committed { return true }
     // A retirement is never authority to drop a currently live version.
@@ -140,7 +140,7 @@ priv fn resume_retirement(dir: str, plan: BodyPlan) -> bool needs { std.sys.Fs }
 /// before unlinking. No other canonical file moves until this slot is empty.
 priv fn retire_body(dir: str, file: RetiringBody, installed: Set<str>) -> bool needs { std.sys.Fs } {
     let path = canonical_path(dir, file.name)
-    if installed.contains(file.name) || !(store_entry_exists(path).ok() ?? return false) { return true }
+    if installed.contains(file.name.raw) || !(store_entry_exists(path).ok() ?? return false) { return true }
     let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return false
     defer std.sys.Fs.close_quiet(move fd)
     let st = std.sys.Fs.stat_fd(fd) ?? return false
@@ -159,13 +159,13 @@ priv fn install_bodies(dir: str, plan: BodyPlan) -> bool needs { std.sys.Fs } {
     for file in plan.incoming {
         let path = canonical_path(dir, file.name)
         let links: u64 = if store_entry_exists(stage_path(dir, file)).ok() ?? return false { 2 } else { 1 }
-        if incoming_file(path, file, links) { let _ = installed.insert(file.name.clone()) }
+        if incoming_file(path, file, links) { let _ = installed.insert(file.name.raw.clone()) }
     }
     for file in plan.retiring {
         if !retire_body(dir, file, installed) { return false }
     }
     for file in plan.incoming {
-        if installed.contains(file.name) { continue }
+        if installed.contains(file.name.raw) { continue }
         let stage = stage_path(dir, file)
         let path = canonical_path(dir, file.name)
         if !incoming_file(stage, file, 1) { return false }

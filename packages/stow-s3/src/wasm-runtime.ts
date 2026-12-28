@@ -5,7 +5,7 @@ import { WasmStaging } from "./wasm-staging.js";
 import { byteView } from "./byte-view.js";
 import { withCleanup } from "./runtime-failure.js";
 import { bindCalls, type Invocation, type ResponseStack, type Suspender } from "./wasm-calls.js";
-import { WorkerRead, enableWorkerReads, checkConditions, decodeRequest, isObject, mapError } from "./wasm-wire.js";
+import { WorkerRead, enableWorkerReads, hostPredicate, decodeRequest, isObject, mapError } from "./wasm-wire.js";
 import { consumeClose, withReplyFailure } from "./close-consumption.js";
 import { decodeEmbeddedResponse, type EmbeddedBinaryResponse, type EmbeddedHost } from "./embedded.js";
 import type { HostObjectStoreBridge, HostWriter } from "./wasm-bridge.js";
@@ -226,7 +226,9 @@ async function loadRuntime(source: BufferSource) {
   const writerVersion = exports.stow_host_writer_version;
   const supportsHostWriter = reportsConsumption && typeof writerVersion === "function" && writerVersion() === 1;
   const callExport = bindCalls(exports, WebAssemblySuspender, stack, writeSlice);
-  return { callExport, handles, hostResponses, reportsConsumption, supportsHostWriter, WebAssemblySuspender };
+  const reportsWriters = typeof exports.stow_dispatch_v1 === "function";
+  const checkConditions = hostPredicate(exports, callExport);
+  return { callExport, handles, hostResponses, reportsConsumption, supportsHostWriter, WebAssemblySuspender, reportsWriters, checkConditions };
 }
 
 class RuntimeQueue {
@@ -270,7 +272,7 @@ class RuntimeQueue {
  * without it.
  */
 export async function instantiateBloodWasm(source: BufferSource): Promise<BloodWasmBridge> {
-  const { callExport, handles, hostResponses, reportsConsumption, supportsHostWriter, WebAssemblySuspender } = await loadRuntime(source);
+  const { callExport, handles, hostResponses, reportsConsumption, supportsHostWriter, WebAssemblySuspender, reportsWriters, checkConditions } = await loadRuntime(source);
   let nextHandle = 1;
   const queue = new RuntimeQueue(handles);
 
@@ -289,7 +291,7 @@ export async function instantiateBloodWasm(source: BufferSource): Promise<BloodW
     const invoked = callExport("stow_open", [mode, BigInt(handle)], metadata, data, mode === 2);
     const done = ({ value, response, cleanup }: Invocation): string | EmbeddedBinaryResponse => {
       const box = nativeBox(value);
-      if (box !== 0n) handles.set(handle, { box, staging: new WasmStaging(response.metadata) });
+      if (box !== 0n) handles.set(handle, { box, staging: new WasmStaging(response.metadata, false, reportsWriters) });
       if (cleanup) {
         if (box === 0n) throw withReplyFailure(response, mode === 0 ? 1 : 2, cleanup);
         const request = { version: 2, op: "close", handle };
@@ -303,6 +305,7 @@ export async function instantiateBloodWasm(source: BufferSource): Promise<BloodW
     };
     return "then" in invoked ? invoked.then(done) : done(invoked);
   };
+  const dispatchName = (op: unknown) => reportsWriters && WasmStaging.writing(op) ? "stow_dispatch_v1" : "stow_dispatch";
   const dispatch = (
     record: Record<string, unknown>,
     metadata: string,
@@ -333,7 +336,7 @@ export async function instantiateBloodWasm(source: BufferSource): Promise<BloodW
       throw error;
     };
     const done = ({ value, response, cleanup }: Invocation): string | EmbeddedBinaryResponse => {
-      settle?.(response.metadata);
+      settle?.(response.metadata, value);
       // Keep the first cleanup fault with its handle. Deliver accepted writes,
       // stream tokens and cursor progress intact, then report it on retirement.
       // Only memory handles can come from legacy binaries that always return zero.
@@ -349,7 +352,7 @@ export async function instantiateBloodWasm(source: BufferSource): Promise<BloodW
       return mode === 0 ? response.metadata : response;
     };
     let invoked: Invocation | Promise<Invocation>;
-    try { invoked = callExport("stow_dispatch", [box, mode], metadata, data, mode === 2); }
+    try { invoked = callExport(dispatchName(record.op), [box, mode], metadata, data, mode === 2); }
     catch (error) { return failed(error); }
     return "then" in invoked ? invoked.then(done, failed) : done(invoked);
   };
@@ -439,7 +442,7 @@ export async function instantiateBloodWasm(source: BufferSource): Promise<BloodW
             const id = BigInt(handle);
             invoked = await callExport("stow_open_host", [id, id], metadata, undefined, true);
             entry.box = nativeBox(invoked.value);
-            entry.staging = new WasmStaging(invoked.response.metadata, true);
+            entry.staging = new WasmStaging(invoked.response.metadata, true, reportsWriters);
           }
         } catch (error) {
           try { retire(handle, writer); }

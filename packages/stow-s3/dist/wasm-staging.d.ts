@@ -1,12 +1,12 @@
 export declare class WasmStaging {
-    private readonly hosted;
     readonly limit: number;
     private generation;
     private readonly writers;
-    private currentWriter?;
-    constructor(openReceipt: string, hosted?: boolean);
+    private readonly legacy?;
+    static writing(op: unknown): op is "abortObjectWrite" | "writeObjectChunk" | "commitObjectWrite";
+    constructor(openReceipt: string, hosted?: boolean, reportsWriters?: boolean);
     private accepts;
-    begin(request: Record<string, unknown>, asyncMode: boolean): false | ((metadata: string) => void) | undefined;
+    begin(request: Record<string, unknown>, asyncMode: boolean): false | ((metadata: string, receipt?: unknown) => void) | undefined;
     observeHostCall(metadata: string): void;
     private settle;
 }

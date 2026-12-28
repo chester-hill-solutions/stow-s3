@@ -149,3 +149,25 @@ test "outbox equal bytes from another writer require both file and name durabili
         }
     }
 }
+
+test "object publication distinguishes idempotent delete, refusal and recovery before journal settlement" {
+    provide { CallerOwnedReplies, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, std.sys.Process.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let state = Store.shared(Store.open_memory())
+        defer std.sync.Shared.release_mutex(move state)
+        let config = StowAppConfig.default()
+        assert dispatch_store(state, config, test_request(.DeleteObject, "bucket", "key")).publication is .Unchanged
+        assert dispatch_local(state, config, test_request(.CreateBucket, "bucket", "")).status == 200
+        assert dispatch_store(state, config, test_request(.DeleteObject, "bucket", "key")).publication is .Confirmed
+        let rt = offline_fixture()?
+        rt.outbox_path = "/cache/outbox.json"
+        rt.outbox.push(std.json.decode<OutboxEntry>(r#"{"id":"1","operation":"put","bucket":"bucket","key":"key","prepared":true}"#)?)
+        assert outbox_persist(mut rt)
+        state.with_mutex(|mut s: StoreState| { s.reopen_required = true })
+        let result = dispatch_store(state, config, test_request(.PutObject, "bucket", "key"))
+        assert result.publication is .RecoveryRequired
+        assert rt_finish(mut rt, state, ["1"], result.publication)
+        assert op_reload(mut rt) && rt.outbox.len() == 1 && rt.outbox[0].prepared
+        assert rt_finish(mut rt, state, ["1"], .Unchanged)
+        assert op_reload(mut rt) && rt.outbox.is_empty()
+    }
+}

@@ -70,6 +70,17 @@ function writers(wasm: NodeWasmHost, handle: number) {
 for (const backend of ["memory", "host"] as const) {
   const skip = backend === "host" && jspiSkip;
 
+  test(`${backend}: replacement checks strong, weak and missing validators at publication`, { skip }, async t => {
+    const { runtime } = await fixture(t, backend);
+    const { etag } = await runtime.headObject(bucket, "small");
+    await assert.rejects(runtime.putObject(bucket, "missing", new Uint8Array(), { ifMatch: "*" }), hasCode("precondition_failed"));
+    for (const options of [{ ifMatch: `W/${etag}` }, { ifNoneMatch: `w/${etag}` }, { ifMatch: "*", ifNoneMatch: "*" }]) {
+      await assert.rejects(runtime.putObject(bucket, "small", small, options), hasCode("precondition_failed"));
+    }
+    await runtime.putObject(bucket, "small", small, { ifMatch: `"other", ${etag}` });
+    await runtime.putObject(bucket, "missing", new Uint8Array(), { ifNoneMatch: "*" });
+  });
+
   test(`${backend}: raw replacements reserve declared bytes per handle and release only the aborted or committed token`, { skip }, async (t) => {
     const { wasm, runtime, seed } = await fixture(t, backend);
     const raw = writers(wasm, runtime.handle);
@@ -316,6 +327,30 @@ for (const maxBytes of [0, 128 * 1024 * 1024, 2 ** 32 + 1, Number.MAX_SAFE_INTEG
     assert.ok(begin(1));
   });
 }
+
+test("writer receipts override diagnostics and host callbacks only on negotiated modules", () => {
+  const rejection = '{"version":2,"ok":false,"error":{"code":"runtime_error","message":"stream chunk exceeds bound or declared size"}}';
+  for (const hosted of [false, true]) {
+    for (const modern of [false, true]) {
+      const stage = new WasmStaging('{"result":{"capabilities":{"maxBytes":8}}}', hosted, modern);
+      const acquire = () => stage.begin({ op: "openObjectWrite", size: 8 }, true);
+      const grant = acquire();
+      assert.ok(grant);
+      grant('{"ok":true,"result":{"token":"one"}}');
+      const settle = stage.begin({ op: "writeObjectChunk", token: "one" }, true);
+      assert.ok(settle);
+      if (hosted) stage.observeHostCall('{"op":"abortPut"}');
+      settle(rejection, 0n);
+      if (modern) {
+        assert.equal(acquire(), false);
+        const retired = stage.begin({ op: "commitObjectWrite", token: "one" }, true);
+        assert.ok(retired);
+        retired('{"ok":false}', 2n);
+      }
+      assert.ok(acquire());
+    }
+  }
+});
 
 test("unsafe, absent and zero receipts use a finite staging fallback", () => {
   for (const maxBytes of [undefined, -1, 0, Number.MAX_SAFE_INTEGER + 1]) {

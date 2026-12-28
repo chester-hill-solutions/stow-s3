@@ -3,13 +3,16 @@ import { decodeRequest, isObject } from "./wasm-wire.js";
 // Only async dispatch grants writers, and that lane is serialized through
 // receipt processing. Nested synchronous calls may reset or close the handle.
 export class WasmStaging {
-    hosted;
     limit;
     generation = 0;
     writers = new Map();
-    currentWriter;
-    constructor(openReceipt, hosted = false) {
-        this.hosted = hosted;
+    legacy;
+    static writing(op) {
+        return op === "writeObjectChunk" || op === "commitObjectWrite" || op === "abortObjectWrite";
+    }
+    constructor(openReceipt, hosted = false, reportsWriters = false) {
+        if (!reportsWriters)
+            this.legacy = new LegacyWriterReceipts(hosted, this.writers);
         const result = decodeRequest(openReceipt)?.result;
         const capabilities = isObject(result) && result.capabilities;
         const limit = isObject(capabilities) && capabilities.maxBytes;
@@ -25,34 +28,31 @@ export class WasmStaging {
     }
     begin(request, asyncMode) {
         const { op, size } = request;
-        const writing = op === "writeObjectChunk" || op === "commitObjectWrite" || op === "abortObjectWrite";
-        if (this.hosted) {
-            // Host dispatch is serialized. Only these operations can initiate
-            // abortPut for a stream; acquisitions may retry earlier cleanup.
-            this.currentWriter = writing && typeof request.token === "string" ? request.token : undefined;
-        }
+        const writing = WasmStaging.writing(op);
+        this.legacy?.begin(writing ? request.token : undefined);
         if (!writing && op !== "openObjectWrite" && op !== "reset")
             return;
         if (op === "openObjectWrite" && asyncMode && typeof size === "number" && !this.accepts(size))
             return false;
         const generation = this.generation;
-        return (metadata) => {
-            if (generation === this.generation)
-                this.settle(request, metadata);
+        return (metadata, receipt) => {
+            if (generation !== this.generation)
+                return;
+            if (!this.legacy && writing) {
+                // 2 = retired; 3 = short memory commit, held until explicit abort.
+                if (typeof request.token === "string" && receipt === 2n)
+                    this.writers.delete(request.token);
+                return;
+            }
+            this.settle(request, metadata);
         };
     }
-    // reject_chunk and finish_write take the writer before calling abortPut.
-    // The host owns its separate stage charge through retries and drain.
-    observeHostCall(metadata) {
-        if (this.currentWriter !== undefined && decodeRequest(metadata)?.op === "abortPut") {
-            this.writers.delete(this.currentWriter);
-        }
-    }
+    observeHostCall(metadata) { this.legacy?.observeHostCall(metadata); }
     settle({ op, size, token }, metadata) {
         const reply = decodeRequest(metadata);
         if (reply?.ok !== true) {
-            if (!this.hosted && typeof token === "string" && retiredInMemory(op, reply))
-                this.writers.delete(token);
+            if (typeof token === "string")
+                this.legacy?.failed(op, token, reply);
             return;
         }
         if (op === "reset") {
@@ -69,14 +69,32 @@ export class WasmStaging {
         }
     }
 }
-// A short commit still requires explicit abort. Unknown or pre-dispatch
-// failures do not establish that the memory writer was taken.
-function retiredInMemory(op, reply) {
-    if ((reply?.version !== 1 && reply?.version !== 2) || reply.ok !== false || !isObject(reply.error))
-        return false;
-    const { code, message } = reply.error;
-    if (op === "writeObjectChunk")
-        return code === "runtime_error" && message === "stream chunk exceeds bound or declared size";
-    return op === "commitObjectWrite" && (code === "quota_exceeded" || code === "precondition_failed" || code === "bucket_not_found");
+// Compatibility with pre-receipt modules only. Host stage bytes remain
+// independently charged until confirmed cleanup, including lost replies.
+class LegacyWriterReceipts {
+    hosted;
+    writers;
+    currentWriter;
+    constructor(hosted, writers) {
+        this.hosted = hosted;
+        this.writers = writers;
+    }
+    begin(token) {
+        this.currentWriter = this.hosted && typeof token === "string" ? token : undefined;
+    }
+    observeHostCall(metadata) {
+        if (this.currentWriter !== undefined && decodeRequest(metadata)?.op === "abortPut") {
+            this.writers.delete(this.currentWriter);
+        }
+    }
+    failed(op, token, reply) {
+        if (this.hosted || (reply?.version !== 1 && reply?.version !== 2) || reply.ok !== false || !isObject(reply.error))
+            return;
+        const { code, message } = reply.error;
+        if (op === "writeObjectChunk" && code === "runtime_error" && message === "stream chunk exceeds bound or declared size")
+            this.writers.delete(token);
+        if (op === "commitObjectWrite" && (code === "quota_exceeded" || code === "precondition_failed" || code === "bucket_not_found"))
+            this.writers.delete(token);
+    }
 }
 //# sourceMappingURL=wasm-staging.js.map

@@ -103,11 +103,15 @@ local objects so a restart cannot expose an old cached copy.
 
 ### When eviction fails
 
-Stow can store a new body before it removes older entries to meet the
-limits. If the second removal fails, the first can still stand. A foreground
-GET can return `500 InternalError` yet leave the new body on disk, over
-budget, with a missing or older validator in the journal. After a changed
-upstream HEAD, neither the old body nor a usable replacement is guaranteed.
+In this checkout, a foreground fill and the evictions it requires share
+one cache snapshot. If Stow cannot verify a victim, it refuses the fill
+before removing any of the planned victims. Recovery after interruption
+selects the old or new snapshot. A changed upstream HEAD can still remove
+the previous copy before the fetch starts. The validator journal commits
+separately, so verify both stored bytes and validator after an error.
+
+Prewarm defers eviction until the batch ends. A failed final sweep can
+leave earlier removals committed and the cache over budget.
 
 Stow checks limits on open, even offline. If it cannot safely remove an
 entry, startup can fail. Stop writers and preserve both directories,

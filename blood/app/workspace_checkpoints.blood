@@ -161,9 +161,8 @@ priv fn wc_publish_capture(dest: WcDestination, manifest: WcManifest, request_di
     wc_publish_admitted(dest, manifest, wca_manifest_json(manifest)) { wc_deadline_expired(deadline) }
 }
 
-priv fn wc_request_result(manifest: WcManifest, replayed: bool) -> str {
-    let out: str = "{\"version\":1,\"result\":{\"checkpoint\":{\"version\":"
-    out.push("${manifest.version}")
+priv fn wc_checkpoint_json(manifest: WcManifest, zero_date: bool) -> str {
+    let out: str = "{\"version\":${manifest.version}"
     if manifest.objects.len() > 0u64 {
         out.push(",\"objects\":${manifest.objects.len()}")
     }
@@ -174,30 +173,37 @@ priv fn wc_request_result(manifest: WcManifest, replayed: bool) -> str {
     out.push(",\"parent_id\":")
     out.push(json_string(manifest.parent_id))
     out.push(",\"created\":")
-    out.push(json_string(manifest.created))
+    let created: str = if zero_date && manifest.created == "" { "0001-01-01T00:00:00Z" } else { manifest.created.clone() }
+    out.push(json_string(created))
     out.push(",\"files\":${manifest.files.len()},\"bytes\":${manifest.bytes},\"excluded\":")
     if manifest.excluded.len() == 0u64 {
         out.push("null")
     } else {
-        out.push("[")
-        for i in 0..manifest.excluded.len() {
-            if i > 0u64 { out.push(",") }
-            out.push(json_string(manifest.excluded[i]))
-        }
-        out.push("]")
+        ws_push_strings(mut out, manifest.excluded)
     }
-    out.push("},\"replayed\":")
+    out.push("}")
+    out
+}
+
+priv fn wc_zero_checkpoint_json() -> str {
+    "{\"id\":\"\",\"workspace_id\":\"\",\"parent_id\":\"\",\"created\":\"0001-01-01T00:00:00Z\",\"files\":0,\"bytes\":0,\"excluded\":null}"
+}
+
+priv fn wc_request_result(manifest: WcManifest, replayed: bool) -> str {
+    let out = "{\"version\":1,\"result\":{\"checkpoint\":"
+    out.push(wc_checkpoint_json(manifest, false))
+    out.push(",\"replayed\":")
     out.push(if replayed { "true" } else { "false" })
     out.push(",\"outcome\":\"committed\"}}")
     out
 }
 
 priv fn wc_request_not_found() -> str {
-    "{\"version\":1,\"result\":{\"checkpoint\":{\"id\":\"\",\"workspace_id\":\"\",\"parent_id\":\"\",\"created\":\"0001-01-01T00:00:00Z\",\"files\":0,\"bytes\":0,\"excluded\":null},\"replayed\":false,\"outcome\":\"not_found\"}}"
+    "{\"version\":1,\"result\":{\"checkpoint\":${wc_zero_checkpoint_json()},\"replayed\":false,\"outcome\":\"not_found\"}}"
 }
 
 priv fn wc_request_error(code: str, phase: str, outcome: str) -> str {
-    let out: str = "{\"version\":1,\"result\":{\"checkpoint\":{\"id\":\"\",\"workspace_id\":\"\",\"parent_id\":\"\",\"created\":\"0001-01-01T00:00:00Z\",\"files\":0,\"bytes\":0,\"excluded\":null},\"replayed\":false,\"outcome\":\"\"},\"error\":{\"code\":"
+    let out: str = "{\"version\":1,\"result\":{\"checkpoint\":${wc_zero_checkpoint_json()},\"replayed\":false,\"outcome\":\"\"},\"error\":{\"code\":"
     out.push(json_string(code))
     out.push(",\"phase\":")
     out.push(json_string(phase))
@@ -224,18 +230,6 @@ priv fn wc_replay_request(registry: str, id: str, cp_id: str, digest: str, optio
     // A previous writer may have renamed the tree but failed to sync its parent.
     if wc_confirm_name(parent, dir, registry, cp_id).is_err() { return .Err("io_failure") }
     .Ok(move manifest)
-}
-
-priv fn wc_check_capture_limits(count: u64, bytes: u64, max_files: i64, max_bytes: i64) -> bool needs { std.sys.Stdio } {
-    if max_files > 0 && count.to_i64() > max_files {
-        std.sys.Stdio.eprintln("stow: checkpoint files exceed limit ${max_files}")
-        return false
-    }
-    if max_bytes > 0 && bytes > max_bytes.to_u64() {
-        std.sys.Stdio.eprintln("stow: checkpoint bytes exceed limit ${max_bytes}")
-        return false
-    }
-    true
 }
 
 priv fn wc_capture_failure(requested: bool, message: str, code: str, phase: str, outcome: str = "not_committed") -> bool needs { std.sys.Stdio } {
@@ -297,7 +291,6 @@ pub fn ws_checkpoint_cmd(args: Vec<str>, start: u64) -> bool needs { ExclusiveRe
         std.sys.Stdio.eprintln("workspace not found or registration changed")
         return false
     }
-    let working: str = ws_field(record, "root")
     let parent: str = ws_flag(args, start, "parent")
     if parent != "" {
         let .Some(parent_manifest) = wc_cli_manifest(registry, parent) else { return false }
@@ -347,85 +340,28 @@ pub fn ws_checkpoint_cmd(args: Vec<str>, start: u64) -> bool needs { ExclusiveRe
             print_out("${wc_request_not_found()}\n")
             return true
         }
-        if wc_deadline_expired(deadline) { return wc_capture_cancelled() }
         (request_id, digest, options_digest, deadline)
     } else {
         ("", "", "", 0u64)
     }
-    if ws_file_save_barrier_message(working, id, ws_field(record, "bucket")) is .Some(_) {
-        return wc_capture_failure(requested, "stow: checkpoint io_failure (capture): unknown save request", "io_failure", "capture")
+    let opts = CaptureOptions {
+        parent, max_bytes, max_files, portable, include_sensitive,
+        request_id: request_cp_id, request_digest, options_digest, deadline: request_deadline_ns,
     }
-    let dir = std.os.DirFd.open_dir_nofollow(working) ?? { std.sys.Stdio.eprintln("scan checkpoint inputs: invalid workspace root"); return false }
-    defer std.os.DirFd.close_quiet(move dir)
-    if !ws_same_root(dir, working) { std.sys.Stdio.eprintln("scan checkpoint inputs: workspace root changed"); return false }
-    let inputs = wc_inputs()
-    let (files, excluded) = match ws_scan(dir, include_sensitive, mut inputs) {
-        .Ok(v) => v,
-        .Err(e) => { std.sys.Stdio.eprintln("${e}"); return false },
-    }
-    if wc_deadline_expired(request_deadline_ns) {
-        return wc_capture_cancelled()
-    }
-    let bytes: u64 = 0u64
-    for f in files {
-        if f.size > std.u64.MAX - bytes { std.sys.Stdio.eprintln("stow: checkpoint bytes exceed supported limit"); return false }
-        bytes += f.size
-    }
-    if !wc_check_capture_limits(files.len(), bytes, max_files, max_bytes) { return false }
-    let captured = if portable {
-        match wp_capture(working, dir, ws_field(record, "bucket"), ws_field(record, "working_directory"), include_sensitive, mut inputs) {
-            .Ok(v) => v,
-            .Err(e) => return wc_capture_failure(requested, e, "io_failure", "capture"),
-        }
-    } else {
-        WpCapture {
-            primary_bucket: "", buckets: [], objects: [], payloads: [], payload_sources: [],
-            excluded: [], working_directory: "", provenance_json: "",
-        }
-    }
-    if portable {
-        for item in captured.excluded { excluded.push(item.clone()) }
-        for p in captured.payloads {
-            if p.size > std.u64.MAX - bytes { std.sys.Stdio.eprintln("stow: checkpoint bytes exceed supported limit"); return false }
-            bytes += p.size
-        }
-        if !wc_check_capture_limits(files.len() + captured.payloads.len(), bytes, max_files, max_bytes) { return false }
-    }
-    if wc_retention_violation(registry, id, record, bytes) is .Some(message) {
-        return wc_capture_failure(requested, message, "capacity_exceeded", "admit")
-    }
-    if wc_measure(dir, mut inputs, mut files, mut captured, request_deadline_ns) is .Some(error) {
-        match error {
-            .Cancelled => return wc_capture_cancelled(),
-            .Changed => return wc_capture_failure(requested, "stow: checkpoint workspace_changed (copy): could not copy the measured workspace inputs", "workspace_changed", "copy"),
-            .File(message) => { std.sys.Stdio.eprintln(message); return false },
-            .Portable(message) => return wc_capture_failure(requested, message, "io_failure", "capture"),
-        }
-    }
-    let cp_id: str = if requested { request_cp_id } else {
-        let hexid: str = random_hex_32()
-        let short: str = hexid[0u64..24u64].clone()
-        "cp_${short}"
-    }
-    let dest = wc_stage_checkpoint(registry, cp_id) ?? {
-        return wc_capture_failure(requested, "stow: checkpoint destination already exists or cannot be reserved", "io_failure", "reserve")
-    }
-    defer wc_finish(move dest)
-    if wc_copy_inputs(working, dir, dest, files, captured.payloads, captured.payload_sources, inputs, request_deadline_ns) is .Some(code) {
-        if code == "cancelled" { return wc_capture_cancelled() }
-        return wc_capture_failure(requested, "stow: checkpoint ${code} (copy): could not copy the measured workspace inputs", code, "copy")
-    }
-    let created: str = wc_now()
-    let manifest: WcManifest = WcManifest {
-        version: if portable { 2u64 } else { 1u64 }, id: cp_id.clone(), workspace_id: id.clone(), parent_id: parent.clone(),
-        created: created.clone(), files, excluded, bytes,
-        primary_bucket: captured.primary_bucket, buckets: captured.buckets, objects: captured.objects,
-        payloads: captured.payloads, working_directory: captured.working_directory, provenance_json: captured.provenance_json,
-    }
-    if wc_publish_capture(dest, manifest, request_digest, options_digest, request_deadline_ns) is .Err(message) {
-        if message == "cancelled" { return wc_capture_cancelled() }
-        let outcome = if message == WC_PUBLICATION_UNKNOWN { "unknown" } else { "not_committed" }
-        return wc_capture_failure(requested, message, "io_failure", "capture", outcome)
+    let manifest = match wc_capture(registry, id, record, opts) {
+        .Ok(value) => value,
+        .Err(error) => return match error {
+            .Cancelled => wc_capture_cancelled(),
+            .Root(e) => { std.sys.Stdio.eprintln("scan checkpoint inputs: ${e}"); false },
+            .Scan(e) => { std.sys.Stdio.eprintln(e); false },
+            .Limit(e) => { std.sys.Stdio.eprintln("stow: ${e}"); false },
+            .Barrier(e) => wc_capture_failure(requested, wc_barrier_message(e), "io_failure", "capture"),
+            .Portable(e) => wc_capture_failure(requested, e, "io_failure", "capture"),
+            .Retention(e) => wc_capture_failure(requested, e, "capacity_exceeded", "admit"),
+            .Reserve => wc_capture_failure(requested, "stow: checkpoint destination already exists or cannot be reserved", "io_failure", "reserve"),
+            .Copy(code) => wc_capture_failure(requested, wc_copy_message(code), code, "copy"),
+            .Publish(e) => wc_capture_failure(requested, e, "io_failure", "capture", wc_publish_outcome(e)),
+        },
     }
     if requested {
         print_out("${wc_request_result(manifest, false)}\n")

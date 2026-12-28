@@ -669,7 +669,7 @@ body counts toward this bound. It is a per-request bound, including each multipa
 part, independent of stored-data quotas. Oversized bodies return the S3
 `EntityTooLarge` error. One exception applies to the standalone application:
 when an oversized chunk declaration arrives after the headers, the Blood
-0.0.22 HTTP parser can reject it with a plain `413` before application code
+0.0.26 HTTP parser can reject it with a plain `413` before application code
 can produce an XML error. The byte limit still applies.
 
 Upstream endpoints must use HTTPS. HTTP is permitted by default only for literal

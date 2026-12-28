@@ -200,9 +200,13 @@ It stores reachability marks in IndexedDB and processes one revision descriptor 
 Marking and removal share a transaction. Quota or abort failures preserve prior records and usage.
 Collection does not load all payloads or history into memory.
 
-Ordinary reads run on the project queue. Streams pin a revision until
-completion, early exit, abort or project close. Retry `project.close()` if
-releasing a pin fails.
+Both `read()` and `readRange()` pin the selected revision until the bytes
+have been copied, even when another project wrapper prunes its history.
+Streams keep the pin until completion, early exit, abort or project close.
+Concurrent closes share the same result. Retry `project.close()` if
+releasing a pin fails. If IndexedDB initialization and lock release both
+fail, the opening error is the cause of an `AggregateError`; closing the
+adapter reports the release failure.
 The next exclusive opener clears protections from dead handles; durable protections remain.
 Inspect recovery with `listStages()` and `listProtections()`.
 Release abandoned stage IDs explicitly before collection. Stow does not resume or publish them automatically.

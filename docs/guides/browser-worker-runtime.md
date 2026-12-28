@@ -153,10 +153,12 @@ also gives the bridge a 64 MiB staging fallback. A larger valid grant raises
 the ceiling, so choose one you can afford alongside copies, readers and cache.
 Handles have independent reservations, even on one bridge.
 
-A successful commit or abort returns that writer's reservation. A failed
-commit or unconfirmed abort can leave it charged. A successful memory
-runtime reset clears its reservations. Cancellation alone proves neither
-release nor rollback. Check the outcome before retrying a write.
+The bundled module reports writer retirement through `stow_dispatch_v1`.
+The bridge releases only that writer's reservation. A raw memory commit
+shorter than its declaration stays charged until explicit abort or reset.
+Unconfirmed persistent stages keep their separate host charge. Older modules
+use the compatibility path. Cancellation alone proves neither release nor
+rollback. Check the outcome before retrying a write.
 
 A memory reader holds a copy of the selected object. A host reader holds a
 pin and requests windows as the consumer advances.

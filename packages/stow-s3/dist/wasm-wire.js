@@ -45,6 +45,20 @@ export function mapError(code, message, version) {
 export function isObject(value) {
     return typeof value === "object" && value !== null;
 }
+// The final check runs against the host catalogue during a suspended publish.
+// No runtime handle is borrowed by the synchronous predicate export.
+export function hostPredicate(exports, invoke) {
+    if (typeof exports.stow_check_conditions_v1 !== "function")
+        return legacyConditions;
+    return (metadata) => {
+        const reply = invoke("stow_check_conditions_v1", [], metadata, undefined, false);
+        if ("then" in reply)
+            throw new Error("condition check must be synchronous");
+        if (reply.cleanup)
+            throw reply.cleanup;
+        return reply.response.metadata;
+    };
+}
 function stripQuotes(value) {
     return value.replace(/^"+|"+$/g, "");
 }
@@ -64,7 +78,7 @@ function etagMatches(header, actual, weak) {
     }
     return false;
 }
-export function checkConditions(encoded) {
+function legacyConditions(encoded) {
     let conditions;
     try {
         conditions = JSON.parse(encoded);

@@ -11,7 +11,7 @@ priv fn confirm_retirement(path: str, mut file: RetiringBody) -> bool needs { st
     if owner == "" || file.owner == "" || st.len != file.size { return false }
     if file.owner == owner { return true }
     let id = body_identity(st)
-    if file.name.len() == 64 || !file.owner.starts_with("${id}:${st.len}:") ||
+    if file.name.part.is_none() || !file.owner.starts_with("${id}:${st.len}:") ||
         !matches_body(path, file.size, file.digest) || snapshot_stamp(path) != owner { return false }
     file.owner = move owner
     true
@@ -27,19 +27,43 @@ priv struct PartFolder {
 
 priv fn part_name(id: str, number: u64) -> str { "${id}.${number}" }
 
-priv fn valid_storage_name(name: str) -> bool {
-    if name.len() == 64 { return valid_body_name(name) }
-    if name.len() < 34 || name.len() > 38 || !name.is_char_boundary(32) || name.byte(32) != 46 { return false }
-    if validate_upload_id(name[0..32]).is_err() { return false }
-    let raw = name[33..name.len()]
-    let n = std.num.parse_u64(raw) ?? return false
-    n > 0 && n <= 10000 && raw == "${n}"
+/// The journal keeps its original string encoding. Decode the path once,
+/// before any recovery work, and carry the part identity with the raw key.
+priv struct StorageName {
+    raw: str,
+    part: Option<(str, u64)> = .None,
 }
 
-priv fn canonical_path(dir: str, name: str) -> str {
-    if name.len() == 64 { return std.path.join(bodies_dir(dir), name) }
-    let number = std.num.parse_u64(name[33..name.len()]) ?? return ""
-    part_path(dir, name[0..32].clone(), number)
+priv fn storage_name(move raw: str) -> Option<StorageName> {
+    if valid_body_name(raw) { return .Some(StorageName { raw }) }
+    if raw.len() < 34 || raw.len() > 38 || !raw.is_char_boundary(32) || raw.byte(32) != 46 { return .None }
+    let id = raw[0..32].clone()
+    if validate_upload_id(id).is_err() { return .None }
+    let number = std.num.parse_u64(raw[33..raw.len()]) ?? return .None
+    if number == 0 || number > 10000 || raw != part_name(id, number) { return .None }
+    .Some(StorageName { raw, part: .Some((id, number)) })
+}
+
+impl std.Json for StorageName {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x.raw) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let raw: str = std.Json.from_json_at(bytes, mut at, depth)?
+        if storage_name(move raw) is .Some(name) { return name }
+        let offset = start
+        fail std.json.Bad { at: start, field: .None, expected: "storage name", found: std.json.lex(bytes, mut offset) }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "storage name", found: .End }
+    }
+}
+
+priv fn canonical_path(dir: str, name: StorageName) -> str {
+    if name.part is .Some((id, number)) { return part_path(dir, id, number) }
+    std.path.join(bodies_dir(dir), name.raw)
 }
 
 /// Historical empty parts can represent the entire payload in metadata.
@@ -53,7 +77,7 @@ priv fn remember_part(mut s: StoreState, bi: u64, ui: u64, pi: u64) {
     let part: view PartEntry = upload.parts[pi]
     let name = part_name(upload.upload_id, part.part_number)
     let .Some(proof) = std.SecureMap.remove(mut s.part_owners, name) else { return }
-    s.retiring.push(RetiringBody { name, owner: proof.owner, digest: proof.digest, size: part.size })
+    s.retiring.push(RetiringBody { name: StorageName { raw: name, part: .Some((upload.upload_id.clone(), part.part_number)) }, owner: proof.owner, digest: proof.digest, size: part.size })
 }
 
 /// The absence of an owner entry identifies a new empty part as well as a
@@ -80,12 +104,12 @@ priv fn folder_plan(s: StoreState, plan: BodyPlan, descriptors: Set<str>) -> Res
     let uploads = Set.new<str>()
     let retired = Set.new<str>()
     for file in plan.incoming {
-        if file.name.len() != 64 { let _ = uploads.insert(file.name[0..32].clone()) }
+        if file.name.part is .Some((id, _)) { let _ = uploads.insert(id.clone()) }
     }
     for file in plan.retiring {
-        if file.name.len() != 64 {
-            let _ = uploads.insert(file.name[0..32].clone())
-            let _ = retired.insert(file.name.clone())
+        if file.name.part is .Some((id, _)) {
+            let _ = uploads.insert(id.clone())
+            let _ = retired.insert(file.name.raw.clone())
         }
     }
     for id in s.retired_uploads {

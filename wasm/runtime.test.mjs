@@ -269,6 +269,8 @@ test("native close signals consumption only after taking the handle", () => {
   const wasm = new WebAssembly.Instance(module, { env }).exports;
   assert.equal(wasm.stow_host_writer_version(), 1);
   assert.equal(wasm.stow_close_consumed_version(), 1);
+  assert.equal(typeof wasm.stow_dispatch_v1, "function");
+  assert.equal(typeof wasm.stow_check_conditions_v1, "function");
   const send = (...args) => sendRequest(wasm, ...args);
   for (const mode of [0, 1]) {
     const version = mode + 1;

@@ -87,7 +87,25 @@ priv fn op_list_objects(s: StoreState, bucket: str, query: str) -> http.Response
     }
 }
 
-priv fn op_copy_object(mut s: StoreState, info: S3Request) -> http.Response needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+/// Captured under the same lock as the mutation. A missing-key DELETE
+/// confirms the desired absence even when no snapshot write was necessary.
+priv enum ObjectPublication { Unchanged, Confirmed, RecoveryRequired }
+
+priv struct LocalResult {
+    response: http.Response,
+    publication: ObjectPublication = .Unchanged,
+}
+
+priv fn local_failure(s: StoreState, move response: http.Response) -> LocalResult {
+    LocalResult { response, publication: if s.reopen_required { .RecoveryRequired } else { .Unchanged } }
+}
+
+priv fn persist_object_result(mut s: StoreState, move response: http.Response) -> LocalResult needs { std.sys.Fs } {
+    if persist_or_error(mut s) is .Some(error) { return local_failure(s, move error) }
+    LocalResult { response, publication: .Confirmed }
+}
+
+priv fn op_copy_object(mut s: StoreState, info: S3Request) -> LocalResult needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let request: CopyRequest = CopyRequest {
         source_bucket: info.source.bucket.clone(),
         source_key: info.source.key.clone(),
@@ -99,13 +117,8 @@ priv fn op_copy_object(mut s: StoreState, info: S3Request) -> http.Response need
         metadata: clone_pairs(info.metadata),
     }
     match copy_object(mut s, request) {
-        .Ok(meta) => {
-            match persist_or_error(mut s) {
-                .Some(err_resp) => err_resp,
-                .None => http.Response.text(200u16, copy_result_xml(meta)).with_content_type("application/xml"),
-            }
-        },
-        .Err(e) => store_error_response(e, resource_of(info.bucket, info.key)),
+        .Ok(meta) => persist_object_result(mut s, http.Response.text(200u16, copy_result_xml(meta)).with_content_type("application/xml")),
+        .Err(e) => local_failure(s, store_error_response(e, resource_of(info.bucket, info.key))),
     }
 }
 
@@ -124,7 +137,7 @@ priv fn op_upload_part(mut s: StoreState, move info: S3Request) -> http.Response
     }
 }
 
-priv fn op_put_object(state: std.sync.Shared<std.sync.Mutex<StoreState>>, config: StowAppConfig, move info: S3Request) -> http.Response needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+priv fn op_put_object(state: std.sync.Shared<std.sync.Mutex<StoreState>>, config: StowAppConfig, move info: S3Request) -> LocalResult needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let size = info.body.len()
     let resource = resource_of(info.bucket, info.key)
     let opts = PutOptions {
@@ -143,46 +156,32 @@ priv fn op_put_object(state: std.sync.Shared<std.sync.Mutex<StoreState>>, config
     let put = PutPayload.prepare(move info.body, move opts)
     // Check quota and preconditions against the current store, and keep
     // publication and persistence in the same critical section.
-    state.with_mutex(|mut s: StoreState| -> http.Response {
-        if check_readable(s) is .Err(e) { return store_error_response(e, resource) }
-        if quota_violation(config, s, info.bucket, info.key, size) is .Some(resp) { return resp }
-        if check_md5_digest(info.content_md5, resource, || -> [u8; 16] { put.md5() }) is .Some(resp) { return resp }
+    state.with_mutex(|mut s: StoreState| -> LocalResult {
+        if check_readable(s) is .Err(e) { return local_failure(s, store_error_response(e, resource)) }
+        if quota_violation(config, s, info.bucket, info.key, size) is .Some(resp) { return LocalResult { response: resp } }
+        if check_md5_digest(info.content_md5, resource, || -> [u8; 16] { put.md5() }) is .Some(resp) { return LocalResult { response: resp } }
         match publish_prepared_object(mut s, info.bucket, info.key, move put) {
-            .Ok(meta) => {
-                with_checksum_header(http.Response.empty(200).with_header("ETag", meta.etag), meta)
-            },
-            .Err(e) => store_error_response(e, resource),
+            .Ok(meta) => LocalResult { publication: .Confirmed, response: with_checksum_header(http.Response.empty(200).with_header("ETag", meta.etag), meta) },
+            .Err(e) => local_failure(s, store_error_response(e, resource)),
         }
     })
 }
 
-priv fn op_delete_object(mut s: StoreState, info: S3Request) -> http.Response needs { std.sys.Fs } {
+priv fn op_delete_object(mut s: StoreState, info: S3Request) -> LocalResult needs { std.sys.Fs } {
     match delete_object(mut s, info.bucket, info.key) {
-        .Ok(_) => {
-            match persist_or_error(mut s) {
-                .Some(err_resp) => err_resp,
-                .None => http.Response.no_content(),
-            }
-        },
+        .Ok(_) => persist_object_result(mut s, http.Response.no_content()),
         .Err(e) => {
-            if e.code == "ObjectNotFound" {
-                return http.Response.no_content()
-            }
-            store_error_response(e, resource_of(info.bucket, info.key))
+            if e.code == "ObjectNotFound" { return LocalResult { response: http.Response.no_content(), publication: .Confirmed } }
+            local_failure(s, store_error_response(e, resource_of(info.bucket, info.key)))
         },
     }
 }
 
-priv fn op_delete_objects(mut s: StoreState, info: S3Request) -> http.Response needs { std.sys.Fs } {
-    let result: DeleteManyResult = delete_objects(mut s, info.bucket, info.delete_keys)
+priv fn op_delete_objects(mut s: StoreState, info: S3Request) -> LocalResult needs { std.sys.Fs } {
+    let result = delete_objects(mut s, info.bucket, info.delete_keys)
     match result.error {
-        .Some(e) => store_error_response(e, resource_of(info.bucket, "")),
-        .None => {
-            match persist_or_error(mut s) {
-                .Some(err_resp) => err_resp,
-                .None => delete_response(result.deleted, info.delete_quiet),
-            }
-        },
+        .Some(e) => local_failure(s, store_error_response(e, resource_of(info.bucket, ""))),
+        .None => persist_object_result(mut s, delete_response(result.deleted, info.delete_quiet)),
     }
 }
 
@@ -207,8 +206,8 @@ priv fn op_create_multipart(mut s: StoreState, info: S3Request) -> http.Response
     }
 }
 
-priv fn op_complete_multipart(mut s: StoreState, info: S3Request) -> http.Response needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
-    let .Some(doc) = mutation_xml(info.body.view_of(), "CompleteMultipartUpload") else { return malformed_xml(resource_of(info.bucket, info.key)) }
+priv fn op_complete_multipart(mut s: StoreState, info: S3Request) -> LocalResult needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let .Some(doc) = mutation_xml(info.body.view_of(), "CompleteMultipartUpload") else { return LocalResult { response: malformed_xml(resource_of(info.bucket, info.key)) } }
     match complete_multipart(
         mut s,
         info.route.upload_id,
@@ -217,13 +216,8 @@ priv fn op_complete_multipart(mut s: StoreState, info: S3Request) -> http.Respon
         info.checksum_value,
         info.checksum_type,
     ) {
-        .Ok(meta) => {
-            match persist_or_error(mut s) {
-                .Some(err_resp) => err_resp,
-                .None => multipart_response(info.bucket, info.key, meta),
-            }
-        },
-        .Err(e) => store_error_response(e, resource_of(info.bucket, info.key)),
+        .Ok(meta) => persist_object_result(mut s, multipart_response(info.bucket, info.key, meta)),
+        .Err(e) => local_failure(s, store_error_response(e, resource_of(info.bucket, info.key))),
     }
 }
 
@@ -264,20 +258,25 @@ priv fn op_list_uploads(uploads: Vec<UploadEntry>, bucket: str, query: str) -> h
     http.Response.text(200, list_uploads_xml(bucket, result)).with_content_type("application/xml")
 }
 
+priv fn dispatch_local(state: std.sync.Shared<std.sync.Mutex<StoreState>>, config: StowAppConfig, move info: S3Request) -> http.Response needs { DownloadWindow, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let result = dispatch_store(state, config, move info)
+    move result.response
+}
+
 /// Only regular PUT does its hashing outside the store lock. Once inside,
 /// check the target, multipart owner and quota on the state we will publish.
-priv fn dispatch_local(state: std.sync.Shared<std.sync.Mutex<StoreState>>, config: StowAppConfig, move info: S3Request) -> http.Response needs { DownloadWindow, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn dispatch_store(state: std.sync.Shared<std.sync.Mutex<StoreState>>, config: StowAppConfig, move info: S3Request) -> LocalResult needs { DownloadWindow, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     if info.route.op is .PutObject { return op_put_object(state, config, move info) }
-    state.with_mutex(|mut s: StoreState| -> http.Response {
-        if check_readable(s) is .Err(e) { return store_error_response(e, resource_of(info.bucket, info.key)) }
+    state.with_mutex(|mut s: StoreState| -> LocalResult {
+        if check_readable(s) is .Err(e) { return local_failure(s, store_error_response(e, resource_of(info.bucket, info.key))) }
         if info.route.upload_id != "" {
             let .Ok(upload) = lookup_multipart(s, info.route.upload_id, info.bucket, info.key) else {
-                return error_response(404, "NoSuchUpload", "multipart upload not found", resource_of(info.bucket, info.key))
+                return LocalResult { response: error_response(404, "NoSuchUpload", "multipart upload not found", resource_of(info.bucket, info.key)) }
             }
-            if info.route.op is .ListParts { return op_list_parts(upload, info.query) }
+            if info.route.op is .ListParts { return LocalResult { response: op_list_parts(upload, info.query) } }
         }
-        if check_native_quota(config, s, info) is .Some(resp) { return resp }
-        match info.route.op {
+        if check_native_quota(config, s, info) is .Some(resp) { return LocalResult { response: resp } }
+        let response = match info.route.op {
             .ListBuckets => op_list_buckets(s),
             .HeadBucket => op_head_bucket(s, info.bucket),
             .BucketLocation => op_get_bucket_location(s, info.bucket),
@@ -288,15 +287,16 @@ priv fn dispatch_local(state: std.sync.Shared<std.sync.Mutex<StoreState>>, confi
             },
             .CreateBucket => op_create_bucket(mut s, info.bucket),
             .DeleteBucket => op_delete_bucket(mut s, info.bucket),
-            .DeleteObjects => op_delete_objects(mut s, info),
+            .DeleteObjects => return op_delete_objects(mut s, info),
             .GetObject | .HeadObject => op_get_object(s, info),
-            .CopyObject => op_copy_object(mut s, info),
-            .DeleteObject => op_delete_object(mut s, info),
+            .CopyObject => return op_copy_object(mut s, info),
+            .DeleteObject => return op_delete_object(mut s, info),
             .CreateUpload => op_create_multipart(mut s, info),
             .UploadPart => op_upload_part(mut s, move info),
-            .CompleteUpload => op_complete_multipart(mut s, info),
+            .CompleteUpload => return op_complete_multipart(mut s, info),
             .AbortUpload => op_abort_multipart(mut s, info),
             .PutObject | .ListParts => unsupported_route(info.bucket, info.key),
         }
+        LocalResult { response }
     })
 }

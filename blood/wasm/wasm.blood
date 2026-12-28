@@ -89,7 +89,12 @@ pub layer WasmOps.Live: WasmOps needs { WasmHost, std.sys.Clock, std.sys.Fs, std
         match restored { .Some(_) => {}, .None => {} }
         if consumed { let _ = std.hot.try_box_drop<WasmRuntime>(box_handle) }
         deliver_envelope(mode, result)
-        if consumed { 1u64 } else { 0u64 }
+        if consumed { return 1 }
+        match result.writer {
+            .Unchanged => 0u64,
+            .Retired => 2u64,
+            .AwaitAbort => 3u64,
+        }
     }
 }
 
@@ -103,9 +108,45 @@ pub fn stow_open_host(host_id: u64, protocol_handle: u64, meta: [u8], data: [u8]
     provide { WasmOps.Live, std.sys.SystemFs, WasmClock, WasmRandom } { WasmOps.open_host(host_id, protocol_handle, meta, data) }
 }
 
+/// Legacy callers only understand box consumption. New bridges opt into
+/// writer receipts without changing either JSON envelope or its byte budget.
 @export("stow_dispatch")
 pub fn stow_dispatch(box_handle: u64, mode: u32, meta: [u8], data: [u8]) -> u64 {
+    if stow_dispatch_v1(box_handle, mode, meta, data) == 1 { 1u64 } else { 0u64 }
+}
+
+@export("stow_dispatch_v1")
+pub fn stow_dispatch_v1(box_handle: u64, mode: u32, meta: [u8], data: [u8]) -> u64 {
     provide { WasmOps.Live, std.sys.SystemFs, WasmClock, WasmRandom } { WasmOps.dispatch(box_handle, mode, meta, data) }
+}
+
+@derive(std.Json)
+priv struct ExistingObject { etag: str }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct WriteConditions {
+    @std.Json(default: true) if_match: str,
+    @std.Json(default: true) if_none_match: str,
+    @std.Json(default: true) existing: Option<ExistingObject>,
+}
+
+/// Synchronous and handle-free: the host rechecks the catalogue version
+/// immediately before publishing, while the calling runtime is suspended.
+@export("stow_check_conditions_v1")
+pub fn stow_check_conditions_v1(meta: [u8], data: [u8]) -> u64 {
+    let result = match try std.json.decode_bytes<WriteConditions>(meta) {
+        .Err(_) => op_err("invalid_request", "conditions require JSON metadata"),
+        .Ok(req) => {
+            let etag = if req.existing is .Some(obj) { obj.etag.clone() } else { "" }
+            match stow_blood.check_write_preconditions(req.if_match, req.if_none_match, req.existing.is_some(), etag) {
+                .Ok(_) => op_ok_void(),
+                .Err(e) => map_store_error(e),
+            }
+        },
+    }
+    provide { WasmHost } { deliver_envelope(2, result) }
+    0
 }
 
 @export("stow_close_consumed_version")

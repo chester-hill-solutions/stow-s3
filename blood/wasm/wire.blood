@@ -54,7 +54,10 @@ priv struct WasmRequest {
     @std.Json(default: true) destination_key: str,
 }
 
+priv enum WriterReceipt { Unchanged, Retired, AwaitAbort }
+
 pub struct OpResult {
+    writer: WriterReceipt = .Unchanged,
     ok: bool,
     code: str,
     message: str,

@@ -7,13 +7,11 @@ export declare class IndexedDbContentAdapter implements ContentAdapter {
         token: symbol;
         release: () => void;
     };
-    private database?;
-    private namespace?;
-    private connection?;
-    private closing?;
+    private lifecycle;
     private readonly quota;
     constructor(options?: IndexedDbContentOptions);
     open(namespace: string): Promise<void>;
+    private requireOpening;
     private connect;
     getHead(name: string): Promise<ContentHead>;
     getRecord(id: string): Promise<ContentRecord | null>;

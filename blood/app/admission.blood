@@ -181,7 +181,7 @@ priv fn finish_admission(move pending: std.sync.Shared<std.sync.Mutex<PendingReq
     release_requests(admission, count, bytes)
 }
 
-// pkg/http 0.0.22 settles keep-alive replies before Exchange.on_close,
+// pkg/http 0.0.26 settles keep-alive replies before Exchange.on_close,
 // including replies it still owes. Writable remains set for both queued
 // HTTP bytes and pending TLS ciphertext. A paused pipeline can deregister
 // a live socket: only Net.close is terminal.

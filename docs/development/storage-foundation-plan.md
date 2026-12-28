@@ -393,7 +393,7 @@ on any proposed release.
 | Clients · W16 | [Browser writes](../../packages/stow-s3/README.md#pending-browser-writes-in-this-checkout) and [direct host calls](../guides/browser-worker-runtime.md) reserve bytes and slots before copying. Staging counts replacement bytes even at zero net growth. Project reads retain their selected revision. | Observe the per-owner limits and exclusive writer contract. Releasing a single retired upload’s queued snapshots and changing editor input pacing remain separate proposals. |
 | Sessions · W02/W20 | Ordinary TypeScript and Python sessions remove only their own empty directory after confirmed shutdown and identity checks. TypeScript refuses pre-cancelled startup before reset. | Use a trusted temporary parent. Explicit reset and older SDKs can still remove unrelated data. The private managed-store format and reset protocol require a separate decision. |
 | Watcher · W04/W16 | Foreground reads invalidate matching prefetches. Unknown LIST dates are omitted. Reopen validates the complete index and preserves newer rows and omissions when pruning overlapping scopes. | A failed read can cost a speculative fill. The [index recovery rules](../guides/run-through.md#index-recovery) can require the prior prefixes. Index and journal growth remain independent of cache quotas. |
-| Cache · W02/W16 | [Inspection](../guides/run-through.md#inspect-cached-keys) selects a bounded page before probing bodies. Offline prewarm checks the same proof. A failed journal refresh identifies the last confirmed entries. | A probe checks current identity, length and limited readability. Failed eviction can still leave an over-budget store. Keep atomic cache admission separate until the policy and recovery tests are approved. |
+| Cache · W02/W16 | [Inspection](../guides/run-through.md#inspect-cached-keys) selects a bounded page before probing bodies. Offline prewarm checks the same proof. A failed journal refresh identifies the last confirmed entries. | A probe checks current identity, length and limited readability. Foreground admission now commits the new version and its victims together. Interrupted prewarm or a failed final sweep can still leave an over-budget store. |
 | SDK · W03/W16/W20 | Readiness framing enforces the 256 KiB boundary across UTF-8 chunks and complete records in TypeScript and Python. WASM returns staging charges only on confirmed retirement while uncertain host work stays charged. The plain executable uses the stateless `NoUpstream` provider. | A restored charge reflects confirmed cleanup only. Plain builds still have no TLS or outbound HTTP. Workspace controls and legacy readiness compatibility remain required. |
 
 The three approved isolated changes were integrated on 2026-12-28. The final
@@ -447,6 +447,33 @@ W01–W28 remains the sole queue. Preserve public Go embedding compatibility.
 Focus further allocation work on Blood and its clients. The checks above
 establish correctness for specific inputs. Y8 failed the sustained filesystem
 quarantine targets; no later build has a capacity result.
+
+#### Review repairs on feature/blood
+
+The branch uses Blood 0.0.26 and six verified packages. Earlier results
+above refer to their original compilers and artifacts. The plain entry
+point shares the application package and supplies its own offline client.
+The loopback isolation test observed zero outbound requests and confirmed
+TLS refusal, offline reads and a pending mirror retry after restart.
+
+- Foreground cache admission checks each victim before committing one
+  snapshot. The 18 admission tests cover power cuts, write faults, stale
+  identities, tie ordering and nested prewarm holds.
+- Object mutations report refusal, confirmation or recovery under the store
+  lock. Recovery keeps the prepared journal entry. Storage names decode once
+  and keep the original string representation in the publication record.
+- CLI and MCP share checkpoint admission, measurement, staging, publication
+  and request summaries. Both report incomplete multipart publication
+  separately from unresolved file saves. Cleanup preserves the same cause.
+- Worker admission rechecks cancellation and closure after reading options.
+  Materialized project reads pin their revisions. IndexedDB reports both
+  opening and cleanup failures. The WASM bridge negotiates writer receipts
+  and calls the Blood predicate again at host publication. Older modules
+  retain their compatibility path.
+
+These changes leave the removed-marker continuation decision, managed
+reset policy, provider qualification and sustainable-rate gate open.
+The published versions and the RC5 release branch are unchanged.
 
 #### Parallel assignments
 

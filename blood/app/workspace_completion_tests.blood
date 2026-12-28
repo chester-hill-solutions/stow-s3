@@ -80,7 +80,9 @@ test "workspace completion repairs only the exact published file and refuses cha
         let .Some(result) = ws_test_result(root, index) else { assert false; return }
         let version = result.meta.version_id.clone()
         assert ws_stage_result(root, mut plan, move result, b"data")
-        assert ws_file_save_barrier_message(root, WFS_TEST_ID, "workspace").is_some()
+        let .Some(reason) = ws_file_save_barrier_message(root, WFS_TEST_ID, "workspace") else { assert false; return }
+        assert reason == "workspace: incomplete multipart publication"
+        assert wc_barrier_message(reason) == "stow: checkpoint io_failure (capture): incomplete multipart publication"
         let marker = ws_completion_path(root)
         let original = std.sys.Fs.read_text(marker)?
         std.sys.write_text(marker, original.replace("text/plain", "text/other"))?

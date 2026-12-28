@@ -59,7 +59,7 @@ Everything below is implemented in Blood, under `namespace stow_blood`:
 | `app/upstream_watch.blood` | Optional run-through upstream metadata watcher: bounded paged scans per bucket/prefix, persisted listing index with stale-scope pruning, upstream change/delete tracking, bounded async body prefetch, opt-in trust window for skipping per-object HEAD revalidation, and watch counters in admin inspect/metrics. |
 | `app/site_serve.blood` | `stow-s3 site serve`: Blood-native static file server for the built marketing site with markdown content negotiation, cache/security headers, directory redirects and path traversal refusal. |
 | `app/main.blood` | `stow_blood.main`: CLI dispatch (`serve`, `doctor`, `mcp`, `prewarm`, `workspace`, `site`), flags (`--port`, `--data-dir`, `--backend`, `--memory`, `--tls-cert`, `--tls-key`, `--admin-token`, `--cors-origin`, `--read-only`, `--max-bytes`, `--max-objects`, `--max-request-bytes`, `--max-concurrent-requests`, `--http-shards`, `--upstream-watch*`, `--ready-fd`, `--help`, `--version`), legacy single-dash flag normalization, graceful SIGINT/SIGTERM drain, background outbox retry in run-through mode, opens the Blood store, prints the readiness line and serves the HTTP API. |
-| `plain/main.blood` | `stow_plain.main`: local HTTP and offline cache access. The executable has no TLS or outbound HTTP client. |
+| `app/plain.blood` | `stow_plain.main`: local HTTP and offline cache access. The executable has no TLS or outbound HTTP client. |
 
 The Go side (`internal/storage/blood`) only translates between Go's
 `storage.Store` interface and the JSON wire protocol and maps Blood error codes
@@ -131,7 +131,7 @@ digests. Quota checks, write conditions, publication and persistence share
 one critical section. See the [concurrent PUT measurements](../docs/benchmarks/2026-12-26-blood-put/README.md).
 
 The default request-body limit is 8 MiB. Declared lengths and buffered
-overflows return S3 `EntityTooLarge`. Blood 0.0.22 handles one case inside
+overflows return S3 `EntityTooLarge`. Blood 0.0.26 handles one case inside
 its HTTP parser: an oversized chunk declaration received after the headers
 can trigger a plain `413` and connection close. Buffering remains bounded
 at the configured limit plus one detection byte. The limit applies only to
@@ -372,12 +372,12 @@ with the single reactor and with the worker pool and gave no throughput gain
 `Body.SizedEmpty(u64)`, which lets `app/s3.blood` declare a HEAD representation
 length without allocating a placeholder body.
 
-Release builds use Blood 0.0.22 except for Intel macOS. The 0.0.22 compiler
-reads the wrong `stat` layout on that target and rejects valid data directories
-([Blood #2386](https://github.com/anomalyco/blood/issues/2386)). Cross-compile
-on Apple Silicon with Blood 0.0.23 and `BLOOD_TARGET=x86_64-apple-darwin`.
-The application pins `http`, `tls` and `tar` explicitly so both compilers
-use the same five packages from `package.lock`. Linux builds use
+The workspace pins Blood 0.0.26 for all targets, including Intel macOS
+(cross-compile on Apple Silicon with `BLOOD_TARGET=x86_64-apple-darwin`).
+The application pins `http`, `tls` and `tar`; `package.lock` also fixes
+`schedule`, `tls.io` and HTTP's transitive `html` dependency. Both executable
+entry points live in the application package so each can provide its own
+host services. Linux builds use
 `BLOOD_CPU=generic` to avoid requiring optional processor features and
 `BLOOD_NO_RELR=1` to keep the glibc minimum at 2.34. The wheel builder
 checks the binary's required symbols and loader features with `readelf`.

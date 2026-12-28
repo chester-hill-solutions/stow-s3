@@ -39,6 +39,30 @@ test("IndexedDB permission denial releases the namespace before reporting failur
   await adapter.close();
 });
 
+test("IndexedDB retains initialization and release failures together", async () => {
+  const denied = (): never => { throw new DOMException("permission denied", "SecurityError"); };
+  const cleanup = new Error("release failed");
+  const adapter = new IndexedDbContentAdapter({
+    indexedDB: { open: denied, cmp: denied, databases: denied, deleteDatabase: denied },
+    lockManager: { async request(_name, _options, grant) { await grant({}); throw cleanup; } },
+  });
+  await assert.rejects(adapter.open("denied"), error => {
+    assert.ok(error instanceof AggregateError);
+    assert.equal(error.errors[0].code, "persistence_denied");
+    assert.equal(error.cause, error.errors[0]);
+    assert.equal(error.errors[1], cleanup);
+    return true;
+  });
+  await assert.rejects(adapter.close(), cleanup);
+});
+
+test("close does not interpret an unrelated opening AggregateError as a release failure", async () => {
+  const failure = new AggregateError([new Error("first"), new Error("second")]);
+  const adapter = new IndexedDbContentAdapter({ get indexedDB(): never { throw failure; } });
+  const opening = adapter.open("unrelated");
+  await Promise.all([assert.rejects(opening, failure), adapter.close()]);
+});
+
 test("a revoked grant stops the adapter before IndexedDB initialization", async () => {
   let accesses = 0;
   const unexpected = (): never => { accesses++; throw new Error("opened without a lock"); };

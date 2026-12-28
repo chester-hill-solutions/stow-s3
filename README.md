@@ -581,7 +581,7 @@ builds it from Blood only and writes `bin/stow-s3` (also kept as
 Blood's `pkg/http` and the Blood object store, and all three local backend names
 (`filesystem`, `memory` and `blood`) are served by Blood. The `blood/` workspace
 splits storage (`stow_core`), the HTTP app (`stow_app`), the C ABI library
-(`stow_cabi`) and a TLS-less entry (`stow_plain`); `make blood-app-plain` builds
+(`stow_cabi`) and a TLS-less app entry (`stow_plain.main`); `make blood-app-plain` builds
 `bin/stow-blood-plain` for local HTTP and offline cache reads. That build
 has no TLS or outbound HTTP client. Use `bin/stow-s3` for online run-through,
 prewarm or upstream writes. The full Blood app supports `serve` and

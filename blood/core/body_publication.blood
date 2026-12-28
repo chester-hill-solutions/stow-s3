@@ -12,7 +12,7 @@ priv const MAX_PENDING_BYTES: u64 = 16 * 1024 * 1024 * 1024
 @std.Json(deny_unknown_fields)
 priv struct RetiringBody {
     digest: str = "",
-    name: str,
+    name: StorageName,
     owner: str,
     size: u64,
 }
@@ -20,7 +20,7 @@ priv struct RetiringBody {
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 priv struct IncomingBody {
-    name: str,
+    name: StorageName,
     identity: str,
     slot: u64 = 0,
     digest: str,
@@ -49,7 +49,7 @@ priv fn intent_path(dir: str) -> str {
 priv fn stage_dir(dir: str) -> str { std.path.join(dir, ".stow-stages") }
 
 priv fn stage_path(dir: str, file: IncomingBody) -> str {
-    std.path.join(stage_dir(dir), "${file.name}.next-${file.digest}-${file.slot}")
+    std.path.join(stage_dir(dir), "${file.name.raw}.next-${file.digest}-${file.slot}")
 }
 
 priv fn held_path(dir: str) -> str { std.path.join(stage_dir(dir), "retiring") }
@@ -91,7 +91,7 @@ priv fn remember_object(mut s: StoreState, bi: u64, oi: u64) {
     let previous = std.SecureMap.remove(mut s.buckets[bi].owners, key) ?? BodyProof {}
     let owner = move previous.owner
     if size == 0 && owner == "" { return }
-    s.retiring.push(RetiringBody { name: body_name(s.buckets[bi].name, key), owner, size })
+    s.retiring.push(RetiringBody { name: StorageName { raw: body_name(s.buckets[bi].name, key) }, owner, size })
 }
 
 priv fn valid_body_name(name: str) -> bool {
@@ -132,7 +132,7 @@ priv fn body_plan(s: StoreState, proof: Option<VersionDigest>) -> Result<BodyPla
             if obj.data.is_empty() { continue }
             if obj.data.len() != obj.meta.size { return .Err(publication_error()) }
             incoming.push(IncomingBody {
-                name: body_name(bucket.name, obj.meta.key), identity: "",
+                name: StorageName { raw: body_name(bucket.name, obj.meta.key) }, identity: "",
                 digest: publication_digest(obj, proof), size: obj.meta.size,
             })
         }
@@ -142,7 +142,7 @@ priv fn body_plan(s: StoreState, proof: Option<VersionDigest>) -> Result<BodyPla
                 if !incoming_part(s, name, part) { continue }
                 if part.size != part.data.len() { return .Err(publication_error()) }
                 incoming.push(IncomingBody {
-                    name, identity: "", size: part.size, digest: std.enc.hex_str(std.crypto.sha256(part.data)),
+                    name: StorageName { raw: name, part: .Some((upload.upload_id.clone(), part.part_number)) }, identity: "", size: part.size, digest: std.enc.hex_str(std.crypto.sha256(part.data)),
                 })
             }
         }
@@ -152,8 +152,8 @@ priv fn body_plan(s: StoreState, proof: Option<VersionDigest>) -> Result<BodyPla
     let descriptors = Set.new<str>()
     let retiring: Vec<RetiringBody> = []
     for file in s.retiring {
-        if file.name.len() != 64 && descriptor_only(file.size, file.owner, file.digest) {
-            let _ = descriptors.insert(file.name[0..32].clone())
+        if file.name.part is .Some((id, _)) && descriptor_only(file.size, file.owner, file.digest) {
+            let _ = descriptors.insert(id.clone())
         } else { retiring.push(file.clone()) }
     }
     let plan = BodyPlan {
@@ -171,12 +171,12 @@ priv fn body_plan(s: StoreState, proof: Option<VersionDigest>) -> Result<BodyPla
     let retired = Set.new<str>()
     for i in 0..plan.retiring.len() {
         let path = canonical_path(s.dir, plan.retiring[i].name)
-        if !confirm_retirement(path, mut plan.retiring[i]) || !retired.insert(plan.retiring[i].name.clone()) {
+        if !confirm_retirement(path, mut plan.retiring[i]) || !retired.insert(plan.retiring[i].name.raw.clone()) {
             return .Err(publication_error())
         }
     }
     for file in plan.incoming {
-        if !retired.contains(file.name) && store_entry_exists(canonical_path(s.dir, file.name))? {
+        if !retired.contains(file.name.raw) && store_entry_exists(canonical_path(s.dir, file.name))? {
             return .Err(publication_error())
         }
     }

@@ -4,7 +4,7 @@ import { type BrowserProjectOptions, type ProjectChange, type ProjectCommitOptio
 export declare class BrowserProject {
     private readonly storage;
     private readonly queue;
-    private closed;
+    private lifecycle;
     private readonly readers;
     get retentionLimit(): number;
     private constructor();
@@ -15,6 +15,7 @@ export declare class BrowserProject {
     private commitCaptured;
     read(key: string): Promise<Uint8Array>;
     readRange(key: string, start: number, end: number): Promise<Uint8Array>;
+    private materialize;
     stream(key: string, options?: {
         signal?: AbortSignal;
     }): AsyncIterable<Uint8Array>;
@@ -26,6 +27,7 @@ export declare class BrowserProject {
     sync(): Promise<ProjectStatus>;
     /** Closing ends this project's readers, including iterators paused at yield. */
     close(): Promise<void>;
+    private drain;
     private move;
     private file;
     private apply;

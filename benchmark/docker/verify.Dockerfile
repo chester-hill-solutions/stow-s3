@@ -8,8 +8,8 @@ COPY --from=node /usr/local /usr/local
 RUN echo 'APT::Sandbox::User "root";' > /etc/apt/apt.conf.d/99docker-sandbox-user && apt-get update && apt-get install -y --no-install-recommends build-essential python3 make git protobuf-compiler libnss-myhostname ca-certificates curl clang-20 lld-20 && rm -rf /var/lib/apt/lists/*
 RUN sed -i 's/^hosts:.*/hosts: files myhostname dns/' /etc/nsswitch.conf && getent ahostsv4 endpoint.localhost && getent ahostsv4 photos.endpoint.localhost
 WORKDIR /src
-ADD https://github.com/anomalyco/blood/raw/0d07ddcf89721ce27cff19f8a346029fc0f28937/tools/install/install.sh /tmp/blood-install.sh
-RUN mkdir -p /opt/benchmark && HOME=/opt/benchmark sh /tmp/blood-install.sh --version 0.0.22
+ADD https://github.com/anomalyco/blood/raw/5e39bf1df33b6f948a10ad29dc8060682bf0233d/tools/install/install.sh /tmp/blood-install.sh
+RUN mkdir -p /opt/benchmark && HOME=/opt/benchmark sh /tmp/blood-install.sh --version 0.0.26
 COPY go.mod go.sum ./
 RUN go mod download && go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.12
 COPY . .

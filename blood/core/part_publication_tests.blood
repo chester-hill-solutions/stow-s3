@@ -296,3 +296,18 @@ test "adding another part leaves historical and copied siblings unowned" {
         }
     }
 }
+
+test "journal storage names retain their string encoding and reject noncanonical parts" {
+    let id = "0123456789abcdef0123456789abcdef"
+    for raw in ["${id}${id}", "${id}.1", "${id}.10000"] {
+        let wire = std.json.encode(raw)
+        let parsed = std.json.decode<StorageName>(wire)?
+        assert parsed.raw == raw && std.json.encode(parsed) == wire
+        if parsed.part is .Some((upload, n)) {
+            assert upload == id && canonical_path("store", parsed) == part_path("store", id, n)
+        } else { assert raw == "${id}${id}" }
+    }
+    for raw in ["", "${id}.0", "${id}.01", "${id}.10001", "${id}/1", "${id}.x", "${id}..", "0123456789abcdef0123456789abcdeé.1"] {
+        assert (try std.json.decode<StorageName>(std.json.encode(raw))).is_err()
+    }
+}

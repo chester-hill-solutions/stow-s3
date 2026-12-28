@@ -58,6 +58,45 @@ pub fn Store.put_object(mut s: Store, bucket: str, key: str, data: Vec<u8>, opts
     persist_result(mut s.state, move result)
 }
 
+/// Internal run-through operation. Validate the entire ordered removal set
+/// before changing state. body_plan then confirms all predecessor stamps
+/// under the publication lock before the one metadata commit.
+pub fn Store.put_cache_object(mut s: Store, bucket: str, key: str, data: Vec<u8>, opts: PutOptions,
+    victims: Vec<(str, str, str)>, discard: bool) -> Result<ObjectMeta, StoreError> needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    check_mutable(s.state)?
+    if opts.request_key != "" { return .Err(publication_error()) }
+    // A self-victim never stages an incoming file. Preserve the normal
+    // destination collision check even when no incoming row reaches body_plan.
+    if discard && s.state.kind == "filesystem" && !data.is_empty() {
+        let bi = bucket_index_or_fail(s.state, bucket)?
+        let proof = std.SecureMap.get_cloned_str(s.state.buckets[bi].owners, key) ?? BodyProof {}
+        if proof.owner == "" && store_entry_exists(body_path(s.state.dir, bucket, key))? {
+            return .Err(publication_error())
+        }
+    }
+    let seen = Set.new<str>()
+    for victim in victims {
+        let obj: view ObjectEntry = lookup_object(s.state, victim.0, victim.1)?
+        if (victim.0 == bucket && victim.1 == key) || obj.meta.version_id != victim.2 ||
+            !seen.insert("${victim.0}/${victim.1}") { return .Err(publication_error()) }
+    }
+    let stored = stow_blood.put_object(mut s.state, bucket, key, data, opts)?
+    // Distinct validated keys cannot disappear under exclusive access.
+    // Re-resolve each index after swaps. Never publish a partial plan.
+    for victim in victims {
+        if stow_blood.delete_object(mut s.state, victim.0, victim.1) is .Err(_) {
+            s.state.reopen_required = true
+            return .Err(reopen_error())
+        }
+    }
+    if discard && stow_blood.delete_object(mut s.state, bucket, key) is .Err(_) {
+        s.state.reopen_required = true
+        return .Err(reopen_error())
+    }
+    persist_state(mut s.state)?
+    .Ok(move stored)
+}
+
 pub fn Store.get_object(s: Store, bucket: str, key: str) -> Result<ObjectEntry, StoreError> needs { std.sys.Fs } {
     stow_blood.get_object(s.state, bucket, key)
 }

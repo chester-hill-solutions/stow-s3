@@ -108,6 +108,24 @@ async function separateProjects() {
   return { adapter, project, write };
 }
 
+for (const method of ["read", "readRange"]) {
+  test(`${method} pins through collection by a second store`, async () => {
+    const { adapter, project, write } = await separateProjects();
+    const getChunk = adapter.getChunk.bind(adapter);
+    adapter.getChunk = async hash => {
+      const first = await getChunk(hash);
+      adapter.getChunk = getChunk;
+      await write("bbbbBBBB");
+      await write("ccccCCCC");
+      await adapter.collect();
+      return first;
+    };
+    if (method === "read") assert.deepEqual(await project.read("file"), bytes("aaaaAAAA"));
+    else assert.deepEqual(await project.readRange("file", 1, 7), bytes("aaaAAA"));
+    await assertReaderReleased(adapter);
+  });
+}
+
 test("a stream uses the revision it pins across a separate store's publication and collection", async () => {
   const { adapter, project, write } = await separateProjects();
   const getHead = adapter.getHead.bind(adapter);

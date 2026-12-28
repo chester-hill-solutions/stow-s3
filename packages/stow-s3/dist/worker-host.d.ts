@@ -27,6 +27,7 @@ export declare class WorkerEmbeddedHost implements AsyncEmbeddedHost {
     private readonly maxResponseBytes;
     constructor(endpoint: WorkerEndpoint, options?: WorkerHostOptions);
     callBinary(metadata: string, data?: Uint8Array, options?: WorkerCallOptions): Promise<EmbeddedBinaryResponse>;
+    private full;
     close(): void;
     private readonly receive;
     private settle;

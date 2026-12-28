@@ -56,7 +56,8 @@ pub fn migration_inventory(s: StoreState, mut entries: Map<str, str>) {
     }
     for name in s.part_owners.keys_view() {
         let .Some(proof) = s.part_owners.get_view(name) else { continue }
-        entries.insert(canonical_path("", name), proof.owner.clone())
+        let .Some(parsed) = storage_name(name.clone()) else { continue }
+        entries.insert(canonical_path("", parsed), proof.owner.clone())
     }
 }
 

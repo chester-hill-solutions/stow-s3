@@ -229,7 +229,10 @@ priv fn rt_prepare(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mu
     .Ok(move ids)
 }
 
-priv fn rt_finish(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mutex<StoreState>>, ids: Vec<str>, committed: bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client } {
+priv fn rt_finish(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mutex<StoreState>>, ids: Vec<str>, publication: ObjectPublication) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client } {
+    // Recovery resolves the existing intent against the snapshot it opens.
+    if publication is .RecoveryRequired { return true }
+    let committed = publication is .Confirmed
     for id in ids {
         let .Some(i) = outbox_find(rt, id) else { return false }
         if !committed {

@@ -613,7 +613,7 @@ The figures below are reference observations from specific runs. They are neithe
    response limit, require an offline miss and preservation of the prior
    validator. A confirmed upstream `404` records absence instead.
 
-Use the pinned [HTTP package](https://github.com/anomalyco/blood/blob/0d07ddcf89721ce27cff19f8a346029fc0f28937/pkg/http/package.blood#L1-L3)
+Use the pinned [HTTP package](https://github.com/anomalyco/blood/blob/5e39bf1df33b6f948a10ad29dc8060682bf0233d/pkg/http/package.blood#L1-L3)
 as the control. Its maintainers advise against production TLS use. Keep production readiness outside the loopback claim.
 Prepare upstream reproductions separately. Do not edit installed packages, fork the library or change project pins under a performance PR.
 
@@ -637,7 +637,7 @@ Release engineering runs one timed job at a time. Other teams can prepare fixtur
    Reproduce the Linux x86-64 loopback profile in `us-east4-eqdc4a`: client and server share four vCPUs, 4 GiB and ephemeral disk.
    Strip provider credentials. Use synthetic inputs and loopback doubles. Keep separate-service and persistent-volume results separate.
 2. Record commit, source diff, toolchain, lock, binary, image, fixture and configuration hashes, placement, throttling and job times.
-   Pin Blood 0.0.22 and the five locked packages. Only Intel macOS builds use 0.0.23 for [Blood #2386](https://github.com/anomalyco/blood/issues/2386).
+   Pin Blood 0.0.26 on every target and verify all six locked packages (including HTTP’s transitive `html` dependency).
    Match Linux `BLOOD_CPU=generic`, `BLOOD_NO_RELR=1`, `--release --opt z --lto full`. Add no project dependencies.
 3. Compare the exact released binaries for historical context. For attribution, compare a clean, correct source control with one change.
    Keep diagnostic instrumentation out of release measurements. Match client, arrival process, signing, shard count, payloads, data and warm-up.
@@ -725,8 +725,10 @@ journal validators, diagnostics and signed offline GETs after reopen.
   A positive `readable` flag or offline report alone cannot qualify a read.
 - Force two evictions and obstruct the second with an identical copy on a
   different inode. Test foreground fill and final prewarm release separately.
-  Record earlier removals, excess bytes, missing JSON, refused startup and
-  recovery after restoring the exact original inode. Check a changed HEAD
+  For a foreground fill, require an unchanged snapshot and validator on
+  refusal. During prewarm release, record earlier removals, excess bytes,
+  missing JSON, refused startup and recovery after restoring the exact
+  original inode. Check a changed HEAD
   followed by a failed GET and by failed eviction. Compare the actual
   offline body with the journal even when the foreground call failed.
 - For `/_stow/inspect`, select by bucket and prefix, then oldest access,

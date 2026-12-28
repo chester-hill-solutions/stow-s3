@@ -357,7 +357,7 @@ priv fn ws_remove_registered_workspace(registry: str, scanned: WsCandidate, acti
     }
     ws_require_removable(registry, id, targets)?
     if remove_root {
-        if ws_file_save_barrier_message(r.dir, id, r.bucket).is_some() { return .Err("workspace: unknown save request") }
+        if ws_file_save_barrier_message(r.dir, id, r.bucket) is .Some(reason) { return .Err(reason) }
         if ws_registration_identity(r) != c.root { return .Err(changed) }
         std.os.remove_all(r.dir) ?? return .Err("workspace: cleanup incomplete; cannot remove directory")
     }

@@ -139,11 +139,15 @@ test("Linux archives and wheels target glibc 2.34 without packed relocations", (
 
 test("Intel macOS uses the fixed stat ABI with the same locked packages", () => {
   const build = workflow.slice(workflow.indexOf("\n  build:"), workflow.indexOf("\n  consumer:"));
-  assert.match(build, /blood_target: x86_64-apple-darwin\n +blood_version: "0\.0\.23"/);
-  assert.match(build, /version: \$\{\{ matrix\.blood_version \|\| '0\.0\.22' \}\}/);
+  assert.match(build, /blood_target: x86_64-apple-darwin/);
+  assert.doesNotMatch(build, /blood_version/);
+  const setup = readFileSync(new URL("../.github/actions/setup-blood/action.yml", import.meta.url), "utf8");
+  const workspace = readFileSync(new URL("../blood/workspace.blood", import.meta.url), "utf8");
+  assert.ok(setup.includes('default: "0.0.26"'));
+  assert.ok(workspace.includes('toolchain: "0.0.26"'));
   const manifest = readFileSync(new URL("../blood/app/package.blood", import.meta.url), "utf8");
   for (const name of ["http", "tar", "tls"]) {
-    assert.ok(manifest.includes(`tag: "v0.0.22", path: "pkg/${name}"`));
+    assert.ok(manifest.includes(`tag: "v0.0.26", path: "pkg/${name}"`));
   }
 });
 

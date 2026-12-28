@@ -9,6 +9,32 @@ import { serveEmbeddedWorker } from "../dist/worker-server.js";
 import { hasCode, pair, response } from "./wasm-host-fixture.js";
 import { deferred } from "./deferred.js";
 
+for (const action of ["nested", "abort", "close"]) {
+  test(`worker admission rechecks after transfer getter: ${action}`, async () => {
+    const [client] = pair();
+    let posts = 0;
+    client.postMessage = () => { posts++; };
+    const host = new WorkerEmbeddedHost(client, { maxInFlight: 1, maxInFlightBytes: 6 });
+    const controller = new AbortController();
+    let nested: Promise<void> | undefined;
+    const data = new Uint8Array(4);
+    const outer = host.callBinary("{}", data, {
+      signal: controller.signal,
+      get transfer() {
+        if (action === "nested") nested = assert.rejects(host.callBinary("{}", data), hasCode("closed"));
+        else if (action === "abort") controller.abort();
+        else host.close();
+        return false;
+      },
+    });
+    const result = assert.rejects(outer, hasCode(action === "nested" ? "backpressure" : action === "abort" ? "cancelled" : "closed"));
+    const sent = posts;
+    host.close();
+    assert.equal(sent, action === "nested" ? 1 : 0);
+    await Promise.all([result, nested]);
+  });
+}
+
 test("worker binary transport preserves default buffers and explicitly transfers whole buffers", async () => {
   const [client, server] = pair();
   const stop = serveEmbeddedWorker(server, Promise.resolve({ callBinary: async (_metadata: string, data?: Uint8Array) => response({}, data) }));

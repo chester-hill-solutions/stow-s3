@@ -181,6 +181,7 @@ priv fn take_writer(mut rt: WasmRuntime, idx: u64) -> WasmWriteSession fails { s
 priv fn reject_chunk(mut rt: WasmRuntime, idx: u64, move error: OpResult) -> OpResult needs { WasmHost } {
     let session = take_writer(mut rt, idx) ?? return error
     let _ = release_host(mut rt, "abortPut", session.host_token)
+    error.writer = .Retired
     error
 }
 
@@ -215,14 +216,28 @@ priv fn publish_memory(mut rt: WasmRuntime, bucket: str, key: str, move bytes: V
 priv fn finish_write(mut rt: WasmRuntime, req: WasmRequest) -> OpResult needs { WasmHost, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     // Only this writer's reservation is released before re-admission.
     let .Some(idx) = write_session_index(rt, req.token) else {
-        if req.op == "abortObjectWrite" { return op_ok_void() }
+        if req.op == "abortObjectWrite" {
+            // Also acknowledges a short memory commit awaiting explicit abort.
+            let result = op_ok_void()
+            result.writer = .Retired
+            return result
+        }
         return op_err("runtime_error", "object write is not open")
     }
     let session = take_writer(mut rt, idx) ?? return op_err("runtime_error", "object write is not open")
-    if req.op == "abortObjectWrite" { return release_host(mut rt, "abortPut", session.host_token) }
+    let result = finish_session(mut rt, req.op, move session)
+    if result.writer is .Unchanged { result.writer = .Retired }
+    result
+}
+
+priv fn finish_session(mut rt: WasmRuntime, op: str, move session: WasmWriteSession) -> OpResult needs { WasmHost, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    if op == "abortObjectWrite" { return release_host(mut rt, "abortPut", session.host_token) }
     if session.data.len() != session.size {
         let _ = release_host(mut rt, "abortPut", session.host_token)
-        return op_err("runtime_error", "stream is shorter than declared size")
+        let error = op_err("runtime_error", "stream is shorter than declared size")
+        // Raw memory callers retain their staging charge until explicit abort.
+        if rt.backend != "host" { error.writer = .AwaitAbort }
+        return error
     }
     if rt.backend == "host" {
         let result = publish_host(mut rt, session.host_token, session.bucket, session.key, session.data, session.if_match, session.if_none_match)
