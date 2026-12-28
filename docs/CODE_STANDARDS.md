@@ -190,3 +190,10 @@ Use the [writing rules in Contributing](../CONTRIBUTING.md#documentation-style).
 `make standards` is the local equivalent of the required CI quality job.
 The release workflow runs it after dependency installation.
 Quality failures must fail the job.
+
+The [CI workflow](../.github/workflows/ci.yml) runs shell steps through
+[Flypassed](https://flypassed.chsolutions.ca/) on GitHub-hosted Linux x64
+and macOS arm64 runners. The setup step verifies the platform archive
+against a pinned SHA-256. Windows uses PowerShell. To reproduce a shell
+step locally, run `flypassed exec -- bash --noprofile --norc -eo pipefail script.sh`
+with the same tools and environment. Only run trusted code locally.
