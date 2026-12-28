@@ -20,9 +20,9 @@ function fixture(t) {
     copyFileSync(join(import.meta.dirname, "..", name), path(name));
   }
   git("init", "-q");
-  const write = (name, lines) => {
+  const write = (name, lines, trailingLF = false) => {
     mkdirSync(dirname(path(name)), { recursive: true });
-    writeFileSync(path(name), "// fixture\n".repeat(lines - 1));
+    writeFileSync(path(name), `${"// fixture\n".repeat(lines - 1)}// fixture${trailingLF ? "\n" : ""}`);
   };
   const snapshot = () => {
     git("add", ".");
@@ -53,6 +53,36 @@ test("the size check covers Blood and TSX without scanning compiler output", (t)
     write(name, 500);
   }
   assert.equal(gate("missing-ref").status, 2);
+});
+
+test("the 500-line limit is independent of a trailing LF for new and inherited files", (t) => {
+  const { write, snapshot, gate } = fixture(t);
+  const base = snapshot();
+  for (const trailingLF of [false, true]) {
+    write("extensions/stow/new.tsx", 500);
+    write("blood/core/new.blood", 500);
+    for (const name of ["extensions/stow/new.tsx", "blood/core/new.blood"]) {
+      write(name, 500, trailingLF);
+      const accepted = gate(base);
+      assert.equal(accepted.status, 0, `${name}, trailingLF=${trailingLF}: ${accepted.stderr}`);
+      write(name, 501, trailingLF);
+      const rejected = gate(base);
+      assert.equal(rejected.status, 1, `${name}, trailingLF=${trailingLF}: ${rejected.stderr}`);
+      assert.match(rejected.stderr, new RegExp(`${name.replaceAll(".", "\\.")}:501`));
+      write(name, 500);
+    }
+  }
+
+  for (const trailingLF of [false, true]) {
+    const name = "blood/core/inherited.blood";
+    write(name, 500, trailingLF);
+    const inheritedBase = snapshot();
+    assert.equal(gate(inheritedBase).status, 0);
+    write(name, 501, trailingLF);
+    const rejected = gate(inheritedBase);
+    assert.equal(rejected.status, 1, `inherited trailingLF=${trailingLF}: ${rejected.stderr}`);
+    assert.match(rejected.stderr, /inherited\.blood:501 > 500/);
+  }
 });
 
 test("oversized Blood sources may shrink but cannot grow, move or hide behind an intermediate commit", (t) => {

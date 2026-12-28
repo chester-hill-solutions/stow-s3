@@ -14,6 +14,11 @@ const baselinePath = resolve(repoRoot, "scripts/baselines/file-size.json");
 // drifts.
 const roots = JSON.parse(readFileSync(resolve(repoRoot, "config/scan-roots.json"), "utf8")).size;
 const maximum = 500;
+const countLines = (text) => {
+  if (text.length === 0) return 0;
+  const lines = text.split(/\r\n|\n|\r/).length;
+  return /(?:\r\n|\n|\r)$/.test(text) ? lines - 1 : lines;
+};
 const violations = [];
 const inherited = [];
 const generated = new Set([".blood", ".stow", "target"].map((name) => join(repoRoot, "blood", name)));
@@ -26,7 +31,7 @@ function visit(path) {
     return;
   }
   if (!/\.(go|ts|tsx|mjs|py|blood)$/.test(path) || path.endsWith(".d.ts")) return;
-  const lines = readFileSync(path, "utf8").split("\n").length;
+  const lines = countLines(readFileSync(path, "utf8"));
   if (lines <= maximum) return;
   const file = relative(repoRoot, path).split(sep).join("/");
   if (file.endsWith(".blood")) inherited.push({ file, lines });
@@ -47,7 +52,7 @@ try {
   // tightens its own ceiling; a new path cannot inherit another's size.
   for (const { file, lines } of inherited) {
     const prior = readPreviousFile(repoRoot, file, ref);
-    const ceiling = Math.max(maximum, prior?.split("\n").length ?? 0);
+    const ceiling = Math.max(maximum, prior === null ? 0 : countLines(prior));
     if (lines > ceiling) {
       console.error(`Blood file grew past its ceiling: ${file}:${lines} > ${ceiling}`);
       process.exitCode = 1;
