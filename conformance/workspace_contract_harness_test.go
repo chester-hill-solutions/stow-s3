@@ -5,14 +5,11 @@ import (
 	"fmt"
 	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"sort"
 	"strings"
-	"sync"
 	"testing"
 )
 
@@ -181,42 +178,21 @@ func checkContractRegistryFlags(steps []contractStep) []string {
 	return problems
 }
 
-var (
-	contractBinaryOnce sync.Once
-	contractBinaryPath string
-	contractBinaryErr  error
-)
-
-// contractBinary builds stow-s3 once per run. The contract is about what a
-// process writes to stdout and stderr, so there is nothing to assert without
-// running one.
+// The workspace CLI is native. Resolve before a step changes its working directory.
 func contractBinary(t *testing.T) string {
 	t.Helper()
-	if binary := os.Getenv("STOW_CONTRACT_BINARY"); binary != "" {
-		return binary
+	binary := os.Getenv("STOW_CONTRACT_BINARY")
+	if binary == "" {
+		binary = os.Getenv("STOW_BLOOD_APP")
 	}
-	contractBinaryOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "stow-workspace-contract-*")
-		if err != nil {
-			contractBinaryErr = err
-			return
-		}
-		out := filepath.Join(dir, "stow-s3")
-		if runtime.GOOS == "windows" {
-			out += ".exe"
-		}
-		build := exec.Command("go", "build", "-o", out, "../cmd/stow-s3")
-		build.Env = append(os.Environ(), "GOFLAGS=")
-		if output, err := build.CombinedOutput(); err != nil {
-			contractBinaryErr = fmt.Errorf("go build: %v\n%s", err, output)
-			return
-		}
-		contractBinaryPath = out
-	})
-	if contractBinaryErr != nil {
-		t.Skipf("cannot build the stow-s3 binary: %v", contractBinaryErr)
+	if binary == "" {
+		binary = "../bin/stow-blood"
 	}
-	return contractBinaryPath
+	path, err := filepath.Abs(binary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
 }
 
 func loadContract(t *testing.T) contract {
