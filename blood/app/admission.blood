@@ -209,6 +209,10 @@ priv layer AdmissionPoll(pending: std.sync.Shared<std.sync.Mutex<PendingRequests
 }
 
 priv layer AdmissionNet(pending: std.sync.Shared<std.sync.Mutex<PendingRequests>>, admission: std.sync.Shared<HttpCapacity>): std.sys.Net needs { std.sys.Net } {
+    // This layer intercepts socket lifetime and write progress. Exposing a
+    // native descriptor lets Linux io_uring bypass both Net and AdmissionPoll.
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+
     fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
         let complete = false
         let raw = fd.borrow().raw_fd()

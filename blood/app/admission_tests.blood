@@ -192,6 +192,22 @@ priv layer ListenerPortFault(probe: std.sync.Shared<std.sync.Mutex<PortProbe>>, 
     ..
 }
 
+test "managed HTTP listeners keep socket operations visible to admission" {
+    let pending = std.sync.Shared.new_mutex<PendingRequests>(new_pending_requests())
+    let admission = http_capacity(1)
+    defer std.sync.Shared.release<HttpCapacity>(move admission)
+    defer finish_admission(move pending, admission)
+    provide { std.sys.Net.Live } {
+        let listener = http.listen_on(http.LOOPBACK, 0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let raw = listener.borrow().raw_fd()
+        assert http.uring.is_native_fd(raw)
+        provide { AdmissionNet(pending, admission) } {
+            assert !http.uring.is_native_fd(raw)
+        }
+    }
+}
+
 test "port discovery must succeed before advertising a listener" {
     for failures in [1u64, 2u64] {
         for zero in [false, true] {
