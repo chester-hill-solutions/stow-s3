@@ -57,10 +57,10 @@ build-wasm:
 	mkdir -p bin
 	cd blood && $(BLOOD) build stow_wasm --target wasm32-unknown-unknown --emit cdylib --release --opt z -o ../bin/stow-runtime.wasm
 
-test: blood-build blood-app-dev
+test: blood-build blood-app
 	$(PINNED_GO) test ./...
 
-test-race: blood-build blood-app-dev
+test-race: blood-build blood-app
 	$(PINNED_GO) test -race ./...
 
 test-conformance: build blood-build
