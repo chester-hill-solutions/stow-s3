@@ -406,6 +406,12 @@ passed check, lint and 243 tests (211 executed, 32 cached). The plain isolation
 control passed. All 18 WASM runtime tests passed after moving shared setup to
 `wasm/runtime-harness.mjs` to keep both files within the 500-line limit.
 
+The final full macOS build passed all 11 focused controls and 273 signed
+application tests under the Go race detector. The filesystem rejected
+non-UTF-8 filenames, so the migration test could not create its fixture
+and skipped. The suite excluded the two idle-reader tests; the separate
+five-minute expiry results above apply to the preceding build.
+
 On the preceding macOS build (`m6`), Go 1.25.6 passed vet and the coverage
 gate (15,787 of 19,815 statements, 79.67%). The ordinary and race runs each
 reported 1,571 top-level passes across 25 packages and 386 skip records.
