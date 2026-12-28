@@ -67,14 +67,12 @@ priv fn wfs_root_directory(root: str, path: str) -> bool needs { std.sys.Fs } {
     let dir = root.clone()
     for part in path.split("/") {
         let entries = std.sys.Fs.list(dir) ?? return false
-        let found = false
-        for entry in entries {
+        let found = for entry in entries {
             if entry.name == part {
                 if !(entry.kind is .Dir) { return false }
-                found = true
-                break
+                break true
             }
-        }
+        } else { false }
         if !found { return false }
         dir = std.path.join(dir, part)
     }

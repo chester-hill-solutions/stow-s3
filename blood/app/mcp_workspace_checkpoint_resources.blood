@@ -218,7 +218,7 @@ priv fn mcp_reader_config(dir: std.os.DirFd, wid: str, checkpoint_id: str, confi
         active: true,
         root_id,
         deadline: start.deadline,
-        cancel: start.cancel.clone(),
+        cancel: start.cancel,
         checkpoint_id: checkpoint_id.clone(),
         manifest_sha256: digest_hex,
         read_roots: roots,

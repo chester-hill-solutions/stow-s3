@@ -129,17 +129,16 @@ pub fn ws_policy_authorize(path: str, wid: str) -> Option<str> needs { std.sys.F
         }
     }
     let allowed: bool = false
-    let denied: bool = false
-    for entry in entries {
+    let denied = for entry in entries {
         if entry.ns != "runtime" || entry.collection != wid || entry.kind != "workspace" { continue }
         let matches: bool = if entry.exact != "" { false } else if entry.prefix != "" { false } else { true }
         if !matches { continue }
         let permits: bool = false
         for op in entry.operations { if op == "workspace.capture" { permits = true } }
         if !permits { continue }
-        if entry.effect == "deny" { denied = true; break }
+        if entry.effect == "deny" { break true }
         if entry.effect == "allow" { allowed = true }
-    }
+    } else { false }
     if denied || !allowed {
         return Option<str>.Some("operation \"workspace.capture\" is not permitted by the policy in force (environment grants: all)")
     }

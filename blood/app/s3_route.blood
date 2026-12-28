@@ -18,6 +18,7 @@ priv struct S3Route {
 // A part number can qualify one upload ID. Other operation markers are
 // mutually exclusive. Case aliases and repetitions are errors, including
 // encoded names, so an ambiguous DELETE cannot default to DeleteObject.
+@derive(Copy)
 priv enum S3Marker { Default, ListV2, Location, Batch, Uploads, Upload }
 
 priv struct S3Selectors {

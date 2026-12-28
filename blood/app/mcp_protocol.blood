@@ -6,6 +6,7 @@ namespace stow_blood;
 priv const MCP_OBJECT_LINE_LIMIT: u64 = 1_048_576
 priv const MCP_FRAME_LIMIT: u64 = 4_194_304
 
+@derive(Copy)
 priv enum McpFrame { Partial, Complete, Oversized }
 
 priv fn mcp_next_frame(mut buffer: std.bytes.Bytes, bytes: [u8], mut pos: u64, limit: u64) -> McpFrame {

@@ -89,6 +89,7 @@ priv fn op_list_objects(s: StoreState, bucket: str, query: str) -> http.Response
 
 /// Captured under the same lock as the mutation. A missing-key DELETE
 /// confirms the desired absence even when no snapshot write was necessary.
+@derive(Copy)
 priv enum ObjectPublication { Unchanged, Confirmed, RecoveryRequired }
 
 priv struct LocalResult {

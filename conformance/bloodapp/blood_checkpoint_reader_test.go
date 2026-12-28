@@ -139,6 +139,7 @@ func TestBloodCheckpointReaderIdle(t *testing.T) {
 			if got := read(); !strings.Contains(got, `"error"`) || strings.Contains(got, `"result"`) {
 				t.Fatal("expired read returned data")
 			}
+			checkFreshCheckpointReader(t, registry, wid, id)
 		})
 	}
 }
@@ -167,6 +168,7 @@ func TestBloodCheckpointReaderHTTPIdle(t *testing.T) {
 	if err == nil || result != nil {
 		t.Fatal("HTTP returned expired data")
 	}
+	checkFreshCheckpointReader(t, registry, wid, id)
 }
 
 func TestBloodCheckpointReaderLifecycle(t *testing.T) {

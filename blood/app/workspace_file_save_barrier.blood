@@ -52,6 +52,7 @@ priv fn wfs_terminal_matches(move p: WfsRecord, t: WfsRecord) -> bool {
 
 /// Check both kinds of interrupted publication in the same namespace walk.
 /// Only a locked S3 reopen may reconcile a pending multipart operation.
+@derive(Copy)
 priv struct WsJournals {
     file_saves: bool = false,
     multipart: bool = false,

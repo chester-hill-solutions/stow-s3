@@ -11,6 +11,7 @@ priv const ROUTE_HEALTH: u32 = 7u32
 
 priv const DEFAULT_CONTENT_TYPE: str = "application/octet-stream"
 
+@derive(Copy)
 priv enum S3Addressing { PathOnly, AllowVirtualHost }
 
 priv struct S3Request {
@@ -165,13 +166,11 @@ priv fn extract_metadata(headers: Vec<RawHeader>) -> Result<Vec<MetaPair>, Store
         if !h.name.starts_with("x-amz-meta-") { continue }
         let key = stored_metadata_key(h.name)
         if key == "" { return .Err(StoreError { code: "InvalidArgument", message: "invalid user metadata" }) }
-        let seen = false
-        for pair in out {
+        let seen = for pair in out {
             if pair.key != key { continue }
             if pair.value != h.value { return .Err(StoreError { code: "InvalidArgument", message: "conflicting user metadata" }) }
-            seen = true
-            break
-        }
+            break true
+        } else { false }
         if seen { continue }
         total += h.name.len() + h.value.len()
         if total > 2048 { return .Err(StoreError { code: "InvalidArgument", message: "metadata too large" }) }
@@ -180,9 +179,16 @@ priv fn extract_metadata(headers: Vec<RawHeader>) -> Result<Vec<MetaPair>, Store
     .Ok(move out)
 }
 
+priv struct ChecksumHeaders {
+    algorithm: str,
+    value: str,
+    kind: str,
+    md5: str,
+}
+
 /// Scan the authenticated fields once: first-value lookup loses duplicate
 /// claims and cannot distinguish an absent digest from an empty one.
-priv fn checksum_headers(headers: Vec<RawHeader>, op: S3Op) -> Option<(str, str, str, str)> {
+priv fn checksum_headers(headers: Vec<RawHeader>, op: S3Op) -> Option<ChecksumHeaders> {
     let declared = ""
     let inferred = ""
     let value = ""
@@ -221,26 +227,26 @@ priv fn checksum_headers(headers: Vec<RawHeader>, op: S3Op) -> Option<(str, str,
         }
     }
     if declared != "" && inferred != "" && declared != inferred { return .None }
-    .Some((if declared == "" { inferred } else { declared }, value, kind, md5))
+    .Some(ChecksumHeaders { algorithm: if declared == "" { inferred } else { declared }, value, kind, md5 })
 }
 
 /// Only a request carrying the actual bytes can attest to their digest.
 /// Creation declares an algorithm; completion checks the assembled object.
-priv fn admit_checksums(op: S3Op, alg: str, value: str, kind: str, md5: str, body: [u8], resource: str) -> Option<http.Response> {
-    if kind == "COMPOSITE" {
+priv fn admit_checksums(op: S3Op, claim: ChecksumHeaders, body: [u8], resource: str) -> Option<http.Response> {
+    if claim.kind == "COMPOSITE" {
         return .Some(error_response(501, "NotImplemented", "Composite checksums are unsupported", resource))
     }
-    if op is .CopyObject && (alg != "" || kind != "" || md5 != "") {
+    if op is .CopyObject && (claim.algorithm != "" || claim.kind != "" || claim.md5 != "") {
         return .Some(error_response(501, "NotImplemented", "Explicit COPY checksums are unsupported", resource))
     }
-    if (kind != "" && (kind != "FULL_OBJECT" || !(op is .CreateUpload || op is .CompleteUpload)))
-        || (op is .CreateUpload && (value != "" || md5 != "" || (kind != "" && alg == ""))) {
+    if (claim.kind != "" && (claim.kind != "FULL_OBJECT" || !(op is .CreateUpload || op is .CompleteUpload)))
+        || (op is .CreateUpload && (claim.value != "" || claim.md5 != "" || (claim.kind != "" && claim.algorithm == ""))) {
         return .Some(error_response(400, "InvalidArgument", "Inapplicable checksum claim", resource))
     }
     if op is .CompleteUpload || op is .DeleteObjects {
-        if check_content_md5(md5, body, resource) is .Some(e) { return .Some(e) }
-        if op is .DeleteObjects { return check_part_checksum(alg, value, body, resource) }
-    } else if !(op is .CreateUpload || op is .PutObject || op is .UploadPart) && alg != "" {
+        if check_content_md5(claim.md5, body, resource) is .Some(e) { return .Some(e) }
+        if op is .DeleteObjects { return check_part_checksum(claim.algorithm, claim.value, body, resource) }
+    } else if !(op is .CreateUpload || op is .PutObject || op is .UploadPart) && claim.algorithm != "" {
         return .Some(error_response(400, "InvalidArgument", "Unexpected checksum", resource))
     }
     .None
@@ -396,20 +402,21 @@ priv fn decode_authenticated(req: http.Request, headers: Vec<RawHeader>, style: 
             .Err(err) => return .Err(store_error_response(err, resource_of(bucket, key))),
         }
     } else { [] }
-    let .Some((checksum_algorithm, checksum_value, checksum_type, content_md5)) = checksum_headers(headers, route.op) else {
+    let .Some(claim) = checksum_headers(headers, route.op) else {
         return .Err(error_response(400, "InvalidArgument", "Invalid or conflicting checksum headers", resource_of(bucket, key)))
     }
-    if admit_checksums(route.op, checksum_algorithm, checksum_value, checksum_type, content_md5, body, resource_of(bucket, key)) is .Some(e) {
+    if admit_checksums(route.op, claim, body, resource_of(bucket, key)) is .Some(e) {
         return .Err(e)
     }
     .Ok(S3Request {
-        route, query, bucket, key, body: PutPayload.new([]), metadata, checksum_algorithm, checksum_value,
+        route, query, bucket, key, body: PutPayload.new([]), metadata,
+        checksum_algorithm: claim.algorithm, checksum_value: claim.value,
         delete_keys: batch.keys,
         delete_quiet: batch.quiet,
         content_type, source,
         conditions: request_conditions(req, if copying { "x-amz-copy-source-" } else { "" }),
-        checksum_type,
+        checksum_type: claim.kind,
         range_header: header(req, "Range"),
-        content_md5,
+        content_md5: claim.md5,
     })
 }

@@ -28,6 +28,7 @@ priv fn wfs_manifest_owner(root: str, wid: str, bucket: str) -> Option<bool> nee
     .Some(m.owned)
 }
 
+@derive(Copy)
 priv struct WsLimits {
     bytes: u64,
     objects: u64,
@@ -62,6 +63,7 @@ priv fn ws_limits(record: str, recover_file_saves: bool = false) -> Result<WsLim
     })
 }
 
+@derive(Copy)
 priv struct WsRegistryPolicy {
     version: i64 = 1,
     max_workspaces: u64 = 0,
@@ -123,6 +125,7 @@ priv fn ws_registry_record_entry(entry: std.sys.DirEntry) -> bool {
     !(entry.kind is .Dir) && entry.name.ends_with(".json")
 }
 
+@derive(Copy)
 priv struct WsBound {
     limit: u64,
     used: u64,
@@ -281,6 +284,7 @@ priv fn ws_register_locked(registry: str, id: str, record: str, requested: u64, 
     .Ok(bound)
 }
 
+@derive(Copy)
 priv struct WcUsage {
     count: u64 = 0,
     bytes: u64 = 0,

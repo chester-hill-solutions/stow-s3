@@ -10,6 +10,7 @@ priv fn mcp_reader_identity(dir: std.os.DirFd) -> Option<std.sys.FileId> needs {
 /// Darwin omits pipe hangups with an empty interest mask. Request write
 /// readiness and distinguish a broken pipe from an ordinary writable one.
 /// EOF on stdin alone must still allow an already submitted read to finish.
+@derive(Copy)
 priv enum McpReaderCancel {
     None,
     OutputClosed,

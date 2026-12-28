@@ -58,10 +58,9 @@ priv fn wp_relative_working(root: str, working: str) -> Result<str, str> {
 pub fn wp_metadata_pairs_equal(left: Vec<MetaPair>, right: Vec<MetaPair>) -> bool {
     if left.len() != right.len() { return false }
     for a in left {
-        let found: bool = false
-        for b in right {
-            if a.key == b.key && a.value == b.value { found = true; break }
-        }
+        let found = for b in right {
+            if a.key == b.key && a.value == b.value { break true }
+        } else { false }
         if !found { return false }
     }
     true

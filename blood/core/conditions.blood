@@ -97,6 +97,7 @@ pub fn parse_http_date_ns(raw: str) -> Option<i64> {
     .Some(seconds * 1_000_000_000)
 }
 
+@derive(Copy)
 pub enum ObjectCondition { Satisfied, Failed, NotModified }
 
 /// Reads and copies have identical validator precedence. Only GET and HEAD

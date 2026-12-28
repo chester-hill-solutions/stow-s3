@@ -34,6 +34,7 @@ priv fn rt_parse_seq(id: str) -> u64 {
     try { std.num.parse_u64(tail)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
 }
 
+@derive(Copy)
 priv enum UpstreamWrite { Local, Refuse, Propagate }
 
 /// Apply scope and consent before probing provenance or queuing an intent.
@@ -253,6 +254,7 @@ priv fn rt_finish(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mut
     ok
 }
 
+@derive(Copy)
 priv enum DiscardResult { Missing, Removed, Claimed, Failed }
 
 priv fn runthrough_discard_outbox(mut rt: RunthroughRuntime, id: str) -> DiscardResult needs { std.sys.Fs } {
