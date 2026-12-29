@@ -244,8 +244,29 @@ jobs:
           tar -xzf "dist/native/stow-${{ matrix.target }}.tar.gz" -C "$RUNNER_TEMP" stow-s3
           test "$("$STOW_BLOOD_APP" --version)" = "stow-s3 ${RELEASE_VERSION#v}"
           "$STOW_BLOOD_APP" doctor --json
-          go test -count=1 -v ./conformance -run '^(TestSharedCorpus|TestWorkspaceContractHoldsInTheCLI)$'
-          go test -count=1 -v ./conformance/bloodapp -run '^TestBloodServe(GlobalConcurrencyLimitAcrossShards|AdmissionWhileReadingBody|RequestSizeBeforeAuth)$'
+          shasum -a 256 "$STOW_BLOOD_APP"
+          set -eo pipefail
+          require_tests() {
+            local package=$1
+            shift
+            local IFS='|'
+            go test -count=1 -v "$package" -run "^($*)$" | awk -v required="$*" '
+              { print }
+              /^--- PASS: / { passed[$3] = 1 }
+              $1 == "---" && $2 == "SKIP:" { failed = 1 }
+              END {
+                count = split(required, names, /[|]/)
+                for (i = 1; i <= count; i++) {
+                  if (!(names[i] in passed)) {
+                    print "Required test did not pass:", names[i]
+                    failed = 1
+                  }
+                }
+                exit failed
+              }'
+          }
+          require_tests ./conformance TestSharedCorpus TestWorkspaceContractHoldsInTheCLI TestTheRegistryFlagTableMatchesTheBinary
+          require_tests ./conformance/bloodapp TestBloodServeGlobalConcurrencyLimitAcrossShards TestBloodServeAdmissionWhileReadingBody TestBloodServeRequestSizeBeforeAuth TestBloodServeAdmissionUntilResponseDrain TestBloodServeSharedDownloadBudget TestBloodServeDownloadSelectionUnderPressure
       - name: Rehearse migration and rollback with published binaries
         env:
           CGO_ENABLED: "0"
