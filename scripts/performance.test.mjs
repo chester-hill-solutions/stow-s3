@@ -1,11 +1,47 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { defaults, validateConfig, scenarios, options } from "../packages/stow-s3/scripts/performance/options.mjs";
 import { Histogram, Measurements } from "../packages/stow-s3/scripts/performance/metrics.mjs";
 import { runLoad } from "../packages/stow-s3/scripts/performance/load.mjs";
-import { cpuSeconds } from "../packages/stow-s3/scripts/performance/resources.mjs";
+import { cpuSeconds, sourceMetadata } from "../packages/stow-s3/scripts/performance/resources.mjs";
 import { summarizeRuns, chart } from "../packages/stow-s3/scripts/performance/report.mjs";
+
+test("native source metadata accepts only a successful Stow version without Go", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "stow metadata "));
+  const binary = join(dir, "selected binary");
+  const path = process.env.PATH;
+  t.after(async () => { process.env.PATH = path; await rm(dir, { recursive: true, force: true }); });
+  await writeFile(join(dir, "git"), `#!/bin/sh
+case "$*" in
+  "rev-parse HEAD") echo revision ;;
+  "status --porcelain") echo ' M changed' ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 });
+  process.env.PATH = dir;
+  const probe = async (body) => {
+    const script = `#!/bin/sh\n[ "$#" = 1 ] && [ "$1" = --version ] || exit 2\n${body}\n`;
+    await writeFile(binary, script, { mode: 0o700 });
+    return script;
+  };
+  for (const version of ["0.4.4", "0.5.0-rc.6"]) {
+    const script = await probe(`echo 'stow-s3 ${version}'`);
+    assert.deepEqual(await sourceMetadata(binary), {
+      commit: "revision", dirty: true, dirtyFiles: ["M changed"],
+      binaryBuild: `stow-s3 ${version}\n`, binarySha256: createHash("sha256").update(script).digest("hex"),
+    });
+  }
+  for (const bad of ["exit 0", "echo other 0.4.4", "echo stow-s3 invalid", "echo stow-s3 1.2.3-rc..6",
+    "echo stow-s3 1.2.3; echo extra", "echo stow-s3 1.2.3 >&2", "echo stow-s3 1.2.3; exit 1"]) {
+    await probe(bad);
+    await assert.rejects(sourceMetadata(binary));
+  }
+});
 
 test("histograms preserve sample counts and bounded percentile error", () => {
   const histogram = new Histogram();

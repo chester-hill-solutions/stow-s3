@@ -17,10 +17,14 @@ uses fresh combined client/server processes and remains separate from capacity t
 
 ## Quick checks
 
-Use the pinned Go toolchain and installed TypeScript package dependencies.
+For the native S3 harness, use a Git checkout, Node.js 24 and the installed
+TypeScript package dependencies. The Make targets build the server with
+Blood 0.0.26 and its locked packages. A direct `--binary` run uses an existing
+executable. The harness records its `--version` output in `binaryBuild` and
+hashes the executable with SHA-256. Neither path requires Go.
 If dependencies are missing, run `npm ci --ignore-scripts --prefix packages/stow-s3`.
-The performance harness starts the exact repository binary.
-Installed platform binaries cannot override it.
+The harness starts `bin/stow-s3` by default. Installed platform binaries
+cannot override the selected executable.
 
 ```sh
 make benchmark-performance-smoke
@@ -121,6 +125,9 @@ PUTs overwrite worker keys; quarantine deletes and reuses worker keys.
 This bounds retention and does not simulate unlimited new-key ingestion.
 
 ## Embedded Go benchmarks
+
+This separate comparison requires the pinned Go toolchain. The performance
+workflow also runs it for both profiles.
 
 ```sh
 make benchmark-embedded

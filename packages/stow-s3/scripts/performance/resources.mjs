@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import { readFile, readdir, stat, statfs } from "node:fs/promises";
 import { join } from "node:path";
@@ -6,6 +7,19 @@ import { performance, monitorEventLoopDelay } from "node:perf_hooks";
 import { round } from "./metrics.mjs";
 
 const execute = promisify(execFile);
+
+export async function sourceMetadata(binary) {
+  const [revision, status, build] = await Promise.all([
+    execute("git", ["rev-parse", "HEAD"]), execute("git", ["status", "--porcelain"]),
+    execute(binary, ["--version"], { timeout: 10000, maxBuffer: 4096 }),
+  ]);
+  // Stow prints the bare release version (scripts/release-plan.mjs), never a tag.
+  if (build.stderr || !/^stow-s3 (?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}(?:-[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*)?\n?$/.test(build.stdout)) {
+    throw new Error("Expected stow-s3 <version> from the selected binary");
+  }
+  return { commit: revision.stdout.trim(), dirty: Boolean(status.stdout.trim()), dirtyFiles: status.stdout.trim().split("\n").filter(Boolean),
+    binarySha256: createHash("sha256").update(await readFile(binary)).digest("hex"), binaryBuild: build.stdout };
+}
 
 export function cpuSeconds(value) {
   const [days, clock] = value.includes("-") ? value.split("-") : ["0", value];
