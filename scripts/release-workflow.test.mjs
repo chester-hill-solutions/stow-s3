@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -100,8 +101,36 @@ test("the native consumer tests the downloaded server without a local Blood buil
   }
   assert.match(check, /STOW_CONFORMANCE_EXTERNAL: blood/);
   assert.match(check, /"\$STOW_BLOOD_APP" doctor --json/);
-  assert.match(check, /TestSharedCorpus\|TestWorkspaceContractHoldsInTheCLI/);
-  assert.match(check, /GlobalConcurrencyLimitAcrossShards\|AdmissionWhileReadingBody\|RequestSizeBeforeAuth/);
+  assert.match(check, /shasum -a 256 "\$STOW_BLOOD_APP"/);
+  assert.match(check, /require_tests \.\/conformance TestSharedCorpus TestWorkspaceContractHoldsInTheCLI TestTheRegistryFlagTableMatchesTheBinary\n/);
+  assert.match(check, /require_tests \.\/conformance\/bloodapp TestBloodServeGlobalConcurrencyLimitAcrossShards TestBloodServeAdmissionWhileReadingBody TestBloodServeRequestSizeBeforeAuth TestBloodServeAdmissionUntilResponseDrain TestBloodServeSharedDownloadBudget TestBloodServeDownloadSelectionUnderPressure\n/);
+});
+
+test("native archive gate requires exact passes and propagates Go failures", () => {
+  const check = step("Test the downloaded native archive");
+  const gate = check.slice(check.indexOf("set -eo pipefail"), check.indexOf("require_tests ./conformance"));
+  // Exercise the workflow function with synthetic Go output and no binaries.
+  const script = `
+    go() {
+      local IFS=" "
+      [[ "$*" == 'test -count=1 -v ./example -run ^(TestOne|TestTwo)$' ]] || return 2
+      cat
+      return "$GO_STATUS"
+    }
+    ${gate}
+    require_tests ./example TestOne TestTwo
+  `;
+  const run = (input, status = 0) => spawnSync("bash", ["-c", script], {
+    input, encoding: "utf8", env: { PATH: process.env.PATH, GO_STATUS: String(status) },
+  }).status;
+  const one = "--- PASS: TestOne (0.01s)\n";
+  const both = one + "--- PASS: TestTwo (0.01s)\n";
+  assert.equal(run(both), 0);
+  assert.notEqual(run(one), 0);
+  assert.notEqual(run(one + "--- PASS: TestTwoExtra (0.01s)\n"), 0);
+  assert.notEqual(run(one + "--- SKIP: TestTwo (0.01s)\n"), 0);
+  assert.notEqual(run(both + "    --- SKIP: TestTwo/tls (0.01s)\n"), 0);
+  assert.notEqual(run(both, 1), 0);
 });
 
 test("packed migration uses pinned public readers on the native consumer matrix", () => {
