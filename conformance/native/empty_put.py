@@ -40,6 +40,10 @@ def exercise(client, bucket):
     try:
         with refused("InsufficientStorage", 507):
             empty_put(client, bucket, "overflow")
+        # The very next request on this client must succeed after the 507.
+        ok(client.put_object(**target, Body=b"after-507"))
+        require(get(client, "empty", bucket=bucket)[0] == b"after-507", "post-refusal readback differs")
+        print("verified post-refusal replacement and readback", flush=True)
     finally:
         # Also check for a mutation when the SDK cannot parse the refusal.
         with refused("NoSuchKey", 404):

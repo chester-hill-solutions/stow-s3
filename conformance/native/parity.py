@@ -47,6 +47,7 @@ def shipment_check(candidate, env):
     expected = [line for mode in ("plain", "workspace") for line in (
         f"RUN empty PUT {mode}",
         "verified automatic Expect, empty PUT and replacement readback",
+        "verified post-refusal replacement and readback",
         "verified overflow key absent",
         f"PASS empty PUT {mode}: 507 InsufficientStorage",
     )]

@@ -4,7 +4,7 @@ import io
 import unittest
 from contextlib import redirect_stdout
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from botocore.exceptions import ClientError
 
@@ -46,10 +46,30 @@ class EmptyPutTests(unittest.TestCase):
         for refusal, after in [(ok, missing), (response(500, "InsufficientStorage"), missing),
                                (response(507, "InternalError"), missing), (full, (b"", {})),
                                (full, response(404, "NoSuchBucket"))]:
+            follow_up = [(b"after-507", {})] if refusal is full else []
             with (patch("empty_put.empty_put", side_effect=[ok, refusal]),
-                  patch("empty_put.get", side_effect=[(b"", {}), (b"next", {}), after]),
+                  patch("empty_put.get", side_effect=[(b"", {}), (b"next", {}), *follow_up, after]),
                   redirect_stdout(io.StringIO()), self.assertRaises(AssertionError)):
                 exercise(client, "bucket")
+
+        for status, data in [(200, b"after-507"), (500, None), (200, b"next")]:
+            client = Mock()
+            client.put_object.side_effect = [ok, {"ResponseMetadata": {"HTTPStatusCode": status}}]
+            client.empty.side_effect = [ok, full]
+            client.read.side_effect = [(b"", {}), (b"next", {}), *([(data, {})] if data else []), missing]
+            with (patch("empty_put.empty_put", client.empty), patch("empty_put.get", client.read),
+                  redirect_stdout(io.StringIO())):
+                if data == b"after-507":
+                    exercise(client, "bucket")
+                else:
+                    with self.assertRaises(AssertionError):
+                        exercise(client, "bucket")
+            self.assertEqual(client.mock_calls[4:], [
+                call.empty(client, "bucket", "overflow"),
+                call.put_object(Bucket="bucket", Key="empty", Body=b"after-507"),
+                *([call.read(client, "empty", bucket="bucket")] if data else []),
+                call.read(client, "overflow", bucket="bucket"),
+            ])
 
     def test_both_listeners_must_finish_and_emit_exact_receipts(self):
         with patch("empty_put.check_listener") as listener, redirect_stdout(io.StringIO()) as out:
@@ -60,7 +80,7 @@ class EmptyPutTests(unittest.TestCase):
             self.assertNotIn("PASS empty PUT plain", out.getvalue())
         lines = [line for mode in ("plain", "workspace") for line in (
             f"RUN empty PUT {mode}", "verified automatic Expect, empty PUT and replacement readback",
-            "verified overflow key absent", f"PASS empty PUT {mode}: 507 InsufficientStorage")]
+            "verified post-refusal replacement and readback", "verified overflow key absent", f"PASS empty PUT {mode}: 507 InsufficientStorage")]
         with patch("parity.stage", return_value=lines) as stage:
             shipment_check("binary", {})
             for i in range(len(lines)):
