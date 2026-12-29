@@ -6,7 +6,6 @@ from pathlib import Path
 
 from admission import check_size, check_upload
 from checkpoints import CHECKS as CHECKPOINTS
-from downloads import MIB, check_budget, check_drain, check_selection, exercise
 
 ADMISSION = (
     "TestBloodServeGlobalConcurrencyLimitAcrossShards",
@@ -37,6 +36,7 @@ def run_required(binary, required, checks):
 
 def main():
     from concurrency import check_concurrency
+    from downloads import MIB, check_budget, check_drain, check_selection, exercise
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
