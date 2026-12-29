@@ -327,6 +327,19 @@ jobs:
           env -u STOW_BIN -u NODE_PATH node smoke-npm-consumer.mjs "${RELEASE_VERSION#v}"
           env -u STOW_BIN -u NODE_PATH node smoke-mcp-consumer.mjs
 
+      # Additive: reuse the packed-consumer paths only after all existing checks pass.
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.4.4"
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          version: "0.13.4"
+          enable-cache: false
+      - name: Compare standalone archive selectors on the packed consumer host
+        env:
+          TARGET: ${{ matrix.target }}
+        run: scripts/check-native-parity.sh
+
   live_gate:
     name: Live provider gate
     needs: plan
