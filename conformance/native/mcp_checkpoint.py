@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 import select
@@ -126,10 +127,8 @@ class StdioMCP:
             )
 
 
-def _start_mcp(binary: Path, registry: Path, workspace_id: str) -> StdioMCP:
+def _start_mcp(binary: Path, registry: Path, workspace_id: str):
     args = [
-        str(binary),
-        "mcp",
         "--registry-dir",
         str(registry),
         "--workspace-id",
@@ -145,6 +144,12 @@ def _start_mcp(binary: Path, registry: Path, workspace_id: str) -> StdioMCP:
         "--coordination",
         "host_quiesced",
     ]
+    return session(binary, *args)
+
+
+@contextmanager
+def session(binary, *flags):
+    args = [binary, "mcp", *flags]
     stderr = tempfile.TemporaryFile()
     try:
         process = subprocess.Popen(
@@ -158,6 +163,7 @@ def _start_mcp(binary: Path, registry: Path, workspace_id: str) -> StdioMCP:
         stderr.close()
         raise
     client = StdioMCP(process, stderr)
+    failed = True
     try:
         initialized = client.request(
             "initialize",
@@ -173,19 +179,21 @@ def _start_mcp(binary: Path, registry: Path, workspace_id: str) -> StdioMCP:
                 f"unexpected MCP protocol version: {initialized.get('protocolVersion')!r}"
             )
         client.notify("notifications/initialized")
-        return client
-    except BaseException:
-        client.close(body_failed=True)
-        stderr.close()
-        raise
+        yield client
+        failed = False
+    finally:
+        try:
+            client.close(body_failed=failed)
+        finally:
+            stderr.close()
 
 
-def _tool(client: StdioMCP, name: str, arguments: dict[str, object]) -> dict:
+def tool(client: StdioMCP, name: str, arguments: dict[str, object], *, expect_error=False) -> dict:
     response = client.request(
         "tools/call", {"name": name, "arguments": arguments}
     )
-    if response.get("isError") is True:
-        raise RuntimeError(f"MCP tool {name} returned an error: {response!r}")
+    if response.get("isError", False) is not expect_error:
+        raise RuntimeError(f"MCP tool {name} unexpected error status: {response!r}")
     content = response.get("content")
     if not isinstance(content, list):
         raise RuntimeError(f"MCP tool {name} returned no content list: {response!r}")
@@ -223,10 +231,8 @@ def check_mcp(candidate: Path, previous: Path, base: Path) -> None:
         workspace_id, registry = prepare_workspace(
             candidate, fixture_base, "docs/note.txt", "seed"
         )
-        client = _start_mcp(candidate, registry, workspace_id)
-        body_failed = True
-        try:
-            created = _tool(
+        with _start_mcp(candidate, registry, workspace_id) as client:
+            created = tool(
                 client,
                 "stow_checkpoint_create",
                 {"workspace_id": workspace_id, "request_key": "mcp-portable-one"},
@@ -243,7 +249,7 @@ def check_mcp(candidate: Path, previous: Path, base: Path) -> None:
 
             check_modes(previous, registry, first, fixture_base)
 
-            observed = _tool(
+            observed = tool(
                 client,
                 "stow_workspace_file_read_for_save",
                 {"path": "docs/note.txt"},
@@ -251,7 +257,7 @@ def check_mcp(candidate: Path, previous: Path, base: Path) -> None:
             token = observed.get("observation_token")
             if not isinstance(token, str) or not token:
                 raise AssertionError(f"workspace observation has no token: {observed!r}")
-            saved = _tool(
+            saved = tool(
                 client,
                 "stow_workspace_file_save",
                 {
@@ -264,7 +270,7 @@ def check_mcp(candidate: Path, previous: Path, base: Path) -> None:
             if saved.get("outcome") != "committed":
                 raise AssertionError(f"workspace file save was not committed: {saved!r}")
 
-            created = _tool(
+            created = tool(
                 client,
                 "stow_checkpoint_create",
                 {"workspace_id": workspace_id, "request_key": "mcp-portable-two"},
@@ -277,7 +283,7 @@ def check_mcp(candidate: Path, previous: Path, base: Path) -> None:
             if not isinstance(second, str) or not second or second == first:
                 raise AssertionError(f"second checkpoint id is missing or reused: {created!r}")
 
-            inspected = _tool(
+            inspected = tool(
                 client, "stow_checkpoint_inspect", {"checkpoint_id": first}
             )
             entries = _required_list(inspected.get("entries"), "checkpoint inspect entries")
@@ -291,7 +297,7 @@ def check_mcp(candidate: Path, previous: Path, base: Path) -> None:
                     f"checkpoint inspect omitted kinds {sorted(missing)!r}: {entries!r}"
                 )
 
-            diff = _tool(
+            diff = tool(
                 client,
                 "stow_checkpoint_diff",
                 {"from_id": first, "to_id": second},
@@ -316,9 +322,3 @@ def check_mcp(candidate: Path, previous: Path, base: Path) -> None:
                     f"file={found_file_change}, object={found_object_change}, "
                     f"entries={diff_entries!r}"
                 )
-            body_failed = False
-        finally:
-            try:
-                client.close(body_failed=body_failed)
-            finally:
-                client.stderr.close()
