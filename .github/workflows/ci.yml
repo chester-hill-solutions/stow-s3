@@ -209,11 +209,6 @@ jobs:
       - *setup-flypassed
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: .go-version
-          cache: true
       - name: Set up Blood
         uses: ./.github/actions/setup-blood
       - name: Set up Node
@@ -246,11 +241,6 @@ jobs:
       - *setup-flypassed
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: .go-version
-          cache: true
       - name: Set up Blood
         uses: ./.github/actions/setup-blood
       - name: Set up Python
@@ -272,7 +262,7 @@ jobs:
       # STOW_BIN points the suite at the binary just built from this branch, which
       # is the whole reason to run these tests here rather than trusting the
       # published package. The boto3 extra is what makes the signing real: the
-      # Python client signs with the same SigV4 the Go server verifies, so this job
+      # Python client signs with the same SigV4 the Blood server verifies, so this job
       # is the only place the two are checked against each other through a third
       # implementation.
       - name: Test against this tree's binary
@@ -294,11 +284,6 @@ jobs:
       - *setup-flypassed
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: .go-version
-          cache: true
       - name: Set up Blood
         uses: ./.github/actions/setup-blood
       - name: Set up Node
@@ -316,11 +301,6 @@ jobs:
       - *setup-flypassed
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: .go-version
-          cache: true
       - name: Set up Blood
         uses: ./.github/actions/setup-blood
       - name: Set up Node
