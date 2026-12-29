@@ -437,6 +437,48 @@ same client, followed by exact byte readback. The frozen failure precedes
 that request. Keep `@blob:m7-239-frozen` separate from the diagnostic
 `@blob:m7-239-positive`. The shipment hold and existing gates remain.
 
+### Milestone 8: native race and object checks
+
+From a Go-free export, `make build blood-app-plain` then
+`scripts/check-native-parity.sh --corpus` runs the [shared cases](m3-corpus.md)
+against both executables, each with filesystem and memory storage. Use a
+clean SDK tree as for archive parity. Require the supplied binary, reported
+backend and all 55 case IDs in order per variant: 220 completions, including
+80 HTTP errors and four conditional 304s. The one-archive invocation still
+runs its original filesystem selector. The shared JSON and operation adapters
+remain authoritative. Go capability skips never excuse a native case.
+
+On Linux x64 with Blood 0.0.26, clang and its TSAN runtime, `objdump`
+and the pinned parity Python environment, run
+`python3 -B conformance/native/tsan.py` after fetching locked Blood packages.
+The private build must show instrumented reads and writes. The runner
+requires a nonempty uncached native test run, six exact `safety.py`
+results and no sanitizer reports, including from children killed by design.
+
+- Linux x64: `job-0exwcd0b` passed 268/268 tests, four conditional/quota
+  competitions and two partial-upload shutdowns. `job-far4yt2r` also
+  checked runtime symbols. LLVM 18 packages including `libclang-rt-18-dev`
+  were verified against Ubuntu package metadata and extracted privately.
+  `job-ytk0fcdn` and Darwin arm64 each passed 220 corpus cases on separate
+  normal builds. Local evidence: `@blob:m8-native`.
+- Darwin arm64, maintainer evidence: Blood tree
+  `eecf86f75eaee9b8c5022f34767fef64d8634657` from `954192b6` through
+  `b0a21862`. Offline, uncached native TSAN tests passed 268/268.
+  The separate dev build `b6f4efda7ac10a8ef212afa8b9b55558c6f6d474e1b3408b0b6cbb28b53020d9`
+  linked the TSAN dylib with 12 hook references. The initial split log
+  failed on interleaved expiry lines. With `b0a21862` the intact run passed
+  15 groups / 26 variants including real expiry, rejected all 112 receipt
+  mutations and produced no sanitizer reports. The maintainer checked the
+  binary before and after, then removed it. Primary receipt:
+  `@blob:native-tsan-darwin-b0a21862`, SHA-256
+  `bf059c185c418b7d7dcd71bdec56102785006c9561d271be4c17aa0e5091fe7f`.
+
+| When Go retires | What would be lost or must survive |
+| --- | --- |
+| Retire with the implementation | Go build, vet, format, structural metrics, race reports for Go code, SDK-specific error types, cgo cancellation and handle lifetime, Go adapter capability filtering and legacy implementation internals. Keep mixed gates until their callers retire. The Go loader also rejects unknown fields; the native fixture digest catches edits but cannot validate new schema. |
+| Preserve for shipping surfaces | Keep native protocol, ABI, installed package, migration and platform checks. The corpus alone misses concurrent source replacement during COPY, paged multipart reopen and full-object CRC64NVME. Keep targeted tests until compared. A 416 length checked by HEAD does not prove the wire header. |
+| Require a decision or replacement | Statement coverage floors, filesystem consumer recovery and policy, provider mirror writes and cleanup, four-host release comparisons and the #239 shipment hold remain independent. Neither native contention checks nor TSAN establish unexecuted path coverage. |
+
 ### What a consumer can rely on so far
 
 | Need | Demonstrated on disposable data | Remaining gap |
