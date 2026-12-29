@@ -71,3 +71,77 @@ the full filesystem caller contract. An S3 ETag alone cannot replace a guarded
 observation. WASM does not advertise durable save requests or recovery holds.
 Do not switch a live data directory to another backend to work around a missing
 binding. Preserve a stopped copy and exercise migration on disposable data.
+
+## Local evidence and reproduction
+
+These are parallel checks. The default release, API, state-machine and Go
+coverage checks remain mandatory. Use an isolated checkout with the existing
+TypeScript test dependencies, Node 24, Python with the project's boto3 extra,
+and Blood 0.0.26. Set `candidate`, `previous`, and `rc4` to absolute paths to
+the extracted candidate, 0.4.4 and 0.5.0-rc.4 executables. Authenticate reader
+archives against the release workflow pins before extraction. A version
+string check in the runner cannot establish provenance.
+
+```sh
+scripts/check-native-archive.sh "$candidate" "$previous" "$rc4"
+python3 -B -m unittest discover -s conformance/native
+python3 -B conformance/native/guarded.py "$candidate"
+python3 -B conformance/native/readback.py "$candidate"
+STOW_BLOOD_LEGACY_ARCHIVE="$rc5_archive" scripts/check-native-abi.sh
+node scripts/generate-api-reference.mjs --native-only --check
+node scripts/check-state-machines.mjs --typescript-only
+```
+
+`rc5_archive` is the matching host's RC5 static library. Set `BLOOD` to the
+compiler path when it differs from the default. The ABI script builds private
+normal and trap archives. Omitting the legacy input skips real legacy linkage.
+The independent documentation check carries forward the existing Go inventory
+entry. The SDK state-machine check allows no findings and cannot write a baseline.
+
+On macOS arm64 the Go and standalone archive runners reported the same 29
+passing names and the same single exception: the filesystem rejected the
+invalid UTF-8 filename during fixture creation. The 0.4.4, RC4 and RC5 inputs
+were **local source builds**. This comparison covers selector results on one
+host. It does not establish assertion-by-assertion equivalence, the provenance
+of published archives, or results on other hosts. Keep the first failure of
+any admission run, including mode, iteration, response status and body.
+
+### What a consumer can rely on so far
+
+| Need | Demonstrated on disposable data | Remaining gap |
+| --- | --- | --- |
+| `ReadForSave` and `SaveObject` | MCP observed absence, rejected stale and changed-back writes with equal ETags, and rejected released and previous-process tokens. | Tokens are short-lived, scoped to a process and key. The host must handle expiry and obtain a new observation. |
+| Uncertain results | A save reply was left unread; a new process resolved the original request key and read the new bytes. Replaying a prior request preserved its metadata. | Exercise crash boundaries, pending recovery and full receipt retention before claiming parity. Do not retry an unknown result as a fresh save. |
+| Quotas and errors | Byte and object limits returned `quota_exceeded` with `not_committed`; stale observations returned `conflict`. Changed input under a reused request key returned `request_conflict` with `unknown`. Read-only denial returned `denied` with `unknown`. | Map both code and outcome into the consumer's typed errors. Verify shared capacity, usage reconciliation and policy callbacks separately. |
+| Revisions | C `usage_revision` advanced once per successful PUT at all three metadata sizes; refused conditional writes and replay left it unchanged. Usage scans and durable receipts survived filesystem reopen. | A usage counter is distinct from a per-object generation. The MCP object schema exposes ETag and modification time but no durable revision or usage scan. No supported combined consumer binding has been verified. |
+
+Keep the frozen pin for the external filesystem consumer pending owner review.
+The C and MCP tests use separate stores. Opening a live store concurrently
+through both interfaces is outside this evidence.
+
+### Provider safety
+
+The loopback test has no provider inputs. A cold native mirror with only a
+local `If-None-Match: *` accepted a PUT over an existing upstream key in a
+disposable experiment. The Go harness explicitly seeds the outbox with an
+absent baseline. The native check requires a confirmed upstream `NoSuchKey`
+through a fresh online mirror before writing. With that observation, a racing
+writer's upstream bytes survived; the mirror committed locally and returned
+`500 InternalError` as documented in the [run-through guide](../guides/run-through.md).
+The test also checks cold GET and HEAD and the local origin's refusal of
+conditional DELETE. Keep the existing provider harness: successful conditional
+cleanup, HEAD and listing verification, provider selection and attestation
+still require equivalent coverage. Never fall back to an unconditional delete.
+
+### Outstanding clearance gates
+
+- Compare the individual assertions and negative controls for all release
+  checks, including Linux invalid filenames. Verify published readers and all
+  four archive and installed-package targets under release-owner control.
+- Retain the Go coverage floor and quality checks until the surviving native
+  code has appropriate regression checks. Blood 0.0.26 `test --help` lists
+  no statement coverage mode. Passing scenario counts cannot establish the
+  current covered-statement floor.
+- Complete the adapter and consumer inventory, recovery and quota checks,
+  supported migration or pin lifetime, provider harness and remaining packaging
+  changes. Require explicit approval before retiring any API or gate.
