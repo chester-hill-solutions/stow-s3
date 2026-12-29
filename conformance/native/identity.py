@@ -143,7 +143,7 @@ def compare_log(target, row, lines, status, local_path, candidate_sha):
     check(status == 0, f"runner failed: {status}")
     names = archive_selectors(ROOT)
     compare(row, target, candidate_sha, names)
-    verify_results(names, lines, target.split("-")[0], require_runs=True)
+    verify_results(names, lines, target.split("-")[0], require_runs=True, candidate_sha=candidate_sha)
     passed = Counter(line[5:] for line in lines if line.startswith("PASS "))
     check(passed == Counter(row["native"] + row["migration"]), "different passing selectors")
     waived = [line.split()[1] for line in lines if line.startswith("WAIVED ")]

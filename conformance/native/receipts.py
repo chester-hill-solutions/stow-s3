@@ -1,5 +1,6 @@
 """Compare the standalone archive receipts with the existing release job's minimum."""
 
+import hashlib
 import io
 import re
 import shlex
@@ -121,10 +122,28 @@ def run_verified(binary, required, probes):
     verify(required, output.getvalue().splitlines(), sys.platform, require_runs=True)
 
 
-def verify(names, lines, platform, *, require_runs=False):
+def probe_pass(name, count, binary):
+    if type(count) is not int or count <= 0:
+        raise ValueError(f"empty probe: {name}")
+    print(f"PROBE {name} {count} {hashlib.sha256(binary.read_bytes()).hexdigest()}")
+    print(f"PASS {name}")
+
+
+def verify(names, lines, platform, *, require_runs=False, candidate_sha=None):
     expected = tuple(names)
     if not expected or len(expected) != len(set(expected)):
         raise ValueError("empty or duplicate expected native receipt")
+    # The shell runs these three serially before admission and history.
+    # A zero exit, a summary, or even RUN/PASS alone is insufficient.
+    if require_runs and set(expected).intersection(_CONFORMANCE_SELECTORS):
+        if not candidate_sha:
+            raise ValueError("missing archive identity")
+        primary = [line for name, count in zip(reversed(_CONFORMANCE_SELECTORS), (17, 26, 55))
+                   for line in (f"RUN {name}", f"PROBE {name} {count} {candidate_sha}", f"PASS {name}")]
+        lines = list(lines)
+        events = [line.strip() for line in lines if line.lstrip().startswith(("RUN ", "PROBE", "PASS ", "WAIVED "))]
+        if events[:len(primary)] != primary or any(line.startswith("PROBE") for line in events[len(primary):]):
+            raise ValueError("missing, out-of-order or mismatched archive probe")
     expected_receipts = Counter(expected)
     receipts = Counter()
     running = set()
@@ -165,7 +184,7 @@ def verify(names, lines, platform, *, require_runs=False):
     if running:
         raise ValueError(f"native checks started without a result: {sorted(running)}")
     if require_runs:
-        expected_runs = set(expected).difference(_CONFORMANCE_SELECTORS)
+        expected_runs = set(expected)
         if started != expected_runs:
             raise ValueError(
                 f"missing RUN: {sorted(expected_runs - started)}; unexpected RUN: {sorted(started - expected_runs)}"
@@ -177,5 +196,6 @@ def verify(names, lines, platform, *, require_runs=False):
 if __name__ == "__main__":
     root = Path(__file__).resolve().parents[2]
     selectors = archive_selectors(root)
-    verify(selectors, sys.stdin.read().splitlines(), sys.platform, require_runs=True)
+    verify(selectors, sys.stdin.read().splitlines(), sys.platform, require_runs=True,
+           candidate_sha=hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest())
     print(f"Accounted for {len(selectors)} required native archive checks")

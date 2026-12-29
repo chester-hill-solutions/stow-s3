@@ -8,6 +8,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from receipts import probe_pass
+
 
 # Keep in sync with conformance/workspace_contract_registry_test.go.
 # prepare and preview intentionally do not accept --registry-dir.
@@ -75,8 +77,8 @@ def _compare_registry_flags(takes: set[str], verbs: list[str]) -> list[str]:
     return problems
 
 
-def check_registry(binary: Path) -> list[str]:
-    """Return every mismatch between workspace verbs and registry-dir support.
+def check_registry(binary: Path) -> int:
+    """Return the count of verified workspace commands.
 
     The binary path is always explicit. A malformed or empty help response raises
     RegistryCheckError; per-verb help may exit nonzero for ``-h``.
@@ -115,22 +117,24 @@ def check_registry(binary: Path) -> list[str]:
             )
         if _REGISTRY_FLAG.search(help_text):
             takes.add(verb)
-    return _compare_registry_flags(takes, verbs)
+    problems = _compare_registry_flags(takes, verbs)
+    if problems:
+        raise RegistryCheckError("\n".join(problems))
+    return len(verbs)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path, help="path to the native stow-s3 binary")
     args = parser.parse_args(argv)
+    name = "TestTheRegistryFlagTableMatchesTheBinary"
+    print("RUN", name, flush=True)
     try:
-        problems = check_registry(args.binary)
+        count = check_registry(args.binary)
     except RegistryCheckError as error:
         print(error, file=sys.stderr)
         return 1
-    if problems:
-        print("\n".join(problems), file=sys.stderr)
-        return 1
-    print("workspace registry flag table matches the binary")
+    probe_pass(name, count, args.binary)
     return 0
 
 

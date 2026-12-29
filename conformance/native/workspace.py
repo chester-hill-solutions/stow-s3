@@ -4,10 +4,10 @@ import argparse
 import json
 import subprocess
 import sys
-from functools import partial
 from pathlib import Path
 
 from native_process import child_env, running
+from receipts import probe_pass
 from registry import REGISTRY_DIR_VERBS
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "packages/stow-s3-py/tests"))
@@ -93,13 +93,25 @@ def check_workspace(binary):
         raise contract.ContractError("missing required workspace refusals")
     if any(not step.get("expect") and "fail" not in step and step["verb"] != "noop" for step in steps):
         raise contract.ContractError("workspace step declares no expectations")
-    problems = contract.run_contract(scenario, invoke=partial(invoke, binary.resolve()))
+    calls = []
+
+    def dispatch(run, step):
+        calls.append(step["id"])
+        return invoke(binary, run, step)
+
+    problems = contract.run_contract(scenario, invoke=dispatch)
     if problems:
         raise contract.ContractError("\n".join(map(str, problems)))
-    return len(scenario["steps"])
+    if not calls or calls != [step["id"] for step in steps if step["verb"] not in ("noop", "read")]:
+        raise contract.ContractError("incomplete workspace CLI execution")
+    print(f"workspace CLI passed {len(steps)} steps")
+    return len(calls)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    print(f"workspace CLI passed {check_workspace(parser.parse_args().binary)} steps")
+    binary = parser.parse_args().binary.resolve(strict=True)
+    name = "TestWorkspaceContractHoldsInTheCLI"
+    print("RUN", name, flush=True)
+    probe_pass(name, check_workspace(binary), binary)

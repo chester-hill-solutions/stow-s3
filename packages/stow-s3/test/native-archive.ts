@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { resolveStowBinaryDetailed } from "../dist/bin.js";
 import { loadCorpus, runSharedCorpus } from "./shared-corpus.js";
 
 const [binary, plain] = process.argv.slice(2);
 assert(binary, "expected native binary path");
+if (!plain) console.log("RUN TestSharedCorpus");
 const ids = (await loadCorpus()).cases.map((c) => c.id);
 const variants: string[] = [];
 
@@ -20,6 +22,10 @@ async function check(path: string, backend: "filesystem" | "memory", variant?: s
   if (variant) {
     variants.push(`${variant}/${backend}`);
     for (const id of completed) console.log(`PASS TestSharedCorpus/${variant}/${backend}/${id}`);
+  }
+  if (!variant) {
+    const sha = createHash("sha256").update(await readFile(path)).digest("hex");
+    console.log(`PROBE TestSharedCorpus ${completed.length} ${sha}`);
   }
   console.log(`corpus ${JSON.stringify(corpus)}`);
 }

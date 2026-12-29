@@ -28,20 +28,19 @@ class ReceiptTests(unittest.TestCase):
             with self.subTest(lines=lines), self.assertRaises(ValueError):
                 verify({"TestOne", "TestTwo"}, lines, "linux")
 
-    def test_standalone_results_require_run_for_each_non_simple_check(self):
-        verify(
-            {"TestOne", "TestSharedCorpus"},
-            ["PASS TestSharedCorpus", "RUN TestOne", "PASS TestOne"],
-            "linux",
-            require_runs=True,
-        )
-        with self.assertRaisesRegex(ValueError, "missing RUN"):
-            verify(
-                {"TestOne", "TestSharedCorpus"},
-                ["PASS TestSharedCorpus", "PASS TestOne"],
-                "linux",
-                require_runs=True,
-            )
+    def test_noop_archive_probes_cannot_issue_a_pass(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from unittest.mock import patch
+        from registry import main
+        from workspace import check_workspace, contract
+
+        with redirect_stdout(StringIO()) as log, patch("registry.check_registry", return_value=[]):
+            with self.assertRaises(ValueError):
+                main([__file__])
+        self.assertNotIn("PASS ", log.getvalue())
+        with patch("workspace.contract.run_contract", return_value=[]), self.assertRaises(contract.ContractError):
+            check_workspace(Path(__file__))
 
     def test_skip_failures_and_partial_results_are_rejected(self):
         for lines in (

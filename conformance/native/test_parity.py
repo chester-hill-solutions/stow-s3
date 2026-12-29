@@ -62,6 +62,7 @@ class ParityTests(unittest.TestCase):
                                             env={"PATH": f"{tmp}:/usr/bin:/bin", "TMPDIR": tmp,
                                                  "FAIL_STAGE": stage}, timeout=10, capture_output=True)
                     self.assertEqual(result.returncode, 23, result)
+                    self.assertNotIn(b"PASS ", result.stdout, "the shell passed a no-op probe")
                     self.assertFalse(list(directory.glob("stow-archive.*")))
 
     def test_checkout_and_runner_siblings_survive_preflight_and_install_failure(self):

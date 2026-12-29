@@ -42,7 +42,7 @@ class RegistryBinaryTests(unittest.TestCase):
                 completed("usage: stow-s3 workspace prepare\n  --manifest FILE\n", returncode=1),
             ],
         ) as run:
-            self.assertEqual(check_registry(Path("/archive/stow-s3")), [])
+            self.assertEqual(check_registry(Path("/archive/stow-s3")), 2)
         self.assertEqual(
             run.call_args_list,
             [

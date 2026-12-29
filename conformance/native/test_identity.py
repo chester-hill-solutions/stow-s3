@@ -78,11 +78,16 @@ class IdentityTests(unittest.TestCase):
                   "platform": "linux/amd64 (supported)"}
         report = {"protocolVersion": 1, "binaryVersion": VERSION, "ok": True,
                   "checks": [dict(name=k, detail=v, ok=True, required=True) for k, v in values.items()]}
-        lines = [json.dumps(report), "workspace CLI passed 31 steps"]
+        lines = [json.dumps(report)]
+        for name, count in (("TestTheRegistryFlagTableMatchesTheBinary", 17),
+                            ("TestWorkspaceContractHoldsInTheCLI", 26), ("TestSharedCorpus", 55)):
+            lines.append("RUN " + name)
+            if name == "TestWorkspaceContractHoldsInTheCLI":
+                lines.append("workspace CLI passed 31 steps")
+            lines.extend([f"PROBE {name} {count} abc", "PASS " + name])
         for name in sorted(names):
             if name.startswith("TestBlood"):
-                lines.append("RUN " + name)
-            lines.append("PASS " + name)
+                lines.extend(["RUN " + name, "PASS " + name])
 
         def validate(output, status=0):
             return compare_log("linux-amd64", row, output, status, values["binary.path"], "abc")
@@ -90,8 +95,15 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual(validate(lines)["passed"], sorted(names))
         with self.assertRaises(ValueError):
             validate(lines, 1)
-        for name in names:
-            for outcome in ("", "FAIL ", "SKIP "):
-                changed = [outcome + name if line == "PASS " + name else line for line in lines]
-                with self.subTest(name=name, outcome=outcome), self.assertRaises(ValueError):
-                    validate(changed)
+        for index, line in enumerate(lines):
+            if not line.startswith(("RUN ", "PROBE ", "PASS ")):
+                continue
+            changes = [[], [line, line], ["SKIP " + line.split()[1]], ["summary: all passed"]]
+            if line.startswith("PROBE "):
+                changes += [[line.replace(" abc", " wrong")], [line.replace(line.split()[2], "0")]]
+            for change in changes:
+                with self.subTest(index=index, change=change), self.assertRaises(ValueError):
+                    validate(lines[:index] + change + lines[index+1:])
+            if not line.startswith("PASS "):
+                with self.subTest(late=line), self.assertRaises(ValueError):
+                    validate(lines[:index] + lines[index+1:] + [line])
