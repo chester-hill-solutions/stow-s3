@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { readFileSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { test } from "node:test";
 import { isNativeExport } from "./lib/native-export.mjs";
@@ -63,5 +64,17 @@ test("every root the list names exists", () => {
       const stat = statSync(resolve(repoRoot, root), { throwIfNoEntry: false });
       assert.ok(stat?.isDirectory(), `${key} root ${root} is not a directory`);
     }
+  }
+});
+
+test("partial exports retain compatibility checks even outside the production scan roots", (t) => {
+  const root = mkdtempSync(resolve(tmpdir(), "stow-layout-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const marker of ["go.mod", "go.sum", "go.work", "go.work.sum", ".go-version", "example.go"]) {
+    const path = resolve(root, "nested", marker);
+    mkdirSync(path, { recursive: true });
+    assert.equal(isNativeExport(root), false, marker);
+    rmSync(path, { recursive: true });
+    assert.equal(isNativeExport(root), true);
   }
 });

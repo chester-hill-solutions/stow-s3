@@ -1,12 +1,12 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { readdirSync } from "node:fs";
+import { join } from "node:path";
 
-// Missing one compatibility file must never switch a mixed tree to native checks.
+// A partial checkout still owes the full compatibility checks. Include examples
+// and nested modules outside the Go quality scanner's production roots.
 export function isNativeExport(root) {
-  if (["go.mod", "go.sum", ".go-version", "go.work"].some((file) => existsSync(resolve(root, file)))) return false;
-  const { go } = JSON.parse(readFileSync(resolve(root, "config/scan-roots.json"), "utf8"));
-  return go.every((dir) => {
-    const path = resolve(root, dir);
-    return !existsSync(path) || !readdirSync(path, { recursive: true }).some((file) => file.endsWith(".go"));
+  return readdirSync(root, { withFileTypes: true }).every((entry) => {
+    if ([".git", ".board", "node_modules"].includes(entry.name)) return true;
+    if (/\.go$|^go\.(mod|sum|work|work\.sum)$|^\.go-version$/.test(entry.name)) return false;
+    return !entry.isDirectory() || isNativeExport(join(root, entry.name));
   });
 }

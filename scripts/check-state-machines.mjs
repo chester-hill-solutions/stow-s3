@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { isNativeExport } from "./lib/native-export.mjs";
 import { readPreviousBaseline } from "./baseline-history.mjs";
 import { compareIdentities } from "./ratchet.mjs";
 import { scanTypeScript } from "./state-machine-typescript.mjs";
@@ -98,7 +99,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   try {
     const options = process.argv.slice(2);
     if (options.some((option) => !["--write-baseline", "--report", "--typescript-only"].includes(option))) throw new Error("usage: check-state-machines.mjs [--write-baseline | --report | --typescript-only]");
-    const { findings, problems } = run({ typescriptOnly: options.includes("--typescript-only"), writeBaseline: options.includes("--write-baseline"), report: options.includes("--report") });
+    const typescriptOnly = options.includes("--typescript-only") || isNativeExport(root);
+    const { findings, problems } = run({ typescriptOnly, writeBaseline: options.includes("--write-baseline"), report: options.includes("--report") });
     if (options.includes("--report")) console.log(JSON.stringify(findings, null, 2));
     else if (problems.length) {
       console.error(`Implicit state-machine ratchet violation\n${problems.map((problem) => `  ${problem}`).join("\n")}`);

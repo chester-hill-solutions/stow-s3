@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { apiNotes, operationNotes, fieldNotes } from "../site/api-notes.mjs";
 import { firstSentence, typescriptCatalog } from "./api-typescript.mjs";
+import { isNativeExport } from "./lib/native-export.mjs";
 import { mcpReference } from "./api-mcp.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -109,6 +110,13 @@ export function generateReferences({ nativeOnly = false, readGoSymbols = readGoA
     if (!goEntry || !Array.isArray(goEntry.symbols) || !Array.isArray(goEntry.members)) {
       throw new Error("native-only API check needs the existing Go inventory entry");
     }
+    const page = readFileSync(goEntry.path, "utf8").split("\n## Symbols\n")[1];
+    for (const [prefix, names] of [["## ", goEntry.symbols], ["### ", goEntry.members]]) {
+      const headings = page?.split("\n").filter((line) => line.startsWith(prefix)).map((line) => line.slice(prefix.length));
+      if (!names.length || JSON.stringify(headings) !== JSON.stringify(names)) {
+        throw new Error("archived Go API headings differ from the inventory");
+      }
+    }
     inventory.push(goEntry);
   } else {
     const go = readGoSymbols().sort((a, b) => a.name.localeCompare(b.name));
@@ -158,12 +166,13 @@ export function parseArguments(args) {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const mode = parseArguments(process.argv.slice(2));
-  const files = generateReferences({ nativeOnly: mode.nativeOnly });
+  const nativeOnly = mode.nativeOnly || (mode.check && isNativeExport(root));
+  const files = generateReferences({ nativeOnly });
   if (!mode.check) mkdirSync("docs/api", { recursive: true });
   for (const [path, content] of files) {
     if (mode.check) {
       if (readFileSync(path, "utf8") !== content) throw new Error(`API reference is stale: ${path}`);
     } else writeFileSync(path, content);
   }
-  console.log(`API reference ${mode.nativeOnly ? "native-only " : ""}${mode.check ? "verified" : "written"}: ${files.size - 1} pages`);
+  console.log(`API reference ${nativeOnly ? "native-only " : ""}${mode.check ? "verified" : "written"}: ${files.size - 1} pages`);
 }

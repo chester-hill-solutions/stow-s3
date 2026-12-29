@@ -21,6 +21,7 @@
 // npm availability is checked anonymously at npmjs; publishing is a separate operation.
 import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { isNativeExport } from "./lib/native-export.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 
@@ -140,7 +141,10 @@ export function reachabilityProblems(check, reachable, detail) {
 
 const problems = [];
 
+// Keep published install claims even when the export omits the Go source.
+const nativeOnly = isNativeExport(root);
 for (const entry of SURFACE) {
+  if (nativeOnly && entry.ecosystem === "go") continue;
   if (!existsSync(resolve(root, entry.path))) {
     problems.push(`${entry.ecosystem} ${entry.name} claims a repo path that does not exist: ${entry.path}`);
   }
@@ -217,6 +221,6 @@ if (problems.length > 0) {
 
 console.log(
   `Install surface OK (${SURFACE.filter((e) => e.published).length}/${SURFACE.length} published, ` +
-    `${DOCS.length} docs)` +
+    `${DOCS.length} docs${nativeOnly ? ", native paths only" : ""})` +
     (process.argv.includes("--online") ? "; registries checked" : ""),
 );

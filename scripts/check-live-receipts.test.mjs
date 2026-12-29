@@ -70,6 +70,7 @@ test('scheduled and default manual profiles stay dry; explicit calls retain thei
 
 test('browser qualification requires consent before setup, build and credentials', () => {
   const browser = readFileSync('.github/workflows/browser-live.yml', 'utf8');
+  assert.doesNotMatch(browser, /actions\/setup-go|\.go-version/);
   assert.doesNotMatch(browser, /schedule:|workflow_call:/);
   assert.match(browser, /allow_disposable_writes:[^]+?default: false/);
   const consent = browser.indexOf('run: test "$ALLOW" = true');

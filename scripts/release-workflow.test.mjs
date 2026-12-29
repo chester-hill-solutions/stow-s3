@@ -12,6 +12,13 @@ function step(name) {
   return found;
 }
 
+test("planning checks versions and native builds need no Go setup", () => {
+  const [, plan, , build] = workflow.split(/^  (?:plan|test|build|consumer):$/m);
+  assert.match(plan, /node scripts\/check-version\.mjs[\s\S]*node scripts\/release-plan\.mjs/);
+  assert.match(build, /make build/);
+  for (const job of [plan, build]) assert.doesNotMatch(job, /actions\/setup-go|\.go-version/);
+});
+
 function condition(block) {
   const found = block.match(/^        if: (.+)$/m);
   assert.ok(found, "anonymous registry verification must have an explicit condition");
