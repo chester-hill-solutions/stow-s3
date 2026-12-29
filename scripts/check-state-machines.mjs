@@ -36,15 +36,20 @@ export function identifyFindings(findings, repoRoot) {
   }).sort((a, b) => a.identity.localeCompare(b.identity));
 }
 
-export function scanRepository(repoRoot) {
-  const config = readJSON(join(repoRoot, "config/scan-roots.json"));
-  const rules = loadRules(repoRoot);
+function scanGo(repoRoot, config, rules) {
   const files = config.go.flatMap((directory) => sources(join(repoRoot, directory), (name) => name.endsWith(".go") && !name.endsWith("_test.go")));
-  const go = JSON.parse(execFileSync("go", ["run", "./tools/state-machines"], {
+  return JSON.parse(execFileSync("go", ["run", "./tools/state-machines"], {
     cwd: root, input: JSON.stringify({ files, lifecycleNames: rules.lifecycleNames }), encoding: "utf8", maxBuffer: 8 * 1024 * 1024,
   }));
-  const typescript = sources(join(repoRoot, config.typescriptPackage, "src"), (name) => /\.tsx?$/.test(name) && !name.endsWith(".d.ts"))
-    .flatMap((path) => scanTypeScript(path, readFileSync(path, "utf8"), rules));
+}
+
+export function scanRepository(repoRoot, typescriptOnly = false) {
+  const config = readJSON(join(repoRoot, "config/scan-roots.json"));
+  const rules = loadRules(repoRoot);
+  const go = typescriptOnly ? [] : scanGo(repoRoot, config, rules);
+  const inputs = sources(join(repoRoot, config.typescriptPackage, "src"), (name) => /\.tsx?$/.test(name) && !name.endsWith(".d.ts"));
+  if (!inputs.length) throw new Error("No TypeScript sources to scan");
+  const typescript = inputs.flatMap((path) => scanTypeScript(path, readFileSync(path, "utf8"), rules));
   return identifyFindings([...go, ...typescript], repoRoot);
 }
 
@@ -67,8 +72,11 @@ export function stateMachineProblems({ findings, baseline, previous }) {
   ];
 }
 
-export function run({ repoRoot = root, writeBaseline = false, report = false, scan = scanRepository } = {}) {
-  const findings = scan(repoRoot);
+export function run({ repoRoot = root, writeBaseline = false, report = false, typescriptOnly = false, scan = scanRepository } = {}) {
+  if (typescriptOnly && (writeBaseline || report)) throw new Error("TypeScript-only checks cannot report or write baselines");
+  const findings = scan(repoRoot, typescriptOnly);
+  // The SDK has no exemptions. Never inherit entries from the legacy Go baseline.
+  if (typescriptOnly) return { findings, problems: findings.map(({ identity }) => `new: ${identity}`) };
   if (report) return { findings, problems: [] };
   const path = join(repoRoot, baselineFile);
   const previous = readPreviousBaseline(repoRoot, baselineFile);
@@ -89,8 +97,8 @@ export function run({ repoRoot = root, writeBaseline = false, report = false, sc
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   try {
     const options = process.argv.slice(2);
-    if (options.some((option) => !["--write-baseline", "--report"].includes(option))) throw new Error("usage: check-state-machines.mjs [--write-baseline | --report]");
-    const { findings, problems } = run({ writeBaseline: options.includes("--write-baseline"), report: options.includes("--report") });
+    if (options.some((option) => !["--write-baseline", "--report", "--typescript-only"].includes(option))) throw new Error("usage: check-state-machines.mjs [--write-baseline | --report | --typescript-only]");
+    const { findings, problems } = run({ typescriptOnly: options.includes("--typescript-only"), writeBaseline: options.includes("--write-baseline"), report: options.includes("--report") });
     if (options.includes("--report")) console.log(JSON.stringify(findings, null, 2));
     else if (problems.length) {
       console.error(`Implicit state-machine ratchet violation\n${problems.map((problem) => `  ${problem}`).join("\n")}`);

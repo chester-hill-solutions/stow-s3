@@ -150,3 +150,11 @@ test("standards and script tests include the new gate", () => {
   assert.match(makefile, /check-state-machines:\n\t\$\(NPM_INSTALL\)\n\tnode scripts\/check-state-machines.mjs/);
   assert.match(makefile, /node --test scripts\/\*\.test\.mjs/);
 });
+
+test("the independent SDK check rejects any finding and cannot modify the shared baseline", () => {
+  const options = { typescriptOnly: true, scan: () => [finding("sdk.ts:bad")] };
+  assert.deepEqual(run(options).problems, ["new: sdk.ts:bad"]);
+  assert.throws(() => run({ ...options, writeBaseline: true }), /cannot/);
+  assert.throws(() => run({ ...options, report: true }), /cannot/);
+  assert.deepEqual(run({ typescriptOnly: true }).problems, []);
+});
