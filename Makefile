@@ -38,10 +38,22 @@ blood-app-dev:
 	cd blood && $(BLOOD) build stow_blood.main --dev -o ../bin/stow-blood
 blood-app-smoke: blood-app-dev
 	./bin/stow-blood --help
+# Require affirmative receipts for both parent exits and all seven editor cuts.
+define check_processes
+	@log=$$(python3 -BS conformance/native/lifecycle.py --processes "$(1)") || { echo "$$log"; exit 1; }; \
+	printf '%s\n' "$$log"; \
+	printf '%s\n' "$$log" | tail -1 | grep -Eq '^Verified parent watches and editor recovery: [0-9a-f]{64} '
+endef
+
+.PHONY: test-blood-processes
+test-blood-processes:
+	$(call check_processes,$(CURDIR)/bin/stow-blood)
+
 # Runs the Blood checks and tests, the storage contract, the S3 conformance
 # corpus and the black-box tests against the standalone Blood application.
 test-blood test-conformance test test-race: export STOW_CONTRACT_BINARY := $(CURDIR)/bin/stow-blood
 test-blood: blood-check blood-lint blood-test blood-build blood-app-dev blood-app-plain
+	$(call check_processes,$(CURDIR)/bin/stow-blood)
 	$(PINNED_GO) test ./internal/storage/blood ./internal/storage ./internal/runtime ./internal/embedded ./internal/s3api ./pkg/stow -count=1
 	STOW_CONFORMANCE_BACKEND=blood-memory $(PINNED_GO) test ./conformance -count=1
 	STOW_CONFORMANCE_BACKEND=blood $(PINNED_GO) test ./conformance -count=1
@@ -58,12 +70,15 @@ build-wasm:
 	cd blood && $(BLOOD) build stow_wasm --target wasm32-unknown-unknown --emit cdylib --release --opt z -o ../bin/stow-runtime.wasm
 
 test: blood-build blood-app
+	$(if $(STOW_BLOOD_APP),$(call check_processes,$STOW_BLOOD_APP))
 	$(PINNED_GO) test ./...
 
 test-race: blood-build blood-app
+	$(if $(STOW_BLOOD_APP),$(call check_processes,$STOW_BLOOD_APP))
 	$(PINNED_GO) test -race ./...
 
 test-conformance: build blood-build
+	$(call check_processes,$(CURDIR)/bin/stow-blood)
 	STOW_CONFORMANCE_EXTERNAL=blood STOW_BLOOD_APP=$(CURDIR)/bin/stow-blood $(PINNED_GO) test ./conformance/... -count=1 -v
 
 # NPM_INSTALL installs everything, then removes exactly the thing that breaks

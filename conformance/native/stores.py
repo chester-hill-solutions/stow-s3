@@ -9,10 +9,6 @@ import signal
 from contextlib import closing, contextmanager
 from unittest.mock import patch
 
-import boto3
-from botocore.config import Config
-from botocore.exceptions import ClientError
-
 from checkpoints import snapshot
 from native_process import run, server
 
@@ -24,6 +20,9 @@ def require(ok, message):
 
 @contextmanager
 def s3_client(ready):
+    import boto3
+    from botocore.config import Config
+
     require(re.fullmatch(r"http://127\.0\.0\.1:[0-9]+/?", ready["endpoint"]), "expected local store")
     # Do not let profile settings, config files or endpoint overrides enter a fixture.
     with patch.dict(os.environ, {"AWS_CONFIG_FILE": os.devnull, "AWS_SHARED_CREDENTIALS_FILE": os.devnull,
@@ -50,6 +49,8 @@ def store(binary, directory, *extra):
 
 
 def get(client, key, *, bucket="qualification", status=200, **options):
+    from botocore.exceptions import ClientError
+
     try:
         result = client.get_object(Bucket=bucket, Key=key, **options)
     except ClientError as error:

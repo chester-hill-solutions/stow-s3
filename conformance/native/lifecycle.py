@@ -11,21 +11,51 @@ from pathlib import Path
 from checkpoints import snapshot
 from identity import ROOT
 from listeners import prepare_workspace
-from multipart import refused
 from native_process import child_env, run, running, server
 from receipts import run_verified
 from stores import get, ok, refuse_serve, require, s3_client, store
 
-REQUIRED = (
+PARENTS = (
     "TestBloodServeExitsWhenParentGone",
     "TestBloodWorkspaceServeExitsWhenParentGone",
+)
+REQUIRED = (
+    *PARENTS,
     "TestStoreLockExcludesAnotherProcess",
     "TestPlainEmbeddedReopen",
     "TestEmbeddedRevisions",
 )
 
 
-def parent_exit(binary, workspace):
+def sdk_read(ready, seed):
+    with s3_client(ready) as client:
+        if seed:
+            require(get(client, "seed.txt", bucket="workspace")[0] == b"seed", "workspace reopen")
+        else:
+            ok(client.list_buckets())
+
+
+def curl_read(ready, seed):
+    # Mixed Go test jobs already have curl but no Python SDK environment.
+    import re
+    from xml.etree import ElementTree
+
+    endpoint = ready["endpoint"].rstrip("/")
+    require(re.fullmatch(r"http://127\.0\.0\.1:[0-9]+", endpoint), "expected loopback server")
+    key = ready.get("access_key") or ready["access_key_id"]
+    secret = ready.get("secret_key") or ready["secret_access_key"]
+    url = endpoint + ("/workspace/seed.txt" if seed else "/")
+    reply = subprocess.check_output(["curl", "-q", "-fsS", "--noproxy", "*", "--aws-sigv4",
+                                     "aws:amz:us-east-1:s3", "-u", f"{key}:{secret}",
+                                     "-w", "%{http_code}", url], env=child_env(), timeout=15)
+    require(reply[-3:] == b"200", "expected HTTP 200")
+    if seed:
+        require(reply[:-3] == b"seed", "workspace reopen")
+    else:
+        require(ElementTree.fromstring(reply[:-3]).tag.endswith("ListAllMyBucketsResult"), "bucket list")
+
+
+def parent_exit(binary, workspace, read_ready=sdk_read):
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
         args = ["serve", "--port", "0", "--backend", "memory"]
@@ -38,8 +68,7 @@ def parent_exit(binary, workspace):
         with subprocess.Popen(["cat"], stdin=subprocess.PIPE, env=child_env()) as watched:
             try:
                 with server(binary, [*args, "--parent-pid", str(watched.pid)], workspace=workspace) as (ready, app):
-                    with s3_client(ready) as client:
-                        ok(client.list_buckets())
+                    read_ready(ready, False)
                     if workspace:
                         run(binary, "workspace", "checkpoint", *identity, home=root)
                         for op in ("serve", "resume", "destroy"):
@@ -52,8 +81,9 @@ def parent_exit(binary, workspace):
                 if watched.poll() is None:
                     watched.kill()
         if workspace:
-            with running(binary, args, workspace=True) as ready, s3_client(ready) as client:
-                require(get(client, "seed.txt", bucket="workspace")[0] == b"seed", "workspace reopen")
+            with running(binary, args, workspace=True) as ready:
+                read_ready(ready, True)
+    print(f"verified parent {'workspace' if workspace else 'memory'} {binary}")
 
 
 def busy(binary, root):
@@ -85,6 +115,8 @@ def fixture(executable, root, *mode):
 
 
 def exchange(plain, executable):
+    from multipart import refused
+
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
         target = dict(Bucket="persist", Key="dir/object.txt")
@@ -117,10 +149,32 @@ def revisions(_, executable):
         fixture(executable, Path(folder))
 
 
+def parent_probes(read_ready):
+    return {
+        "TestBloodServeExitsWhenParentGone": partial(parent_exit, workspace=False, read_ready=read_ready),
+        "TestBloodWorkspaceServeExitsWhenParentGone": partial(parent_exit, workspace=True, read_ready=read_ready),
+    }
+
+
+def check_processes(binary):
+    import editor_kill
+    from identity import digest, read
+    from qualification import EDITOR_DETAILS
+
+    sha = digest(read(binary))
+    editor = "TestBloodEditorKillBoundaries"
+    names = (*PARENTS, editor)
+    lines = run_verified(binary, names, {**parent_probes(curl_read), editor: editor_kill.check})
+    expected = [line for name, mode in zip(PARENTS, ("memory", "workspace"))
+                for line in (f"RUN {name}", f"verified parent {mode} {binary}", f"PASS {name}")]
+    expected.extend([f"RUN {editor}", *EDITOR_DETAILS, f"editor binary {binary}", f"PASS {editor}"])
+    require(lines == expected and digest(read(binary)) == sha, "wrong or incomplete process checks")
+    print(f"Verified parent watches and editor recovery: {sha} {binary}")
+
+
 def probes(executable):
     return {
-        "TestBloodServeExitsWhenParentGone": partial(parent_exit, workspace=False),
-        "TestBloodWorkspaceServeExitsWhenParentGone": partial(parent_exit, workspace=True),
+        **parent_probes(sdk_read),
         "TestStoreLockExcludesAnotherProcess": owner_death,
         "TestPlainEmbeddedReopen": lambda _: exchange(ROOT / "bin/stow-blood-plain", executable),
         "TestEmbeddedRevisions": partial(revisions, executable=executable),
@@ -144,4 +198,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) == 1:
+        main()
+    elif len(sys.argv) == 3 and sys.argv[1] == "--processes":
+        check_processes(Path(sys.argv[2]).absolute())
+    else:
+        sys.exit("usage: lifecycle.py [--processes /path/to/binary]")

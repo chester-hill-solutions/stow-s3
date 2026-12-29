@@ -393,14 +393,11 @@ jobs:
       - name: Set up Blood
         uses: ./.github/actions/setup-blood
 
-      # This is the whole reason the job exists. The kill test lets the watched
-      # parent exit so no close handler runs, which is the only case where
-      # the kernel mechanism is the sole thing that can save the child.
       - name: Build Blood application
-        run: make blood-app-dev blood-build
+        run: make blood-app-dev
 
-      - name: Parent-death watch
-        run: STOW_BLOOD_APP=${GITHUB_WORKSPACE}/bin/stow-blood go test -race -run 'TestBlood(Serve|WorkspaceServe)ExitsWhenParentGone' -v ./conformance/bloodapp
+      - name: Parent-death watch and editor recovery
+        run: make test-blood-processes
 
       # The Go build must also work on the platform it ships to, which a
       # cross-compiled release artifact alone does not prove.

@@ -113,7 +113,7 @@ def cut(binary, name, phase, before, text, outcome, limit):
             at_cut = payload.stat()
             untouched = name in ("prepared", "publishing")
             expected = before if untouched else text
-            require(os.path.samestat(original, at_cut) == untouched and payload.read_text() == expected,
+            require(os.path.samestat(original, at_cut) == untouched and payload.read_bytes() == expected.encode(),
                     f"{name}: payload identity or bytes at cut")
         require(evidence.read_bytes() == raw, f"{name}: lost evidence")
         recover(binary, flags, wid, registry, name, ack, gen, text, outcome)
@@ -125,7 +125,7 @@ def cut(binary, name, phase, before, text, outcome, limit):
         require(gen.encode() in final if outcome == "committed" else final == old_index, "wrong index")
         after = payload.stat()
         require(os.path.samestat(at_cut, after) and after.st_mtime_ns == at_cut.st_mtime_ns
-                and payload.read_text() == expected, f"{name}: recovery rewrote payload")
+                and payload.read_bytes() == expected.encode(), f"{name}: recovery rewrote payload")
         print(f"verified editor SIGKILL {name}: {outcome}", flush=True)
 
 
@@ -145,6 +145,7 @@ def check(binary):
     for name in ("published", "indexed"):
         cut(binary, name, "published", "before", "after", "committed", published)
     cut(binary, "terminal", "committed", "before", "after", "committed", 65536)
+    print(f"editor binary {binary}")
 
 
 if __name__ == "__main__":

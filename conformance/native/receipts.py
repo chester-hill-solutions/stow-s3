@@ -119,7 +119,9 @@ def run_verified(binary, required, probes):
             run_required(binary, required, probes)
     finally:
         print(output.getvalue(), end="")
-    verify(required, output.getvalue().splitlines(), sys.platform, require_runs=True)
+    lines = output.getvalue().splitlines()
+    verify(required, lines, sys.platform, require_runs=True)
+    return lines
 
 
 def probe_pass(name, count, binary):

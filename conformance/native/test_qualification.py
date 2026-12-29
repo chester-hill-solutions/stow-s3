@@ -40,6 +40,38 @@ class QualificationTests(unittest.TestCase):
             with self.subTest(extra=extra), self.assertRaises(ValueError):
                 verify_safety([*lines, extra])
 
+    def test_process_gate_requires_both_modes_and_every_editor_outcome(self):
+        import lifecycle
+        from qualification import EDITOR_DETAILS
+
+        binary = Path(__file__)
+
+        def parent(path, workspace, read_ready):
+            print(f"verified parent {'workspace' if workspace else 'memory'} {path}")
+
+        def editor(path):
+            print(*EDITOR_DETAILS, f"editor binary {path}", sep="\n")
+
+        with (redirect_stdout(io.StringIO()), patch("lifecycle.parent_exit", parent),
+              patch("editor_kill.check", editor)):
+            lifecycle.check_processes(binary)
+            for target in ("lifecycle.parent_exit", "editor_kill.check"):
+                with patch(target, return_value=None), self.assertRaises(AssertionError):
+                    lifecycle.check_processes(binary)
+            with (patch("lifecycle.parent_exit", side_effect=lambda path, **_: parent(path, False, None)),
+                  self.assertRaises(AssertionError)):
+                lifecycle.check_processes(binary)
+            with (patch("editor_kill.check", side_effect=lambda _: editor(Path("wrong"))),
+                  self.assertRaises(AssertionError)):
+                lifecycle.check_processes(binary)
+            self.assertEqual(len(EDITOR_DETAILS), 7)
+            for i in range(7):
+                for replacement in ([], ["SKIP"], [EDITOR_DETAILS[i]] * 2, ["verified editor SIGKILL: unknown"]):
+                    changed = [*EDITOR_DETAILS[:i], *replacement, *EDITOR_DETAILS[i+1:]]
+                    with (patch("editor_kill.check", side_effect=lambda b: print(*changed, f"editor binary {b}", sep="\n")),
+                          self.assertRaises((AssertionError, ValueError))):
+                        lifecycle.check_processes(binary)
+
     def test_lifecycle_cannot_omit_or_skip_a_case(self):
         import lifecycle
 

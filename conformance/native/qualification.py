@@ -36,11 +36,15 @@ RACE_DETAILS = (
     *(f"verified SIGTERM during partial upload, {n} shard(s), unchanged after reopen" for n in (1, 2)),
 )
 
-DETAILS = (
-    *RACE_DETAILS,
+EDITOR_DETAILS = (
     "verified editor SIGKILL prepared: not_committed",
     *(f"verified editor SIGKILL {cut}: unknown" for cut in ("publishing", "bytes", "bytes-same")),
     *(f"verified editor SIGKILL {cut}: committed" for cut in ("published", "indexed", "terminal")),
+)
+
+DETAILS = (
+    *RACE_DETAILS,
+    *EDITOR_DETAILS,
     "verified reader setup refusal, graceful close and SIGKILL lease release",
     "verified reader integrity",
     "verified reader http",
