@@ -13,10 +13,10 @@ from identity import PINS, ROOT, TARGETS, check, checked, digest, doctor, execut
 from native_process import child_env
 
 
-def stage(command, env, timeout, *, capture=True):
+def stage(command, env, timeout, *, capture=True, cwd=None, stderr=None):
     # Keep every descendant in this stage's group. A timeout must not strand
     # native listeners or readers holding leases after the runner goes away.
-    with subprocess.Popen(command, env=env, start_new_session=True,
+    with subprocess.Popen(command, env=env, cwd=cwd, stderr=stderr, start_new_session=True,
                           stdout=subprocess.PIPE if capture else None, text=True) as process:
         try:
             output, _ = process.communicate(timeout=timeout)

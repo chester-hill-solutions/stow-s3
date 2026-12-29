@@ -56,6 +56,11 @@ def server(binary: Path, args, *, workspace=False, extra_env=None, expected_exit
             if process.poll() is None:
                 process.kill()
                 process.wait()
+            # A successful exit (or deliberate SIGKILL) can still hide a race report.
+            errors.seek(0)
+            if any(b"ThreadSanitizer" in line for line in errors):
+                errors.seek(0)
+                raise RuntimeError(errors.read().decode(errors="replace"))
 
 
 @contextmanager

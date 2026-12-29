@@ -30,10 +30,14 @@ REQUIRED = (
 
 # A group can finish even if a loop loses a variant. Keep this minimum
 # independent of the loops, including the exact outcome at each editor cut.
-DETAILS = (
+RACE_DETAILS = (
     *(f"verified {backend} {race} one winner, three refusals"
       for backend in ("memory", "durable SIGKILL/reopen") for race in ("same key", "quota")),
     *(f"verified SIGTERM during partial upload, {n} shard(s), unchanged after reopen" for n in (1, 2)),
+)
+
+DETAILS = (
+    *RACE_DETAILS,
     "verified editor SIGKILL prepared: not_committed",
     *(f"verified editor SIGKILL {cut}: unknown" for cut in ("publishing", "bytes", "bytes-same")),
     *(f"verified editor SIGKILL {cut}: committed" for cut in ("published", "indexed", "terminal")),
