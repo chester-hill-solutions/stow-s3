@@ -117,7 +117,19 @@ post-RC6 tooling. No executable was built for this comparison.
 | Linux amd64 | 162683338857 | 30 passed, including invalid filenames | `c4c8ab51b949b4854aaa0a9a72c55e37947981ff17c1664d63592063873e702c` |
 | Darwin arm64 | 162683338777 | 29 passed, 1 filesystem waiver | `c9a60dcc6fda406340c0d69ccd631d17383503c8ae75fc65e3683bfbb7e6b6d1` |
 | Darwin amd64 | 162683338821 | 29 passed under Rosetta, 1 filesystem waiver | `34094af57cf302fec1153629dc71f4f90a777493c7de3dd5cbf60933aa971b21` |
-| Linux arm64 | 162683339812 | Static identity verified; execution pending | `ad65b3f86c0432c6875bcd1634bd1dd83b1edb9c186b89d99ccebd6f7c2633d0` |
+| Linux arm64 | 162683339812 | 30 passed, including invalid filenames (owner verification) | `ad65b3f86c0432c6875bcd1634bd1dd83b1edb9c186b89d99ccebd6f7c2633d0` |
+
+The owner verified Linux arm64 at tooling commit
+`7acfa56301d68d6ff62e5e51922738d8a1cf0876` against the exact RC6 binary and
+published controls, without a Go toolchain. `identity.compare_log` matched
+job 162683339812. The aarch64 Linux 6.4.16-linuxkit guest ran on Apple ARM64
+via offline QEMU 8.0.2 HVF, UID 1000, RAM filesystem, no attached disks or
+network. The first image omitted `workspace_contract.py`; the corrected
+image used unchanged repository files. Owner VM scratch was removed.
+Primary board: `@blob:zero-go-arm64-7acfa563`, SHA-256
+`b8be8d0ba30939d8715c54e19cba7df1e85eed0afded4039eb63db855a5b6966`.
+Combined M2: **118 passes and two approved Darwin waivers**. This result
+covers neither hosted workflow execution nor later tooling changes.
 
 For each executed target the set of passing names and exceptions exactly
 matched `consumer-checks.json`. Only `TestBloodMigrationRefusesInvalidFilenames`
@@ -154,12 +166,30 @@ readers, verifies their identities and doctor report, and checks each digest
 again after execution. The workflow version applies to that run. The RC6
 manifest pins apply only to replaying this particular evidence set.
 
+### Milestone 3: assertion and safety checks
+
+The [assertion audit](m3-audit.md) maps each of the 30 release selectors to
+its observed outputs and remaining differences. The exact RC6 binaries and
+both historical controls were reauthenticated, including all nine input ZIPs.
+The local staged consumer runs matched the original passing names and
+exceptions: 30 on Linux amd64 and 29 plus one filename waiver on each Darwin
+architecture (amd64 through Rosetta). Each included 55 S3 cases across 13
+operations and 31 workspace steps. Darwin used Node 24; the Linux testbox
+used Node 22. Both used Python 3.12. The hosted matrix remains untested here.
+
+Linux amd64 and Darwin arm64 also passed the four conditional races, two
+partial-upload signal cases, seven editor SIGKILL cuts, reader integrity
+and lock lifecycle. Darwin arm64 additionally exercised five-minute idle
+expiry with three stdio readers and one disconnected HTTP reader. These
+extra probes have separate results and do not increase the selector count.
+The worktree board holds the comparison at `@blob:m3-archive-assertions`.
+
 ### What a consumer can rely on so far
 
 | Need | Demonstrated on disposable data | Remaining gap |
 | --- | --- | --- |
 | `ReadForSave` and `SaveObject` | MCP observed absence, rejected stale and changed-back writes with equal ETags, and rejected released and previous-process tokens. | Tokens are short-lived, scoped to a process and key. The host must handle expiry and obtain a new observation. |
-| Uncertain results | A save reply was left unread; a new process resolved the original request key and read the new bytes. Replaying a prior request preserved its metadata. | Exercise crash boundaries, pending recovery and full receipt retention before claiming parity. Do not retry an unknown result as a fresh save. |
+| Uncertain results | A save reply was left unread; a new process resolved the original request key and read the new bytes. Replaying a prior request preserved its metadata. | The seven editor cuts cover workspace files. Object-save process death and full receipt retention need separate evidence. Do not retry an unknown result as a fresh save. |
 | Quotas and errors | Byte and object limits returned `quota_exceeded` with `not_committed`; stale observations returned `conflict`. Changed input under a reused request key returned `request_conflict` with `unknown`. Read-only denial returned `denied` with `unknown`. | Map both code and outcome into the consumer's typed errors. Verify shared capacity, usage reconciliation and policy callbacks separately. |
 | Revisions | C `usage_revision` advanced once per successful PUT at all three metadata sizes; refused conditional writes and replay left it unchanged. Usage scans and durable receipts survived filesystem reopen. | A usage counter is distinct from a per-object generation. The MCP object schema exposes ETag and modification time but no durable revision or usage scan. No supported combined consumer binding has been verified. |
 
@@ -202,9 +232,9 @@ authority to enable live writes or replace the existing provider gate.
 
 ### Outstanding clearance gates
 
-- Finish assertion-level comparisons and run the standalone matrix on native
-  hosted hardware, especially Linux arm64. Keep installed-package qualification
-  under release-owner control.
+- See the [milestone 3 assertion audit](m3-audit.md) for all 30 mappings,
+  additional safety probes and residual cases. Hosted execution, installed
+  package qualification and release decisions remain with the owner.
 - Retain the Go coverage floor and quality checks until the surviving native
   code has appropriate regression checks. Blood 0.0.26 `test --help` lists
   no statement coverage mode. Passing scenario counts cannot establish the
