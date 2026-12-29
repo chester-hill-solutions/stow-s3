@@ -90,32 +90,55 @@ def lifecycle(binary, flags, registry, wid, checkpoint):
     print("verified reader setup refusal, graceful close and SIGKILL lease release")
 
 
+class Checkpoint:
+    def __init__(self, binary, root, data="saved", *, second=False):
+        self.wid, self.registry = prepare_workspace(binary, root, "a.txt", data)
+        if second:
+            (root / "workspace/b.txt").write_text("saved")
+        self.capture = ("checkpoint", "--registry-dir", self.registry, "--id", self.wid)
+        self.ident = json.loads(command(binary, *self.capture))["checkpoint_id"]
+        require(self.ident, "missing checkpoint ID")
+        self.base = f"stow://workspaces/{self.wid}/checkpoints/{self.ident}/"
+        self.file = self.base + "files/YS50eHQ"
+
+    def flags(self, timeout="10s", *, resources_only=True):
+        args = ["--registry-dir", self.registry, "--workspace-id", self.wid, "--timeout", timeout,
+                "--workspace-files", "--checkpoint-id", self.ident]
+        return args + (["--resources-only"] if resources_only else [])
+
+    def check_leases(self, held):
+        leases(self.registry, self.wid, self.ident, held)
+
+
+def message(uri, number=1):
+    return {"jsonrpc": "2.0", "id": number, "method": "resources/read", "params": {"uri": uri}}
+
+
+def resource(response, request, *, refuse=False):
+    require(response["jsonrpc"] == "2.0" and response["id"] == request["id"], "wrong reply")
+    if refuse:
+        require(isinstance(response.get("error"), dict) and "result" not in response,
+                "reader disclosed refused data")
+        return
+    require("error" not in response, str(response.get("error")))
+    item, = response["result"]["contents"]
+    require(item["uri"] == request["params"]["uri"], "wrong URI")
+    return item["text"]
+
+
 def check(binary, root, mode):
     integrity = mode == "integrity"
     data = "x" * 65535 + "AB" + "y" * 65536 if integrity else "saved"
-    wid, registry = prepare_workspace(binary, root, "a.txt", data)
-    (root / "workspace/b.txt").write_text("saved")
-    capture = ("checkpoint", "--registry-dir", registry, "--id", wid)
-    checkpoint = json.loads(command(binary, *capture))["checkpoint_id"]
-    flags = ["--registry-dir", registry, "--workspace-id", wid, "--timeout", "10s",
-             "--workspace-files", "--resources-only", "--checkpoint-id", checkpoint]
-    base = f"stow://workspaces/{wid}/checkpoints/{checkpoint}/"
+    cp = Checkpoint(binary, root, data, second=True)
+    wid, registry, checkpoint = cp.wid, cp.registry, cp.ident
+    flags = cp.flags()
     number = 100
 
     def read(path, refuse=False):
         nonlocal number
         number += 1
-        response = request({"jsonrpc": "2.0", "id": number, "method": "resources/read",
-                            "params": {"uri": base + path}})
-        require(response["jsonrpc"] == "2.0" and response["id"] == number, "wrong reply")
-        if refuse:
-            require(isinstance(response.get("error"), dict) and "result" not in response,
-                    "reader disclosed refused data")
-            return
-        require("error" not in response, str(response.get("error")))
-        item, = response["result"]["contents"]
-        require(item["uri"] == base + path, "wrong URI")
-        return item["text"]
+        msg = message(cp.base + path, number)
+        return resource(request(msg), msg, refuse=refuse)
 
     if integrity:
         lifecycle(binary, flags, registry, wid, checkpoint)
@@ -146,7 +169,7 @@ def check(binary, root, mode):
         else:
             expires = datetime.fromisoformat(overview["expires_at"].replace("Z", "+00:00")).timestamp()
             require(240 <= expires - time.time() <= 300, "wrong lifetime")
-            command(binary, *capture)
+            command(binary, *cp.capture)
             run(binary, "workspace", "destroy", "--registry-dir", registry, "--id", wid,
                 home=root, refusal="live session")
             print(f"reader {mode}: both leases held until {overview['expires_at']}", flush=True)
@@ -164,6 +187,13 @@ def probe(binary, mode):
         check(binary, Path(tmp), mode)
 
 
+def expiry(binary):
+    with ThreadPoolExecutor(4) as pool:
+        jobs = [pool.submit(probe, binary, m) for m in ("http", "stdio", "stdio", "stdio")]
+        for job in jobs:
+            job.result()
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -171,7 +201,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
     probe(args.binary, "integrity")
     if args.expiry:
-        with ThreadPoolExecutor(4) as pool:
-            jobs = [pool.submit(probe, args.binary, m) for m in ("http", "stdio", "stdio", "stdio")]
-            for job in jobs:
-                job.result()
+        expiry(args.binary)
