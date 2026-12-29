@@ -57,6 +57,13 @@ added. The runner drops Node and Python import overrides and uses isolated
 child configuration. It still relies on trusted PATH tools and package
 availability.
 
+On Darwin all 30 packages installed by Bun matched the corresponding lock
+versions and had integrity entries. In a disposable offline copy, Bun 1.4.4
+accepted a deliberately incorrect tsx integrity field on a cache hit. Treat
+the Bun package cache as trusted input: a frozen import alone cannot attest
+cached bytes. uv rejected an incorrect wheel hash in the same offline test.
+Neither experiment altered the checkout lock or any rehearsal artifact.
+
 Paths with spaces, invalid inherited Node/Python, STOW and AWS overrides,
 pre-existing consumer files and a read-only SDK exercise the staging boundary.
 A directory or symlink at SDK node_modules causes refusal before installation.
