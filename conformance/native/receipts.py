@@ -1,18 +1,93 @@
 """Compare the standalone archive receipts with the existing release job's minimum."""
 
 import re
+import shlex
 import sys
 from collections import Counter
 from pathlib import Path
 
+from checks import ADMISSION, DESTINATIONS
+
+
+_CONFORMANCE_SELECTORS = (
+    "TestSharedCorpus",
+    "TestWorkspaceContractHoldsInTheCLI",
+    "TestTheRegistryFlagTableMatchesTheBinary",
+)
+# Independent minimum for the historical runner. Future selectors may extend it.
+_HISTORICAL = {
+    "TestBloodMCPWorkspacePortableCheckpointObjectsAndDiff",
+    "TestBloodMigrationBodyOwnership",
+    "TestBloodMigrationCommand",
+    "TestBloodMigrationInterruptedPublication",
+    "TestBloodMigrationPartTimestampAndChecksum",
+    "TestBloodMigrationRefusesAdditionalStageMembers",
+    "TestBloodMigrationRefusesAmbiguousState",
+    "TestBloodMigrationRefusesDuplicateObjectKeys",
+    "TestBloodMigrationRefusesInvalidFilenames",
+    "TestBloodMigrationRefusesLinksAndLiveSources",
+    "TestBloodMigrationRejectsMixedMarkers",
+    "TestBloodReleasedCompositeETag",
+    "TestBloodReleasedDowngradeGuard",
+    "TestBloodReleasedStoreMigration",
+    "TestBloodReleasedWorkspaceRecovery",
+    "TestBloodWorkspaceCheckpointDeltaIntegrity",
+    "TestBloodWorkspaceCheckpointPermissionsAcross044",
+    "TestBloodWorkspaceCheckpointReadsRC4",
+    "TestBloodWorkspacePortableCheckpointRoundTrip",
+}
+_WAIVER = "WAIVED TestBloodMigrationRefusesInvalidFilenames filesystem rejects non-UTF-8 names"
+_NAME = re.compile(r"Test[A-Za-z0-9_]+\Z")
+_FAILURE = re.compile(
+    r"^(?:---\s*)?(?:FAIL(?:\s|:)|SKIP(?:\s|:))"
+    r"|^not ok(?:\s|$)|^FAILED(?:\s|$)|^ERROR(?:\s|:)"
+    r"|^(?:ℹ|#)\s+fail\s+[1-9][0-9]*\b"
+    r"|^(?:ℹ|#)\s+skipped?\s+[1-9][0-9]*\b",
+    re.IGNORECASE,
+)
+
 
 def required(workflow):
-    lines = workflow.replace("\\\n", " ").splitlines()
-    names = [word for line in lines if line.strip().startswith("require_tests ./conformance")
-             for word in line.split() if word.startswith("Test")]
-    if len(names) < 30 or len(set(names)) != len(names):
-        raise ValueError("missing or duplicate release requirements")
-    return set(names)
+    """Validate each release group independently before comparing its receipts."""
+    normalized = re.sub(r"\\\r?\n[ \t]*", " ", workflow)
+    calls = []
+    for line in normalized.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("require_tests "):
+            continue
+        try:
+            words = shlex.split(stripped)
+        except ValueError as error:
+            raise ValueError(f"malformed require_tests command: {stripped}") from error
+        if len(words) < 3 or words[0] != "require_tests":
+            raise ValueError(f"malformed require_tests command: {stripped}")
+        package, *arguments = words[1:]
+        migration = bool(arguments and arguments[0] == "--migration")
+        if "--migration" in arguments and (not migration or arguments.count("--migration") != 1):
+            raise ValueError(f"misplaced --migration selector: {stripped}")
+        names = tuple(arg for arg in arguments if arg != "--migration")
+        if any(_NAME.fullmatch(name) is None for name in names):
+            raise ValueError(f"malformed test selector in: {stripped}")
+        if len(names) != len(set(names)):
+            raise ValueError(f"duplicate selector in: {stripped}")
+        calls.append((package, migration, names))
+
+    conformance = [names for package, migration, names in calls
+                   if package == "./conformance" and not migration]
+    admission = [names for package, migration, names in calls
+                 if package == "./conformance/bloodapp" and not migration]
+    historical = [names for package, migration, names in calls
+                  if package == "./conformance/bloodapp" and migration]
+    if conformance != [_CONFORMANCE_SELECTORS]:
+        raise ValueError("release conformance selector group changed or is duplicated")
+    if admission != [ADMISSION]:
+        raise ValueError("release admission selectors must exactly match checks.ADMISSION")
+    if len(historical) != 1 or not _HISTORICAL.union(DESTINATIONS).issubset(historical[0]):
+        raise ValueError("missing required migration selectors")
+    selected = (*_CONFORMANCE_SELECTORS, *ADMISSION, *historical[0])
+    if len(selected) != len(set(selected)):
+        raise ValueError("duplicate selector across release native checks")
+    return set(selected)
 
 
 def discover(directory):
@@ -21,24 +96,62 @@ def discover(directory):
     return {name for path in directory.glob("*_test.go") for name in pattern.findall(path.read_text())}
 
 
-def verify(names, lines, platform):
+def verify(names, lines, platform, *, require_runs=False):
+    expected = tuple(names)
+    if not expected or len(expected) != len(set(expected)):
+        raise ValueError("empty or duplicate expected native receipt")
+    expected_receipts = Counter(expected)
     receipts = Counter()
-    for line in lines:
-        if line == "WAIVED TestBloodMigrationRefusesInvalidFilenames filesystem rejects non-UTF-8 names":
+    running = set()
+    started = set()
+    for raw_line in lines:
+        line = raw_line.rstrip("\r\n")
+        if line == _WAIVER:
             if platform != "darwin":
                 raise ValueError("filename exception only applies to macOS")
-            receipts["TestBloodMigrationRefusesInvalidFilenames"] += 1
-        elif re.fullmatch(r"PASS Test\w+", line):
-            receipts[line.split()[1]] += 1
-        elif line.startswith(("SKIP", "FAIL", "WAIVED", "PASS")):
+            name = "TestBloodMigrationRefusesInvalidFilenames"
+            if name not in expected or name in receipts:
+                raise ValueError(f"unexpected or duplicate native waiver: {line}")
+            receipts[name] += 1
+            running.discard(name)
+            continue
+
+        match = re.fullmatch(r"(RUN|PASS) (Test[A-Za-z0-9_]+)", line)
+        if match:
+            state, name = match.groups()
+            if name not in expected:
+                raise ValueError(f"unexpected native receipt: {line}")
+            if state == "RUN":
+                if name in running or name in receipts:
+                    raise ValueError(f"duplicate or late native RUN receipt: {line}")
+                running.add(name)
+                started.add(name)
+            else:
+                if name in receipts:
+                    raise ValueError(f"duplicate native result: {line}")
+                receipts[name] += 1
+                running.discard(name)
+            continue
+
+        if _FAILURE.search(line.strip()) or line.strip().startswith(("Traceback (", "✖ ")):
+            raise ValueError(f"failed or skipped native check in output: {line}")
+        if line.lstrip().startswith(("RUN", "PASS", "SKIP", "FAIL", "WAIVED", "=== RUN", "--- PASS", "--- SKIP")):
             raise ValueError(f"unexpected native receipt: {line}")
-    if receipts != Counter(names):
-        raise ValueError(f"missing: {Counter(names) - receipts}; extra: {receipts - Counter(names)}")
+    if running:
+        raise ValueError(f"native checks started without a result: {sorted(running)}")
+    if require_runs:
+        expected_runs = set(expected).difference(_CONFORMANCE_SELECTORS)
+        if started != expected_runs:
+            raise ValueError(
+                f"missing RUN: {sorted(expected_runs - started)}; unexpected RUN: {sorted(started - expected_runs)}"
+            )
+    if receipts != expected_receipts:
+        raise ValueError(f"missing: {expected_receipts - receipts}; extra: {receipts - expected_receipts}")
 
 
 if __name__ == "__main__":
     root = Path(__file__).resolve().parents[2]
     selectors = required((root / ".github/workflows/release.yml").read_text())
     selectors.update(discover(root / "conformance/bloodapp"))
-    verify(selectors, sys.stdin.read().splitlines(), sys.platform)
+    verify(selectors, sys.stdin.read().splitlines(), sys.platform, require_runs=True)
     print(f"Accounted for {len(selectors)} required native archive checks")
