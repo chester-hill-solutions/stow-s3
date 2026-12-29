@@ -91,7 +91,7 @@ def write_fixture(client):
     return put["ETag"], modified, pending, part["ETag"]
 
 
-def verify(client, fixture, *, pending=True, complete=False):
+def verify(client, fixture, *, pending=True):
     tag, modified, upload, part_tag = fixture
     head = ok(client.head_object(Bucket=BUCKET, Key=KEY, ChecksumMode="ENABLED"))
     require(modified and head["ResponseMetadata"]["HTTPHeaders"]["last-modified"] == modified,
@@ -113,9 +113,45 @@ def verify(client, fixture, *, pending=True, complete=False):
         parts = client.list_parts(**upload)["Parts"]
         require(len(parts) == 1 and parts[0]["ETag"] == part_tag and parts[0]["Size"] == 4,
                 "reserved part changed")
-        if complete:
-            client.complete_multipart_upload(**upload, MultipartUpload={
-                "Parts": [{"PartNumber": 1, "ETag": part_tag}]})
+
+
+def listed_parts(client, fixture, *, completed=False):
+    _, _, upload, part_tag = fixture
+    page = ok(client.list_multipart_uploads(Bucket=BUCKET))
+    entries = [dict(Bucket=page["Bucket"], Key=item["Key"], UploadId=item["UploadId"])
+               for item in page.get("Uploads", [])]
+    require(not page["IsTruncated"] and entries == ([] if completed else [upload]),
+            "wrong active uploads after migration")
+    if completed:
+        return
+    # Continue using only values rediscovered on the wire.
+    pending, = entries
+    parts = ok(client.list_parts(**pending))
+    require(all(parts[k] == v for k, v in pending.items()) and not parts["IsTruncated"]
+            and [(p["PartNumber"], p["Size"], p["ETag"]) for p in parts["Parts"]] == [(1, 4, part_tag)],
+            "changed migrated upload or parts")
+    return pending, [{"PartNumber": p["PartNumber"], "ETag": p["ETag"]} for p in parts["Parts"]]
+
+
+def resume_migrated(candidate, target, fixture):
+    with store(candidate, target) as client:
+        verify(client, fixture)
+        first = listed_parts(client, fixture)
+        get(client, "pending", status=404)
+    with store(candidate, target) as client:
+        upload, parts = listed_parts(client, fixture)
+        require((upload, parts) == first, "reopen changed upload")
+        tag = ok(client.complete_multipart_upload(**upload, MultipartUpload={"Parts": parts}))["ETag"]
+        listed_parts(client, fixture, completed=True)
+        ok(client.put_object(Bucket=BUCKET, Key="after", Body=b"new write"))
+    with store(candidate, target) as client:
+        verify(client, fixture, pending=False)
+        listed_parts(client, fixture, completed=True)
+        body, response = get(client, "pending", IfMatch=tag)
+        require(body == b"part" and response["Metadata"]["stage"] == "before"
+                and response["ETag"] == tag and response["ContentType"] == "text/plain", "completion lost data")
+        require(get(client, "after")[0] == b"new write", "post-migration write missing")
+        return upload["UploadId"], parts[0]["ETag"], body
 
 
 def refuse_serve(binary, directory, reason):
@@ -146,15 +182,8 @@ def released_store(candidate, previous, rc4, base):
     migrate(candidate, source, target, "destination")
     refuse_serve(previous, target, "buckets")
     require(snapshot(target) == published, "retry or downgrade altered destination")
-    with store(candidate, target) as client:
-        verify(client, fixture, complete=True)
-        ok(client.put_object(Bucket=BUCKET, Key="after", Body=b"new write"))
-    with store(candidate, target) as client:
-        verify(client, fixture, pending=False)
-        body, response = get(client, "pending")
-        require(body == b"part" and response["Metadata"]["stage"] == "before"
-                and response["ContentType"] == "text/plain", "completion lost data")
-        require(get(client, "after")[0] == b"new write", "post-migration write missing")
+    require(resume_migrated(candidate, target, fixture) == (fixture[2]["UploadId"], fixture[3], b"part"),
+            "missing migrated upload receipt")
     with store(previous, shutil.copytree(original, base / "rollback")) as client:
         verify(client, fixture)
         for key in ("after", "pending"):

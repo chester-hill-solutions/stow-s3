@@ -5,6 +5,7 @@ from functools import partial
 from pathlib import Path
 
 from copy_checks import copy_checks
+from encoding import encoding
 from identity import digest
 from listeners import listener
 from multipart import refused
@@ -61,7 +62,12 @@ PAGES = ["reopened", *([(1, 16), (2, 8), (3, 6), (8, 2)] * 4), "restart",
          (1, 15), (2, 8), (3, 5), (8, 2), "group", "q&<>/b", "q\rb",
          "obj b", "obj!", "obj%20b", "obj&", "obj+z", "objz"]
 
+ENCODED = ["a b.txt", "100%.txt", "a+b.txt", "café.txt", "dir name/with space.txt",
+           "already%20encoded.txt", "aliases", "sdk-copy", "copied/destination.txt", "conditional-refusal"]
+
 REQUIRED = {
+    "TestKeysNeedingEncodingAreSignable_memory": ENCODED,
+    "TestKeysNeedingEncodingAreSignable_filesystem": ENCODED,
     "TestCopyWhileTheSourceIsRewrittenPublishesOneVersion_memory": COPY,
     "TestCopyWhileTheSourceIsRewrittenPublishesOneVersion_filesystem": COPY,
     "TestMultipartCRC64NVMeFullObjectChecksum_memory": CRC,
@@ -78,6 +84,7 @@ def on_server(binary, probe, memory):
 
 def check_protocol(binary):
     probes = {
+        "TestKeysNeedingEncodingAreSignable": encoding,
         "TestCopyWhileTheSourceIsRewrittenPublishesOneVersion": copy_checks,
         "TestMultipartCRC64NVMeFullObjectChecksum": checksum,
     }
