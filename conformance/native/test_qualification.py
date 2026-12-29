@@ -14,7 +14,7 @@ from unittest.mock import call, patch
 
 from identity import ROOT
 from parity import stage
-from qualification import REQUIRED, probes, verify_safety
+from qualification import DETAILS, REQUIRED, probes, verify_safety
 
 
 class QualificationTests(unittest.TestCase):
@@ -28,8 +28,8 @@ class QualificationTests(unittest.TestCase):
 
     def test_requires_individual_starts_completions_and_four_expiries(self):
         lines = [f"{state} {name}" for name in REQUIRED for state in ("RUN", "PASS")]
-        lines += ["verified reader setup refusal, graceful close and SIGKILL lease release",
-                  "verified reader integrity", "verified reader http"] + ["verified reader stdio"] * 3
+        self.assertEqual(len(DETAILS), 26)
+        lines.extend(DETAILS)
         verify_safety(lines)
         for i, line in enumerate(lines):
             with self.subTest(missing=line), self.assertRaises(ValueError):

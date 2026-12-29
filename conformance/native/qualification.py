@@ -28,17 +28,33 @@ REQUIRED = (
     "TestCheckpointReaderIdleStdioAndHTTP",
 )
 
+# A group can finish even if a loop loses a variant. Keep this minimum
+# independent of the loops, including the exact outcome at each editor cut.
+DETAILS = (
+    *(f"verified {backend} {race} one winner, three refusals"
+      for backend in ("memory", "durable SIGKILL/reopen") for race in ("same key", "quota")),
+    *(f"verified SIGTERM during partial upload, {n} shard(s), unchanged after reopen" for n in (1, 2)),
+    "verified editor SIGKILL prepared: not_committed",
+    *(f"verified editor SIGKILL {cut}: unknown" for cut in ("publishing", "bytes", "bytes-same")),
+    *(f"verified editor SIGKILL {cut}: committed" for cut in ("published", "indexed", "terminal")),
+    "verified reader setup refusal, graceful close and SIGKILL lease release",
+    "verified reader integrity",
+    "verified reader http",
+    *(["verified reader stdio"] * 3),
+    *(f"verified pipeline credit {mode}" for mode in ("plain", "tls", "workspace")),
+    "verified TLS overlap 1",
+    "verified TLS overlap 2",
+    "verified multipart reservations workspace",
+    "verified multipart reservations native",
+)
+
 
 def verify_safety(lines):
     verify(REQUIRED, lines, sys.platform, require_runs=True)
-    # The expiry jobs share one five-minute wait. Each must finish independently.
-    modes = Counter(line for line in lines if line.startswith("verified reader "))
-    expected = Counter({
-        "verified reader setup refusal, graceful close and SIGKILL lease release": 1,
-        "verified reader integrity": 1, "verified reader stdio": 3, "verified reader http": 1,
-    })
-    if modes != expected:
-        raise ValueError(f"unexpected reader completions: {modes}")
+    actual = Counter(line for line in lines if line.startswith("verified "))
+    expected = Counter(DETAILS)
+    if actual != expected:
+        raise ValueError(f"missing safety variants: {expected - actual}; extra: {actual - expected}")
 
 
 def in_store(check, binary):
