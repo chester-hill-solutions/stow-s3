@@ -39,6 +39,23 @@ class QualificationTests(unittest.TestCase):
             with self.subTest(extra=extra), self.assertRaises(ValueError):
                 verify_safety([*lines, extra])
 
+    def test_lifecycle_cannot_omit_or_skip_a_case(self):
+        import lifecycle
+
+        names = lifecycle.REQUIRED
+        self.assertEqual(len(names), 5)
+        self.assertCountEqual(names, lifecycle.probes(Path("fixture")))
+        lines = [f"{state} {name}" for name in names for state in ("RUN", "PASS")]
+        for i, line in enumerate(lines):
+            for replacement in ([], ["SKIP " + line.split()[1]], [line, line]):
+                with self.subTest(line=line, replacement=replacement), self.assertRaises(ValueError):
+                    altered = "\n".join(lines[:i] + replacement + lines[i+1:])
+                    with patch("lifecycle.run_required", side_effect=lambda *_: print(altered)), redirect_stdout(io.StringIO()):
+                        lifecycle.check_cases(Path("fixture"))
+        for result in ("", "SKIP", "busy OK\n"):
+            with patch("lifecycle.subprocess.check_output", return_value=result), self.assertRaises(AssertionError):
+                lifecycle.fixture("fixture", "store", "exchange")
+
     def test_competitor_and_shutdown_variants(self):
         import safety
 

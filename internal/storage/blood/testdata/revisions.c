@@ -100,10 +100,58 @@ static void revisions(const char *kind, const char *path) {
     assert(stow_blood_close(h) == 0);
 }
 
+static void busy(const char *path) {
+    stow_result r = stow_go_open((const uint8_t *)"filesystem", 10,
+                                 (const uint8_t *)path, strlen(path));
+    assert(!r.handle && strstr(r.detail, "cannot lock store"));
+}
+
+static void object(uint64_t h, enum stow_op op, const char *request,
+                   const char *bytes, size_t size, const char *owner) {
+    stow_result r = stow_go_invoke(op, h, (const uint8_t *)request, strlen(request),
+                                   NULL, 0, (uint8_t *)reply, sizeof reply);
+    assert(r.status > 0 && (size_t)r.status < sizeof reply);
+    char *body = memchr(reply, '\n', r.status);
+    assert(body);
+    *body++ = 0;
+    assert(strstr(reply, "\"ok\":true") && strstr(reply, owner));
+    assert(reply + r.status == body + size && !memcmp(body, bytes, size));
+}
+
+static void exchange(const char *path) {
+    uint64_t h = open_store("filesystem", path);
+    busy(path); // second handle in the same process
+    const char *get = "{\"bucket\":\"persist\",\"key\":\"dir/object.txt\"}";
+    const char *range = "{\"bucket\":\"persist\",\"key\":\"dir/object.txt\",\"offset\":1,\"length\":9}";
+    const char *create = "{\"op\":\"put_object\",\"bucket\":\"persist\",\"key\":\"dir/object.txt\","
+                         "\"if_none_match\":\"*\",\"body\":\"eA==\"}";
+    uint64_t before = revision(h);
+    assert(strstr(call(h, create), "\"error\":\"PreconditionFailed\""));
+    assert(revision(h) == before);
+    object(h, STOW_GET, get, "durable", 7, "\"owner\",\"blood\"");
+    object(h, STOW_RANGE, range, "urable", 6, "\"owner\",\"blood\"");
+    success(h, "{\"op\":\"put_object\",\"bucket\":\"persist\",\"key\":\"dir/object.txt\","
+               "\"body\":\"YQoA\",\"metadata\":[[\"owner\",\"embedded\"]]}");
+    assert(revision(h) == before + 1);
+    assert(stow_blood_close(h) == 0);
+    h = open_store("filesystem", path);
+    object(h, STOW_GET, get, "a\n\0", 3, "\"owner\",\"embedded\"");
+    object(h, STOW_RANGE, range, "\n\0", 2, "\"owner\",\"embedded\"");
+    assert(stow_blood_close(h) == 0);
+}
+
 int main(int argc, char **argv) {
-    assert(argc == 2);
+    assert(argc == 2 || argc == 3);
     blood_thread_enter();
-    revisions("memory", "");
-    revisions("filesystem", argv[1]);
+    if (argc == 2) {
+        revisions("memory", "");
+        revisions("filesystem", argv[1]);
+    } else if (!strcmp(argv[2], "busy")) {
+        busy(argv[1]);
+    } else {
+        assert(!strcmp(argv[2], "exchange"));
+        exchange(argv[1]);
+    }
     blood_thread_leave();
+    printf("%s OK\n", argc == 2 ? "revisions" : argv[2]);
 }
