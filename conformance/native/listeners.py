@@ -26,7 +26,7 @@ def prepare_workspace(binary, base, destination="seed.txt", body="seed", *, buck
 
 
 @contextmanager
-def listener(binary, mode, slots, limit=None, *, memory=False):
+def listener(binary, mode, slots, limit=None, *, memory=False, origin=None):
     with tempfile.TemporaryDirectory(prefix="stow-admission-") as directory:
         base = Path(directory)
         tls = None
@@ -55,5 +55,10 @@ def listener(binary, mode, slots, limit=None, *, memory=False):
         args += ["--max-concurrent-requests", str(slots)]
         if limit is not None:
             args += ["--max-request-bytes", str(limit)]
-        with running(binary, args, workspace=mode == "workspace") as ready:
+        env = None
+        if origin:
+            args.extend(["--mode=run-through", "--cache-dir", base / "cache"])
+            env = {"STOW_ENDPOINT": origin, "STOW_ACCESS_KEY_ID": "AK",
+                   "STOW_SECRET_ACCESS_KEY": "SK", "STOW_REVALIDATE": "false"}
+        with running(binary, args, workspace=mode == "workspace", extra_env=env) as ready:
             yield ready, tls

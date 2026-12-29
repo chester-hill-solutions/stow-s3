@@ -59,8 +59,8 @@ def server(binary: Path, args, *, workspace=False, extra_env=None, expected_exit
 
 
 @contextmanager
-def running(binary, args, *, workspace=False):
-    with server(binary, args, workspace=workspace) as (ready, process):
+def running(binary, args, *, workspace=False, extra_env=None):
+    with server(binary, args, workspace=workspace, extra_env=extra_env) as (ready, process):
         yield ready
         if process.poll() is not None:
             raise RuntimeError("native server exited before interrupt")

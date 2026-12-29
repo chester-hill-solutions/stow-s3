@@ -2,13 +2,15 @@
 
 import socket
 import time
-from contextlib import contextmanager
-from http.client import HTTPResponse
+from contextlib import ExitStack, contextmanager
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Event, Thread
+from http.client import HTTPResponse, parse_headers
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from listeners import listener
-from admission import slow_down, await_admission, MODES
+from admission import EXPECT, MODES, assert_slow_down, await_admission, read_response, slow_down
 from botocore.auth import S3SigV4Auth, S3SigV4QueryAuth
 from botocore.awsrequest import AWSRequest
 from botocore.credentials import Credentials
@@ -58,13 +60,13 @@ class Downloads:
         return ("\r\n".join(lines) + "\r\n\r\n").encode() + body
 
     @contextmanager
-    def connection(self, wire, pause=False):
+    def connection(self, wire, pause=False, method="GET"):
         with socket.create_connection((self.host.hostname, self.host.port), timeout=5) as sock:
             sock.settimeout(30)
             if pause:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
             stream = self.tls.wrap_socket(sock, server_hostname="localhost") if self.tls else sock
-            with stream, HTTPResponse(stream) as response:
+            with stream, HTTPResponse(stream, method=method) as response:
                 stream.sendall(wire)
                 response.begin()
                 yield response
@@ -73,7 +75,7 @@ class Downloads:
         wire = self.wire(method, key, body, headers, True)
         deadline = time.monotonic() + 5
         while True:
-            with self.connection(wire) as response:
+            with self.connection(wire, method=method) as response:
                 data = response.read()
                 if response.status == 503:
                     require(response.getheader("Retry-After") == "1" and b"<Code>SlowDown</Code>" in data,
@@ -87,7 +89,11 @@ class Downloads:
     @contextmanager
     def paused(self, follow="keep"):
         wire = self.wire("GET", "key", b"", None, follow == "close")
-        if follow == "pipeline":
+        if follow == "upload":
+            wire += (f"PUT /bucket/new HTTP/1.1\r\nHost: {self.host.netloc}\r\n{EXPECT}\r\n").encode()
+        elif follow in ("cold", "download"):
+            wire += self.wire("GET", "cold" if follow == "cold" else "key", b"", None, True)
+        elif follow == "pipeline":
             wire += (f"GET /_stow/health HTTP/1.1\r\nHost: {self.host.netloc}\r\n"
                      "Connection: close\r\n\r\n").encode()
         with self.connection(wire, pause=True) as response:
@@ -147,6 +153,92 @@ def check_selection(srv):
                         "wrong selected range")
             if status == 304:
                 require(not data and reply["ETag"] == tag, "wrong conditional response")
+
+
+def pipeline_credit(binary):
+    body = b"d" * (12 * MIB)
+    for mode in MODES:
+        with listener(binary, mode, 2, 20 * MIB, memory=True) as (ready, tls):
+            srv = Downloads(ready, tls)
+            srv.seed("key", body)
+            with srv.paused("upload") as first:
+                require(first.length == len(body) and first.fp.read(len(body)) == body,
+                        f"{mode}: first download truncated")
+                require(read_response(first.fp).status == 100, f"{mode}: expected upload Continue")
+                require(srv.request("GET", "key", 200)[0] == body,
+                        f"{mode}: download while upload waits was truncated")
+            await_admission(srv.url, tls)
+            print("verified pipeline credit", mode)
+
+
+@contextmanager
+def cold_origin(body):
+    """Signal only after the second pipelined GET has consumed the upstream body."""
+    sent = Event()
+    requests = []
+
+    class Origin(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append((self.command, self.path))
+            if self.path != "/bucket/cold":
+                self.send_error(400)
+                return
+            self.connection.settimeout(8)
+            self.send_response(200)
+            self.send_header("ETag", '"upstream"')
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            sent.set()
+
+        def log_message(self, *args):
+            pass
+
+    with HTTPServer(("127.0.0.1", 0), Origin) as origin:
+        thread = Thread(target=origin.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{origin.server_port}", sent
+        finally:
+            origin.shutdown()
+            thread.join(timeout=3)
+            require(not thread.is_alive(), "cold origin failed to stop")
+        require(requests == [("GET", "/bucket/cold")], f"unexpected cold requests: {requests}")
+
+
+def tls_overlap(binary):
+    body = b"abcdefgh" * MIB
+    for slots in (1, 2):
+        with ExitStack() as stack:
+            origin, sent = stack.enter_context(cold_origin(body)) if slots == 2 else (None, None)
+            ready, tls = stack.enter_context(listener(binary, "tls", slots, memory=True, origin=origin))
+            srv = Downloads(ready, tls)
+            srv.seed("key", body)
+            srv.seed("one", b"1")
+            with srv.paused("cold" if origin else "download") as first:
+                if origin:
+                    require(sent.wait(8), "second TLS download did not reach the origin")
+                    _, headers = srv.request("HEAD", "cold", 200)
+                    require(int(headers["Content-Length"]) == len(body), "retained HEAD size")
+                    srv.request("GET", "one", 503)
+                else:
+                    slow_down(srv.url, tls, "GET", "/_stow/health")
+                require(first.length == len(body) and first.fp.read(len(body)) == body,
+                        "first TLS download truncated")
+                if not origin:
+                    assert_slow_down(read_response(first.fp), "second TLS download")
+                else:
+                    status = first.fp.readline(8192).split()
+                    require(status[:2] == [b"HTTP/1.1", b"200"], f"second TLS download: {status}")
+                    length = int(parse_headers(first.fp)["Content-Length"])
+                    # Keep the second response blocked until the first one's credit is reused.
+                    require(srv.request("GET", "key", 200)[0] == body, "credit not returned")
+                    require(length == len(body) and first.fp.read(length) == body,
+                            "second TLS download truncated")
+            await_admission(srv.url, tls)
+            require(srv.request("GET", "key", 200)[0] == body, "TLS recovery failed")
+            print("verified TLS overlap", slots)
+
 
 def exercise(binary, check, slots, limit=None):
     for mode in MODES:
