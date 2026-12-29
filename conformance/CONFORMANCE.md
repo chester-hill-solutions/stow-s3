@@ -157,6 +157,14 @@ optional `STOW_LIVE_SESSION_TOKEN`, `STOW_LIVE_BUCKET` and `STOW_LIVE_BUCKET_PRE
 environments can run. For one authorized scope, select the **specific** profile.
 Missing configuration skips unless `require_configured=true`.
 
+The weekly schedule always runs credential-free. Manual dispatch defaults to
+`dry_run=true`; only explicitly setting it to `false` permits provider access
+and the disposable write. The reusable release call retains its existing
+boolean input and default: explicit `true` stays dry, and explicit `false`
+allows the configured gate to run. A single decision controls both steps'
+credentials, disposable consent, the test and receipt eligibility. Dry runs
+supply no endpoint, access keys or session token to either step.
+
 Before any live run, record the approved provider, bucket, isolated prefix,
 operations, limits, cleanup owner and candidate/client versions. Keep secrets
 out of evidence. See [candidate qualification](../docs/development/blood-release-acceptance.md#candidate-qualification).

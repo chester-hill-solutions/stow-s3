@@ -39,10 +39,10 @@ on:
         type: boolean
         default: false
       dry_run:
-        description: Validate all provider profiles without contacting a provider
+        description: Keep enabled to avoid provider access. Disable only for approved disposable writes.
         required: true
         type: boolean
-        default: false
+        default: true
       provider:
         description: Provider profile to run
         required: true
@@ -94,18 +94,28 @@ jobs:
           go-version-file: .go-version
           cache: true
 
+      - name: Determine provider access
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DRY_INPUT: ${{ toJSON(inputs.dry_run) }}
+        run: |
+          dry=true
+          if [[ "$EVENT_NAME" != schedule && "$DRY_INPUT" == false ]]; then
+            dry=false
+          fi
+          echo "STOW_CONFORMANCE_DRY_RUN=$dry" >> "$GITHUB_ENV"
+
       - name: Resolve live provider
         id: provider
         env:
           STOW_CONFORMANCE_NATIVE_READBACK: ${{ inputs.native_readback || false }}
-          STOW_CONFORMANCE_DRY_RUN: ${{ inputs.dry_run || false }}
           STOW_CONFORMANCE_REQUIRE_CONFIGURED: ${{ inputs.require_configured || false }}
           STOW_CONFORMANCE_REQUESTED_PROVIDER: ${{ inputs.provider || 'auto' }}
           STOW_LIVE_PROFILE: ${{ matrix.provider }}
-          STOW_ENDPOINT: ${{ inputs.dry_run != true && secrets.STOW_LIVE_ENDPOINT || '' }}
-          STOW_ACCESS_KEY_ID: ${{ inputs.dry_run != true && secrets.STOW_LIVE_ACCESS_KEY_ID || '' }}
-          STOW_SECRET_ACCESS_KEY: ${{ inputs.dry_run != true && secrets.STOW_LIVE_SECRET_ACCESS_KEY || '' }}
-          STOW_SESSION_TOKEN: ${{ inputs.dry_run != true && secrets.STOW_LIVE_SESSION_TOKEN || '' }}
+          STOW_ENDPOINT: ${{ env.STOW_CONFORMANCE_DRY_RUN == 'false' && secrets.STOW_LIVE_ENDPOINT || '' }}
+          STOW_ACCESS_KEY_ID: ${{ env.STOW_CONFORMANCE_DRY_RUN == 'false' && secrets.STOW_LIVE_ACCESS_KEY_ID || '' }}
+          STOW_SECRET_ACCESS_KEY: ${{ env.STOW_CONFORMANCE_DRY_RUN == 'false' && secrets.STOW_LIVE_SECRET_ACCESS_KEY || '' }}
+          STOW_SESSION_TOKEN: ${{ env.STOW_CONFORMANCE_DRY_RUN == 'false' && secrets.STOW_LIVE_SESSION_TOKEN || '' }}
           STOW_LIVE_BUCKET: ${{ vars.STOW_LIVE_BUCKET }}
           STOW_LIVE_BUCKET_PREFIX: ${{ vars.STOW_LIVE_BUCKET_PREFIX }}
         run: ./conformance/live-provider.sh resolve
@@ -134,14 +144,13 @@ jobs:
           STOW_BLOOD_APP: ${{ github.workspace }}/bin/stow-s3
           STOW_CONFORMANCE_NATIVE_READBACK: ${{ inputs.native_readback || false }}
           STOW_CONFORMANCE_UPSTREAM: "1"
-          STOW_CONFORMANCE_DISPOSABLE: "1"
-          STOW_CONFORMANCE_DRY_RUN: ${{ inputs.dry_run || false }}
+          STOW_CONFORMANCE_DISPOSABLE: ${{ env.STOW_CONFORMANCE_DRY_RUN == 'false' && '1' || '0' }}
           STOW_CONFORMANCE_PROVIDER: ${{ steps.provider.outputs.provider }}
           STOW_CONFORMANCE_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.provider }}
-          STOW_ENDPOINT: ${{ inputs.dry_run != true && secrets.STOW_LIVE_ENDPOINT || '' }}
-          STOW_ACCESS_KEY_ID: ${{ inputs.dry_run != true && secrets.STOW_LIVE_ACCESS_KEY_ID || '' }}
-          STOW_SECRET_ACCESS_KEY: ${{ inputs.dry_run != true && secrets.STOW_LIVE_SECRET_ACCESS_KEY || '' }}
-          STOW_SESSION_TOKEN: ${{ inputs.dry_run != true && secrets.STOW_LIVE_SESSION_TOKEN || '' }}
+          STOW_ENDPOINT: ${{ env.STOW_CONFORMANCE_DRY_RUN == 'false' && secrets.STOW_LIVE_ENDPOINT || '' }}
+          STOW_ACCESS_KEY_ID: ${{ env.STOW_CONFORMANCE_DRY_RUN == 'false' && secrets.STOW_LIVE_ACCESS_KEY_ID || '' }}
+          STOW_SECRET_ACCESS_KEY: ${{ env.STOW_CONFORMANCE_DRY_RUN == 'false' && secrets.STOW_LIVE_SECRET_ACCESS_KEY || '' }}
+          STOW_SESSION_TOKEN: ${{ env.STOW_CONFORMANCE_DRY_RUN == 'false' && secrets.STOW_LIVE_SESSION_TOKEN || '' }}
           STOW_LIVE_BUCKET: ${{ vars.STOW_LIVE_BUCKET }}
           STOW_LIVE_BUCKET_PREFIX: ${{ vars.STOW_LIVE_BUCKET_PREFIX }}
         run: ./conformance/live-provider.sh test
@@ -171,14 +180,13 @@ jobs:
           PROVIDER: ${{ steps.provider.outputs.provider }}
           ACTIVE: ${{ steps.provider.outputs.active }}
           TEST_OUTCOME: ${{ steps.live.outcome }}
-          DRY_RUN: ${{ inputs.dry_run || false }}
           EXECUTED: ${{ steps.live.outputs.executed }}
         run: |
           mkdir -p receipts
           node - <<'JS'
           const {writeFileSync}=require('node:fs');
           const e=process.env;
-          const verified=e.ACTIVE==='true' && e.TEST_OUTCOME==='success' && e.DRY_RUN==='false' && e.PROFILE===e.PROVIDER && ['go-mirror','go-mirror-native-readback'].includes(e.EXECUTED);
+          const verified=e.ACTIVE==='true' && e.TEST_OUTCOME==='success' && e.STOW_CONFORMANCE_DRY_RUN==='false' && e.PROFILE===e.PROVIDER && ['go-mirror','go-mirror-native-readback'].includes(e.EXECUTED);
           writeFileSync(`receipts/${e.PROFILE}.json`,JSON.stringify({profile:e.PROFILE,provider:e.PROVIDER,status:verified?'verified':'unverified',scope:verified?e.EXECUTED:'none',commit:e.GITHUB_SHA,run:e.GITHUB_RUN_ID,attempt:e.GITHUB_RUN_ATTEMPT}));
           JS
       - name: Upload provider receipt
