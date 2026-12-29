@@ -29,6 +29,7 @@ def prune(binary):
             msg = message(cp.file)
             require(resource(request(msg), msg) == "saved", "reader lost data during prune")
         cp.check_leases(False)
+    print("verified reader prune")
 
 
 def close_with_read(binary):
@@ -47,3 +48,4 @@ def close_with_read(binary):
         with reader(binary, cp.flags()) as request:
             check(request(msg))
         cp.check_leases(False)
+    print("verified reader EOF and reattachment")

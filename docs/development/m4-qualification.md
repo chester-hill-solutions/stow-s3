@@ -37,11 +37,13 @@ provenance; the RC6 evidence comparison uses the frozen manifest pins.
 Require exit 0 and both accounting lines. Archive validation uses the live
 release selectors and historical discovery, currently 30 names. Preserve
 the sole Darwin fixture waiver. The 15 additional groups require a RUN and
-PASS for every name, with no waivers. The verifier also compares 26 variant
+PASS for every name, with no waivers. The verifier also compares 30 variant
 receipts, including the seven editor outcomes, both TLS slot counts, three
 pipeline modes and both multipart backends. Reader expiry must report three stdio
 completions and one HTTP completion after their real deadlines. Each reader
-has its own temporary workspace. No time compression or opt-out applies.
+has its own temporary workspace. Native Linux and qualification always wait for expiry.
+Mixed Make targets run the other reader checks by default; set
+`STOW_TEST_READER_EXPIRY=1` to include the same five-minute wait.
 
 The doctor has a 20-second limit. The archive and safety stages have separate
 1,200- and 600-second limits. The safety stage includes one concurrent

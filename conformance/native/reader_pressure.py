@@ -27,6 +27,7 @@ def deadline(binary):
             require(resource(request(msg), msg) == "saved", "live read failed after deadline refusal")
             require(slot.is_file(), "live read did not take admission slot")
         cp.check_leases(False)
+    print("verified reader stdio and HTTP deadlines")
 
 
 def backpressure(binary):
@@ -72,3 +73,4 @@ def backpressure(binary):
                     process.kill()
                     process.wait(timeout=5)
         cp.check_leases(False)
+    print("verified reader backpressure and reuse")

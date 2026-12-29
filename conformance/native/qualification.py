@@ -10,22 +10,30 @@ from pathlib import Path
 from checks import run_required
 from receipts import verify
 
+READER_DETAILS = {
+    "TestCheckpointReaderIntegrityAndLifecycle": (
+        "verified reader setup refusal, graceful close and SIGKILL lease release",
+        "verified reader integrity",
+    ),
+    "TestBloodCheckpointReaderPrune": ("verified reader prune",),
+    "TestBloodCheckpointReaderCloseWithRead": ("verified reader EOF and reattachment",),
+    "TestBloodCheckpointReaderRequestDeadline": ("verified reader stdio and HTTP deadlines",),
+    "TestBloodCheckpointReaderBackpressure": ("verified reader backpressure and reuse",),
+}
+EXPIRY = "TestCheckpointReaderIdleStdioAndHTTP"
+
 REQUIRED = (
     "TestGuardedMCP",
     "TestLoopbackReadback",
     "TestBloodNativeConcurrentConditionalPut",
     "TestBloodTransportStopDuringUpload",
     "TestBloodEditorKillBoundaries",
-    "TestCheckpointReaderIntegrityAndLifecycle",
-    "TestBloodCheckpointReaderPrune",
-    "TestBloodCheckpointReaderCloseWithRead",
-    "TestBloodCheckpointReaderRequestDeadline",
-    "TestBloodCheckpointReaderBackpressure",
+    *READER_DETAILS,
     "TestBloodServePipelineReturnsDownloadCredit",
     "TestBloodServeTLSOverlappingDownloads",
     "TestBloodServeMultipartReservations",
     "TestBloodServeNativeMultipartRecovery",
-    "TestCheckpointReaderIdleStdioAndHTTP",
+    EXPIRY,
 )
 
 # A group can finish even if a loop loses a variant. Keep this minimum
@@ -42,13 +50,13 @@ EDITOR_DETAILS = (
     *(f"verified editor SIGKILL {cut}: committed" for cut in ("published", "indexed", "terminal")),
 )
 
+EXPIRY_DETAILS = ("verified reader http", *(["verified reader stdio"] * 3))
+
 DETAILS = (
     *RACE_DETAILS,
     *EDITOR_DETAILS,
-    "verified reader setup refusal, graceful close and SIGKILL lease release",
-    "verified reader integrity",
-    "verified reader http",
-    *(["verified reader stdio"] * 3),
+    *(line for group in READER_DETAILS.values() for line in group),
+    *EXPIRY_DETAILS,
     *(f"verified pipeline credit {mode}" for mode in ("plain", "tls", "workspace")),
     "verified TLS overlap 1",
     "verified TLS overlap 2",
@@ -70,13 +78,24 @@ def in_store(check, binary):
         return check(binary, Path(folder))
 
 
+def reader_probes(expiry=True):
+    import reader
+    import reader_close
+    import reader_pressure
+    return {
+        "TestCheckpointReaderIntegrityAndLifecycle": partial(reader.probe, mode="integrity"),
+        "TestBloodCheckpointReaderPrune": reader_close.prune,
+        "TestBloodCheckpointReaderCloseWithRead": reader_close.close_with_read,
+        "TestBloodCheckpointReaderRequestDeadline": reader_pressure.deadline,
+        "TestBloodCheckpointReaderBackpressure": reader_pressure.backpressure,
+        **({EXPIRY: reader.expiry} if expiry else {}),
+    }
+
+
 def probes():
     import downloads
     import editor_kill
     import multipart
-    import reader
-    import reader_close
-    import reader_pressure
     import safety
     from guarded import check_guarded
     from readback import check_readback
@@ -87,16 +106,11 @@ def probes():
         "TestBloodNativeConcurrentConditionalPut": safety.competition,
         "TestBloodTransportStopDuringUpload": safety.partial_uploads,
         "TestBloodEditorKillBoundaries": editor_kill.check,
-        "TestCheckpointReaderIntegrityAndLifecycle": partial(reader.probe, mode="integrity"),
-        "TestBloodCheckpointReaderPrune": reader_close.prune,
-        "TestBloodCheckpointReaderCloseWithRead": reader_close.close_with_read,
-        "TestBloodCheckpointReaderRequestDeadline": reader_pressure.deadline,
-        "TestBloodCheckpointReaderBackpressure": reader_pressure.backpressure,
+        **reader_probes(),
         "TestBloodServePipelineReturnsDownloadCredit": downloads.pipeline_credit,
         "TestBloodServeTLSOverlappingDownloads": downloads.tls_overlap,
         "TestBloodServeMultipartReservations": multipart.reservations,
         "TestBloodServeNativeMultipartRecovery": multipart.recovery,
-        "TestCheckpointReaderIdleStdioAndHTTP": reader.expiry,
     }
 
 

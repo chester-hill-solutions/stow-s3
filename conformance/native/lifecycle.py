@@ -1,6 +1,7 @@
 """Native parent-watch, lock and shared-store checks after make build blood-app-plain blood-build."""
 
 import fcntl
+import os
 import signal
 import subprocess
 import sys
@@ -159,17 +160,25 @@ def parent_probes(read_ready):
 def check_processes(binary):
     import editor_kill
     from identity import digest, read
-    from qualification import EDITOR_DETAILS
+    from qualification import EDITOR_DETAILS, EXPIRY, EXPIRY_DETAILS, READER_DETAILS, reader_probes
 
     sha = digest(read(binary))
     editor = "TestBloodEditorKillBoundaries"
-    names = (*PARENTS, editor)
-    lines = run_verified(binary, names, {**parent_probes(curl_read), editor: editor_kill.check})
+    expiry = os.getenv("STOW_TEST_READER_EXPIRY") == "1"
+    names = (*PARENTS, editor, *READER_DETAILS) + ((EXPIRY,) if expiry else ())
+    lines = run_verified(binary, names, {
+        **parent_probes(curl_read), editor: editor_kill.check, **reader_probes(expiry),
+    })
     expected = [line for name, mode in zip(PARENTS, ("memory", "workspace"))
                 for line in (f"RUN {name}", f"verified parent {mode} {binary}", f"PASS {name}")]
     expected.extend([f"RUN {editor}", *EDITOR_DETAILS, f"editor binary {binary}", f"PASS {editor}"])
+    for name, details in READER_DETAILS.items():
+        expected.extend([f"RUN {name}", *details, f"PASS {name}"])
+    if expiry:
+        expected.extend([f"RUN {EXPIRY}", *EXPIRY_DETAILS, f"PASS {EXPIRY}"])
     require(lines == expected and digest(read(binary)) == sha, "wrong or incomplete process checks")
-    print(f"Verified parent watches and editor recovery: {sha} {binary}")
+    suffix = " including expiry" if expiry else ""
+    print(f"Verified parent watches, editor recovery and readers{suffix}: {sha} {binary}")
 
 
 def probes(executable):

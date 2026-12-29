@@ -29,7 +29,7 @@ class QualificationTests(unittest.TestCase):
 
     def test_requires_individual_starts_completions_and_four_expiries(self):
         lines = [f"{state} {name}" for name in REQUIRED for state in ("RUN", "PASS")]
-        self.assertEqual(len(DETAILS), 26)
+        self.assertEqual(len(DETAILS), 30)
         lines.extend(DETAILS)
         verify_safety(lines)
         for i, line in enumerate(lines):
@@ -49,7 +49,7 @@ class QualificationTests(unittest.TestCase):
             binary.write_bytes(b"selected")
             binary.chmod(0o700)
             sha = digest(binary.read_bytes())
-            proof = f"Verified parent watches and editor recovery: {sha} {binary}"
+            proof = f"Verified parent watches, editor recovery and readers: {sha} {binary}"
             shim = root / "python3"
             shim.write_text("""#!/bin/sh
 if [ "$2" != conformance/native/lifecycle.py ]; then exec "$PYTHON" "$@"; fi
@@ -62,6 +62,11 @@ exit "$STATUS"
             for target in ("test", "test-race"):
                 cmd = ["make", "-f", str(ROOT / "Makefile"), "-o", "blood-build", "-o", "blood-app",
                        "PINNED_GO=true", target]
+                for receipt in (proof, proof.replace("readers:", "readers including expiry:")):
+                    result = subprocess.run([*cmd, "STOW_TEST_READER_EXPIRY=1"], cwd=root, capture_output=True,
+                                            env=dict(env, STOW_BLOOD_APP=str(binary), RECEIPT=receipt, STATUS="0"),
+                                            timeout=10)
+                    self.assertEqual(result.returncode == 0, receipt != proof, result)
                 for source in ("absent", "environment", "command"):
                     args = cmd + ([f"STOW_BLOOD_APP={binary}"] if source == "command" else [])
                     settings = {**env, "STOW_BLOOD_APP": str(binary)} if source == "environment" else env
@@ -76,7 +81,7 @@ exit "$STATUS"
 
     def test_process_gate_requires_both_modes_and_every_editor_outcome(self):
         import lifecycle
-        from qualification import EDITOR_DETAILS
+        from qualification import EDITOR_DETAILS, READER_DETAILS, EXPIRY, EXPIRY_DETAILS
 
         binary = Path(__file__)
 
@@ -86,9 +91,26 @@ exit "$STATUS"
         def editor(path):
             print(*EDITOR_DETAILS, f"editor binary {path}", sep="\n")
 
+        def readers(expiry):
+            checks = {name: (lambda _, group=group: print(*group, sep="\n"))
+                      for name, group in READER_DETAILS.items()}
+            if expiry:
+                checks[EXPIRY] = lambda _: print(*EXPIRY_DETAILS, sep="\n")
+            return checks
+
         with (redirect_stdout(io.StringIO()), patch("lifecycle.parent_exit", parent),
+              patch("qualification.reader_probes", readers), patch.dict(os.environ, STOW_TEST_READER_EXPIRY="0"),
               patch("editor_kill.check", editor)):
-            lifecycle.check_processes(binary)
+            for flag in ("0", "1"):
+                with patch.dict(os.environ, STOW_TEST_READER_EXPIRY=flag):
+                    lifecycle.check_processes(binary)
+                    checks = readers(flag == "1")
+                    for name in checks:
+                        for wrong in (lambda _: None, lambda _: print("verified reader wrong")):
+                            with (patch.dict(checks, {name: wrong}),
+                                  patch("qualification.reader_probes", return_value=checks),
+                                  self.assertRaises(AssertionError)):
+                                lifecycle.check_processes(binary)
             for target in ("lifecycle.parent_exit", "editor_kill.check"):
                 with patch(target, return_value=None), self.assertRaises(AssertionError):
                     lifecycle.check_processes(binary)
@@ -146,7 +168,7 @@ exit "$STATUS"
             writers.append(get_ident())
             print(*args, **kwargs)
 
-        with (patch("reader.check") as check, patch("reader.print", record),
+        with (patch("reader.check", side_effect=lambda b, p, mode: mode) as check, patch("reader.print", record),
               redirect_stdout(io.StringIO()) as output):
             reader.probe(binary, "integrity")
             reader.expiry(binary)
@@ -154,6 +176,10 @@ exit "$STATUS"
         self.assertEqual(writers, [parent] * 5)
         self.assertEqual(output.getvalue().splitlines(), [
             "verified reader integrity", "verified reader http", *(["verified reader stdio"] * 3)])
+
+        for wrong in (None, "stdio", "http"):
+            with patch("reader.probe", return_value=wrong), self.assertRaises(AssertionError), redirect_stdout(io.StringIO()):
+                reader.expiry(binary)
 
         def fail_http(_, mode):
             if mode == "http":

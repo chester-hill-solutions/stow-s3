@@ -44,13 +44,14 @@ override STOW_BLOOD_APP := $(value STOW_BLOOD_APP)
 export STOW_BLOOD_APP
 endif
 
-# Require affirmative receipts for both parent exits and all seven editor cuts.
+# Require affirmative receipts for parent exits, editor cuts and checkpoint readers.
 define check_processes
 	@binary="$(1)"; \
 	proof=$$(python3 -BS -c 'import hashlib, pathlib, sys; p = pathlib.Path(sys.argv[1]).absolute(); print(hashlib.sha256(p.read_bytes()).hexdigest(), p)' "$$binary") || exit 1; \
 	log=$$(python3 -BS conformance/native/lifecycle.py --processes "$$binary") || { printf '%s\n' "$$log"; exit 1; }; \
 	printf '%s\n' "$$log"; \
-	test -n "$$proof" && test "$$(printf '%s\n' "$$log" | tail -1)" = "Verified parent watches and editor recovery: $$proof"
+	expiry=; if [ "$${STOW_TEST_READER_EXPIRY:-}" = 1 ]; then expiry=" including expiry"; fi; \
+	test -n "$$proof" && test "$$(printf '%s\n' "$$log" | tail -1)" = "Verified parent watches, editor recovery and readers$${expiry}: $$proof"
 endef
 
 .PHONY: test-blood-processes

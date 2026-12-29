@@ -170,7 +170,7 @@ def check(binary, root, mode):
         else:
             expires = datetime.fromisoformat(overview["expires_at"].replace("Z", "+00:00")).timestamp()
             require(240 <= expires - time.time() <= 300, "wrong lifetime")
-            command(binary, *cp.capture)
+            require(json.loads(command(binary, *cp.capture))["checkpoint_id"], "second checkpoint failed")
             run(binary, "workspace", "destroy", "--registry-dir", registry, "--id", wid,
                 home=root, refusal="live session")
             print(f"reader {mode}: both leases held until {overview['expires_at']}", file=sys.stderr, flush=True)
@@ -180,20 +180,23 @@ def check(binary, root, mode):
             with reader(binary, flags) as request:
                 require(read("files/YS50eHQ") == "saved", "fresh reader failed")
     leases(registry, wid, checkpoint, False)
+    return mode
 
 
 def probe(binary, mode):
     with tempfile.TemporaryDirectory() as tmp:
-        check(binary, Path(tmp), mode)
+        require(check(binary, Path(tmp), mode) == mode, "incomplete reader check")
     if mode == "integrity":
         print("verified reader integrity", flush=True)
+    else:
+        return mode
 
 
 def expiry(binary):
     with ThreadPoolExecutor(4) as pool:
         jobs = [(mode, pool.submit(probe, binary, mode)) for mode in ("http", "stdio", "stdio", "stdio")]
         for mode, job in jobs:
-            job.result()
+            require(job.result() == mode, "wrong expiry transport")
             print(f"verified reader {mode}", flush=True)
 
 
