@@ -207,6 +207,90 @@ HTTP reader reached real idle expiry, released both leases, refused expired
 reads and allowed fresh reads. See `@blob:m4-linux-cache-expiry`. This
 execution is separate from the earlier queue timeouts.
 
+**Empty PUT caveat.** The M4 quota refusal used a real boto3/botocore
+1.45.8 client, within the Python extra’s `boto3>=1.34` range. With automatic
+`Expect: 100-continue` and zero content length it raised `ConnectionClosedError`
+after a `BadStatusLine` beginning with `Date:`. Omitting only `Expect` for
+that empty PUT yielded HTTP 507 `InsufficientStorage`. The fixture checks
+this adjusted request. The observation establishes an interoperability
+failure on that refusal path; it does not identify which side caused it or
+establish how successful empty writes behave. No client default changed.
+
+### Milestone 5: filtered source and product rehearsal
+
+At `d7590c98` the product build uses Blood 0.0.26, the locked Blood
+packages, host compiler, Node/TypeScript and Python packaging tools. The
+Darwin arm64 rehearsal used Node 24 and Python 3.12. Use a fresh directory
+outside any checkout, unset Go environment overrides and check that `go`,
+`gofmt` and `gccgo` cannot resolve on the build PATH. Export tracked files
+without a Git checkout or installed dependencies. Keep the tracked SDK
+`dist/` for archive qualification:
+
+```sh
+git archive HEAD -- . ':(exclude)*.go' ':(exclude).go-version' \
+  ':(exclude)go.mod' ':(exclude)go.sum' ':(exclude)**/go.mod' ':(exclude)**/go.sum' \
+  ':(exclude)go.work' ':(exclude)go.work.sum' | tar -xf - -C "$export_dir"
+```
+
+This removed 862 source files and six module, checksum and toolchain files
+from the export. Check the result again after dependency staging: the locked
+SDK lint dependency `flatted` also ships `golang/pkg/flatted/flatted.go`.
+Stage the frozen, script-disabled Bun install outside the export with a
+private cache. Copy its dependencies through the same filename exclusions
+and check that no published platform carrier is installed. Leave shared
+caches, lockfiles and the original checkout intact.
+
+**Product inputs.** A second export built from only these 257 tracked paths,
+including the README needed to assemble the archive:
+
+- `Makefile`, `LICENSE`, `README.md`, `blood/` (including workspace members,
+  manifests and `package.lock`).
+- `packages/stow-s3/`: `src/`, `bin/`, `package.json`, `package-lock.json`,
+  `tsconfig.json`, `README.md`, `scripts/copy-wasm-assets.mjs`.
+- `packages/stow-s3-darwin-arm64/` (substitute the matching host carrier),
+  `packages/stow-s3-py/` excluding `tests/`, and
+  `scripts/{pack-platform-package.mjs,build-python-wheel.py}`.
+
+Start the product build without root `bin/` or SDK `dist/`. Use
+`make build build-wasm` with `BLOOD` pointing to the pinned compiler.
+Run `bin/stow-s3 doctor --json`, then `bun run build` and
+`bun pm pack --ignore-scripts` in the SDK. Package `stow-s3`, `LICENSE` and `README.md` together as in
+`release.yml`; the driver rejected a binary-only tarball. Use the platform
+packer on that archive and the wheel builder on the same `bin/stow-s3`.
+Both clean consumer smokes passed outside the build tree. The installed
+wheel and carrier matched the built binary byte for byte. The installed
+Node WASM resource matched the build and round-tripped binary and empty
+objects. Generated JS and declarations matched the tracked tree.
+
+**Qualification inputs.** Use the broader export with `conformance/`,
+workflow selectors, SDK tests, docs and quality configuration. Run the
+[M4 launcher](m4-qualification.md) before staging SDK dependencies. The
+exact RC6 Darwin arm64 run passed 29 archive checks with the existing
+filename waiver, 15 safety groups and 26 variant receipts including real
+expiry. The fresh build separately passed the same archive set. The final
+verifier rejected removal or duplication of each of 57 archive records on
+both logs. The board receipt `@blob:m5-darwin-product` records hashes and
+individual results. A missing workflow or a partial set of migration
+declarations in a mixed tree fails. A filtered export retains the 14
+migration and released-reader names within the 30 required selectors.
+Future undeclared tests can only be discovered where their source exists;
+promote new names into the independent minimum before retiring that source.
+
+Native checks include `node scripts/check-version.mjs`,
+`node scripts/check-state-machines.mjs --typescript-only` and
+`node scripts/generate-api-reference.mjs --native-only --check`.
+The archived Go inventory and page remain available; full generation still
+requires the Go source. The file-size, lint, duplication and type-escape
+ratchets used read-only Git history against `fe9af036` via `GIT_DIR`,
+`GIT_WORK_TREE` and `STOW_BASELINE_REF`. A source archive alone cannot
+establish historical debt. The full install-surface gate correctly refuses
+the filtered tree because it still advertises `pkg/stow`. Keep that check,
+the existing CI, coverage and release gates until the owner decides the
+compatibility API, replacement coverage and remaining platform policy.
+`make test-blood` includes Go conformance, and `make standards` includes
+race, Go quality, full API generation and coverage. Neither is a native-only
+entry point. Keep the per-package and overall statement floors in force.
+
 ### What a consumer can rely on so far
 
 | Need | Demonstrated on disposable data | Remaining gap |
