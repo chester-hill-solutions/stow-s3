@@ -411,6 +411,32 @@ or an explicit retirement decision. Remove each setup step last.
 | 5 | CI `test`, `standards` and release `test` | `test-all` and `standards` still need Go race, format, vet, quality, full API and state scans. Native contention tests cannot detect every data race. Compare race and fault coverage before retiring these gates. |
 | 6 | `check-coverage` and its pinned toolchain | Preserve the recorded 15,589/19,646 statements (79.35%), 27 package floors and `internal/embedded` ownership mapping to `pkg/stow`. Blood 0.0.26 lacks statement coverage. Agree on instrumentation, thresholds and ownership before changing the ratchet. |
 
+### Milestone 7: parent exit and shared storage
+
+In a fresh native export with the pinned parity Python environment, run
+`make build blood-app-plain blood-build` then
+`python3 -B conformance/native/lifecycle.py`. Require five RUN/PASS pairs.
+
+- `blood_parent_watch_test.go`: each server watches a sibling PID while
+  its actual parent stays alive. Both must answer before the sibling exits
+  and stop within five seconds without a signal from the harness. A live
+  workspace permits checkpoint but refuses serve, resume and destroy;
+  reopening after exit must recover the seed.
+- `fs_lock_test.go` and `fs_test.go`: check exclusion before publication,
+  unchanged contents on refusal, competing processes, immediate reopen
+  after SIGKILL and a second handle in one process. Legacy Go temporary
+  file cleanup and refusal of Blood layouts still need the legacy store.
+- `blood_test.go` and `reply_test.go`: plain HTTP and the C bridge exchange
+  one store. Check raw bytes, metadata, conditional refusal, ranges and
+  reopen in both directions. Reuse the memory/filesystem revision and
+  replay fixture. Go decoder errors, cancellation, cgo lifetime, mixed
+  Go/native locks, capacity namespaces and full corpus parity remain open.
+
+For #239 the next request after typed 507 must replace an object on the
+same client, followed by exact byte readback. The frozen failure precedes
+that request. Keep `@blob:m7-239-frozen` separate from the diagnostic
+`@blob:m7-239-positive`. The shipment hold and existing gates remain.
+
 ### What a consumer can rely on so far
 
 | Need | Demonstrated on disposable data | Remaining gap |
