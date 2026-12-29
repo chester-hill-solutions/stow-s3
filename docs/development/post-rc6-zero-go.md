@@ -106,6 +106,54 @@ host. It does not establish assertion-by-assertion equivalence, the provenance
 of published archives, or results on other hosts. Keep the first failure of
 any admission run, including mode, iteration, response status and body.
 
+### Milestone 2: exact rehearsal inputs
+
+The [RC6 rehearsal](https://github.com/chester-hill-solutions/stow-s3/actions/runs/52574945254)
+produced the following binaries from `fe9af036`. The replacement drivers are
+post-RC6 tooling. No executable was built for this comparison.
+
+| Target | Rehearsal consumer job | Replacement result | Executable SHA-256 |
+| --- | ---: | --- | --- |
+| Linux amd64 | 162683338857 | 30 passed, including invalid filenames | `c4c8ab51b949b4854aaa0a9a72c55e37947981ff17c1664d63592063873e702c` |
+| Darwin arm64 | 162683338777 | 29 passed, 1 filesystem waiver | `c9a60dcc6fda406340c0d69ccd631d17383503c8ae75fc65e3683bfbb7e6b6d1` |
+| Darwin amd64 | 162683338821 | 29 passed under Rosetta, 1 filesystem waiver | `34094af57cf302fec1153629dc71f4f90a777493c7de3dd5cbf60933aa971b21` |
+| Linux arm64 | 162683339812 | Static identity verified; execution pending | `ad65b3f86c0432c6875bcd1634bd1dd83b1edb9c186b89d99ccebd6f7c2633d0` |
+
+For each executed target the set of passing names and exceptions exactly
+matched `consumer-checks.json`. Only `TestBloodMigrationRefusesInvalidFilenames`
+was waived on Darwin, when creating the invalid input failed. The receipt's
+184 subtests and installed npm, Python and MCP attestations are evidence from
+the rehearsal. The replacement runs compare the 30 top-level selectors.
+The supplied summaries cannot establish individual subtest equivalence.
+Keep these results separate from earlier source builds and from qualification
+of a future release.
+
+`conformance/native/identity.py` accepts three paths: the read-only evidence
+directory, a directory containing the two published release directories, and a
+new private output directory. Each release directory (`v0.4.4`, `0.5.0-rc.4`)
+must contain its pinned `SHA256SUMS.txt` and all four `stow-<target>.tar.gz`
+files. The script checks the two frozen receipt digests, nine ZIPs, inner
+tarballs and wheels, SDK and WASM digests, member names and types, binary
+formats, wheel byte equality, historical checksum chains and consumer paths.
+It writes only the twelve verified executables to the new directory. The
+published readers were downloaded from the release URLs in the workflow.
+The SDK's packaged and tracked WASM bytes differ as recorded; a separate
+WebAssembly import/export comparison matched 9 imports and 12 exports.
+
+The worktree board receipt `@blob:m2-rc6-archive-parity` records all 12
+binary digests, individual results and the Linux testbox job. The failure tests
+reject absent, failed and skipped results for each selector. Injected failures
+in each of the six runner stages propagate a nonzero status. Independent
+tampering checks rejected modified candidate and reader executables, a
+modified reader checksum file and a modified reader archive before execution.
+
+For future releases the locally staged consumer matrix runs
+`scripts/check-native-parity.sh` after the original checks. It uses the
+downloaded archive, the runner's extracted candidate and both published
+readers, verifies their identities and doctor report, and checks each digest
+again after execution. The workflow version applies to that run. The RC6
+manifest pins apply only to replaying this particular evidence set.
+
 ### What a consumer can rely on so far
 
 | Need | Demonstrated on disposable data | Remaining gap |
@@ -121,23 +169,42 @@ through both interfaces is outside this evidence.
 
 ### Provider safety
 
-The loopback test has no provider inputs. A cold native mirror with only a
-local `If-None-Match: *` accepted a PUT over an existing upstream key in a
-disposable experiment. The Go harness explicitly seeds the outbox with an
-absent baseline. The native check requires a confirmed upstream `NoSuchKey`
-through a fresh online mirror before writing. With that observation, a racing
-writer's upstream bytes survived; the mirror committed locally and returned
-`500 InternalError` as documented in the [run-through guide](../guides/run-through.md).
-The test also checks cold GET and HEAD and the local origin's refusal of
-conditional DELETE. Keep the existing provider harness: successful conditional
-cleanup, HEAD and listing verification, provider selection and attestation
-still require equivalent coverage. Never fall back to an unconditional delete.
+The provider harness accepts a binary path only. Each scenario starts a
+disposable loopback origin and fresh local storage. A client's `If-None-Match: *`
+guards the **local** object. A cold mirror may observe an occupied upstream
+key and choose its current ETag as the baseline for a remote replacement.
+That is unsafe for a create-only provider test.
+
+The synthetic writer first probes with upstream writes disabled. Only a
+`404 NoSuchKey` permits further checks. It stops the probe and verifies that
+the private v4 outbox contains exactly one absent record for this bucket and
+key, with no unknown flag, ETag or pending intent. It checks again before
+and after reopening. An occupied object, unknown response, missing journal
+or damaged record aborts before the local object PUT. Local bucket creation
+is fixture setup. A loopback proxy also permits just one **upstream** PUT,
+for the expected path and only with `If-None-Match: *`. The journal check
+is deliberately specific to these short single-key fixtures; changes to
+its format require review.
+
+When another writer creates the key after observation, the native mirror
+commits locally, reports `500 InternalError`, and preserves the competing
+upstream bytes. This matches the [run-through guide](../guides/run-through.md).
+The harness inspects both copies and never resubmits the PUT.
+
+Cleanup uses a concrete matching ETag, one conditional DELETE at most, and
+independent HEAD and paginated prefix LIST verification. A refusal fails.
+After a lost reply, both views must confirm absence; losing the request
+before deletion leaves the object present and fails. The native loopback
+origin refuses conditional DELETE. A separate synthetic HTTP fixture covers
+success, refusal, loss, stale listings and malformed pagination. No live
+credentials, configuration or provider are needed. These tests give no
+authority to enable live writes or replace the existing provider gate.
 
 ### Outstanding clearance gates
 
-- Compare the individual assertions and negative controls for all release
-  checks, including Linux invalid filenames. Verify published readers and all
-  four archive and installed-package targets under release-owner control.
+- Finish assertion-level comparisons and run the standalone matrix on native
+  hosted hardware, especially Linux arm64. Keep installed-package qualification
+  under release-owner control.
 - Retain the Go coverage floor and quality checks until the surviving native
   code has appropriate regression checks. Blood 0.0.26 `test --help` lists
   no statement coverage mode. Passing scenario counts cannot establish the
