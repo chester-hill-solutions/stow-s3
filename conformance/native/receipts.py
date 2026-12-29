@@ -1,12 +1,14 @@
 """Compare the standalone archive receipts with the existing release job's minimum."""
 
+import io
 import re
 import shlex
 import sys
 from collections import Counter
+from contextlib import redirect_stdout
 from pathlib import Path
 
-from checks import ADMISSION, DESTINATIONS
+from checks import ADMISSION, DESTINATIONS, run_required
 
 
 _CONFORMANCE_SELECTORS = (
@@ -107,6 +109,16 @@ def discover(directory):
 def archive_selectors(root):
     workflow = (root / ".github/workflows/release.yml").read_text()
     return required(workflow) | discover(root / "conformance/bloodapp")
+
+
+def run_verified(binary, required, probes):
+    output = io.StringIO()
+    try:
+        with redirect_stdout(output):
+            run_required(binary, required, probes)
+    finally:
+        print(output.getvalue(), end="")
+    verify(required, output.getvalue().splitlines(), sys.platform, require_runs=True)
 
 
 def verify(names, lines, platform, *, require_runs=False):

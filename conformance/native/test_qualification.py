@@ -51,7 +51,7 @@ class QualificationTests(unittest.TestCase):
             for replacement in ([], ["SKIP " + line.split()[1]], [line, line]):
                 with self.subTest(line=line, replacement=replacement), self.assertRaises(ValueError):
                     altered = "\n".join(lines[:i] + replacement + lines[i+1:])
-                    with patch("lifecycle.run_required", side_effect=lambda *_: print(altered)), redirect_stdout(io.StringIO()):
+                    with patch("receipts.run_required", side_effect=lambda *_: print(altered)), redirect_stdout(io.StringIO()):
                         lifecycle.check_cases(Path("fixture"))
         for result in ("", "SKIP", "busy OK\n"):
             with patch("lifecycle.subprocess.check_output", return_value=result), self.assertRaises(AssertionError):

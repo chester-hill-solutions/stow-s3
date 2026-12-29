@@ -23,7 +23,8 @@ export async function runRangeGet(client: S3Client, testCase: CorpusCase): Promi
   }));
 
   if (testCase.expect.status === 416) {
-    await assertFailure(action, testCase.expect, `range ${testCase.range}`);
+    const failure = await assertFailure(action, testCase.expect, `range ${testCase.range}`);
+    assert.equal(failure.contentRange, testCase.expect.contentRange, "416 wire Content-Range");
     await assertRefusalTotal(client, testCase);
     return;
   }

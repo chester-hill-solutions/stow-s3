@@ -1,22 +1,19 @@
 """Native parent-watch, lock and shared-store checks after make build blood-app-plain blood-build."""
 
 import fcntl
-import io
 import signal
 import subprocess
 import sys
 import tempfile
-from contextlib import redirect_stdout
 from functools import partial
 from pathlib import Path
 
 from checkpoints import snapshot
-from checks import run_required
 from identity import ROOT
 from listeners import prepare_workspace
 from multipart import refused
 from native_process import child_env, run, running, server
-from receipts import verify
+from receipts import run_verified
 from stores import get, ok, refuse_serve, require, s3_client, store
 
 REQUIRED = (
@@ -131,13 +128,7 @@ def probes(executable):
 
 
 def check_cases(executable):
-    output = io.StringIO()
-    try:
-        with redirect_stdout(output):
-            run_required(ROOT / "bin/stow-s3", REQUIRED, probes(executable))
-    finally:
-        print(output.getvalue(), end="")
-    verify(REQUIRED, output.getvalue().splitlines(), sys.platform, require_runs=True)
+    run_verified(ROOT / "bin/stow-s3", REQUIRED, probes(executable))
 
 
 def main():
