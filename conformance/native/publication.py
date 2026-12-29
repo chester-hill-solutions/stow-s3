@@ -51,8 +51,15 @@ def links(candidate, previous, base):
         file.symlink_to(source / path)
         refuse(candidate, copied, "stow-s3 migrate:")
     hardlink = shutil.copytree(source, base / "hard-link")
-    os.link(hardlink / record, base / "external")
+    linked_record, external = hardlink / record, base / "external"
+    os.link(linked_record, external)
+    before_link = linked_record.stat()
     refuse(candidate, hardlink, "hard-linked")
+    after_link, after_external = linked_record.stat(), external.stat()
+    require((after_link.st_dev, after_link.st_ino, after_link.st_nlink)
+            == (before_link.st_dev, before_link.st_ino, before_link.st_nlink)
+            == (after_external.st_dev, after_external.st_ino, after_external.st_nlink),
+            "hard-link refusal changed source inode or link topology")
     missing = shutil.copytree(source, base / "missing-lock")
     (missing / ".stow.lock").unlink()
     refuse(candidate, missing, "lock")

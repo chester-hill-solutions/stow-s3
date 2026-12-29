@@ -71,14 +71,19 @@ DATA = b"\x00\xffrelease-044\n" * 610
 SIZES = {"empty": 0, "k" * 129: 129, "k" * 1024: 1024}
 
 
+def ok(response):
+    require(response["ResponseMetadata"]["HTTPStatusCode"] == 200, "expected HTTP 200")
+    return response
+
+
 def write_fixture(client):
     for name in (BUCKET, "empty-bucket"):
-        client.create_bucket(Bucket=name)
-    put = client.put_object(Bucket=BUCKET, Key=KEY, Body=DATA, ContentType="application/x-stow",
-                            Metadata={"provenance": "release-044"}, ChecksumSHA256=checksum(DATA))
-    modified = client.head_object(Bucket=BUCKET, Key=KEY)["LastModified"]
+        ok(client.create_bucket(Bucket=name))
+    put = ok(client.put_object(Bucket=BUCKET, Key=KEY, Body=DATA, ContentType="application/x-stow",
+                            Metadata={"provenance": "release-044"}, ChecksumSHA256=checksum(DATA)))
+    modified = ok(client.head_object(Bucket=BUCKET, Key=KEY))["ResponseMetadata"]["HTTPHeaders"]["last-modified"]
     for name, size in SIZES.items():
-        client.put_object(Bucket=BUCKET, Key=name, Body=b"z" * size)
+        ok(client.put_object(Bucket=BUCKET, Key=name, Body=b"z" * size))
     upload = client.create_multipart_upload(Bucket=BUCKET, Key="pending", ContentType="text/plain",
                                              Metadata={"stage": "before"})
     pending = dict(Bucket=BUCKET, Key="pending", UploadId=upload["UploadId"])
@@ -88,8 +93,10 @@ def write_fixture(client):
 
 def verify(client, fixture, *, pending=True, complete=False):
     tag, modified, upload, part_tag = fixture
-    head = client.head_object(Bucket=BUCKET, Key=KEY, ChecksumMode="ENABLED")
-    for field, expected in {"ETag": tag, "LastModified": modified, "ContentType": "application/x-stow",
+    head = ok(client.head_object(Bucket=BUCKET, Key=KEY, ChecksumMode="ENABLED"))
+    require(modified and head["ResponseMetadata"]["HTTPHeaders"]["last-modified"] == modified,
+            "changed Last-Modified header")
+    for field, expected in {"ETag": tag, "ContentType": "application/x-stow",
                             "Metadata": {"provenance": "release-044"}, "ChecksumSHA256": checksum(DATA)}.items():
         require(expected and head[field] == expected, f"changed {field}: {head.get(field)}")
     require(get(client, KEY, IfMatch=tag)[0] == DATA, "changed payload")
@@ -97,9 +104,9 @@ def verify(client, fixture, *, pending=True, complete=False):
     get(client, KEY, IfMatch='"unrelated"', status=412)
     data, reply = get(client, KEY, Range="bytes=17-58", status=206)
     require(data == DATA[17:59] and reply["ContentRange"] == f"bytes 17-58/{len(DATA)}", "bad range")
-    client.head_bucket(Bucket="empty-bucket")
-    listing = client.list_objects_v2(Bucket=BUCKET, Prefix="nested/")
-    require(listing["KeyCount"] == 1 and listing["Contents"][0]["Key"] == KEY, "wrong listing")
+    ok(client.head_bucket(Bucket="empty-bucket"))
+    listing = ok(client.list_objects_v2(Bucket=BUCKET, Prefix="nested/"))
+    require(listing["KeyCount"] == 1 and [item["Key"] for item in listing["Contents"]] == [KEY], "wrong listing")
     for name, size in SIZES.items():
         require(get(client, name)[0] == b"z" * size, f"changed key length {size}")
     if pending:
@@ -141,7 +148,7 @@ def released_store(candidate, previous, rc4, base):
     require(snapshot(target) == published, "retry or downgrade altered destination")
     with store(candidate, target) as client:
         verify(client, fixture, complete=True)
-        client.put_object(Bucket=BUCKET, Key="after", Body=b"new write")
+        ok(client.put_object(Bucket=BUCKET, Key="after", Body=b"new write"))
     with store(candidate, target) as client:
         verify(client, fixture, pending=False)
         body, response = get(client, "pending")
@@ -158,8 +165,8 @@ def released_store(candidate, previous, rc4, base):
 def downgrade(candidate, previous, rc4, base):
     original = base / "rc4"
     with store(rc4, original) as client:
-        client.create_bucket(Bucket=BUCKET)
-        client.put_object(Bucket=BUCKET, Key=KEY, Body=b"rc4")
+        ok(client.create_bucket(Bucket=BUCKET))
+        ok(client.put_object(Bucket=BUCKET, Key=KEY, Body=b"rc4"))
     mixed = shutil.copytree(original, base / "mixed")
     with store(previous, mixed) as client:
         get(client, KEY, status=404)
@@ -169,7 +176,10 @@ def downgrade(candidate, previous, rc4, base):
     require(snapshot(mixed) == before, "mixed store changed")
     with store(candidate, original) as client:
         require(get(client, KEY)[0] == b"rc4", "RC4 data changed")
+    before = snapshot(original)
     refuse_serve(previous, original, "buckets")
+    require(snapshot(original) == before, "downgrade refusal changed upgraded store")
+
 
 def composite(candidate, previous, base):
     original = base / "original"

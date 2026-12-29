@@ -44,17 +44,14 @@ async function assertRefusalTotal(client: S3Client, testCase: CorpusCase): Promi
     Bucket: testCase.bucket,
     Key: testCase.key,
   }));
+  assert.equal(head.$metadata.httpStatusCode, 200);
   const want = contentRangeTotal(testCase.expect.contentRange);
+  assert.ok(Number.isSafeInteger(want), "missing refusal total");
   assert.equal(head.ContentLength, want, "a 416 must report the real object size");
 }
 
-// contentRangeTotal pulls the object size out of a Content-Range value, accepting
-// both the satisfied form (bytes 0-4/10) and the refusal form
-// (bytes-star-slash-10).
+// A refusal states the entire size as bytes */N.
 function contentRangeTotal(contentRange: string | undefined): number | undefined {
-  if (!contentRange) return undefined;
-  const slash = contentRange.lastIndexOf("/");
-  if (slash < 0) return undefined;
-  const total = Number.parseInt(contentRange.slice(slash + 1), 10);
-  return Number.isNaN(total) ? undefined : total;
+  const match = /^bytes \*\/(\d+)$/.exec(contentRange ?? "");
+  return match ? Number(match[1]) : undefined;
 }

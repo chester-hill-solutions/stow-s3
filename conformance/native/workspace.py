@@ -11,7 +11,11 @@ from native_process import child_env, running
 from registry import REGISTRY_DIR_VERBS
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "packages/stow-s3-py/tests"))
-import workspace_contract as contract  # noqa: E402
+try:
+    import workspace_contract as contract
+finally:
+    # The SDK also has a test_workspace.py; do not shadow native discovery.
+    sys.path.pop(0)
 
 
 def argv(run, step):
@@ -58,6 +62,11 @@ def result(run, step, response):
     document = json.loads(raw or "{}")
     if not isinstance(document, dict):
         raise contract.ContractError("expected a JSON object on stdout")
+    if step.get("expect", {}).get("registry_dir", {}).get("underWork"):
+        registry = Path(document["registry_dir"])
+        if (not registry.is_absolute() or not registry.is_dir()
+                or run.work.resolve() not in registry.resolve(strict=True).parents):
+            raise contract.ContractError("registry escaped the private workspace")
     return document
 
 
@@ -77,8 +86,13 @@ def invoke(binary, run, step):
 
 def check_workspace(binary):
     scenario = contract.load_contract()
-    if not scenario.get("steps"):
-        raise contract.ContractError("empty workspace contract")
+    steps = scenario["steps"]
+    if len({step["id"] for step in steps}) != len(steps) or len(steps) < 31:
+        raise contract.ContractError("duplicate or missing workspace steps")
+    if sum(step.get("fail") is not None for step in steps) < 5:
+        raise contract.ContractError("missing required workspace refusals")
+    if any(not step.get("expect") and "fail" not in step and step["verb"] != "noop" for step in steps):
+        raise contract.ContractError("workspace step declares no expectations")
     problems = contract.run_contract(scenario, invoke=partial(invoke, binary.resolve()))
     if problems:
         raise contract.ContractError("\n".join(map(str, problems)))

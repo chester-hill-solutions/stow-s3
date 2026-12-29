@@ -23,3 +23,12 @@ class AdmissionTests(unittest.TestCase):
         with patch("admission.wire", return_value=nullcontext((None, None, Response(503, {}, b"")))):
             with self.assertRaisesRegex(AssertionError, "expected SlowDown"):
                 await_admission("unused", None)
+
+    def test_health_waits_through_valid_slow_down_then_accepts(self):
+        replies = [
+            Response(503, {"retry-after": "1"}, b"<Code>SlowDown</Code>"),
+            Response(200, {}, b"ok"),
+        ]
+        with patch("admission.wire", side_effect=lambda *args, **kwargs: nullcontext((None, None, replies.pop(0)))) as wire:
+            await_admission("unused", None)
+        self.assertEqual(wire.call_count, 2)

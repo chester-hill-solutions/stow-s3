@@ -41,6 +41,7 @@ export async function runSignedRequest(client: S3Client, testCase: CorpusCase): 
   if (testCase.method === "GET" && response.status === 200) assert.equal(response.body, testCase.expect.body);
   if (testCase.method === "PUT" && response.status === 200) {
     const object = await client.send(new GetObjectCommand({ Bucket: testCase.bucket, Key: testCase.key }));
+    assert.equal(object.$metadata.httpStatusCode, 200);
     assert.equal(await object.Body?.transformToString(), testCase.expect.body);
   }
 }

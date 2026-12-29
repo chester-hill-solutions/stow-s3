@@ -312,7 +312,7 @@ def _run_case(binary: Path, name: str, shards: str, exit_mode: str) -> None:
                             raise AssertionError(f"blocked GET did not finish after upstream release: {outcome!r}")
                         result = client.get_object(Bucket=_BUCKET, Key=_KEY)
                         try:
-                            if result["Body"].read() != b"value":
+                            if result["ResponseMetadata"]["HTTPStatusCode"] != 200 or result["Body"].read() != b"value":
                                 raise AssertionError("post-release GET returned incorrect bytes")
                         finally:
                             result["Body"].close()

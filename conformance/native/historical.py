@@ -31,8 +31,11 @@ def read_rc4(candidate, rc4, base):
     (root / "note.txt").chmod(0o640)
     (root / ".env").write_text("excluded secret")
     capture = run(rc4, "workspace", "checkpoint", "--id", wid, "--registry-dir", registry, home=base)
+    checkpoint_id = json.loads(capture)["checkpoint_id"]
+    if not checkpoint_id:
+        raise AssertionError("missing RC4 checkpoint ID")
     restored = base / "restored"
-    run(candidate, "workspace", "restore", "--checkpoint-id", json.loads(capture)["checkpoint_id"],
+    run(candidate, "workspace", "restore", "--checkpoint-id", checkpoint_id,
         "--registry-dir", registry, "--root", restored, home=base)
     note = restored / "note.txt"
     if (note.read_bytes() != b"existing RC4 checkpoint" or note.stat().st_mode & 0o777 != 0o640
@@ -70,6 +73,8 @@ def recovery(candidate, previous, rc4, base):
         adopt = ["workspace", "adopt", "--registry-dir", work / "separate", "--root", work / "adopted",
                  "--handoff", ref, "--expect-sha256"]
         run(previous, *adopt, "0" * 64, refusal="", home=base)
+        if os.path.lexists(work / "adopted"):
+            raise AssertionError("wrong handoff digest created destination")
         run(previous, *adopt, hashlib.sha256(archive.read_bytes()).hexdigest(), home=base)
         check_files(work / "adopted")
     if before != snapshot(checkpoint):
@@ -110,7 +115,7 @@ def main():
     candidate, previous, rc4 = [p.resolve(strict=True) for p in (args.candidate, args.previous, args.rc4)]
     with tempfile.TemporaryDirectory() as directory:
         for binary, version in [(previous, "0.4.4"), (rc4, "0.5.0-rc.4")]:
-            if run(binary, "--version", home=Path(directory)).strip() != "stow-s3 " + version:
+            if run(binary, "--version", home=Path(directory)) != f"stow-s3 {version}\n":
                 raise AssertionError(f"expected {version} reader")
     for name, (check, inputs) in cases(candidate, previous, rc4).items():
         print("RUN", name, flush=True)

@@ -38,11 +38,31 @@ import type {
 
 type CorpusBackend = "filesystem" | "memory";
 
-export async function runSharedCorpus(backend: CorpusBackend): Promise<void> {
+export interface CorpusRunSummary {
+  cases: number;
+  expectedErrors: number;
+  operations: Record<string, number>;
+}
+
+export async function runSharedCorpus(backend: CorpusBackend): Promise<CorpusRunSummary> {
   const corpus = await loadCorpus();
+  const operations: Record<string, number> = {};
+  let expectedErrors = 0;
   for (const testCase of corpus.cases) {
-    await runCorpusCase(testCase, backend);
+    operations[testCase.operation] = (operations[testCase.operation] ?? 0) + 1;
+    if (testCase.expect.status >= 400) expectedErrors += 1;
+    try {
+      await runCorpusCase(testCase, backend);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(
+        `corpus case ${testCase.id} (${testCase.operation}, expected HTTP ${testCase.expect.status}` +
+          `${testCase.expect.errorCode ? ` ${testCase.expect.errorCode}` : ""}): ${detail}`,
+        { cause: error },
+      );
+    }
   }
+  return { cases: corpus.cases.length, expectedErrors, operations };
 }
 
 async function loadCorpus(): Promise<Corpus> {

@@ -19,9 +19,22 @@ def command(binary, *args, refuse=False):
 
 
 def snapshot(directory):
-    return {item.relative_to(directory): (item.lstat().st_mode,
-            item.readlink() if item.is_symlink() else item.read_bytes() if item.is_file() else None)
-            for item in [directory, *directory.rglob("*")]}
+    """Record the full tree without loading potentially large files into memory."""
+    result = {}
+    for item in [directory, *directory.rglob("*")]:
+        mode = item.lstat().st_mode
+        if item.is_symlink():
+            content = ("symlink", item.readlink())
+        elif item.is_file():
+            digest = hashlib.sha256()
+            with item.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+            content = ("file", digest.digest())
+        else:
+            content = None
+        result[item.relative_to(directory)] = (mode, content)
+    return result
 
 
 def unchanged(binary, directory, *args):

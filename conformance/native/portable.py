@@ -6,6 +6,7 @@ import stat
 from contextlib import contextmanager
 from pathlib import Path
 
+from checkpoints import snapshot
 from listeners import prepare_workspace
 from native_process import run, running
 from stores import get, require, s3_client
@@ -43,6 +44,7 @@ def permissions(candidate, previous, base):
     capture = run(candidate, "workspace", "checkpoint", "--id", wid, "--registry-dir", registry,
                   "--request-key", "permission-compat", "--timeout", "5s", "--portable", home=base)
     ident = json.loads(capture)["result"]["checkpoint"]["id"]
+    require(ident, "missing permission checkpoint ID")
     checkpoint = registry / "checkpoints" / ident
     restored = check_modes(previous, registry, ident, base)
     require((checkpoint / "receipt.json").is_file(), "missing checkpoint receipt")
@@ -109,13 +111,18 @@ def round_trip(candidate, previous, base):
             check_modes(previous, remote, ident, base)
     destination = base / "restored"
     restored = cli("restore", "--checkpoint-id", ident, "--registry-dir", remote, "--root", destination)
-    require(Path(restored["working_directory"]) == destination / "repo", "wrong working directory")
+    require(restored["workspace_id"], "missing restored workspace ID")
+    reopened = cli("resume", "--registry-dir", remote, "--id", restored["workspace_id"])
+    require(reopened["workspace_id"] == restored["workspace_id"]
+            and Path(reopened["working_directory"]) == Path(restored["working_directory"]) == destination / "repo",
+            "restore and resume disagree about the working directory")
     with workspace(candidate, restored["workspace_id"], remote) as client:
         for (bucket, key), expected in OBJECTS.items():
             body, obj = get(client, key, bucket=bucket)
             require(body == expected and obj["ContentType"] == "application/custom"
                     and obj["Metadata"]["project"] == "stow", f"restored object changed: {bucket}/{key}")
-        require(len(client.list_buckets()["Buckets"]) == 3, "missing restored bucket")
+        buckets = sorted(item["Name"] for item in client.list_buckets()["Buckets"])
+        require(buckets == ["empty-bucket", "primary", "secondary"], "wrong restored buckets")
     require(stat.S_IMODE((destination / "normal.txt").stat().st_mode) == 0o660, "wrong restored mode")
 
 def delta_integrity(candidate, previous, base):
@@ -179,8 +186,9 @@ def delta_integrity(candidate, previous, base):
     replace_with_link(checkpoints / target / "files/seed.txt")
     delta.unlink()
     cli(*create, refuse=True)
+    require(not delta.is_symlink() and not delta.exists(), "failed delta published output")
     delta.write_bytes(raw)
     replace_with_link(checkpoints / original / "files/same")
-    before = set(checkpoints.iterdir())
+    before = snapshot(checkpoints)
     apply(original, refuse=True)
-    require(before == set(checkpoints.iterdir()), "failed apply left a partial checkpoint")
+    require(before == snapshot(checkpoints), "failed apply changed checkpoints")
