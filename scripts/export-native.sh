@@ -19,6 +19,7 @@ elif [[ $# == 1 && $1 == /* ]]; then
   git archive HEAD -- . ':(glob,exclude)**/*.go' ':(glob,exclude)**/.go-version' \
     ':(glob,exclude)**/go.mod' ':(glob,exclude)**/go.sum' \
     ':(glob,exclude)**/go.work' ':(glob,exclude)**/go.work.sum' | tar -xf - -C "$1"
+  git ls-tree -rz --name-only HEAD -- blood > "$1/.native-blood-files"
   check_tree "$1"
 else
   echo "usage: $0 /new/export/path | --check directory" >&2

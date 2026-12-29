@@ -23,6 +23,10 @@ uv pip install --no-config --python "$RUNNER_TEMP/env/bin/python" --require-hash
   --only-binary :all: -r conformance/native/parity-requirements.txt
 scripts/export-native.sh --check "$RUNNER_TEMP"
 make build blood-app-plain blood-build
+scripts/check-native-abi.sh --built | tee "$RUNNER_TEMP/abi.log"
+sha256sum "$(pwd -P)/blood/target/"{libstow_blood.a,stow_blood.h} | cmp - <(head -2 "$RUNNER_TEMP/abi.log")
+test "$(grep -c '^PASS ' "$RUNNER_TEMP/abi.log")" = 14
+test "$(tail -1 "$RUNNER_TEMP/abi.log")" = "== Native ABI fixtures passed: --built 14"
 scripts/export-native.sh --check .
 "$RUNNER_TEMP/env/bin/python" -B conformance/native/ci.py
 BUILD

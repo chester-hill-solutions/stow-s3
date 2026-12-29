@@ -2,130 +2,131 @@
 set -Eeuo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
-BRIDGE_DIR="$ROOT/internal/storage/blood"
-FIXTURE_DIR="$BRIDGE_DIR/testdata"
+BRIDGE="$ROOT/internal/storage/blood"
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/stow-native-abi.XXXXXX")
-cleanup() { rm -rf "$TMP"; }
-trap cleanup EXIT
+trap 'rm -rf "$TMP"' EXIT
+fail() { echo "check-native-abi: $*" >&2; exit 1; }
 
-fail() {
-  printf 'check-native-abi: %s\n' "$*" >&2
-  exit 1
-}
+# --built leaves revisions.c to the native lifecycle gate, which also uses
+# its executable for the plain-store exchange. Go selects one suite at a time.
+suite=${1---private}
+case "$suite" in
+  --private) expected=15 ;;
+  --built) expected=14 ;;
+  --retaining) expected=2 ;;
+  --compatibility) expected=10 ;;
+  *) fail "unknown suite: $suite" ;;
+esac
+[[ $# -le 1 ]] || fail "unexpected arguments"
+legacy=${STOW_BLOOD_LEGACY_ARCHIVE:-}
+target="$ROOT/blood/target"
+mkdir "$TMP/frozen"
+# Quoted includes search the source's own directory first. Isolate both
+# fixtures and bridge.h from any stray stow_blood.h in the checkout.
+cp "$BRIDGE/bridge.h" "$BRIDGE/testdata/"{compatibility,retaining,revisions}.c "$TMP/"
+cp "$BRIDGE/testdata/legacy.h" "$TMP/frozen/stow_blood.h"
 
-for tool in git cc ar patch tar; do
-  command -v "$tool" >/dev/null 2>&1 || fail "required tool not found: $tool"
-done
-for file in bridge.h testdata/retaining.c testdata/revisions.c testdata/compatibility.c testdata/legacy.h testdata/trap.patch; do
-  [[ -f "$BRIDGE_DIR/$file" ]] || fail "required fixture is missing: internal/storage/blood/$file"
-done
-
-BLOOD_REQUEST=${BLOOD:-blood}
-if [[ "$BLOOD_REQUEST" == */* ]]; then
-  [[ -x "$BLOOD_REQUEST" && ! -d "$BLOOD_REQUEST" ]] || fail "BLOOD is not an executable file: $BLOOD_REQUEST"
-  BLOOD_BIN=$(cd "$(dirname "$BLOOD_REQUEST")" && pwd -P)/$(basename "$BLOOD_REQUEST")
-else
-  BLOOD_BIN=$(command -v "$BLOOD_REQUEST") || fail "Blood compiler not found: $BLOOD_REQUEST (set BLOOD to its path)"
-fi
-
-LEGACY_ARCHIVE=
-if [[ -n ${STOW_BLOOD_LEGACY_ARCHIVE:-} ]]; then
-  LEGACY_ARCHIVE=$STOW_BLOOD_LEGACY_ARCHIVE
-  if [[ "$LEGACY_ARCHIVE" != /* ]]; then
-    LEGACY_ARCHIVE=$(cd "$(dirname "$LEGACY_ARCHIVE")" && pwd -P)/$(basename "$LEGACY_ARCHIVE")
-  fi
-  [[ -f "$LEGACY_ARCHIVE" ]] || fail "STOW_BLOOD_LEGACY_ARCHIVE is not a regular file: $LEGACY_ARCHIVE"
-  ar t "$LEGACY_ARCHIVE" >/dev/null || fail "STOW_BLOOD_LEGACY_ARCHIVE is not a readable archive: $LEGACY_ARCHIVE"
-fi
-
-copy_tracked_blood_source() {
+build() {
   local source=$1
-  mkdir -p "$source"
-  (cd "$ROOT" && git ls-files -z -- blood | tar -cf - --null -T -) | tar -xf - -C "$source"
-  [[ -f "$source/blood/package.lock" ]] || fail "tracked Blood package.lock is missing"
-  [[ -f "$source/blood/cabi/abi.blood" ]] || fail "tracked Blood C ABI source is missing"
-}
-
-build_archive() {
-  local source=$1 output=$2
-  mkdir -p "$source/blood/target"
+  mkdir "$source"
+  # The filtered export records its committed paths before dropping Git.
+  (cd "$ROOT"
+   if [[ -e .git ]]; then git ls-files -z -- blood; else cat .native-blood-files; fi |
+     tar -cf - --no-recursion --null -T -) | tar -xf - -C "$source"
   (
     cd "$source/blood"
-    "$BLOOD_BIN" build stow_cabi --emit staticlib \
-      --emit-header target/stow_blood.h -o target/libstow_blood.a
+    [[ -f package.lock && -f cabi/abi.blood && -f cabi/budget.c ]] || fail "missing ABI inputs"
+    [[ -z $(find . -type l -print -quit) ]] || fail "unexpected link in private sources"
+    mkdir target
+    if [[ $source == "$TMP/trap" ]]; then
+      patch -s -p2 < "$BRIDGE/testdata/trap.patch"
+    fi
+    "$compiler" build stow_cabi --emit staticlib --emit-header target/stow_blood.h -o target/libstow_blood.a
   )
-  [[ -f "$source/blood/target/stow_blood.h" && -f "$source/blood/target/libstow_blood.a" ]] ||
-    fail "Blood did not produce the requested static archive and header"
-  cp -p "$source/blood/target/libstow_blood.a" "$output"
 }
 
-run_fixture() {
-  local name=$1 source=$2 headers=$3 archive=$4 needs_data=$5
-  shift 5
-  local executable="$TMP/bin/$name"
-  mkdir -p "$(dirname "$executable")"
-  printf '== %s\n' "$name"
-  local -a args=("-I$BRIDGE_DIR" "-I$headers" "$@" "$FIXTURE_DIR/$source" "$archive" -o "$executable")
-  if [[ $(uname -s) == Linux ]]; then
-    args+=(-lpthread -ldl -lm)
-  fi
+if [[ $suite == --private || $suite == --built ]]; then
+  compiler=$(command -v "${BLOOD:-blood}") || fail "Blood compiler not found"
+  [[ $compiler == /* ]] || compiler="$PWD/$compiler"
+fi
+if [[ $suite == --private ]]; then
+  build "$TMP/normal"
+  target="$TMP/normal/blood/target"
+fi
+archive="$target/libstow_blood.a"
+generated="$target/stow_blood.h"
+frozen="$TMP/frozen/stow_blood.h"
+grep -q 'stow_blood_open_retaining(' "$generated" || fail "missing current declarations"
+if grep -q 'stow_blood_open_retaining(' "$frozen"; then fail "expected frozen ABI 1 header"; fi
+inputs=("$archive" "$generated" "$frozen" "$TMP/bridge.h")
+if [[ -n $legacy && $suite != --retaining ]]; then
+  ar t "$legacy" >/dev/null || fail "invalid legacy archive"
+  inputs+=("$legacy")
+  expected=$((expected + 2))
+fi
+for file in "${inputs[@]}"; do
+  [[ -f $file && -s $file && ! -L $file ]] || fail "invalid input: $file"
+done
+hash=(sha256sum)
+if ! command -v sha256sum >/dev/null; then hash=(shasum -a 256); fi
+"${hash[@]}" "${inputs[@]}" > "$TMP/inputs"
+[[ -s "$TMP/inputs" ]] || fail "missing input hashes"
+cat "$TMP/inputs"
+
+count=0
+run() {
+  local name=$1 fixture=$2 headers=$3 library=$4 result
+  shift 4
+  local -a args=("-I$TMP" "-I$headers" "$@" "$TMP/$fixture.c" "$library" -o "$TMP/$name")
+  if [[ $(uname -s) == Linux ]]; then args+=(-lpthread -ldl -lm); fi
+  [[ ! -e "$TMP/$name" ]] || fail "duplicate fixture: $name"
   cc "${args[@]}"
-  if [[ "$needs_data" == yes ]]; then
-    mkdir -p "$TMP/data/$name"
-    "$executable" "$TMP/data/$name"
-  else
-    "$executable"
-  fi
+  mkdir "$TMP/$name.data"
+  result=$("$TMP/$name" "$TMP/$name.data")
+  [[ $result == "$fixture OK" ]] || fail "missing receipt: $name"
+  echo "PASS $name"
+  count=$((count + 1))
 }
 
-printf '== Preparing private copy of tracked Blood sources\n'
-NORMAL_SOURCE="$TMP/normal-source"
-copy_tracked_blood_source "$NORMAL_SOURCE"
-NORMAL_ARCHIVE="$TMP/libstow_blood-normal.a"
-printf '== Building NORMAL private archive\n'
-build_archive "$NORMAL_SOURCE" "$NORMAL_ARCHIVE"
+retaining() {
+  local dir=$1 label=$2 opt
+  shift 2
+  for opt in -O0 -O2; do
+    run "$label$opt" retaining "$dir" "$dir/libstow_blood.a" "$opt" "$@"
+  done
+}
 
-run_fixture retaining-O0 retaining.c "$NORMAL_SOURCE/blood/target" "$NORMAL_ARCHIVE" no -O0
-run_fixture retaining-O2 retaining.c "$NORMAL_SOURCE/blood/target" "$NORMAL_ARCHIVE" no -O2
-
-run_fixture revisions-O2 revisions.c "$NORMAL_SOURCE/blood/target" "$NORMAL_ARCHIVE" yes -O2
-
-LEGACY_HEADERS="$TMP/legacy-headers"
-mkdir -p "$LEGACY_HEADERS"
-cp -p "$FIXTURE_DIR/legacy.h" "$LEGACY_HEADERS/stow_blood.h"
-run_fixture compatibility-legacy-caller-O0 compatibility.c "$LEGACY_HEADERS" "$NORMAL_ARCHIVE" no -O0
-run_fixture compatibility-current-open-only-O2 compatibility.c "$LEGACY_HEADERS" "$NORMAL_ARCHIVE" no -O2 -DCURRENT_CALLER -DOPEN_ONLY
-
-if [[ -n "$LEGACY_ARCHIVE" ]]; then
-  run_fixture compatibility-real-legacy-generated-header-O2 compatibility.c "$NORMAL_SOURCE/blood/target" "$LEGACY_ARCHIVE" no -O2 -DCURRENT_CALLER
-  run_fixture compatibility-real-legacy-frozen-header-O2 compatibility.c "$LEGACY_HEADERS" "$LEGACY_ARCHIVE" no -O2 -DCURRENT_CALLER
+if [[ $suite == --retaining && ${STOW_ABI_TRAP_FIXTURE:-} == 1 ]]; then
+  retaining "$target" retaining-trap -DSTOW_TRAP_FIXTURE
+elif [[ $suite != --compatibility ]]; then
+  retaining "$target" retaining
+fi
+if [[ $suite == --private ]]; then
+  run revisions-O2 revisions "$target" "$archive" -O2
 fi
 
-for mode in LEGACY_ONLY CLEANUP_TRAP; do
-  for optimization in -O0 -O2; do
-    label=$(printf '%s' "$mode" | tr '[:upper:]' '[:lower:]')-${optimization#-}
-    object="$TMP/$label.o"
-    archive="$TMP/$label.a"
-    printf '== Building synthetic legacy archive %s\n' "$label"
-    cc "$optimization" "-I$LEGACY_HEADERS" -DLEGACY_LIBRARY "-D$mode" \
-      -c "$FIXTURE_DIR/compatibility.c" -o "$object"
-    ar rcs "$archive" "$object"
-    run_fixture "compatibility-current-$label-frozen-header" compatibility.c "$LEGACY_HEADERS" "$archive" no \
-      "$optimization" -DCURRENT_CALLER "-D$mode"
-    run_fixture "compatibility-current-$label-generated-header" compatibility.c "$NORMAL_SOURCE/blood/target" "$archive" no \
-      "$optimization" -DCURRENT_CALLER "-D$mode"
+if [[ $suite != --retaining ]]; then
+  run compatibility-legacy-caller-O0 compatibility "$TMP/frozen" "$archive" -O0
+  run compatibility-current-open-only-O2 compatibility "$TMP/frozen" "$archive" -O2 -DCURRENT_CALLER -DOPEN_ONLY
+  if [[ -n $legacy ]]; then
+    run compatibility-real-legacy-generated-header-O2 compatibility "$target" "$legacy" -O2 -DCURRENT_CALLER
+    run compatibility-real-legacy-frozen-header-O2 compatibility "$TMP/frozen" "$legacy" -O2 -DCURRENT_CALLER
+  fi
+  for mode in LEGACY_ONLY CLEANUP_TRAP; do
+    for opt in -O0 -O2; do
+      label="$mode$opt"
+      cc "$opt" "-I$TMP/frozen" -DLEGACY_LIBRARY "-D$mode" -c "$TMP/compatibility.c" -o "$TMP/$label.o"
+      ar rcs "$TMP/$label.a" "$TMP/$label.o"
+      run "$label-frozen" compatibility "$TMP/frozen" "$TMP/$label.a" "$opt" -DCURRENT_CALLER "-D$mode"
+      run "$label-generated" compatibility "$target" "$TMP/$label.a" "$opt" -DCURRENT_CALLER "-D$mode"
+    done
   done
-done
+fi
 
-TRAP_SOURCE="$TMP/trap-source"
-printf '== Preparing private trap fixture source\n'
-cp -R "$NORMAL_SOURCE" "$TRAP_SOURCE"
-rm -r "$TRAP_SOURCE/blood/target"
-patch -s -p1 -d "$TRAP_SOURCE" < "$FIXTURE_DIR/trap.patch"
-TRAP_ARCHIVE="$TMP/libstow_blood-trap.a"
-printf '== Building separately patched private trap archive\n'
-build_archive "$TRAP_SOURCE" "$TRAP_ARCHIVE"
-run_fixture retaining-trap-O0 retaining.c "$TRAP_SOURCE/blood/target" "$TRAP_ARCHIVE" yes -O0 -DSTOW_TRAP_FIXTURE
-run_fixture retaining-trap-O2 retaining.c "$TRAP_SOURCE/blood/target" "$TRAP_ARCHIVE" yes -O2 -DSTOW_TRAP_FIXTURE
-
-printf '== Native ABI fixtures passed\n'
+if [[ $suite == --private || $suite == --built ]]; then
+  build "$TMP/trap"
+  retaining "$TMP/trap/blood/target" retaining-trap -DSTOW_TRAP_FIXTURE
+fi
+"${hash[@]}" "${inputs[@]}" | cmp - "$TMP/inputs"
+[[ $count == "$expected" ]] || fail "expected $expected fixtures, ran $count"
+echo "== Native ABI fixtures passed: $suite $count"

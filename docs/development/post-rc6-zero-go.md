@@ -107,7 +107,12 @@ node scripts/check-state-machines.mjs --typescript-only
 
 `rc5_archive` is the matching host's RC5 static library. Set `BLOOD` to the
 compiler path when it differs from the default. The ABI script builds private
-normal and trap archives. Omitting the legacy input skips real legacy linkage.
+normal and trap archives by default. Native Linux uses `--built` with the
+existing archive and generated header in `blood/target`; the lifecycle check
+owns the revisions executable. The filtered export includes a list of committed
+Blood paths for the private trap build. Go tests select `--retaining` and
+`--compatibility` against their existing build. Omitting the legacy input
+skips real legacy linkage.
 The independent documentation check carries forward the existing Go inventory
 entry. The SDK state-machine check allows no findings and cannot write a baseline.
 

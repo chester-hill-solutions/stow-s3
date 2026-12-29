@@ -13,7 +13,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 
@@ -49,35 +48,21 @@ func TestReplyRevision(t *testing.T) {
 	}
 }
 
-const replyTarget = "../../../blood/target/"
-
-func runReplyCommand(t *testing.T, name string, args ...string) {
+func replyFixtures(t *testing.T, suite string, count int) string {
 	t.Helper()
-	if out, err := exec.CommandContext(t.Context(), name, args...).CombinedOutput(); err != nil {
-		t.Fatalf("%s %v: %v: %s", name, args, err, out)
+	out, err := exec.CommandContext(t.Context(), "../../../scripts/check-native-abi.sh", suite).CombinedOutput()
+	want := fmt.Sprintf("== Native ABI fixtures passed: %s %d\n", suite, count)
+	if err != nil || bytes.Count(out, []byte("\nPASS ")) != count || !bytes.HasSuffix(out, []byte(want)) {
+		t.Fatalf("%s: %v\n%s", suite, err, out)
 	}
-}
-
-func runReplyFixture(t *testing.T, source, headers, archive string, flags ...string) {
-	t.Helper()
-	binary := filepath.Join(t.TempDir(), "fixture")
-	args := []string{"-I.", "-I" + headers}
-	args = append(args, flags...)
-	args = append(args, source, archive, "-o", binary)
-	if runtime.GOOS == "linux" {
-		args = append(args, "-lpthread", "-ldl", "-lm")
-	}
-	runReplyCommand(t, "cc", args...)
-	runReplyCommand(t, binary, t.TempDir())
+	return string(out)
 }
 
 func TestReplyABI(t *testing.T) {
-	var flags []string
 	if os.Getenv("STOW_ABI_TRAP_FIXTURE") == "1" {
 		checkTrappedStore(t)
-		flags = append(flags, "-DSTOW_TRAP_FIXTURE")
 	}
-	runReplyFixture(t, "testdata/retaining.c", replyTarget, replyTarget+"libstow_blood.a", flags...)
+	replyFixtures(t, "--retaining", 2)
 }
 
 // Only enable this against a private archive built after applying
@@ -115,29 +100,18 @@ func checkTrappedStore(t *testing.T) {
 }
 
 func TestReplyStaticCompatibility(t *testing.T) {
-	const source = "testdata/compatibility.c"
-	dir := t.TempDir()
-	header, err := os.ReadFile("testdata/legacy.h")
-	if err != nil {
-		t.Fatal(err)
+	count := 10
+	if os.Getenv("STOW_BLOOD_LEGACY_ARCHIVE") != "" {
+		count += 2
 	}
-	if err := os.WriteFile(filepath.Join(dir, "stow_blood.h"), header, 0600); err != nil {
-		t.Fatal(err)
-	}
-	runReplyFixture(t, source, dir, replyTarget+"libstow_blood.a")
-	runReplyFixture(t, source, dir, replyTarget+"libstow_blood.a", "-O2", "-DCURRENT_CALLER", "-DOPEN_ONLY")
-	if legacy := os.Getenv("STOW_BLOOD_LEGACY_ARCHIVE"); legacy != "" {
-		runReplyFixture(t, source, dir, legacy, "-O2", "-DCURRENT_CALLER")
-		runReplyFixture(t, source, replyTarget, legacy, "-O2", "-DCURRENT_CALLER")
-	}
+	out := replyFixtures(t, "--compatibility", count)
 	for _, mode := range []string{"LEGACY_ONLY", "CLEANUP_TRAP"} {
 		for _, opt := range []string{"-O0", "-O2"} {
 			t.Run(mode+"/"+opt, func(t *testing.T) {
-				base := filepath.Join(t.TempDir(), "legacy")
-				runReplyCommand(t, "cc", opt, "-I"+dir, "-DLEGACY_LIBRARY", "-D"+mode, "-c", source, "-o", base+".o")
-				runReplyCommand(t, "ar", "rcs", base+".a", base+".o")
-				for _, headers := range []string{dir, replyTarget} {
-					runReplyFixture(t, source, headers, base+".a", opt, "-DCURRENT_CALLER", "-D"+mode)
+				for _, header := range []string{"frozen", "generated"} {
+					if !strings.Contains(out, "PASS "+mode+opt+"-"+header+"\n") {
+						t.Fatalf("missing %s header result", header)
+					}
 				}
 			})
 		}
