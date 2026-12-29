@@ -64,3 +64,17 @@ def running(binary, args, *, workspace=False):
         yield ready
         if process.poll() is not None:
             raise RuntimeError("native server exited before interrupt")
+
+
+def run(binary, *args, refusal=None, home):
+    response = subprocess.run(
+        [binary, *args], timeout=30, env={**child_env(), "HOME": str(home),
+        "XDG_CONFIG_HOME": str(home / ".config"), "APPDATA": str(home / "AppData")},
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    if refusal is None:
+        if response.returncode:
+            raise AssertionError(f"{args}: {response.stdout}")
+    elif response.returncode <= 0 or refusal not in response.stdout:
+        raise AssertionError(f"{args}: expected refusal {refusal!r}, got {response.stdout}")
+    return response.stdout

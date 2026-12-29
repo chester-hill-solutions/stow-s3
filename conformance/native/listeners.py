@@ -10,14 +10,14 @@ from pathlib import Path
 from native_process import child_env, running
 
 
-def prepare_workspace(binary, base, destination="seed.txt", body="seed"):
+def prepare_workspace(binary, base, destination="seed.txt", body="seed", *, bucket="workspace", working=""):
     source = base / "seed.txt"
     source.write_text(body)
     manifest = base / "task.json"
     registry = base / "registry"
     manifest.write_text(json.dumps({
         "version": 1, "root": str(base / "workspace"), "registry_dir": str(registry),
-        "bucket": "workspace", "inputs": [{"source": str(source), "destination": destination}],
+        "bucket": bucket, "working_directory": working, "inputs": [{"source": str(source), "destination": destination}],
     }))
     prepared = subprocess.check_output(
         [binary, "workspace", "prepare", "--manifest", manifest], env=child_env(), timeout=10
