@@ -10,7 +10,8 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import call, patch
+from threading import get_ident
+from unittest.mock import patch
 
 from identity import ROOT
 from parity import stage
@@ -71,13 +72,31 @@ class QualificationTests(unittest.TestCase):
         import reader
 
         binary = Path("candidate")
-        with patch("reader.probe") as probe:
+
+        parent = get_ident()
+        writers = []
+
+        def record(*args, **kwargs):
+            writers.append(get_ident())
+            print(*args, **kwargs)
+
+        with (patch("reader.check") as check, patch("reader.print", record),
+              redirect_stdout(io.StringIO()) as output):
+            reader.probe(binary, "integrity")
             reader.expiry(binary)
-            self.assertCountEqual(probe.call_args_list,
-                                  [call(binary, "stdio")] * 3 + [call(binary, "http")])
-        with patch("reader.probe", side_effect=[None, None, None, TimeoutError()]):
+        self.assertCountEqual([c.args[2] for c in check.call_args_list], ["integrity", "http"] + ["stdio"] * 3)
+        self.assertEqual(writers, [parent] * 5)
+        self.assertEqual(output.getvalue().splitlines(), [
+            "verified reader integrity", "verified reader http", *(["verified reader stdio"] * 3)])
+
+        def fail_http(_, mode):
+            if mode == "http":
+                raise TimeoutError
+
+        with patch("reader.probe", fail_http), redirect_stdout(io.StringIO()) as output:
             with self.assertRaises(TimeoutError):
                 reader.expiry(binary)
+            self.assertEqual(output.getvalue(), "")
 
     def test_archive_identity_and_shipment_receipts_are_mandatory(self):
         from parity import run

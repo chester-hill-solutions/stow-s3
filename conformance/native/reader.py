@@ -8,6 +8,7 @@ import re
 import select
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -172,26 +173,28 @@ def check(binary, root, mode):
             command(binary, *cp.capture)
             run(binary, "workspace", "destroy", "--registry-dir", registry, "--id", wid,
                 home=root, refusal="live session")
-            print(f"reader {mode}: both leases held until {overview['expires_at']}", flush=True)
+            print(f"reader {mode}: both leases held until {overview['expires_at']}", file=sys.stderr, flush=True)
             time.sleep(max(0, expires + 2 - time.time()))
             leases(registry, wid, checkpoint, False)
             read("v1", refuse=True)
             with reader(binary, flags) as request:
                 require(read("files/YS50eHQ") == "saved", "fresh reader failed")
     leases(registry, wid, checkpoint, False)
-    print("verified reader", mode, flush=True)
 
 
 def probe(binary, mode):
     with tempfile.TemporaryDirectory() as tmp:
         check(binary, Path(tmp), mode)
+    if mode == "integrity":
+        print("verified reader integrity", flush=True)
 
 
 def expiry(binary):
     with ThreadPoolExecutor(4) as pool:
-        jobs = [pool.submit(probe, binary, m) for m in ("http", "stdio", "stdio", "stdio")]
-        for job in jobs:
+        jobs = [(mode, pool.submit(probe, binary, mode)) for mode in ("http", "stdio", "stdio", "stdio")]
+        for mode, job in jobs:
             job.result()
+            print(f"verified reader {mode}", flush=True)
 
 
 if __name__ == "__main__":
