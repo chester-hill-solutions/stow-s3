@@ -105,7 +105,7 @@ profile_accepts() {
 resolve() {
   local profile=${STOW_LIVE_PROFILE:-}
   local requested=${STOW_CONFORMANCE_REQUESTED_PROVIDER:-auto}
-  local dry_run require_configured actual
+  local dry_run require_configured actual native
   local missing=()
 
   case "$profile" in
@@ -118,6 +118,10 @@ resolve() {
   esac
   dry_run=$(parse_bool STOW_CONFORMANCE_DRY_RUN false)
   require_configured=$(parse_bool STOW_CONFORMANCE_REQUIRE_CONFIGURED false)
+  native=$(parse_bool STOW_CONFORMANCE_NATIVE_READBACK false)
+  if [[ $native == true && ( $requested == auto || $requested == cloudflare-r2-custom ) ]]; then
+    fail "native readback requires one explicitly selected provider"
+  fi
 
   if [[ $requested != auto && $requested != "$profile" ]]; then
     skip_profile profile-not-selected
@@ -156,7 +160,15 @@ resolve() {
 }
 
 run_test() {
+  local dry native scope
+  dry=$(parse_bool STOW_CONFORMANCE_DRY_RUN false)
+  native=$(parse_bool STOW_CONFORMANCE_NATIVE_READBACK false)
+  export STOW_CONFORMANCE_DRY_RUN=$dry STOW_CONFORMANCE_NATIVE_READBACK=$native
   export STOW_CONFORMANCE_UPSTREAM=1
+  if [[ $dry == true ]]; then
+    go test ./conformance -run '^TestUpstreamRunThrough$' -count=1 -v
+    return
+  fi
   # resolve classifies the provider in a different process and reports it through
   # $GITHUB_OUTPUT, which does not exist outside CI — so the documented local
   # invocation could never satisfy the requirement it printed. Derive it here, and
@@ -174,7 +186,20 @@ run_test() {
     STOW_CONFORMANCE_PROVIDER=$actual
     export STOW_CONFORMANCE_PROVIDER
   fi
-  go test ./conformance -run '^TestUpstreamRunThrough$' -count=1 -v
+  [[ $(parse_bool STOW_CONFORMANCE_DISPOSABLE false) == true ]] ||
+    fail "STOW_CONFORMANCE_DISPOSABLE=1 is required for live conformance"
+  scope=go-mirror
+  if [[ $native == true ]]; then
+    [[ $(classify_endpoint "${STOW_ENDPOINT:-}") == "$STOW_CONFORMANCE_PROVIDER" ]] ||
+      fail "native readback requires the matching endpoint profile"
+    scope=go-mirror-native-readback
+  fi
+  # A skipped or missing test can also exit zero. Only attest an actual pass,
+  # including cleanup. Do not forward provider errors or object data into CI.
+  go test ./conformance -run '^TestUpstreamRunThrough$' -count=1 -v |
+    awk '/^--- PASS: TestUpstreamRunThrough / {passed=1} END {exit !passed}' ||
+    fail "single-object conformance did not pass; verify ownership before cleanup"
+  emit executed "$scope"
 }
 
 main() {
