@@ -198,6 +198,15 @@ and additional probes with one installation. The command requires the exact
 archive, version, platform and extracted runner inputs. The existing consumer
 step keeps its original archive scope.
 
+Linux amd64 testbox job `job-chr0rv6w` closed the M3 admission gap at
+`35cd90ff`. It ran the private-cache script against the exact candidate and
+published controls with a read-only SDK. All 30 names matched consumer
+162683338857, including invalid filenames. The inherited cache path stayed
+absent and staging was removed. In the same job three stdio readers and one
+HTTP reader reached real idle expiry, released both leases, refused expired
+reads and allowed fresh reads. See `@blob:m4-linux-cache-expiry`. This
+execution is separate from the earlier queue timeouts.
+
 ### What a consumer can rely on so far
 
 | Need | Demonstrated on disposable data | Remaining gap |

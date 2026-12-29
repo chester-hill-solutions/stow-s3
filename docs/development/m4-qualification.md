@@ -23,7 +23,8 @@ With no arguments the existing consumer step runs the archive checks only.
 `--qualify` adds a mandatory second stage after successful archive checks.
 The additional argument must be an absolute archive path. The launcher
 checks executable bytes, pinned reader checksum files, execute permissions
-and doctor identity. Recheck all three digests before reporting success.
+and doctor identity. It rechecks permissions and all three digests after each
+stage, before starting the next stage or reporting success.
 Matching a candidate to its archive does not authenticate that archive's
 provenance; the RC6 evidence comparison uses the frozen manifest pins.
 
@@ -32,13 +33,17 @@ provenance; the RC6 evidence comparison uses the frozen manifest pins.
 Require exit 0 and both accounting lines. Archive validation uses the live
 release selectors and historical discovery, currently 30 names. Preserve
 the sole Darwin fixture waiver. The 15 additional groups require a RUN and
-PASS for every name, with no waivers. Reader expiry must report three stdio
+PASS for every name, with no waivers. The verifier also compares 26 variant
+receipts, including the seven editor outcomes, both TLS slot counts, three
+pipeline modes and both multipart backends. Reader expiry must report three stdio
 completions and one HTTP completion after their real deadlines. Each reader
 has its own temporary workspace. No time compression or opt-out applies.
 
 The doctor has a 20-second limit. The archive and safety stages have separate
 1,200- and 600-second limits. The safety stage includes one concurrent
-five-minute expiry wait. A stage timeout kills its process group. Treat
+five-minute expiry wait. A stage timeout or SIGTERM to the Python supervisor
+kills the active process group. Both stages use its disposable temporary
+directory, so cleanup also covers interrupted fixtures. Treat
 partial output, a missing result, or a failed cleanup as failure. Keep the
 first failure and its input identities. The additional probes do not replace
 the release workflow, installed-package checks, ABI tests or coverage gates.
@@ -71,3 +76,26 @@ Reader reference: `blood_checkpoint_reader_test.go`. Pipelined and TLS
 reference: `blood_response_admission_test.go`. Multipart reference:
 `blood_storage_quota_test.go`. These are external behavior checks against
 the extracted executable. They do not establish Go client API equivalence.
+
+## Behaviors that distinguish the probes
+
+- The deadline test checks that the admission file does not exist after each
+  refused request. The control must both read the file and leave evidence of
+  admission. The backpressure test fills the pipe before launching the
+  reader, waits one second, drains exactly the padding and checks response
+  IDs on the same pipe. A failed connection cannot satisfy the refusal.
+- The two-slot TLS probe waits up to eight seconds for the loopback origin
+  to send the signed cold GET's body. It then requires a successful retained
+  HEAD and a 503 SlowDown on the one-byte GET. A second warm GET alone would
+  not establish an overlapping reservation. The returned-credit GET has
+  no retry. Recovery checks read the object again after both drains.
+- The reservation test uses a four-byte seed, two object slots and eight
+  total bytes. Both workspace and cross-bucket native storage must refuse
+  the zero-byte PUT with HTTP 507 and InsufficientStorage. With the Python SDK's automatic
+  Expect header the empty PUT failed while parsing the final status line. The fixture omits Expect only for that PUT and requires
+  content length zero. A connection error, another HTTP status or a
+  different service code fails. The pipelined PUT still requires 100 Continue.
+- Recovery uses a stopped disposable store. Each damaged state must refuse
+  startup within three seconds with the expected diagnostic on stderr.
+  Signals and timeouts fail. Completion after repair verifies the exact
+  payload and disappearance of the staged file.
