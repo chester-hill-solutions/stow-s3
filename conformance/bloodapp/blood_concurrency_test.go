@@ -181,42 +181,49 @@ func bloodCheckListeners(t *testing.T, extra []string, check func(*testing.T, st
 }
 
 func TestBloodServeRequestSizeBeforeAuth(t *testing.T) {
-	bloodCheckListeners(t, []string{"--max-request-bytes", "4"}, func(t *testing.T, endpoint string) {
-		// Reject a declaration one byte over the limit without waiting for a body.
-		conn, resp := bloodRequestWire(t, http.MethodPut, endpoint+"/workspace/key",
-			"Content-Length: 5\r\n", "")
-		bloodCheckSizeError(t, resp)
-		_ = conn.Close()
-		// A larger declaration with Expect must get XML before any 100 Continue.
-		conn, resp = bloodRequestHead(t, endpoint, http.MethodPut, "/workspace/key")
-		bloodCheckSizeError(t, resp)
-		_ = conn.Close()
-		conn, resp = bloodRequestWire(t, http.MethodPut, endpoint+"/workspace/key",
-			"Transfer-Encoding: chunked\r\n", "3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n")
-		bloodCheckSizeError(t, resp)
-		_ = conn.Close()
-		// The declared size of this chunk already exceeds the entire limit.
-		conn, resp = bloodRequestWire(t, http.MethodPut, endpoint+"/workspace/key",
-			"Transfer-Encoding: chunked\r\n", "1000\r\n")
-		bloodCheckSizeError(t, resp)
-		_ = conn.Close()
-		conn, resp = bloodRequestWire(t, http.MethodPut, endpoint+"/workspace/key",
-			"Transfer-Encoding: chunked\r\nExpect: 100-continue\r\n", "")
-		_ = resp.Body.Close()
-		bloodCheck(t, resp.StatusCode == http.StatusContinue, "chunked PUT: %s", resp.Status)
-		_, err := io.WriteString(conn, "1000\r\n")
-		bloodMust(t, err, "write chunk declaration")
-		resp, err = http.ReadResponse(bufio.NewReader(conn), resp.Request)
-		bloodMust(t, err, "read split chunk response")
-		// The parser closes after a late refusal; peer EOF releases the permit.
-		bloodCheck(t, resp.StatusCode == http.StatusRequestEntityTooLarge && resp.Close, "late chunk refusal: %s", resp.Status)
-		_ = resp.Body.Close()
-		_ = conn.Close()
-		bloodAwaitAdmission(t, endpoint)
-		conn, resp = bloodRequestWire(t, http.MethodPut, endpoint+"/workspace/key", "Content-Length: 4\r\n", "abcd")
-		defer conn.Close()
-		defer resp.Body.Close()
-		bloodCheck(t, resp.StatusCode == http.StatusForbidden, "exactly four bytes must reach authentication: %s", resp.Status)
+	// Each wire case gets a fresh one-slot listener. A previous connection
+	// (even a successful health probe) can still own the permit on another
+	// shard after the client reads the response. Never retry the PUT.
+	limit := []string{"--max-request-bytes", "4"}
+	for _, tc := range []struct{ name, headers, body string }{
+		{"declared", "Content-Length: 5\r\n", ""},
+		{"expect", "Content-Length: 32\r\nExpect: 100-continue\r\n", ""},
+		{"chunked", "Transfer-Encoding: chunked\r\n", "3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n"},
+		{"chunk-declaration", "Transfer-Encoding: chunked\r\n", "1000\r\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bloodCheckListeners(t, limit, func(t *testing.T, endpoint string) {
+				conn, resp := bloodRequestWire(t, http.MethodPut, endpoint+"/workspace/key", tc.headers, tc.body)
+				bloodCheckSizeError(t, resp)
+				_ = conn.Close()
+				bloodAwaitAdmission(t, endpoint)
+			})
+		})
+	}
+	t.Run("split-chunk", func(t *testing.T) {
+		bloodCheckListeners(t, limit, func(t *testing.T, endpoint string) {
+			conn, resp := bloodRequestWire(t, http.MethodPut, endpoint+"/workspace/key",
+				"Transfer-Encoding: chunked\r\nExpect: 100-continue\r\n", "")
+			_ = resp.Body.Close()
+			bloodCheck(t, resp.StatusCode == http.StatusContinue, "chunked PUT: %s", resp.Status)
+			_, err := io.WriteString(conn, "1000\r\n")
+			bloodMust(t, err, "write chunk declaration")
+			resp, err = http.ReadResponse(bufio.NewReader(conn), resp.Request)
+			bloodMust(t, err, "read split chunk response")
+			// The parser closes after a late refusal; peer EOF releases the permit.
+			bloodCheck(t, resp.StatusCode == http.StatusRequestEntityTooLarge && resp.Close, "late chunk refusal: %s", resp.Status)
+			_ = resp.Body.Close()
+			_ = conn.Close()
+			bloodAwaitAdmission(t, endpoint)
+		})
+	})
+	t.Run("exact", func(t *testing.T) {
+		bloodCheckListeners(t, limit, func(t *testing.T, endpoint string) {
+			conn, resp := bloodRequestWire(t, http.MethodPut, endpoint+"/workspace/key", "Content-Length: 4\r\n", "abcd")
+			defer conn.Close()
+			defer resp.Body.Close()
+			bloodCheck(t, resp.StatusCode == http.StatusForbidden, "exactly four bytes must reach authentication: %s", resp.Status)
+		})
 	})
 }
 

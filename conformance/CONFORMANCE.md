@@ -149,46 +149,64 @@ unfinished multipart state, signed-link expiry or large-media capacity. Remainin
 
 ## Live-provider matrix
 
-`.github/workflows/live.yml` is both manually dispatchable and reusable by the
-release gate. It always renders these explicit profiles:
+The [live workflow](../.github/workflows/live.yml) runs separate `aws-s3`,
+`cloudflare-r2` and `custom` jobs. Each job uses its own environment's
+`STOW_LIVE_ENDPOINT`, `STOW_LIVE_ACCESS_KEY_ID`, `STOW_LIVE_SECRET_ACCESS_KEY`,
+optional `STOW_LIVE_SESSION_TOKEN`, `STOW_LIVE_BUCKET` and `STOW_LIVE_BUCKET_PREFIX`.
+`auto` compares each HTTPS endpoint with its profile; several configured
+environments can run. For one authorized scope, select the **specific** profile.
+Missing configuration skips unless `require_configured=true`.
 
-| Matrix profile | Active when the configured endpoint host is |
-|-----------------|--------------------------------------------|
-| `aws-s3` | An Amazon S3 endpoint (`*.amazonaws.com` or `*.amazonaws.com.cn`) |
-| `cloudflare-r2-custom` | A Cloudflare R2 endpoint or another non-AWS S3-compatible endpoint |
+The weekly schedule always runs credential-free. Manual dispatch defaults to
+`dry_run=true`; only explicitly setting it to `false` permits provider access
+and the disposable write. The reusable release call retains its existing
+boolean input and default: explicit `true` stays dry, and explicit `false`
+allows the configured gate to run. A single decision controls both steps'
+credentials, disposable consent, the test and receipt eligibility. Dry runs
+supply no endpoint, access keys or session token to either step.
 
-The matrix deliberately reuses the repository's existing provider-neutral
-configuration names: `STOW_LIVE_ENDPOINT`, `STOW_LIVE_ACCESS_KEY_ID`,
-`STOW_LIVE_SECRET_ACCESS_KEY`, optional `STOW_LIVE_SESSION_TOKEN`, and the
-`STOW_LIVE_BUCKET` / `STOW_LIVE_BUCKET_PREFIX` variables. It does not add or
-invent provider-specific credentials. One invocation can authenticate to one
-concrete provider, so `provider=auto` selects the matching matrix profile from
-the endpoint and explicitly skips the other. To collect AWS and R2/custom
-evidence, point the existing configuration at one provider, dispatch and retain
-that run, then repeat with the other provider. A successful run is not reported
-as coverage for a provider that was skipped.
+Before any live run, record the approved provider, bucket, isolated prefix,
+operations, limits, cleanup owner and candidate/client versions. Keep secrets
+out of evidence. See [candidate qualification](../docs/development/blood-release-acceptance.md#candidate-qualification).
+The separate browser workflow requires explicit consent for disposable writes
+and temporary localhost CORS. It does not inherit permission from this suite.
 
-A live run requires a non-empty disposable prefix, the explicit
-`STOW_CONFORMANCE_DISPOSABLE=1` acknowledgement, and a unique key scoped by
-provider, GitHub run/attempt, and nonce. The test mirrors one object, verifies
-it directly through the upstream client and the adapter, deletes it, then
-requires both `HeadObject` and a prefix listing to confirm that the key is gone.
-Cleanup failures fail the test rather than being logged and ignored.
+| Scope | What a pass establishes |
+|---|---|
+| Loopback only | The built Blood CLI serves signed requests against synthetic storage: paged listing, GET/HEAD, local multipart checksum, completion and abort, local conditional writes, and separate mirror conflict and retry tests. |
+| `go-mirror` | One Go adapter mirror into the disposable prefix. Verify bytes, ETag and content type locally and remotely. |
+| `go-mirror-native-readback` | The same Go mirror plus signed GET and HEAD through a fresh Blood run-through server for the same object. The local bucket is initialized without enabling upstream writes. |
 
-Missing configuration is an explicit skip for scheduled/manual development
-runs. The reusable release call sets `require_configured=true`, so a tag cannot
-publish without a configured live run. Select a concrete profile with a manual
-dispatch, or validate the matrix wiring without network access:
+The additional readback requires manual `native_readback=true` and a concrete
+provider. Locally set `STOW_CONFORMANCE_NATIVE_READBACK=true` and point
+`STOW_BLOOD_APP` at the full CLI in addition to the existing live configuration
+and `STOW_CONFORMANCE_DISPOSABLE=1`. No native live writes, multipart uploads
+or new cleanup targets are enabled. A live pass covers only the recorded scope.
+Real-provider pagination, multipart, native conditional writes and native
+mirror recovery still require separate authorization and evidence.
+
+Both live paths use a single generated key under the approved prefix with
+provider, run/attempt and nonce. Require `If-None-Match: *` on creation.
+After success delete only that key with `If-Match`, then check absence via
+HEAD and exact-key prefix listing. On an ambiguous write, validator mismatch
+or unsupported conditional delete, stop and reconcile the run's prefix with
+the owner. Never retry cleanup with an unconditional or recursive delete.
+
+For offline checks, use an isolated checkout with the pinned Blood and Go
+toolchains. From the repository root:
 
 ```bash
-STOW_LIVE_PROFILE=aws-s3 STOW_CONFORMANCE_DRY_RUN=true \
-  ./conformance/live-provider.sh resolve
+make build blood-build
+export STOW_BLOOD_APP="$PWD/bin/stow-s3"
+go test ./conformance -count=1 -run '^TestNativeReadbackLoopback$'
+go test ./conformance/bloodapp -count=1 -run '^TestBloodProviderLoopbackSignedS3$'
+STOW_LIVE_PROFILE=aws-s3 STOW_CONFORMANCE_DRY_RUN=true ./conformance/live-provider.sh resolve
 STOW_CONFORMANCE_DRY_RUN=true ./conformance/live-provider.sh test
 ```
 
-The same dry-run path compiles and invokes the live test, which skips before
-configuration or network access. With no opt-in variables, a normal
-`go test ./conformance/...` also skips the live test.
+Dry runs build and exercise loopback in CI, then skip the live test before
+provider configuration or requests. Skipped, failed and dry runs cannot
+produce a verified receipt. With no opt-in, normal Go tests skip live access.
 
 ## Gaps / not yet covered
 

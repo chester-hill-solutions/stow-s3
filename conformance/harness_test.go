@@ -255,24 +255,26 @@ func newBloodAppTestEnv(t *testing.T) *testEnv {
 	if binary == "" {
 		binary = "../bin/stow-blood"
 	}
-	cmd := exec.Command(binary, "--port", "0", "--data-dir", t.TempDir())
+	return startBloodApp(t, exec.Command(binary, "--port", "0", "--data-dir", t.TempDir()))
+}
+
+func startBloodApp(t *testing.T, cmd *exec.Cmd) *testEnv {
+	t.Helper()
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		t.Fatalf("blood app stdout pipe: %v", err)
 	}
 	if err := cmd.Start(); err != nil {
-		t.Fatalf("start blood app %s: %v", binary, err)
-	}
-	line := waitBloodReady(t, cmd, stdout)
-	endpoint, accessKey, secretKey := parseBloodReadyLine(line)
-	if endpoint == "" {
-		_ = cmd.Process.Kill()
-		t.Fatalf("blood app ready line missing endpoint: %q", line)
+		t.Fatalf("start blood app: %v", err)
 	}
 	t.Cleanup(func() {
 		_ = cmd.Process.Kill()
-		_, _ = cmd.Process.Wait()
+		_ = cmd.Wait()
 	})
+	endpoint, accessKey, secretKey := parseBloodReadyLine(waitBloodReady(t, cmd, stdout))
+	if endpoint == "" || accessKey == "" || secretKey == "" {
+		t.Fatal("incomplete Blood ready line")
+	}
 	creds := auth.Credentials{AccessKeyID: accessKey, SecretAccessKey: secretKey}
 	status := &responseStatusCapture{}
 	client := newS3Client(t, endpoint, creds, status)

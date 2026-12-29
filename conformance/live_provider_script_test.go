@@ -37,6 +37,14 @@ func TestLiveProviderResolve(t *testing.T) {
 		wantErr bool
 	}{
 		{
+			name:    "native readback refuses automatic selection",
+			env:     map[string]string{"STOW_LIVE_PROFILE": "aws-s3", "STOW_CONFORMANCE_NATIVE_READBACK": "true"},
+			wantErr: true,
+		}, {
+			name:    "invalid native consent is refused",
+			env:     map[string]string{"STOW_LIVE_PROFILE": "custom", "STOW_CONFORMANCE_NATIVE_READBACK": "maybe"},
+			wantErr: true,
+		}, {
 			name: "aws profile against an aws endpoint runs",
 			env:  withEnv(awsConfig, "STOW_LIVE_PROFILE", "aws-s3"),
 			want: liveProviderResolution{active: "true", provider: "aws-s3", reason: "configured"},
@@ -239,12 +247,13 @@ func TestLiveProviderTestDerivesTheProviderItCannotInherit(t *testing.T) {
 			// Dummy credentials and no disposable flag, so the run fails in the
 			// script's own validation. Which message it fails with is the assertion.
 			cmd := exec.Command("bash", script, "test")
-			cmd.Env = append(os.Environ(),
+			cmd.Env = []string{
+				"PATH=" + os.Getenv("PATH"),
 				"STOW_ACCESS_KEY_ID=derivation-test-key",
 				"STOW_SECRET_ACCESS_KEY=derivation-test-secret",
 				"STOW_LIVE_BUCKET=stow-live",
 				"STOW_LIVE_BUCKET_PREFIX=ci/live",
-			)
+			}
 			cmd.Env = replaceEnv(cmd.Env, testCase.env)
 			output, err := cmd.CombinedOutput()
 
@@ -257,10 +266,8 @@ func TestLiveProviderTestDerivesTheProviderItCannotInherit(t *testing.T) {
 				}
 				return
 			}
-			// The deriving cases get past validation and fail later, on the network
-			// or the disposable guard. The message this change removes must be absent.
-			if strings.Contains(string(output), "STOW_CONFORMANCE_PROVIDER is required") {
-				t.Fatalf("the provider was still not derived:\n%s", output)
+			if err == nil || !strings.Contains(string(output), "STOW_CONFORMANCE_DISPOSABLE=1 is required") {
+				t.Fatalf("expected refusal before any provider operation:\n%s", output)
 			}
 		})
 	}
@@ -286,4 +293,22 @@ func replaceEnv(env []string, overrides map[string]string) []string {
 		kept = append(kept, name+"="+value)
 	}
 	return kept
+}
+
+func TestLiveProviderSkipCannotAttest(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("live-provider.sh requires a POSIX shell")
+	}
+	dir := t.TempDir()
+	// A missing or skipped test can exit successfully. Never allow this test
+	// double to run a real Go command or inherit credentials.
+	if err := os.WriteFile(filepath.Join(dir, "go"), []byte("#!/bin/sh\necho '--- SKIP: TestUpstreamRunThrough (0.00s)'\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("bash", "live-provider.sh", "test")
+	cmd.Env = []string{"PATH=" + dir + ":/usr/bin:/bin", "STOW_CONFORMANCE_PROVIDER=custom", "STOW_CONFORMANCE_DISPOSABLE=1"}
+	output, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(output), "did not pass") || strings.Contains(string(output), "executed=") {
+		t.Fatalf("skipped run must fail without a scope: %s", output)
+	}
 }
