@@ -16,7 +16,7 @@ fail() {
 for tool in git cc ar patch tar; do
   command -v "$tool" >/dev/null 2>&1 || fail "required tool not found: $tool"
 done
-for file in bridge.h testdata/retaining.c testdata/compatibility.c testdata/legacy.h testdata/trap.patch; do
+for file in bridge.h testdata/retaining.c testdata/revisions.c testdata/compatibility.c testdata/legacy.h testdata/trap.patch; do
   [[ -f "$BRIDGE_DIR/$file" ]] || fail "required fixture is missing: internal/storage/blood/$file"
 done
 
@@ -87,6 +87,8 @@ build_archive "$NORMAL_SOURCE" "$NORMAL_ARCHIVE"
 
 run_fixture retaining-O0 retaining.c "$NORMAL_SOURCE/blood/target" "$NORMAL_ARCHIVE" no -O0
 run_fixture retaining-O2 retaining.c "$NORMAL_SOURCE/blood/target" "$NORMAL_ARCHIVE" no -O2
+
+run_fixture revisions-O2 revisions.c "$NORMAL_SOURCE/blood/target" "$NORMAL_ARCHIVE" yes -O2
 
 LEGACY_HEADERS="$TMP/legacy-headers"
 mkdir -p "$LEGACY_HEADERS"
