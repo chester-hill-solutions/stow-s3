@@ -81,7 +81,7 @@ def check_registry(binary: Path) -> list[str]:
     The binary path is always explicit. A malformed or empty help response raises
     RegistryCheckError; per-verb help may exit nonzero for ``-h``.
     """
-    binary = Path(binary)
+    binary = Path(binary).resolve()
     usage, status = _run_help(binary, ("workspace", "--help"), "workspace verb help")
     if status != 0:
         raise RegistryCheckError(
@@ -101,9 +101,11 @@ def check_registry(binary: Path) -> list[str]:
 
     takes: set[str] = set()
     for verb in verbs:
-        help_text, _ = _run_help(
+        help_text, code = _run_help(
             binary, ("workspace", verb, "-h"), f"help for workspace {verb}"
         )
+        if code not in (0, 1):
+            raise RegistryCheckError(f"help for workspace {verb} exited with status {code}")
         if not help_text.strip():
             raise RegistryCheckError(f"help for workspace {verb} was empty")
         if re.search(rf"\bworkspace\s+{re.escape(verb)}\b", help_text) is None:

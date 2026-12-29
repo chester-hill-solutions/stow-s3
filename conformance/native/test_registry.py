@@ -107,6 +107,13 @@ class RegistryBinaryTests(unittest.TestCase):
             with self.assertRaisesRegex(RegistryCheckError, "did not identify that command"):
                 check_registry(Path("stow-s3"))
 
+    def test_rejects_crash_even_after_printing_help(self) -> None:
+        with patch("registry.subprocess.run", side_effect=[
+            completed("workspace <prepare>"), completed("workspace prepare", returncode=-9)
+        ]):
+            with self.assertRaisesRegex(RegistryCheckError, "status -9"):
+                check_registry(Path("stow-s3"))
+
     def test_bounds_help_processes(self) -> None:
         with patch("registry.subprocess.run", side_effect=subprocess.TimeoutExpired("stow-s3", 10)):
             with self.assertRaisesRegex(RegistryCheckError, "could not read workspace verb help"):
