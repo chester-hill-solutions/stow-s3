@@ -2,13 +2,14 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { access, cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { access, chmod, cp, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const abi = "scripts/check-native-abi.sh";
 const packer = join(repository, "benchmark/pack.mjs");
 
 async function verifyReceipt(directory) {
@@ -41,7 +42,7 @@ async function fixture(t) {
   await put("go.mod", "module example.invalid/stow\n\ngo 1.25.0\n");
   await put("go.sum", "");
   for (const path of ["packages/stow-s3/package.json", "packages/stow-s3/package-lock.json"]) await put(path, "{}\n");
-  const names = execFileSync("git", ["ls-files", "--cached", "--others", "--exclude-standard", "-z", "benchmark"], {
+  const names = execFileSync("git", ["ls-files", "--cached", "--others", "--exclude-standard", "-z", "benchmark", abi], {
     cwd: repository, encoding: "utf8",
   }).split("\0").filter(Boolean);
   for (const name of new Set(names.filter(name => existsSync(join(repository, name))))) {
@@ -76,6 +77,9 @@ for (const flags of [[], ["--full"]]) {
     await access(join(f.root, "context/benchmark/nested/keep.mjs"));
     await access(join(f.root, "context/blood/app/main.blood"));
     await access(join(f.root, "context/blood/package.lock"));
+    const script = join(f.root, "context", abi);
+    assert.deepEqual(await readFile(script), await readFile(join(repository, abi)));
+    assert.equal((await stat(script)).mode & 0o005, 0o005, "nobody can read and execute the ABI runner");
     await verifyReceipt(join(f.root, "context"));
   });
 }
@@ -89,6 +93,26 @@ for (const flags of [["--site"], ["--verify"], ["--controlled"], ["--embedded-di
   });
 }
 
+for (const flags of [[], ["--full"], ["--full", "--verify"]]) {
+  test(`missing ABI runner prevents a package receipt: ${flags.join(" ") || "minimal"}`, async t => {
+    const f = await fixture(t);
+    await rm(join(f.root, abi));
+    const result = f.run(flags);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /check-native-abi\.sh/);
+    await assert.rejects(access(join(f.root, "context/benchmark/source.json")), { code: "ENOENT" });
+  });
+}
+
+test("compact packaging rejects an owner-only ABI runner", async t => {
+  const f = await fixture(t);
+  await chmod(join(f.root, abi), 0o700);
+  const result = f.run([]);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /check-native-abi\.sh must be readable and executable by nobody/);
+  await assert.rejects(access(join(f.root, "context/benchmark/source.json")), { code: "ENOENT" });
+});
+
 test("full packaging respects a deletion in the current working tree", async t => {
   const f = await fixture(t);
   await rm(join(f.root, "internal/store.go"));
@@ -99,6 +123,9 @@ test("full packaging respects a deletion in the current working tree", async t =
 
 test("default benchmark image builds the Blood application without the removed Go server", async () => {
   const dockerfile = await readFile(new URL("../Dockerfile", import.meta.url), "utf8");
+  const race = dockerfile.search(/^RUN .*su nobody .*go test -race \.\/internal\/storage\/\.\.\./m);
+  assert.ok(race > 0);
+  assert.ok(dockerfile.slice(0, race).includes(`COPY --chmod=0755 ${abi} ./scripts/\n`));
   assert.match(dockerfile, /COPY blood \.\/blood/);
   assert.match(dockerfile, /blood build stow_cabi --emit staticlib/);
   assert.match(dockerfile, /blood build stow_blood\.main/);

@@ -1,4 +1,4 @@
-import { cp, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import { cp, lstat, mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import { dirname, join, resolve, sep } from "node:path";
 import { packagingOptions } from "./packaging/options.mjs";
@@ -6,6 +6,8 @@ import { payloadDigest, sourceCopier, workingFiles } from "./packaging/source.mj
 
 // Validate the complete request before creating or copying any output.
 const { out, full, dockerfile, environment, extraEntries } = packagingOptions(process.argv.slice(2));
+const abi = "scripts/check-native-abi.sh";
+const needsABI = dockerfile === "benchmark/Dockerfile" || dockerfile === "benchmark/docker/verify.Dockerfile";
 await mkdir(out, { recursive: false });
 const copySource = sourceCopier(out);
 if (full) {
@@ -20,9 +22,14 @@ if (full) {
     await writeFile(target, data);
   }
 } else {
+  if (needsABI) await copySource(abi);
   for (const entry of ["go.mod", "go.sum", "blood", "internal", "pkg",
     "packages/stow-s3/package.json", "packages/stow-s3/package-lock.json",
     "packages/stow-s3/dist", "packages/stow-s3/scripts/performance"]) await copySource(entry);
+}
+if (needsABI) {
+  const script = await lstat(join(out, abi));
+  if (!script.isFile() || (script.mode & 0o005) !== 0o005) throw new Error(`${abi} must be readable and executable by nobody`);
 }
 for (const entry of await readdir("benchmark")) {
   const source = resolve("benchmark", entry);

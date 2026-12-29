@@ -12,6 +12,7 @@ RUN go mod download && chown -R nobody:nogroup /go
 COPY blood ./blood
 RUN cd blood && blood pkg fetch && mkdir -p target && blood build stow_cabi --emit staticlib --emit-header target/stow_blood.h -o target/libstow_blood.a
 COPY internal ./internal
+COPY --chmod=0755 scripts/check-native-abi.sh ./scripts/
 COPY pkg ./pkg
 COPY benchmark/go ./benchmark/go
 RUN mkdir -p /out /tmp/benchmark-go-cache && chmod 1777 /tmp/benchmark-go-cache && su nobody -s /bin/sh -c 'CGO_ENABLED=1 GOCACHE=/tmp/benchmark-go-cache GOPATH=/go GOTOOLCHAIN=local /usr/local/go/bin/go test -race ./internal/storage/... ./internal/runtime/... ./pkg/stow/...'

@@ -275,3 +275,24 @@ test("release test job checks committed generated output before any regeneration
     assert.ok(regenerationIndex > generatedCheck, `${regeneration} must follow the generated-output check`);
   }
 });
+
+test("Verify release provisions the mixed conformance tools before test-all", () => {
+  const [, job] = workflow.split(/^  (?:test|build):$/m);
+  const ci = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
+  const beforeTests = job.slice(job.indexOf("run: make check-generated"), job.indexOf("run: make test-all"));
+  for (const anchor of ["parity-python", "parity-uv"]) {
+    const setup = ci.split(`      - &${anchor}\n`)[1].split("\n      - ")[0];
+    assert.match(setup, /uses: [\w/-]+@[a-f0-9]{40}\b/);
+    assert.ok(beforeTests.includes(setup), `missing CI ${anchor} pin before test-all`);
+  }
+  assert.match(beforeTests, /python-version: "3\.12"/);
+  assert.match(beforeTests, /version: "0\.13\.4"/);
+  assert.doesNotMatch(beforeTests, /^ +(?:if|continue-on-error):/m);
+});
+
+test("benchmark verification copies uv from the pinned multi-platform index", () => {
+  const dockerfile = readFileSync(new URL("../benchmark/docker/verify.Dockerfile", import.meta.url), "utf8");
+  assert.deepEqual(dockerfile.split("\n").filter(line => line.includes("ghcr.io/astral-sh/uv:")), [
+    "COPY --from=ghcr.io/astral-sh/uv:0.13.4@sha256:9f130421e930bfbdc563c00740466603f8723158e90297d07957c2294640262b /uv /usr/local/bin/uv",
+  ]);
+});
