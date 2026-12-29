@@ -4,6 +4,7 @@ import { resolveStowBinaryDetailed } from "../dist/bin.js";
 import { loadCorpus, runSharedCorpus } from "./shared-corpus.js";
 
 const [binary, plain] = process.argv.slice(2);
+assert(binary, "expected native binary path");
 const ids = (await loadCorpus()).cases.map((c) => c.id);
 const variants: string[] = [];
 
