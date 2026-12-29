@@ -39,8 +39,7 @@ _MAX_READY_BYTES = 256 * 1024
 #: How long to wait for the server to report readiness.
 STARTUP_TIMEOUT_SECONDS = 15.0
 
-#: Grace period between SIGTERM and SIGKILL when stopping the child. The Go
-#: server allows itself 10s of shutdown budget, so this is longer than that.
+#: Grace period between SIGTERM and SIGKILL when stopping the child.
 STOP_GRACE_SECONDS = 10.0
 STOP_WAIT_SECONDS = 15.0
 

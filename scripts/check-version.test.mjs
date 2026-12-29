@@ -7,6 +7,7 @@ import {
   readinessProtocolProblems,
   readinessCapabilitySets,
   optionalLockProblems,
+  ownershipProblems,
   versionProblems,
 } from "./check-version.mjs";
 
@@ -23,7 +24,7 @@ const all = (version) => ({
   pythonInitVersion: version,
 });
 
-test("four agreeing versions pass", () => {
+test("five agreeing versions pass", () => {
   assert.deepEqual(versionProblems(all("0.2.0")), []);
 });
 
@@ -53,12 +54,12 @@ test("a missing __version__ is named as missing", () => {
 test("an npm skew is reported", () => {
   const problems = versionProblems({ ...all("0.2.0"), packageVersion: "0.1.0" });
   assert.equal(problems.length, 1);
-  assert.match(problems[0], /internal\/version=0\.2\.0, packages\/stow-s3=0\.1\.0/);
+  assert.match(problems[0], /blood\/app\/admin_cors\.blood=0\.2\.0, packages\/stow-s3=0\.1\.0/);
 });
 
 test("a PyPI skew is reported", () => {
   const problems = versionProblems({ ...all("0.2.0"), pythonProjectVersion: "0.1.0" });
-  // The pyproject skew against Go, and the __version__ that still says 0.2.0.
+  // The pyproject skew against Blood, and the __version__ that still says 0.2.0.
   assert.equal(problems.length, 2);
   assert.ok(problems.some((p) => /packages\/stow-s3-py=0\.1\.0/.test(p)));
   assert.ok(problems.some((p) => /does not match pyproject/.test(p)));
@@ -280,5 +281,20 @@ test("missing or mismatched root optional dependency edges are rejected", () => 
     const lock = optionalLock();
     delete lock.packages[""].optionalDependencies[name];
     assert.ok(optionalLockProblems(nativeOptional, lock).some((problem) => problem.includes(name)));
+  }
+});
+
+test("the native version anchors the client and compatibility checks", () => {
+  assert.match(versionProblems({ ...all("1"), bloodVersion: undefined })[0], /STOW_VERSION/);
+  assert.equal(versionProblems({ ...all("1"), bloodVersion: "2" }).length, 3);
+});
+
+test("ownership checks require all three markers to agree", () => {
+  const markers = { bloodMarker: ".stow-owner", goMarker: ".stow-owner", tsMarker: ".stow-owner" };
+  assert.deepEqual(ownershipProblems(markers), []);
+  for (const key of Object.keys(markers)) {
+    for (const value of [undefined, ".other"]) {
+      assert.ok(ownershipProblems({ ...markers, [key]: value }).length);
+    }
   }
 });

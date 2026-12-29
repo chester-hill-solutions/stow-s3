@@ -4,48 +4,37 @@ import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { manifestProblems } from "./npm-publication.mjs";
 
-// versionProblems compares the versions this repository declares in four places
-// and reports every disagreement.
-//
-// It is a pure function of the discovered strings, separated from the reading, so
-// it can be tested. The risk it exists to cover is a source pattern that stops
-// matching: every version here is found by a regex or a JSON field, and a pattern
-// that no longer matches yields undefined. Treating that as agreement would make
-// the gate pass because it could not see.
+// Blood supplies the native release version. The legacy Go API must still agree.
 export function versionProblems({ goVersion, bloodVersion, packageVersion, pythonProjectVersion, pythonInitVersion }) {
   const problems = [];
-  if (!goVersion) {
-    // The Go constant is the anchor every other version is compared against, so
-    // once it cannot be read the comparisons against it are not information - they
-    // are the same unreadable value failing four times. The Python pair is
-    // independent of the anchor and is still checked.
-    problems.push("internal/version/version.go declares no version");
-  } else {
-    if (!bloodVersion) {
-      problems.push("blood/app/admin_cors.blood declares no STOW_VERSION");
-    } else if (bloodVersion !== goVersion) {
-      problems.push(`version mismatch: internal/version=${goVersion}, blood/app/admin_cors.blood=${bloodVersion}`);
-    }
-    if (goVersion !== packageVersion) {
-      problems.push(`version mismatch: internal/version=${goVersion}, packages/stow-s3=${packageVersion}`);
-    }
-    if (!pythonProjectVersion) {
-      problems.push("packages/stow-s3-py/pyproject.toml has no top-level version");
-    } else if (pythonProjectVersion !== goVersion) {
-      problems.push(
-        `version mismatch: internal/version=${goVersion}, packages/stow-s3-py=${pythonProjectVersion}`,
-      );
+  if (!bloodVersion) problems.push("blood/app/admin_cors.blood declares no STOW_VERSION");
+  if (!goVersion) problems.push("internal/version/version.go declares no version");
+  if (!packageVersion) problems.push("packages/stow-s3/package.json declares no version");
+  if (!pythonProjectVersion) problems.push("packages/stow-s3-py/pyproject.toml has no top-level version");
+  for (const [name, value] of [
+    ["internal/version", goVersion],
+    ["packages/stow-s3", packageVersion],
+    ["packages/stow-s3-py", pythonProjectVersion],
+  ]) {
+    if (value && bloodVersion && value !== bloodVersion) {
+      problems.push(`version mismatch: blood/app/admin_cors.blood=${bloodVersion}, ${name}=${value}`);
     }
   }
-  if (!pythonProjectVersion) {
-    const alreadyReported = problems.some((p) => p.includes("pyproject.toml has no top-level version"));
-    if (!alreadyReported) {
-      problems.push("packages/stow-s3-py/pyproject.toml has no top-level version");
-    }
-  } else if (pythonInitVersion !== pythonProjectVersion) {
+  if (pythonProjectVersion && pythonInitVersion !== pythonProjectVersion) {
     problems.push(
       `stow_s3.__version__=${pythonInitVersion ?? "missing"} does not match pyproject version=${pythonProjectVersion}`,
     );
+  }
+  return problems;
+}
+
+export function ownershipProblems({ bloodMarker, goMarker, tsMarker }) {
+  const problems = [];
+  if (!bloodMarker) problems.push("blood/core/filesystem.blood no longer declares its ownership marker");
+  if (!goMarker) problems.push("internal/storage/fs/owner.go no longer declares OwnerMarkerName");
+  if (!tsMarker) problems.push("packages/stow-s3/src/ownership.ts no longer declares STOW_OWNER_MARKER");
+  if (bloodMarker && (bloodMarker !== goMarker || bloodMarker !== tsMarker)) {
+    problems.push(`data directory ownership marker differs: Blood ${bloodMarker}, Go ${goMarker}, TypeScript ${tsMarker}`);
   }
   return problems;
 }
@@ -265,8 +254,8 @@ for (const platform of PLATFORM_PACKAGES) {
   if (manifest.name !== platform.name) {
     problems.push(`packages/${platform.dir} is named ${manifest.name}, want ${platform.name}`);
   }
-  if (manifest.version !== goVersion) {
-    problems.push(`packages/${platform.dir} is version ${manifest.version}, want ${goVersion}`);
+  if (manifest.version !== bloodVersion) {
+    problems.push(`packages/${platform.dir} is version ${manifest.version}, want ${bloodVersion}`);
   }
   if (JSON.stringify(manifest.os) !== JSON.stringify([platform.os])) {
     problems.push(`packages/${platform.dir} declares os ${JSON.stringify(manifest.os)}, want ["${platform.os}"]`);
@@ -274,8 +263,8 @@ for (const platform of PLATFORM_PACKAGES) {
   if (JSON.stringify(manifest.cpu) !== JSON.stringify([platform.cpu])) {
     problems.push(`packages/${platform.dir} declares cpu ${JSON.stringify(manifest.cpu)}, want ["${platform.cpu}"]`);
   }
-  if (optional[platform.name] !== goVersion) {
-    problems.push(`optionalDependencies.${platform.name} is ${optional[platform.name] ?? "missing"}, want ${goVersion}`);
+  if (optional[platform.name] !== bloodVersion) {
+    problems.push(`optionalDependencies.${platform.name} is ${optional[platform.name] ?? "missing"}, want ${bloodVersion}`);
   }
 }
 const declared = Object.keys(optional).filter((name) => !PLATFORM_PACKAGES.some((p) => p.name === name));
@@ -284,16 +273,14 @@ if (declared.length > 0) {
 }
 
 // `stow doctor` reports whether a published binary exists for the running
-// platform, so its list has to be the same list that actually ships. It lives in
-// Go, in GOOS/GOARCH form, while the manifests use npm's cpu names, so the two
-// are translated rather than compared as strings.
-const NPM_CPU_TO_GOARCH = { x64: "amd64", arm64: "arm64" };
+// platform, so its list has to be the same list that actually ships. Blood reports amd64 for npm’s x64.
+const NPM_CPU_TO_NATIVE = { x64: "amd64", arm64: "arm64" };
 const doctorSource = readFileSync(resolve(root, "blood/app/doctor.blood"), "utf8");
 const declaredPlatforms = [...doctorSource.matchAll(/"((?:darwin|linux|windows)\/(?:amd64|arm64))"/g)].map((m) => m[1]);
 if (declaredPlatforms.length === 0) {
   problems.push("blood/app/doctor.blood no longer declares supported platforms");
 } else {
-  const shippedPlatforms = PLATFORM_PACKAGES.map((p) => `${p.os}/${NPM_CPU_TO_GOARCH[p.cpu] ?? p.cpu}`);
+  const shippedPlatforms = PLATFORM_PACKAGES.map((p) => `${p.os}/${NPM_CPU_TO_NATIVE[p.cpu] ?? p.cpu}`);
   const missingFromDoctor = shippedPlatforms.filter((p) => !declaredPlatforms.includes(p));
   const missingFromRelease = declaredPlatforms.filter((p) => !shippedPlatforms.includes(p));
   if (missingFromDoctor.length > 0) {
@@ -322,13 +309,9 @@ const goOwner = readFileSync(resolve(root, "internal/storage/fs/owner.go"), "utf
 const goMarker = goOwner.match(/^const OwnerMarkerName = "([^"]+)"/m)?.[1];
 const tsOwner = readFileSync(resolve(root, "packages/stow-s3/src/ownership.ts"), "utf8");
 const tsMarker = tsOwner.match(/^export const STOW_OWNER_MARKER = "([^"]+)"/m)?.[1];
-if (!goMarker) {
-  problems.push("internal/storage/fs/owner.go no longer declares OwnerMarkerName");
-} else if (!tsMarker) {
-  problems.push("packages/stow-s3/src/ownership.ts no longer declares STOW_OWNER_MARKER");
-} else if (goMarker !== tsMarker) {
-  problems.push(`data directory ownership marker differs between writer and reader: Go ${goMarker}, TypeScript ${tsMarker}`);
-}
+const bloodOwner = readFileSync(resolve(root, "blood/core/filesystem.blood"), "utf8");
+const bloodMarker = bloodOwner.match(/fn write_owner_marker\([^\n]+\n(?:[ \t]+[^\n]*\n)*?[ \t]+let path: str = std\.path\.join\(dir, "([^"]+)"\)/)?.[1];
+problems.push(...ownershipProblems({ bloodMarker, goMarker, tsMarker }));
 
 // Blood writes the versioned readiness record and both clients read it. Each side
 // restates the protocol version and each reader rejects any other value. A drift
@@ -358,4 +341,4 @@ if (problems.length > 0) {
   for (const problem of problems) console.error(problem);
   process.exit(1);
 }
-console.log(`Version source OK (${goVersion}); ${PLATFORM_PACKAGES.length} platform packages in step`);
+console.log(`Version source OK (${bloodVersion}); ${PLATFORM_PACKAGES.length} platform packages in step`);
