@@ -36,7 +36,7 @@ def _ready(stream, workspace):
 
 
 @contextmanager
-def server(binary: Path, args, *, workspace=False, extra_env=None):
+def server(binary: Path, args, *, workspace=False, extra_env=None, expected_exit=0):
     with tempfile.TemporaryFile() as errors, subprocess.Popen(
         [binary.resolve(), *args], env={**child_env(), **(extra_env or {})}, stdout=subprocess.PIPE, stderr=errors
     ) as process:
@@ -49,7 +49,7 @@ def server(binary: Path, args, *, workspace=False, extra_env=None):
             yield ready, process
             if process.poll() is None:
                 process.send_signal(signal.SIGINT)
-            if process.wait(timeout=10):
+            if process.wait(timeout=10) != expected_exit:
                 errors.seek(0)
                 raise RuntimeError(f"native shutdown failed: {errors.read(4096)!r}")
         finally:
