@@ -35,7 +35,7 @@ def _require_loopback(endpoint: str) -> None:
 
 
 @contextmanager
-def _blocked_proxy(origin: str) -> Iterator[tuple[str, Event, Event]]:
+def loopback_proxy(origin: str, permit=None) -> Iterator[tuple[str, Event, Event]]:
     target = urlsplit(origin)
     _require_loopback(origin)
     entered, release = Event(), Event()
@@ -59,7 +59,10 @@ def _blocked_proxy(origin: str) -> Iterator[tuple[str, Event, Event]]:
             self._forward()
 
         def _forward(self) -> None:
-            if self.command == "GET" and urlsplit(self.path).path == f"/{_BUCKET}/{_KEY}":
+            if permit is not None and not permit(self.command, self.path, self.headers):
+                self.send_error(403, "synthetic request refused")
+                return
+            if permit is None and self.command == "GET" and urlsplit(self.path).path == f"/{_BUCKET}/{_KEY}":
                 entered.set()
                 if not release.wait(_TIMEOUT):
                     self.send_error(504, "local upstream hold timed out")
@@ -252,7 +255,7 @@ def _run_case(binary: Path, name: str, shards: str, exit_mode: str) -> None:
                 origin_client.create_bucket(Bucket=_BUCKET)
                 origin_client.put_object(Bucket=_BUCKET, Key=_KEY, Body=b"value")
 
-            with _blocked_proxy(upstream["endpoint"]) as (proxy_endpoint, entered, release):
+            with loopback_proxy(upstream["endpoint"]) as (proxy_endpoint, entered, release):
                 extra_env = {
                     "STOW_ENDPOINT": proxy_endpoint,
                     "STOW_ACCESS_KEY_ID": upstream["access_key"],

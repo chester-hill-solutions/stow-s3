@@ -2,10 +2,12 @@
 
 import base64
 import hashlib
+import os
+import re
 import shutil
 import signal
 from contextlib import closing, contextmanager
-from urllib.parse import urlsplit
+from unittest.mock import patch
 
 import boto3
 from botocore.config import Config
@@ -22,13 +24,17 @@ def require(ok, message):
 
 @contextmanager
 def s3_client(ready):
-    require(urlsplit(ready["endpoint"]).hostname == "127.0.0.1", "expected local store")
-    with closing(boto3.client(
-        "s3", endpoint_url=ready["endpoint"], region_name="us-east-1",
-        aws_access_key_id=ready.get("access_key") or ready["access_key_id"], aws_secret_access_key=ready.get("secret_key") or ready["secret_access_key"],
-        config=Config(s3={"addressing_style": "path"}, retries={"total_max_attempts": 1},
-                      proxies={}, connect_timeout=3, read_timeout=15),
-    )) as client:
+    require(re.fullmatch(r"http://127\.0\.0\.1:[0-9]+/?", ready["endpoint"]), "expected local store")
+    # Do not let profile settings, config files or endpoint overrides enter a fixture.
+    with patch.dict(os.environ, {"AWS_CONFIG_FILE": os.devnull, "AWS_SHARED_CREDENTIALS_FILE": os.devnull,
+                                 "AWS_EC2_METADATA_DISABLED": "true", "HOME": os.devnull}, clear=True):
+        client = boto3.Session().client(
+            "s3", endpoint_url=ready["endpoint"], region_name="us-east-1",
+            aws_access_key_id=ready.get("access_key") or ready["access_key_id"], aws_secret_access_key=ready.get("secret_key") or ready["secret_access_key"],
+            config=Config(s3={"addressing_style": "path"}, retries={"total_max_attempts": 1},
+                          proxies={}, connect_timeout=3, read_timeout=15),
+        )
+    with closing(client):
         yield client
 
 
