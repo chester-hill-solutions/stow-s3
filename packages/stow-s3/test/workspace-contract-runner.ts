@@ -235,7 +235,7 @@ async function invoke(run: Run, step: ContractStep): Promise<JsonValue> {
     case "serve":
       return serveForContract(required("id"), registryDirFor(run, step, registryDir), team);
     case "resume":
-      return resumeWorkspace({ handoffPath: required("handoff") });
+      return resumeWorkspace({ handoffPath: required("handoff"), registryDir });
     case "list":
       return listWorkspaces({
         registryDir: registryDirFor(run, step, registryDir),
@@ -380,6 +380,10 @@ export function workPath(run: Run, name: string): string {
 }
 
 async function judge(run: Run, step: ContractStep, result: JsonValue): Promise<void> {
+  if (step.fail !== undefined) {
+    run.problems.push({ step: step.id, field: "refusal", message: "expected refusal, command succeeded" });
+    return;
+  }
   if (step.alsoWritten !== undefined) {
     await judgeAlsoWritten(run, step, result);
   }

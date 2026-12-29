@@ -36,6 +36,14 @@ describe("workspace contract", () => {
     }
   });
 
+  it("rejects a successful command when the contract requires refusal", async () => {
+    const problems = await runContract({
+      version: 1,
+      steps: [{ id: "unexpected success", verb: "list", registry: "a", fail: { contains: "denied" } }],
+    });
+    assert.equal(problems[0]?.message, "expected refusal, command succeeded");
+  });
+
   it("the wrapper satisfies every step", async () => {
     const problems = await runContract(contract);
     assert.deepEqual(

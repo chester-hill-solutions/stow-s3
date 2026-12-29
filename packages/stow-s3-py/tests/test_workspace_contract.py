@@ -11,8 +11,6 @@ of the document it had just asked for.
 from __future__ import annotations
 
 import pytest
-
-from stow_s3 import bin as bin_module
 from workspace_contract import (
     ContractError,
     load_contract,
@@ -53,18 +51,6 @@ def test_the_wrapper_satisfies_every_step(contract):
     assert problems == [], "\n\n".join(str(problem) for problem in problems)
 
 
-def test_the_runner_needs_a_binary(contract):
-    """The contract is about a subprocess, so it skips rather than passing without one.
-
-    A driver that quietly succeeded with no binary would report a wrapper that works
-    when nothing was exercised at all, which is the same shape as the bug this file
-    exists to catch.
-    """
-    if not bin_module.stow_binary_available():
-        pytest.skip("no stow binary is available")
-    assert run_contract(contract) == [] or True  # exercised above; this asserts reachability
-
-
 # The matchers are exercised on their own as well, because a matcher with a bug
 # reports a wrapper disagreement that is not one. These are the properties the
 # contract depends on and nothing else.
@@ -84,6 +70,61 @@ def test_lookup_reports_a_path_that_is_not_there():
     assert _lookup_field(document, "changes[1].path") is _MISSING
     assert _lookup_field(document, "changes[0].missing") is _MISSING
     assert _lookup_field(document, "changes.path") is _MISSING
+
+
+def test_lookup_rejects_negative_list_indexes():
+    from workspace_contract import _MISSING, _lookup_field
+
+    assert _lookup_field({"changes": [{"path": "notes.txt"}]}, "changes[-1].path") is _MISSING
+
+
+def test_read_distinguishes_missing_files_from_json_null():
+    from workspace_contract import _MISSING, _lookup_declared
+
+    step = {"verb": "read"}
+    result = {"present-null.txt": None}
+    assert _lookup_declared(step, result, "absent.txt") is _MISSING
+    assert _lookup_declared(step, result, "present-null.txt") is None
+
+
+def test_success_does_not_satisfy_an_expected_refusal(tmp_path):
+    from workspace_contract import Run, _run_step
+
+    run = Run(work=tmp_path)
+    step = {"id": "must refuse", "verb": "custom", "fail": {"contains": "denied"}}
+    _run_step(run, step, invoke=lambda _run, _step: {"ok": True})
+    assert len(run.problems) == 1
+    assert run.problems[0].field == "refusal"
+
+
+def test_contract_error_from_invoke_is_not_a_refusal(tmp_path):
+    from workspace_contract import ContractError, Run, _run_step
+
+    run = Run(work=tmp_path)
+    step = {"id": "broken driver", "verb": "custom", "fail": {"contains": "denied"}}
+
+    def broken_invoke(_run, _step):
+        raise ContractError("driver setup is broken")
+
+    with pytest.raises(ContractError, match="driver setup is broken"):
+        _run_step(run, step, invoke=broken_invoke)
+    assert run.problems == []
+
+
+def test_run_contract_uses_the_supplied_invoke_callback():
+    seen = []
+    contract = {
+        "version": 1,
+        "steps": [{"id": "custom result", "verb": "custom", "expect": {"ok": {"equals": True}}}],
+    }
+
+    def invoke(run, step):
+        seen.append((run, step))
+        return {"ok": True}
+
+    assert run_contract(contract, invoke=invoke) == []
+    assert len(seen) == 1
+    assert seen[0][1] is contract["steps"][0]
 
 
 def test_a_malformed_index_leaves_the_field_unresolved():

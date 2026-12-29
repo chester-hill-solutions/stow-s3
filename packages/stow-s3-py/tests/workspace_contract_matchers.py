@@ -28,7 +28,7 @@ def _lookup_declared(step: dict[str, Any], result: Any, name: str) -> Any:
     paths into the returned document.
     """
     if step["verb"] == "read" and isinstance(result, dict):
-        return result.get(name)
+        return result[name] if name in result else _MISSING
     return _lookup_field(result, name)
 
 
@@ -45,7 +45,7 @@ def _lookup_field(document: Any, path: str) -> Any:
         if indexes is None:
             return _MISSING
         for index in indexes:
-            if not isinstance(current, list) or index >= len(current):
+            if not isinstance(current, list) or index < 0 or index >= len(current):
                 return _MISSING
             current = current[index]
     return current
