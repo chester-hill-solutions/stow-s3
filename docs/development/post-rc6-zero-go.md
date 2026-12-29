@@ -476,8 +476,54 @@ results and no sanitizer reports, including from children killed by design.
 | When Go retires | What would be lost or must survive |
 | --- | --- |
 | Retire with the implementation | Go build, vet, format, structural metrics, race reports for Go code, SDK-specific error types, cgo cancellation and handle lifetime, Go adapter capability filtering and legacy implementation internals. Keep mixed gates until their callers retire. The Go loader also rejects unknown fields; the native fixture digest catches edits but cannot validate new schema. |
-| Preserve for shipping surfaces | Keep native protocol, ABI, installed package, migration and platform checks. The corpus alone misses concurrent source replacement during COPY, paged multipart reopen and full-object CRC64NVME. Keep targeted tests until compared. A 416 length checked by HEAD does not prove the wire header. |
+| Preserve for shipping surfaces | Keep native protocol, ABI, installed package, migration and platform checks. Milestone 9 adds the three targeted protocol probes and literal 416 header checks. |
 | Require a decision or replacement | Statement coverage floors, filesystem consumer recovery and policy, provider mirror writes and cleanup, four-host release comparisons and the #239 shipment hold remain independent. Neither native contention checks nor TSAN establish unexecuted path coverage. |
+
+### Milestone 9: S3 protocol checks
+
+With the pinned parity environment, run:
+
+```sh
+python3 -B conformance/native/protocol.py bin/stow-s3
+python3 -B conformance/native/protocol.py bin/stow-blood-plain
+scripts/check-native-parity.sh --corpus
+```
+
+The protocol runner prints the
+executable digest and checks six named RUN/PASS pairs against completed
+operations. Empty, skipped, substituted, partial and duplicate observations
+fail. The corpus command uses both builds.
+
+| Original conformance assertions | Native scope |
+| --- | --- |
+| `copy_test.go` | Memory and filesystem. Ten rounds race two COPYs with replacement. Each fresh destination must match one source generation in bytes, length, type, metadata and COPY/HEAD/GET ETags. Check current and stale conditions, matching If-None-Match, deleted source and self-copy. Require typed 412/404 and GET `NoSuchKey` for unpublished targets (Go used HEAD for absence). A synchronized start cannot force a particular interleaving. |
+| `multipart_paging_test.go`, `bloodapp/multipart_paging_test.go`, `internal/listingwalk` | Filesystem and managed workspace. Require successful SIGTERM after eight IDs, identical ordered listing on reopen, then 16 exact IDs. Four walks at sizes 1/2/3/8 plus a walk after abort check 158 pages per store, cursor echoes, last-entry markers, termination, removed-marker 400 `InvalidArgument` with restart advice, groups, XML keys and URL-encoded continuation. Memory cannot persist across restart. The Go harness’s `runtimefs` wrapper has no separate native server profile. |
+| `multipart_checksum_test.go` | Memory and filesystem. The pinned JS SDK's `Crc64Nvme` gave `HYHG0E6U/L0=` for the Go payload and `b4bnuwQ4s4A=` for 5 MiB of `a` plus `tail`. Check FULL_OBJECT completion, HEAD, GET, bytes and stable validators. The Go negative required any error. Both its short digest and a wrong eight-byte digest must give 400 `BadDigest` and leave accepted bytes intact. |
+| `corpus/range.go` and download admission | Compare both 416 cases against SDK response headers and independent HEAD. With a 12 MiB response paused against a 16 MiB budget, require a single literal `bytes */12582912` and `InvalidRange` on plain HTTP and TLS. Workspace retains the original 503 expectation under pressure. The plain build excludes TLS and outbound HTTP. |
+
+**Verification at `8cdcaeed`.** Linux amd64 (`job-0x8_27tz`) and Darwin
+arm64 Go-free builds each passed 89 Python tests, five lifecycle checks,
+six protocol groups per binary and 220 ordered corpus cases across the
+ordinary/plain × filesystem/memory matrix. Separately, the manifest-verified
+`fe9af036` RC6 rehearsal executables passed six groups and the 55-case
+filesystem archive selector on both hosts. The first Linux archive wrapper
+(`job-i99qvcfv`) failed its final empty-directory check after passing the
+probes. With isolated SDK scratch, `job-vidl5135` passed the same probes,
+empty-directory and process checks. The 16 MiB selection comparison passed on all three executables per
+host in supported modes (Linux `job-tenr9gsx`). See `@blob:m9-native` for
+digests and scope. No new protocol discrepancy was observed.
+
+**Remaining shipping checks, in priority order.** Keep #239 blocked pending
+the supported HTTP correction and exact rebuilt artifact checks. For data
+recovery, add `TestBloodMultipartMigratedListing`'s explicit imported-ID
+listing to the historical migration fixture: `stores.py` already checks
+parts and completion by known ID, which cannot prove discoverability.
+Check signed key round trips and encoded COPY sources from `encoding_test.go`
+(space, plus, literal percent escapes, Unicode and nested paths); listing
+encoded keys alone cannot establish request signing. Retain upstream isolation
+and mirror safety checks, filesystem recovery and policy, installed consumers
+and the four-platform release comparison. These local probes cannot authorize
+provider activity or replace those gates.
 
 ### What a consumer can rely on so far
 

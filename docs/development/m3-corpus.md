@@ -42,13 +42,13 @@ outcome from the 20 status codes of 400 or higher.
 | listObjectsV2 | 4 / 2 | `list_copy.go` → ordered keys/prefixes, key count, truncation and next token; invalid tokens must fail |
 | multipartUpload | 1 / 0 | `multipart.go` → upload ID, active listing, part validators and numbers, completion ETag, concatenated bytes and length, HEAD content type and metadata |
 | multipartFailure | 7 / 7 | `multipart_negative.go` → malformed or missing upload/part and completion operations must return their declared errors |
-| rangeGet | 7 / 2 | `range.go` → 206, bytes and entire Content-Range; 416 with error code and HEAD 200 length matching the declared total |
+| rangeGet | 7 / 2 | `range.go` → 206, bytes and entire Content-Range; 416 with error code, literal response Content-Range and HEAD 200 length matching the declared total |
 | bucketLifecycle | 2 / 1 | `bucket_batch.go` → list membership, HEAD, delete outcome, absence then recreation or nonempty refusal |
 | deleteObjects | 2 / 0 | `bucket_batch.go` → status, no per-key errors, deleted keys and HEAD absence |
 | signedRequest | 6 / 2 | `signed.go` → presigned wire status, XML code on refusal, exact GET bytes, GET 200 and readback after PUT |
 
 The range refusal total is checked against the fixture and independent HEAD.
-Neither driver establishes the literal wire value of the 416 Content-Range
-header from that comparison. The new driver uses the JavaScript SDK, so
+The TypeScript driver also reads the 416 Content-Range directly from the
+SDK error response. The new driver uses the JavaScript SDK, so
 client-specific Go error types and the Go fixture loader itself remain outside
 the comparison.
