@@ -11,7 +11,7 @@ from identity import PINS, ROOT, TARGETS, check, checked, digest, doctor, execut
 from native_process import child_env
 
 
-def run(target, version, archive, directory):
+def run(target, version, archive, directory, work=ROOT):
     check(archive.name == f"stow-{target}.tar.gz", "archive target mismatch")
     candidate = directory / "stow-s3"
     expected = {candidate: digest(executable(read(archive), target))}
@@ -28,7 +28,7 @@ def run(target, version, archive, directory):
                "AWS_SHARED_CREDENTIALS_FILE": os.devnull}
         result = subprocess.check_output([candidate, "doctor", "--json"], env=env, timeout=20)
         doctor(json.loads(result), candidate.resolve(strict=True), target, version)
-        subprocess.run([ROOT / "scripts/check-native-archive.sh", *expected],
+        subprocess.run([work / "scripts/check-native-archive.sh", *expected],
                        env=env, timeout=1200, check=True)
         for path, sha in expected.items():
             checked(read(path), sha, path)
@@ -40,4 +40,5 @@ if __name__ == "__main__":
     parser.add_argument("version")
     parser.add_argument("archive", type=Path)
     parser.add_argument("directory", type=Path)
+    parser.add_argument("work", type=Path)
     run(**vars(parser.parse_args()))

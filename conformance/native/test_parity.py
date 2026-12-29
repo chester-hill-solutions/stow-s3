@@ -43,7 +43,6 @@ class ParityTests(unittest.TestCase):
         launch.assert_not_called()
 
     def test_runner_propagates_failure_from_every_stage(self):
-        import os
         import subprocess
         import tempfile
 
@@ -63,3 +62,50 @@ class ParityTests(unittest.TestCase):
                                                  "FAIL_STAGE": stage}, timeout=10, capture_output=True)
                     self.assertEqual(result.returncode, 23, result)
                     self.assertFalse(list(directory.glob("stow-archive.*")))
+
+    def test_checkout_and_runner_siblings_survive_preflight_and_install_failure(self):
+        import shutil
+        import subprocess
+        import tempfile
+
+        root = WORKFLOW.parents[2]
+        with tempfile.TemporaryDirectory(prefix="parity test ") as tmp:
+            base = Path(tmp)
+            scripts = base / "scripts"
+            scripts.mkdir()
+            for name in ("check-native-parity.sh", "check-native-archive.sh"):
+                shutil.copy2(root / "scripts" / name, scripts)
+            runner = base / "Runner Temp"
+            runner.mkdir()
+            marker = runner / "keep"
+            marker.write_bytes(b"preexisting")
+            marker.chmod(0o400)
+            sdk = base / "packages/stow-s3"
+            (sdk / "test").mkdir(parents=True)
+            (sdk / "dist").mkdir()
+            for name in ("native-archive.ts", "shared-corpus.ts"):
+                (sdk / "test" / name).touch()
+            fake = base / "node"
+            fake.write_text('#!/bin/sh\ntest -z "$NODE_OPTIONS$PYTHONPATH" || exit 41\nexit 23\n')
+            fake.chmod(0o700)
+            env = dict(PATH=f"{base}:/usr/bin:/bin", RUNNER_TEMP=str(runner), RELEASE_VERSION="v1",
+                       TARGET="linux-amd64", NODE_OPTIONS="--bad-flag", PYTHONPATH="/bad")
+            modules = sdk / "node_modules"
+            for state in ("directory", "symlink", "clean"):
+                if state == "directory":
+                    modules.mkdir()
+                elif state == "symlink":
+                    modules.symlink_to(runner)
+                result = subprocess.run([scripts / "check-native-parity.sh"], env=env,
+                                        cwd=base, capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 23 if state == "clean" else 1, result)
+                self.assertEqual(list(runner.iterdir()), [marker])
+                self.assertEqual(marker.read_bytes(), b"preexisting")
+                self.assertEqual(marker.stat().st_mode & 0o777, 0o400)
+                if state == "directory":
+                    modules.rmdir()
+                elif state == "symlink":
+                    self.assertEqual(modules.readlink(), runner)
+                    modules.unlink()
+                else:
+                    self.assertFalse(modules.exists() or modules.is_symlink())

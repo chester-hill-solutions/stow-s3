@@ -1,24 +1,38 @@
 #!/usr/bin/env bash
-# Run after the packed consumers. Use their three binaries, without a source build.
+# Run after packed consumers. Do not install into or clean the checkout.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${RUNNER_TEMP:?}" "${RELEASE_VERSION:?}" "${TARGET:?}"
+[[ $RUNNER_TEMP == /* ]] || { echo 'RUNNER_TEMP must be absolute' >&2; exit 2; }
+unset NODE_PATH NODE_OPTIONS PYTHONHOME PYTHONPATH VIRTUAL_ENV
+export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
 sdk=packages/stow-s3
 [[ ! -e "$sdk/node_modules" && ! -L "$sdk/node_modules" ]] || {
   echo "Parity needs a clean SDK checkout" >&2; exit 1;
 }
 work=$(mktemp -d "$RUNNER_TEMP/parity.XXXXXXXX")
-trap 'rm -rf "$work"' EXIT
-# Resolve the existing corpus runtime dependencies from the SDK lock; omit carriers.
-node - "$work" <<'JS'
+trap 'rm -rf -- "$work"' EXIT
+mkdir -p "$work/$sdk/test" "$work/scripts"
+cp scripts/check-native-archive.sh "$work/scripts/"
+ln -s "$PWD/conformance" "$work/conformance"
+cp -R "$sdk/dist" "$work/$sdk/"
+cp "$sdk"/test/{native-archive,shared-corpus*}.ts "$work/$sdk/test/"
+# Import the existing lock with only the corpus roots. Preserve every transitive
+# resolution and integrity hash, omitting lint tools and native carrier packages.
+node - "$work/$sdk" <<'JS'
 const fs = require("node:fs");
-const lock = require("./packages/stow-s3/package-lock.json").packages;
-const names = [...Object.keys(lock[""].dependencies), "tsx"];
-const dependencies = Object.fromEntries(names.map(name => [name, lock[`node_modules/${name}`].version]));
-fs.writeFileSync(`${process.argv[2]}/package.json`, JSON.stringify({private: true, dependencies}));
+const lock = require("./packages/stow-s3/package-lock.json");
+const {name, version, dependencies, devDependencies: {tsx}} = lock.packages[""];
+const pkg = {name, version, type: "module", private: true, dependencies, devDependencies: {tsx}};
+lock.packages[""] = pkg;
+for (const [file, data] of [["package.json", pkg], ["package-lock.json", lock]]) {
+  fs.writeFileSync(`${process.argv[2]}/${file}`, JSON.stringify(data));
+}
 JS
-(cd "$work" && bun install --ignore-scripts)
-mv "$work/node_modules" "$sdk/node_modules"
-trap 'rm -rf "$work" "$sdk/node_modules"' EXIT
-uv run --no-project --python "$(command -v python3)" --with boto3==1.45.8 python -B conformance/native/parity.py \
-  "$TARGET" "${RELEASE_VERSION#v}" "dist/native/stow-$TARGET.tar.gz" "$RUNNER_TEMP"
+(cd "$work/$sdk" && bun install --frozen-lockfile --ignore-scripts)
+uv venv --no-config --python "$(command -v python3)" "$work/env"
+uv pip install --no-config --python "$work/env/bin/python" --require-hashes --only-binary :all: \
+  -r conformance/native/parity-requirements.txt
+export PATH="$work/env/bin:$PATH"
+python -B conformance/native/parity.py "$TARGET" "${RELEASE_VERSION#v}" \
+  "dist/native/stow-$TARGET.tar.gz" "$RUNNER_TEMP" "$work"
