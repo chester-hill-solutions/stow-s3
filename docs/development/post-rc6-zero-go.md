@@ -513,17 +513,86 @@ empty-directory and process checks. The 16 MiB selection comparison passed on al
 host in supported modes (Linux `job-tenr9gsx`). See `@blob:m9-native` for
 digests and scope. No new protocol discrepancy was observed.
 
-**Remaining shipping checks, in priority order.** Keep #239 blocked pending
-the supported HTTP correction and exact rebuilt artifact checks. For data
-recovery, add `TestBloodMultipartMigratedListing`'s explicit imported-ID
-listing to the historical migration fixture: `stores.py` already checks
-parts and completion by known ID, which cannot prove discoverability.
-Check signed key round trips and encoded COPY sources from `encoding_test.go`
-(space, plus, literal percent escapes, Unicode and nested paths); listing
-encoded keys alone cannot establish request signing. Retain upstream isolation
-and mirror safety checks, filesystem recovery and policy, installed consumers
-and the four-platform release comparison. These local probes cannot authorize
-provider activity or replace those gates.
+### Milestone 10: cutover decision
+
+**Stop adding protocol cases here.** `protocol.py` now requires eight groups
+per executable, including the two `encoding_test.go` cases together on memory
+and filesystem. For each, six signed PUT/GET/HEAD paths preserve bytes and
+validators. Check distinct space/plus and percent spellings, missing aliases,
+the SDK's `%2B` and Go's literal `+` in the signed COPY header, exact destination
+bytes, stale-source 412 and an unpublished destination. The original COPY
+test checked a substring. `historical.py` keeps `TestBloodReleasedStoreMigration`:
+the `v0.4.4` fixture must expose its one upload through LIST after migration
+and again after shutdown. Use the rediscovered ID and listed part to complete,
+require an empty upload list immediately and after another restart, then read
+the original bytes and metadata. RC4 remains a downgrade control.
+
+**M10 evidence at `8cbcf3c1`** (`@blob:m10-native`). Each cell reports
+protocol groups plus the separate released-store migration check. All used
+the published `v0.4.4` and `0.5.0-rc.4` tarballs authenticated against
+`identity.PINS` and their release checksums before extraction. The frozen
+`fe9af036` executables were checked against both pinned rehearsal manifests.
+
+| Host | Fresh ordinary | Fresh plain | Frozen RC6 | Python |
+| --- | --- | --- | --- | --- |
+| Darwin arm64 | 8/8 + 1/1 | 8/8 + 1/1 | 8/8 + 1/1 | 90/90 |
+| Linux amd64 `job-eyhon5u3` | 8/8 + 1/1 | 8/8 + 1/1 | 8/8 + 1/1 | 90/90 |
+
+All five executable hashes per host matched after execution. The verifier
+rejected 54 receipt mutations per binary (remove, duplicate or skip each
+RUN/PASS line). Darwin controls also rejected changed bytes, alias resolution,
+wrong refusal code, missing literal-plus handling and a changed ETag. The
+migration test uses durable stores. It completes the preserved four-byte
+part; memory has no cross-process persistence.
+
+**M9 only, maintainer evidence.** At `774f7eda`, exact RC6 Darwin amd64
+(Rosetta) and Linux arm64 (HVF) passed six probes and 15 safety groups /
+26 variants per host, rejecting 112 invalid receipts each. Both listeners
+reproduced #239 on each host. Primary `@blob:m9-extra-platforms-774f7eda`,
+SHA-256 `28e02e39206d3c65b7ab6de99556f530c699d7e6b986ffa7a3dfb55443d91f70`.
+M10 has no result for these two targets.
+
+**Smallest decision for review: consolidate duplicate Linux vet execution.**
+In `.github/workflows/ci.yml`, Build already runs `make blood-build` and
+`go vet ./...`; Lint sets up both toolchains to run `make lint`, the same
+library build and pinned vet. Have Build run `make lint` in place of those
+two steps. Preserve the named Lint check as an `always()` job depending on
+Build, requiring explicit success and failing on skip, cancellation or failure.
+This removes one job's Go installation and invocation. It couples Lint to
+other Build failures and loses independent scheduling. Keep `make standards`,
+Darwin vet and every other gate unchanged. Review the status dependency
+before editing CI. This saves a toolchain use; it retires no module or API.
+
+**Source dependency graph** (tracked imports, Makefile and workflow calls;
+no module resolution). The ordinary/plain binaries and WASM build directly
+from Blood. The reverse dependency is Go → Blood static library through
+`internal/storage/blood`.
+
+| Root | What keeps it live |
+| --- | --- |
+| `pkg/stow` | Storage dogfood, start-small recipe, `conformance/bloodapp`, FUSE and the separate `benchmark/go` module's tests (local root replacement). The SDK imports embedded/runtime, S3, storage, policy, capacity and persistence. |
+| `internal` | S3 → auth, authority, capacity, runthrough, runtime, storage and version. Runtime → policy and Blood storage. Filesystem and workspace use atomic files; capacity uses workspace. Adapter bridge connects `pkg/stow/persistence` to storage. |
+| `conformance` | Both Go test trees import internal packages. Corpus uses adapter bridge and S3; both suites share `internal/listingwalk` under conformance. Resume tests import `examples/resumable-transfer`. Release, live, race, platform and mixed-backend jobs still compile Go. |
+| `tools/{quality,state-machines,api-reference}` | Node checks execute these Go programs for mixed trees. `packages/stow-s3/go.mod` is a discovery boundary protecting `node_modules`, with no SDK Go sources. Keep it while root Go discovery runs. |
+
+**Removal boundary after approval.** Go-only subtrees include the three tool
+directories, `conformance/bloodapp`, `conformance/internal/listingwalk`,
+`examples/resumable-transfer`, `examples/stow-recipes/go/start-small` and
+`pkg/stow` including persistence. Retire them with their callers or replacements.
+Handle `benchmark/go` separately. In mixed trees retain the shared corpus,
+native runners, scripts, documentation, signature fixtures, protobuf schemas
+and C ABI fixtures/headers. Retire root module files and pins last. No whole
+tree is cleared for deletion by this comparison.
+
+**Promises that still need an owner.** Preserve data recovery, guarded writes,
+quotas, policy decisions, signed transport, migration, provider safety and
+installed artifacts. There is no drop-in native replacement for Go embedding,
+custom persistence adapters, in-process policy callbacks or the FUSE caller's
+complete recovery and shared-capacity contract. Decide migration or explicit
+retirement before removing these. `fe9af036` is the verified, unapplied FUSE
+bridge. Go error types, cgo handle lifetime and Go-specific structural checks
+retire with their implementation. Keep the coverage floors, platform and
+provider gates, four-target release comparison and #239 hold independent.
 
 ### What a consumer can rely on so far
 
