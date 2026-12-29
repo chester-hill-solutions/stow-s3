@@ -99,3 +99,31 @@ the extracted executable. They do not establish Go client API equivalence.
   startup within three seconds with the expected diagnostic on stderr.
   Signals and timeouts fail. Completion after repair verifies the exact
   payload and disappearance of the staged file.
+
+## RC6 execution record
+
+The first Linux amd64 run at `35cd90ff` is recorded in the
+[transition notes](post-rc6-zero-go.md). The integrated command used the
+probe implementations at `9ff1390d`. Two subsequent changes added an input
+check between stages and cleanup on cancellation (`ae7e7b47`), then
+required every variant receipt (`cc9b9bf4`). The actual probe functions
+were unchanged. The archive-only command was exercised separately after
+the supervisor change.
+
+| Host | Archive comparison | Additional qualification |
+| --- | --- | --- |
+| Linux amd64 (`job-za8cjkgs`) | 30 passed, matched 162683338857 | 15 groups passed, all 26 variant receipts verified |
+| Darwin arm64 | 29 passed, invalid-filename waiver, matched 162683338777 | 15 groups passed, all 26 variant receipts verified |
+
+Each run used the exact RC6 executable, both published readers, an isolated
+Bun cache and real idle expiry for three stdio readers and one HTTP reader.
+The stricter verifier accepted both complete safety logs. Removing each
+RUN, PASS or variant line individually failed in all 56 cases per host, as
+did duplicating each line. The SIGTERM control terminated the active stage,
+returned 143 and removed its temporary directory.
+
+The worktree board receipt `@blob:m4-native-qualification` records the
+individual outcomes, fixture hashes, driver revisions and controls for
+continuation. Linux used Node 22 and Darwin used Node 24. This comparison
+does not qualify the hosted setup, Linux arm64 or Darwin amd64 for M4.
+The release gates and Go retirement decision remain unchanged.
