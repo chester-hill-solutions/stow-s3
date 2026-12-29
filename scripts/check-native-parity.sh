@@ -4,6 +4,14 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${RUNNER_TEMP:?}" "${RELEASE_VERSION:?}" "${TARGET:?}"
 [[ $RUNNER_TEMP == /* ]] || { echo 'RUNNER_TEMP must be absolute' >&2; exit 2; }
+archive="dist/native/stow-$TARGET.tar.gz"
+if [[ $# == 2 && $1 == --qualify && $2 == /* ]]; then
+  archive=$2
+  set -- --qualify
+elif [[ $# != 0 ]]; then
+  echo "usage: $0 [--qualify /absolute/path/to/stow-\$TARGET.tar.gz]" >&2
+  exit 2
+fi
 unset NODE_PATH NODE_OPTIONS PYTHONHOME PYTHONPATH VIRTUAL_ENV
 export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
 sdk=packages/stow-s3
@@ -39,4 +47,4 @@ uv pip install --no-config --python "$work/env/bin/python" --require-hashes --on
   -r conformance/native/parity-requirements.txt
 export PATH="$work/env/bin:$PATH"
 python -B conformance/native/parity.py "$TARGET" "${RELEASE_VERSION#v}" \
-  "dist/native/stow-$TARGET.tar.gz" "$RUNNER_TEMP" "$work"
+  "$archive" "$RUNNER_TEMP" "$work" "$@"

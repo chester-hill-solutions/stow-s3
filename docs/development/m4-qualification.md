@@ -1,0 +1,73 @@
+# M4: native safety qualification
+
+Run from the repository root after authenticating the input artifacts as
+described in the [transition notes](post-rc6-zero-go.md). Use the candidate
+archive for the execution platform. The paths below are examples.
+
+```sh
+export TARGET=linux-amd64 RELEASE_VERSION=0.5.0-rc.6
+export RUNNER_TEMP="/absolute/path/to/runner"
+scripts/check-native-parity.sh --qualify "/absolute/path/to/stow-$TARGET.tar.gz"
+```
+
+Supply `stow-s3` extracted from the candidate at the root of `RUNNER_TEMP`.
+Each of `v0.4.4/` and `0.5.0-rc.4/` beneath it must contain the published
+`SHA256SUMS.txt`, `stow-$TARGET.tar.gz` and extracted `stow-s3`. Keep the
+SDK dependency path clear. The runner requires Bash, Python 3.12, uv, Node,
+Bun and OpenSSL. It uses the private Bun cache and hashed wheel environment
+once for the whole invocation. Package installation needs access to the
+configured package sources. All safety fixtures use local processes, files
+and loopback connections.
+
+With no arguments the existing consumer step runs the archive checks only.
+`--qualify` adds a mandatory second stage after successful archive checks.
+The additional argument must be an absolute archive path. The launcher
+checks executable bytes, pinned reader checksum files, execute permissions
+and doctor identity. Recheck all three digests before reporting success.
+Matching a candidate to its archive does not authenticate that archive's
+provenance; the RC6 evidence comparison uses the frozen manifest pins.
+
+## Required results
+
+Require exit 0 and both accounting lines. Archive validation uses the live
+release selectors and historical discovery, currently 30 names. Preserve
+the sole Darwin fixture waiver. The 15 additional groups require a RUN and
+PASS for every name, with no waivers. Reader expiry must report three stdio
+completions and one HTTP completion after their real deadlines. Each reader
+has its own temporary workspace. No time compression or opt-out applies.
+
+The doctor has a 20-second limit. The archive and safety stages have separate
+1,200- and 600-second limits. The safety stage includes one concurrent
+five-minute expiry wait. A stage timeout kills its process group. Treat
+partial output, a missing result, or a failed cleanup as failure. Keep the
+first failure and its input identities. The additional probes do not replace
+the release workflow, installed-package checks, ABI tests or coverage gates.
+
+## Assertion map
+
+Original references below are under `conformance/bloodapp/`. The native
+drivers are under `conformance/native/`. See the [M3 audit](m3-audit.md)
+for detailed conditional, signal, editor and idle reader observations.
+
+| Required safety receipt | Native evidence |
+| --- | --- |
+| `TestGuardedMCP` | `guarded.check_guarded`: observation, stale and changed-back conflicts, quota, denial, replay and resolution after an unread reply. |
+| `TestLoopbackReadback` | `readback.check_readback`: synthetic mirror, restart, competing writer, cold readback and conditional cleanup refusal. |
+| `TestBloodNativeConcurrentConditionalPut` | `safety.competition`: four same-key or quota contenders in memory and on disk, including SIGKILL/reopen. |
+| `TestBloodTransportStopDuringUpload` | `safety.partial_uploads`: one and two shards, SIGTERM with incomplete PUT, original bytes and ETag on reopen. |
+| `TestBloodEditorKillBoundaries` | `editor_kill.check`: all seven journal boundaries, pending and terminal evidence, replay and unchanged payload. |
+| `TestCheckpointReaderIntegrityAndLifecycle` | `reader.probe`: cross-block range, EOF, mode/content/root changes, refusal, normal close and SIGKILL lease release. |
+| `TestBloodCheckpointReaderPrune` | Move the workspace while attached. Prune must leave the record in place; the reader must still return `saved`. |
+| `TestBloodCheckpointReaderCloseWithRead` | Close stdin after submitting the range. Require a complete `aa` response, released leases and an immediate successful reattachment. |
+| `TestBloodCheckpointReaderRequestDeadline` | Both stdio and HTTP reject the 1 ns request before admission. A subsequent live read creates the admission slot and returns `saved`. |
+| `TestBloodCheckpointReaderBackpressure` | Fill stdout before dispatch, hold past 250 ms, check both leases, drain padding, require only an error, then read successfully on the same attachment. |
+| `TestBloodServePipelineReturnsDownloadCredit` | Plain, TLS and workspace: consume a 12 MiB GET before 100 Continue. A second full GET fits the 20 MiB budget while the pipelined PUT waits. Drop the upload and check admission. |
+| `TestBloodServeTLSOverlappingDownloads` | One slot: health and second download refuse. Two slots: gate on a cold fill and HEAD; a one-byte GET refuses. After the first 8 MiB drain, another 8 MiB fits while the second remains held. Verify bodies and recovery. |
+| `TestBloodServeMultipartReservations` | Workspace and native stores share a target slot, charge staged bytes, preserve replacement and abort semantics, reject tighter quotas after shutdown, complete and retain the reservation across deletion. |
+| `TestBloodServeNativeMultipartRecovery` | Missing descriptor, wrong owner and truncated part must fail startup. Repair from original bytes, complete with the original validator and require removal of the staged part. |
+| `TestCheckpointReaderIdleStdioAndHTTP` | Three stdio and one disconnected HTTP attachment release both locks without a new read, reject expired reads and permit fresh readers. |
+
+Reader reference: `blood_checkpoint_reader_test.go`. Pipelined and TLS
+reference: `blood_response_admission_test.go`. Multipart reference:
+`blood_storage_quota_test.go`. These are external behavior checks against
+the extracted executable. They do not establish Go client API equivalence.

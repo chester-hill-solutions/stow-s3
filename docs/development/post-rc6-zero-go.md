@@ -191,6 +191,13 @@ extra probes have separate results and do not increase the selector count.
 The worktree board holds the initial three-target comparison at
 `@blob:m3-archive-assertions` and fresh install at `@blob:m3-private-cache`.
 
+### Milestone 4: repeatable native qualification
+
+Use the [native safety qualification](m4-qualification.md) to run the archive
+and additional probes with one installation. The command requires the exact
+archive, version, platform and extracted runner inputs. The existing consumer
+step keeps its original archive scope.
+
 ### What a consumer can rely on so far
 
 | Need | Demonstrated on disposable data | Remaining gap |

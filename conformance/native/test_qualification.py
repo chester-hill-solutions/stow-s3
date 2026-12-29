@@ -1,0 +1,129 @@
+"""Negative controls for the additional qualification stage."""
+
+import io
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import call, patch
+
+from identity import ROOT
+from parity import stage
+from qualification import REQUIRED, probes, verify_safety
+
+
+class QualificationTests(unittest.TestCase):
+    def test_all_safety_selectors_are_wired(self):
+        audit = (ROOT / "docs/development/m4-qualification.md").read_text()
+        names = re.findall(r"^\| `(Test\w+)`", audit, re.M)
+        self.assertEqual(len(names), 15)
+        self.assertCountEqual(REQUIRED, names)
+        self.assertCountEqual(REQUIRED, probes().keys())
+        self.assertTrue(all(callable(fn) for fn in probes().values()))
+
+    def test_requires_individual_starts_completions_and_four_expiries(self):
+        lines = [f"{state} {name}" for name in REQUIRED for state in ("RUN", "PASS")]
+        lines += ["verified reader setup refusal, graceful close and SIGKILL lease release",
+                  "verified reader integrity", "verified reader http"] + ["verified reader stdio"] * 3
+        verify_safety(lines)
+        for i, line in enumerate(lines):
+            with self.subTest(missing=line), self.assertRaises(ValueError):
+                verify_safety(lines[:i] + lines[i + 1:])
+        for extra in ("FAIL TestOther", "SKIP TestOther", "WAIVED TestOther",
+                      "verified reader http", lines[0], lines[1]):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                verify_safety([*lines, extra])
+
+    def test_competitor_and_shutdown_variants(self):
+        import safety
+
+        binary = Path("candidate")
+        with patch("safety.competitors") as compete, patch("safety.stop_upload") as stop:
+            safety.competition(binary)
+            safety.partial_uploads(binary)
+        self.assertCountEqual([c.args[2:] for c in compete.call_args_list],
+                              [(False, False), (False, True), (True, False), (True, True)])
+        self.assertEqual([c.args[2] for c in stop.call_args_list], ["1", "2"])
+
+    def test_expiry_waits_for_every_transport_and_propagates_failures(self):
+        import reader
+
+        binary = Path("candidate")
+        with patch("reader.probe") as probe:
+            reader.expiry(binary)
+            self.assertCountEqual(probe.call_args_list,
+                                  [call(binary, "stdio")] * 3 + [call(binary, "http")])
+        with patch("reader.probe", side_effect=[None, None, None, TimeoutError()]):
+            with self.assertRaises(TimeoutError):
+                reader.expiry(binary)
+
+    def test_failure_after_output_is_fatal(self):
+        with redirect_stdout(io.StringIO()) as log, self.assertRaises(subprocess.CalledProcessError) as raised:
+            stage([sys.executable, "-c", "print('RUN TestProbe');raise SystemExit(23)"], os.environ, 5)
+        self.assertEqual(raised.exception.returncode, 23)
+        self.assertEqual(log.getvalue(), "RUN TestProbe\n")
+
+    def test_timeout_reaps_the_stage_group(self):
+        with patch("parity.os.killpg", wraps=os.killpg) as kill, redirect_stdout(io.StringIO()):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                stage([sys.executable, "-c", "import signal;signal.pause()"], os.environ, 0.2)
+        kill.assert_called_once()
+        with self.assertRaises(ProcessLookupError):
+            os.kill(kill.call_args.args[0], 0)
+
+    def test_invalid_qualification_arguments_never_fall_back_to_archive_only(self):
+        script = ROOT / "scripts/check-native-parity.sh"
+        with tempfile.TemporaryDirectory() as folder:
+            env = dict(PATH="/usr/bin:/bin", RUNNER_TEMP=folder, TARGET="linux-amd64", RELEASE_VERSION="1")
+            for args in (("--qualify",), ("--qualify", "relative"), ("--skip", "/archive")):
+                result = subprocess.run([script, *args], env=env, capture_output=True, timeout=5)
+                self.assertEqual(result.returncode, 2, result)
+                self.assertIn(b"usage:", result.stderr)
+                self.assertEqual(list(Path(folder).iterdir()), [])
+
+
+class ProbeTests(unittest.TestCase):
+    def test_empty_put_keeps_zero_length_and_requires_quota_refusal(self):
+        from botocore.exceptions import ClientError
+        from multipart import _empty_put, refused
+
+        headers = {"Expect": "100-continue", "Content-Length": "0"}
+        _empty_put(request=SimpleNamespace(headers=headers))
+        self.assertEqual(headers, {"Content-Length": "0"})
+        with self.assertRaises(AssertionError):
+            _empty_put(request=SimpleNamespace(headers={"Content-Length": "1"}))
+
+        def response(status, code):
+            return ClientError({"Error": {"Code": code},
+                                "ResponseMetadata": {"HTTPStatusCode": status}}, "PutObject")
+
+        with refused():
+            raise response(507, "InsufficientStorage")
+        for error in (None, response(503, "InsufficientStorage"), response(507, "SlowDown")):
+            with self.assertRaises(AssertionError), refused():
+                if error:
+                    raise error
+
+    def test_reader_refusal_requires_matching_error_without_result(self):
+        from reader import message, resource
+
+        request = message("stow://fixture")
+        valid = {"jsonrpc": "2.0", "id": 1, "error": {"code": -1}}
+        resource(valid, request, refuse=True)
+        for change in ({"id": 2}, {"error": None}, {"result": {}}, {"jsonrpc": "1.0"}):
+            with self.assertRaises(AssertionError):
+                resource({**valid, **change}, request, refuse=True)
+        with self.assertRaises(AssertionError):
+            resource(valid, request)
+
+    def test_expired_probe_does_not_swallow_a_lease_failure(self):
+        from reader import leases
+
+        with tempfile.TemporaryDirectory() as registry:
+            with self.assertRaises(FileNotFoundError):
+                leases(Path(registry), "workspace", "checkpoint", False)

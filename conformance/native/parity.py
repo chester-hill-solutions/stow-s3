@@ -3,7 +3,9 @@
 import argparse
 import json
 import os
+import signal
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -11,7 +13,30 @@ from identity import PINS, ROOT, TARGETS, check, checked, digest, doctor, execut
 from native_process import child_env
 
 
-def run(target, version, archive, directory, work=ROOT):
+def stage(command, env, timeout, *, capture=True):
+    # Keep every descendant in this stage's group. A timeout must not strand
+    # native listeners or readers holding leases after the runner goes away.
+    with subprocess.Popen(command, env=env, start_new_session=True,
+                          stdout=subprocess.PIPE if capture else None, text=True) as process:
+        try:
+            output, _ = process.communicate(timeout=timeout)
+        except BaseException:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            output, _ = process.communicate()
+            if output:
+                print(output, end="", flush=True)
+            raise
+        if output:
+            print(output, end="", flush=True)
+        if process.returncode:
+            raise subprocess.CalledProcessError(process.returncode, command)
+        return output.splitlines() if output else []
+
+
+def run(target, version, archive, directory, work=ROOT, qualify=False):
     check(archive.name == f"stow-{target}.tar.gz", "archive target mismatch")
     candidate = directory / "stow-s3"
     expected = {candidate: digest(executable(read(archive), target))}
@@ -28,10 +53,19 @@ def run(target, version, archive, directory, work=ROOT):
                "AWS_SHARED_CREDENTIALS_FILE": os.devnull}
         result = subprocess.check_output([candidate, "doctor", "--json"], env=env, timeout=20)
         doctor(json.loads(result), candidate.resolve(strict=True), target, version)
-        subprocess.run([work / "scripts/check-native-archive.sh", *expected],
-                       env=env, timeout=1200, check=True)
+        stage([work / "scripts/check-native-archive.sh", *expected], env, 1200, capture=False)
+        if qualify:
+            from qualification import REQUIRED, verify_safety
+
+            print("Running native safety checks including real five-minute reader expiry", flush=True)
+            env["TMPDIR"] = home
+            lines = stage([sys.executable, "-B", ROOT / "conformance/native/qualification.py", candidate],
+                          env, 600)
+            verify_safety(lines)
         for path, sha in expected.items():
             checked(read(path), sha, path)
+        if qualify:
+            print(f"Accounted for {len(REQUIRED)} required native safety checks")
 
 
 if __name__ == "__main__":
@@ -41,4 +75,5 @@ if __name__ == "__main__":
     parser.add_argument("archive", type=Path)
     parser.add_argument("directory", type=Path)
     parser.add_argument("work", type=Path)
+    parser.add_argument("--qualify", action="store_true")
     run(**vars(parser.parse_args()))

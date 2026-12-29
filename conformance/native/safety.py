@@ -95,14 +95,22 @@ def stop_upload(binary, root, shards):
     print(f"verified SIGTERM during partial upload, {shards} shard(s), unchanged after reopen")
 
 
+def competition(binary):
+    for durable in (False, True):
+        for distinct in (False, True):
+            with tempfile.TemporaryDirectory() as tmp:
+                competitors(binary, Path(tmp) / "data", distinct, durable)
+
+
+def partial_uploads(binary):
+    for shards in ("1", "2"):
+        with tempfile.TemporaryDirectory() as tmp:
+            stop_upload(binary, Path(tmp) / "data", shards)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     args = parser.parse_args()
-    for durable in (False, True):
-        for distinct in (False, True):
-            with tempfile.TemporaryDirectory() as tmp:
-                competitors(args.binary, Path(tmp) / "data", distinct, durable)
-    for shards in ("1", "2"):
-        with tempfile.TemporaryDirectory() as tmp:
-            stop_upload(args.binary, Path(tmp) / "data", shards)
+    competition(args.binary)
+    partial_uploads(args.binary)
