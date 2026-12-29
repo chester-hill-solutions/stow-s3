@@ -93,7 +93,7 @@ function intro(note, language = "ts") {
   return text + `\n## Behavior\n\n${note.behavior.split(/(?<=\.)\s/).map((line) => "- " + line).join("\n")}\n\n## Errors\n\n${note.errors.split(/(?<=\.)\s/).map((line) => "- " + line).join("\n")}\n\n## Example\n${code(language, note.example)}`;
 }
 
-export function generateReferences() {
+export function generateReferences({ nativeOnly = false, readGoSymbols = readGoApiSymbols } = {}) {
   const files = new Map();
   const inventory = [];
   for (const [entry, symbols] of Object.entries(typescriptCatalog())) {
@@ -103,16 +103,25 @@ export function generateReferences() {
     files.set(path, intro(note) + renderSymbols(symbols, "ts"));
     inventory.push({ path, title: note.title, symbols: symbols.map((s) => s.name), members: symbols.flatMap((s) => (s.methods ?? []).map((m) => `${s.name}.${m.name}`)) });
   }
-  const go = JSON.parse(execFileSync("go", ["run", "./tools/api-reference"], { encoding: "utf8" })).sort((a, b) => a.name.localeCompare(b.name));
-  const goNote = {
-    title: "Go API", intro: "Import `github.com/chester-hill-solutions/stow-s3/pkg/stow`. Use Runtime for objects and Workspace for editable directories and checkpoints.",
-    defaults: [["Open", "Memory when no Store is supplied"], ["MaxBytes / MaxObjects", "Zero means unlimited"], ["MaxMultipartUploads", "Zero selects 1,024; negative values are invalid"], ["Authority", "nil permits all operations; ReadWrite excludes upstream and destruction"], ["ListOptions.Limit", "Zero selects 1,000 objects per page; negative values are invalid"], ["CheckpointArchiveOptions", "Defaults to 1 GiB / 100,000 files"]],
-    behavior: "Pass a context to operations for cancellation. Check Capabilities before optional operations. ETag conditions compare content; ReadForSave/SaveObject also detect managed metadata and generation changes. Save results distinguish SaveCommitted, SaveNotCommitted and SaveUnknown. Persist request keys before durable saves or captures. Resolve uncertain results before retrying. Close preserves durable data; Destroy is a separate authorized operation. Workspace embeds Runtime and inherits its object methods. Store extensions advertise conditional, staged, streaming, range and multipart support independently.",
-    errors: "Use errors.Is for sentinel errors and errors.As for structured errors. ErrPreconditionFailed and ErrSaveConflict preserve current data. ErrMutationCommitted means content was published despite a later index error; inspect the returned object before retrying. ErrSaveRequestUnknown and SaveUnknown require resolution. ErrQuotaExceeded bounds managed storage, not process memory or direct host writes.",
-    example: 'runtime, err := stow.Open(stow.Options{MaxBytes: 16 << 20, MaxObjects: 1000})\nif err != nil { return err }\ndefer runtime.Close()\nctx := context.Background()\nif err := runtime.CreateBucket(ctx, "files"); err != nil { return err }\nobject, err := runtime.PutObject(ctx, "files", "note.txt", []byte("hello"), stow.PutOptions{ContentType: "text/plain"})\nif err != nil { return err }\n_ = object',
-  };
-  files.set("docs/api/go.md", intro(goNote, "go") + renderSymbols(go, "go"));
-  inventory.push({ path: "docs/api/go.md", title: goNote.title, symbols: go.map((s) => s.name), members: go.flatMap((s) => (s.methods ?? []).map((m) => `${s.name}.${m.name}`)) });
+  if (nativeOnly) {
+    const current = JSON.parse(readFileSync("docs/api/inventory.json", "utf8"));
+    const goEntry = current.find((entry) => entry.path === "docs/api/go.md");
+    if (!goEntry || !Array.isArray(goEntry.symbols) || !Array.isArray(goEntry.members)) {
+      throw new Error("native-only API check needs the existing Go inventory entry");
+    }
+    inventory.push(goEntry);
+  } else {
+    const go = readGoSymbols().sort((a, b) => a.name.localeCompare(b.name));
+    const goNote = {
+      title: "Go API", intro: "Import `github.com/chester-hill-solutions/stow-s3/pkg/stow`. Use Runtime for objects and Workspace for editable directories and checkpoints.",
+      defaults: [["Open", "Memory when no Store is supplied"], ["MaxBytes / MaxObjects", "Zero means unlimited"], ["MaxMultipartUploads", "Zero selects 1,024; negative values are invalid"], ["Authority", "nil permits all operations; ReadWrite excludes upstream and destruction"], ["ListOptions.Limit", "Zero selects 1,000 objects per page; negative values are invalid"], ["CheckpointArchiveOptions", "Defaults to 1 GiB / 100,000 files"]],
+      behavior: "Pass a context to operations for cancellation. Check Capabilities before optional operations. ETag conditions compare content; ReadForSave/SaveObject also detect managed metadata and generation changes. Save results distinguish SaveCommitted, SaveNotCommitted and SaveUnknown. Persist request keys before durable saves or captures. Resolve uncertain results before retrying. Close preserves durable data; Destroy is a separate authorized operation. Workspace embeds Runtime and inherits its object methods. Store extensions advertise conditional, staged, streaming, range and multipart support independently.",
+      errors: "Use errors.Is for sentinel errors and errors.As for structured errors. ErrPreconditionFailed and ErrSaveConflict preserve current data. ErrMutationCommitted means content was published despite a later index error; inspect the returned object before retrying. ErrSaveRequestUnknown and SaveUnknown require resolution. ErrQuotaExceeded bounds managed storage, not process memory or direct host writes.",
+      example: 'runtime, err := stow.Open(stow.Options{MaxBytes: 16 << 20, MaxObjects: 1000})\nif err != nil { return err }\ndefer runtime.Close()\nctx := context.Background()\nif err := runtime.CreateBucket(ctx, "files"); err != nil { return err }\nobject, err := runtime.PutObject(ctx, "files", "note.txt", []byte("hello"), stow.PutOptions{ContentType: "text/plain"})\nif err != nil { return err }\n_ = object',
+    };
+    files.set("docs/api/go.md", intro(goNote, "go") + renderSymbols(go, "go"));
+    inventory.push({ path: "docs/api/go.md", title: goNote.title, symbols: go.map((s) => s.name), members: go.flatMap((s) => (s.methods ?? []).map((m) => `${s.name}.${m.name}`)) });
+  }
   const python = JSON.parse(execFileSync("python3", ["scripts/python-api-reference.py"], { encoding: "utf8" })).sort((a, b) => a.name.localeCompare(b.name));
   const pyNote = {
     title: "Python API", intro: "Import session, workspace and binary helpers from `stow_s3`. All operations are synchronous.",
@@ -131,13 +140,30 @@ export function generateReferences() {
   return files;
 }
 
+function readGoApiSymbols() {
+  return JSON.parse(execFileSync("go", ["run", "./tools/api-reference"], { encoding: "utf8" }));
+}
+
+export function parseArguments(args) {
+  if (args.length === 0) return { check: false, nativeOnly: false };
+  if (args.length === 1 && args[0] === "--check") return { check: true, nativeOnly: false };
+  if (
+    args.length === 2
+    && new Set(args).size === 2
+    && args.includes("--native-only")
+    && args.includes("--check")
+  ) return { check: true, nativeOnly: true };
+  throw new Error("usage: node scripts/generate-api-reference.mjs [--check | --native-only --check]");
+}
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const files = generateReferences();
-  mkdirSync("docs/api", { recursive: true });
+  const mode = parseArguments(process.argv.slice(2));
+  const files = generateReferences({ nativeOnly: mode.nativeOnly });
+  if (!mode.check) mkdirSync("docs/api", { recursive: true });
   for (const [path, content] of files) {
-    if (process.argv.includes("--check")) {
+    if (mode.check) {
       if (readFileSync(path, "utf8") !== content) throw new Error(`API reference is stale: ${path}`);
     } else writeFileSync(path, content);
   }
-  console.log(`API reference ${process.argv.includes("--check") ? "verified" : "written"}: ${files.size - 1} pages`);
+  console.log(`API reference ${mode.nativeOnly ? "native-only " : ""}${mode.check ? "verified" : "written"}: ${files.size - 1} pages`);
 }

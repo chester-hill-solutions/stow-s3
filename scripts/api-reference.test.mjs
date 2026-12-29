@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { generateReferences } from "./generate-api-reference.mjs";
+import { generateReferences, parseArguments } from "./generate-api-reference.mjs";
 
 const references = generateReferences();
 
@@ -40,5 +40,44 @@ test("saved reference includes every current public entry point and matches the 
     const markdown = references.get(page.path);
     for (const symbol of page.symbols) assert.ok(markdown.includes(`## ${symbol}\n`), `${page.path}: ${symbol}`);
     for (const member of page.members) assert.ok(markdown.includes(`### ${member}\n`), `${page.path}: ${member}`);
+  }
+});
+
+test("native-only check preserves the Go inventory entry and checks every other generated document", () => {
+  const native = generateReferences({
+    nativeOnly: true,
+    readGoSymbols() {
+      assert.fail("native-only mode must not invoke the Go API generator");
+    },
+  });
+  assert.equal(native.has("docs/api/go.md"), false);
+  const existing = JSON.parse(readFileSync("docs/api/inventory.json", "utf8"));
+  assert.deepEqual(
+    JSON.parse(native.get("docs/api/inventory.json")).find((page) => page.path === "docs/api/go.md"),
+    existing.find((page) => page.path === "docs/api/go.md"),
+  );
+  for (const [path, text] of native) {
+    assert.equal(readFileSync(path, "utf8"), text, `${path} must be current in native-only mode`);
+  }
+});
+
+test("API reference modes accept only the default, full check, and explicit native-only check", () => {
+  assert.deepEqual(parseArguments([]), { check: false, nativeOnly: false });
+  assert.deepEqual(parseArguments(["--check"]), { check: true, nativeOnly: false });
+  assert.deepEqual(
+    parseArguments(["--native-only", "--check"]),
+    { check: true, nativeOnly: true },
+  );
+  assert.deepEqual(
+    parseArguments(["--check", "--native-only"]),
+    { check: true, nativeOnly: true },
+  );
+  for (const args of [
+    ["--native-only"],
+    ["--write"],
+    ["--check", "--check"],
+    ["--native-only", "--check", "--other"],
+  ]) {
+    assert.throws(() => parseArguments(args), /usage: node scripts\/generate-api-reference\.mjs/);
   }
 });
