@@ -276,6 +276,14 @@ migration and released-reader names within the 30 required selectors.
 Future undeclared tests can only be discovered where their source exists;
 promote new names into the independent minimum before retiring that source.
 
+Linux amd64 testbox job `job-v9ofqj4d` ran the filtered export with Node 22
+and Python 3.12. All 77 native tests passed. The frozen RC6 launcher run
+matched consumer 162683338857: 30 archive passes, all 15 safety groups,
+26 variants, real expiry and private-cache cleanup. The final verifier
+rejected all 114 single-record mutations on this log too. The pinned Blood
+compiler was unavailable on PATH, so the Linux evidence covers the frozen
+archive only. See `@blob:m5-linux-qualification`.
+
 Native checks include `node scripts/check-version.mjs`,
 `node scripts/check-state-machines.mjs --typescript-only` and
 `node scripts/generate-api-reference.mjs --native-only --check`.
