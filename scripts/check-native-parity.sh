@@ -22,8 +22,7 @@ cp scripts/check-native-archive.sh "$work/scripts/"
 ln -s "$PWD/conformance" "$work/conformance"
 cp -R "$sdk/dist" "$work/$sdk/"
 cp "$sdk"/test/{native-archive,shared-corpus*}.ts "$work/$sdk/test/"
-# Import the existing lock with only the corpus roots. Preserve every transitive
-# resolution and integrity hash, omitting lint tools and native carrier packages.
+# Import the SDK lock with only the corpus roots. Use an empty cache for this install.
 node - "$work/$sdk" <<'JS'
 const fs = require("node:fs");
 const lock = require("./packages/stow-s3/package-lock.json");
@@ -34,7 +33,7 @@ for (const [file, data] of [["package.json", pkg], ["package-lock.json", lock]])
   fs.writeFileSync(`${process.argv[2]}/${file}`, JSON.stringify(data));
 }
 JS
-(cd "$work/$sdk" && bun install --frozen-lockfile --ignore-scripts)
+(cd "$work/$sdk" && BUN_INSTALL_CACHE_DIR="$work/bun-cache" bun install --frozen-lockfile --ignore-scripts)
 uv venv --no-config --python "$(command -v python3)" "$work/env"
 uv pip install --no-config --python "$work/env/bin/python" --require-hashes --only-binary :all: \
   -r conformance/native/parity-requirements.txt

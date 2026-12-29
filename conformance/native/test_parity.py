@@ -88,11 +88,26 @@ class ParityTests(unittest.TestCase):
             nested.chmod(0o555)
             for name in ("native-archive.ts", "shared-corpus.ts"):
                 (sdk / "test" / name).touch()
-            fake = base / "node"
-            fake.write_text('#!/bin/sh\ntest -z "$NODE_OPTIONS$PYTHONPATH" || exit 41\nexit 23\n')
-            fake.chmod(0o700)
+            for program, body in {
+                "node": 'test -z "$NODE_OPTIONS$PYTHONPATH" || exit 41',
+                "bun": """
+work=$(dirname "$(dirname "$PWD")")
+test "$(dirname "$work")" = "$RUNNER_TEMP" || exit 42
+test "$BUN_INSTALL_CACHE_DIR" = "$work/bun-cache" || exit 43
+mkdir "$BUN_INSTALL_CACHE_DIR"
+touch "$BUN_INSTALL_CACHE_DIR/installed"
+""",
+                "uv": """
+test "$BUN_INSTALL_CACHE_DIR" = "$RUNNER_TEMP" || exit 44
+test -f "$RUNNER_TEMP"/parity.*/bun-cache/installed || exit 45
+exit 23
+""",
+            }.items():
+                fake = base / program
+                fake.write_text("#!/bin/sh\nset -e\n" + body + "\n")
+                fake.chmod(0o700)
             env = dict(PATH=f"{base}:/usr/bin:/bin", RUNNER_TEMP=str(runner), RELEASE_VERSION="v1",
-                       TARGET="linux-amd64", NODE_OPTIONS="--bad-flag", PYTHONPATH="/bad")
+                       TARGET="linux-amd64", BUN_INSTALL_CACHE_DIR=str(runner), NODE_OPTIONS="--bad-flag", PYTHONPATH="/bad")
             modules = sdk / "node_modules"
             for state in ("directory", "symlink", "clean"):
                 if state == "directory":
