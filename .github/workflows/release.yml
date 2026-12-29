@@ -245,26 +245,7 @@ jobs:
           test "$("$STOW_BLOOD_APP" --version)" = "stow-s3 ${RELEASE_VERSION#v}"
           "$STOW_BLOOD_APP" doctor --json
           shasum -a 256 "$STOW_BLOOD_APP"
-          set -eo pipefail
-          require_tests() {
-            local package=$1
-            shift
-            local IFS='|'
-            go test -count=1 -v "$package" -run "^($*)$" | awk -v required="$*" '
-              { print }
-              /^--- PASS: / { passed[$3] = 1 }
-              $1 == "---" && $2 == "SKIP:" { failed = 1 }
-              END {
-                count = split(required, names, /[|]/)
-                for (i = 1; i <= count; i++) {
-                  if (!(names[i] in passed)) {
-                    print "Required test did not pass:", names[i]
-                    failed = 1
-                  }
-                }
-                exit failed
-              }'
-          }
+          source scripts/require-tests.sh
           require_tests ./conformance TestSharedCorpus TestWorkspaceContractHoldsInTheCLI TestTheRegistryFlagTableMatchesTheBinary
           require_tests ./conformance/bloodapp TestBloodServeGlobalConcurrencyLimitAcrossShards TestBloodServeAdmissionWhileReadingBody TestBloodServeRequestSizeBeforeAuth TestBloodServeAdmissionUntilResponseDrain TestBloodServeSharedDownloadBudget TestBloodServeDownloadSelectionUnderPressure
       - name: Rehearse migration and rollback with published binaries
@@ -292,7 +273,29 @@ jobs:
           )
           fetch_release v0.4.4 421d0b2a108205b80260b283b568d851c91275f273c1b135c4ab03b861d5b9f3
           fetch_release 0.5.0-rc.4 6090e4a9d4cb213152eef5150228fcbaf7dc99c5ad553e08e4bfb3156179386a
-          go test -count=1 -v ./conformance/bloodapp -run '^TestBlood(Released.*|Migration.*|WorkspaceCheckpointPermissionsAcross044|WorkspaceCheckpointReadsRC4|WorkspaceCheckpointPreservesExistingDestination|WorkspaceImportPreservesExistingDestination|WorkspacePortableCheckpointRoundTrip|WorkspaceCheckpointDeltaIntegrity|MCPWorkspacePortableCheckpointObjectsAndDiff)$'
+          source scripts/require-tests.sh
+          require_tests ./conformance/bloodapp --migration \
+            TestBloodMCPWorkspacePortableCheckpointObjectsAndDiff \
+            TestBloodMigrationBodyOwnership \
+            TestBloodMigrationCommand \
+            TestBloodMigrationInterruptedPublication \
+            TestBloodMigrationPartTimestampAndChecksum \
+            TestBloodMigrationRefusesAdditionalStageMembers \
+            TestBloodMigrationRefusesAmbiguousState \
+            TestBloodMigrationRefusesDuplicateObjectKeys \
+            TestBloodMigrationRefusesInvalidFilenames \
+            TestBloodMigrationRefusesLinksAndLiveSources \
+            TestBloodMigrationRejectsMixedMarkers \
+            TestBloodReleasedCompositeETag \
+            TestBloodReleasedDowngradeGuard \
+            TestBloodReleasedStoreMigration \
+            TestBloodReleasedWorkspaceRecovery \
+            TestBloodWorkspaceCheckpointDeltaIntegrity \
+            TestBloodWorkspaceCheckpointPermissionsAcross044 \
+            TestBloodWorkspaceCheckpointPreservesExistingDestination \
+            TestBloodWorkspaceCheckpointReadsRC4 \
+            TestBloodWorkspaceImportPreservesExistingDestination \
+            TestBloodWorkspacePortableCheckpointRoundTrip
       # Intel macOS is cross-built on Apple Silicon. Install every wheel on
       # the same architecture that runs the corresponding native npm package.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
