@@ -71,16 +71,16 @@ func TestLiveObjectKeyIsProviderAndRunIsolated(t *testing.T) {
 	}
 }
 
+func TestLiveCleanupRequiresValidator(t *testing.T) {
+	client := &fakeLiveObjectCleaner{}
+	if err := removeAndVerifyLiveObject(t.Context(), client, "bucket", "key", ""); err == nil || client.deleteCalls != 0 {
+		t.Fatal("cleanup must refuse an unguarded delete")
+	}
+}
+
 func TestRemoveAndVerifyLiveObject(t *testing.T) {
 	const bucket = "conformance-bucket"
 	const key = "conformance/run/object"
-
-	t.Run("no validator cannot delete", func(t *testing.T) {
-		client := &fakeLiveObjectCleaner{}
-		if err := removeAndVerifyLiveObject(t.Context(), client, bucket, key, ""); err == nil || client.deleteCalls != 0 {
-			t.Fatal("cleanup must refuse an unguarded delete")
-		}
-	})
 
 	t.Run("deletes and verifies absence", func(t *testing.T) {
 		client := &fakeLiveObjectCleaner{headErr: storage.ErrObjectNotFound}
