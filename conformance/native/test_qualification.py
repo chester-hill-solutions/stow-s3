@@ -40,6 +40,40 @@ class QualificationTests(unittest.TestCase):
             with self.subTest(extra=extra), self.assertRaises(ValueError):
                 verify_safety([*lines, extra])
 
+    def test_make_process_overrides_and_exact_proof(self):
+        from identity import digest
+
+        with tempfile.TemporaryDirectory(prefix="process proof ") as tmp:
+            root = Path(tmp).resolve()
+            binary = root / 'dev "$HOME" $(touch injected)'
+            binary.write_bytes(b"selected")
+            binary.chmod(0o700)
+            sha = digest(binary.read_bytes())
+            proof = f"Verified parent watches and editor recovery: {sha} {binary}"
+            shim = root / "python3"
+            shim.write_text("""#!/bin/sh
+if [ "$2" != conformance/native/lifecycle.py ]; then exec "$PYTHON" "$@"; fi
+[ "$3" = --processes ] && [ "$4" = "$SELECTED" ] || exit 22
+printf '%s\\n' "$RECEIPT"
+exit "$STATUS"
+""")
+            shim.chmod(0o700)
+            env = dict(PATH=f"{root}:/usr/bin:/bin", PYTHON=sys.executable, SELECTED=str(binary))
+            for target in ("test", "test-race"):
+                cmd = ["make", "-f", str(ROOT / "Makefile"), "-o", "blood-build", "-o", "blood-app",
+                       "PINNED_GO=true", target]
+                for source in ("absent", "environment", "command"):
+                    args = cmd + ([f"STOW_BLOOD_APP={binary}"] if source == "command" else [])
+                    settings = {**env, "STOW_BLOOD_APP": str(binary)} if source == "environment" else env
+                    for receipt, status in ((proof, 0), (proof, 23), ("", 0), (proof.replace(sha, "0"*64), 0),
+                                            (proof + ".other", 0)):
+                        with self.subTest(target=target, source=source, receipt=receipt, status=status):
+                            result = subprocess.run(args, cwd=root, capture_output=True, timeout=10,
+                                                    env=dict(settings, RECEIPT=receipt, STATUS=str(status)))
+                            self.assertEqual(result.returncode == 0, source == "absent" or
+                                             (receipt == proof and status == 0), result)
+                            self.assertFalse((root / "injected").exists())
+
     def test_process_gate_requires_both_modes_and_every_editor_outcome(self):
         import lifecycle
         from qualification import EDITOR_DETAILS
