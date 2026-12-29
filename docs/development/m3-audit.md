@@ -50,19 +50,33 @@ The earlier checkout install could collide with another process. The new
 script copies tracked SDK output, corpus sources and the archive runner to
 a private directory. Bun 1.4.4 imports the existing SDK lock with the runtime
 dependencies and tsx as roots. The native unit suite checks those roots
-against the manifest. uv 0.13.4 installs seven hash-pinned wheels into a
+against the manifest. On Darwin, uv 0.13.4 installs seven hash-pinned wheels into a
 private Python 3.12 environment; a floating resolution had selected
 botocore 1.45.9 instead of the exercised 1.45.8. No project dependency was
 added. The runner drops Node and Python import overrides and uses isolated
 child configuration. It still relies on trusted PATH tools and package
 availability.
 
-On Darwin all 30 packages installed by Bun matched the corresponding lock
-versions and had integrity entries. In a disposable offline copy, Bun 1.4.4
-accepted a deliberately incorrect tsx integrity field on a cache hit. Treat
-the Bun package cache as trusted input: a frozen import alone cannot attest
-cached bytes. uv rejected an incorrect wheel hash in the same offline test.
-Neither experiment altered the checkout lock or any rehearsal artifact.
+Only the Bun install receives `BUN_INSTALL_CACHE_DIR=$work/bun-cache`.
+The private directory starts empty and the existing exit trap removes it.
+The regression supplies an inherited cache path, checks the install writes
+inside the private tree, verifies the next command sees the inherited value,
+and forces a failure to check cleanup. Earlier rehearsals used a warm cache.
+
+At `3d40d4ac` a Darwin arm64 run with a read-only SDK started with no
+private cache. Bun 1.4.4 populated it; all 30 installed package versions
+matched lock records with integrity entries. The inherited directory retained
+only its unchanged marker and the private staging directory was gone on exit.
+The exact RC6 run matched 29 passing selectors and the approved filename
+waiver. See worktree board `@blob:m3-private-cache`. Linux amd64 and Rosetta
+results predate cache isolation. The later Linux read-only submission timed
+out waiting for a testbox slot before execution.
+
+Bun imports the SDK package-lock.json with the staged roots and runs with
+`--frozen-lockfile --ignore-scripts`. A version match and a recorded integrity
+field do not independently verify downloaded or installed bytes. This
+rehearsal relies on Bun's lock import, package handling and registry access.
+The executable identity checks and uv wheel hash checks are separate.
 
 Paths with spaces, invalid inherited Node/Python, STOW and AWS overrides,
 pre-existing consumer files and a read-only SDK exercise the staging boundary.
@@ -75,6 +89,25 @@ The failed run is excluded from passing totals. Removing execute permission
 from each of the three Darwin amd64 binaries in turn stopped the launcher
 before doctor. The Darwin arm64 comparison preserved 513 files across the
 SDK and runner trees, including their modes, inodes and content digests.
+
+## Platform evidence
+
+| Target | RC6 comparison | Execution scope |
+| --- | --- | --- |
+| Linux amd64 | 30 passed | Testbox job `job-xm36g0v2`, before the final workspace containment, test discovery and cleanup changes. Subsequent 240 s and 300 s admission waits expired before execution. Neither produced a test result. |
+| Darwin amd64 | 29 passed, one filename waiver | Rosetta, read-only SDK, after cleanup repair and before cache isolation. |
+| Darwin arm64 | 29 passed, one filename waiver | Includes the fresh install at `3d40d4ac` described above. |
+| Linux arm64 | 30 passed, no skips | Owner verification at `2f5f349d`, exact RC6 executable and both published readers, matched 162683339812. |
+
+The Linux arm64 run used the same isolated LinuxKit ARM64 guest under HVF
+as M2. The owner prepared dependencies on the host from locked inputs with
+a private cold Bun cache and hashed uv requirements. The guest passed
+same-key conditional and distinct-key quota competition in memory and
+after SIGKILL/reopen, both partial PUT SIGTERM cases, all seven editor crash
+boundaries and reader integrity and lease release. It did not exercise idle
+expiry, hosted setup or the later script's cache override. Primary board:
+`@blob:zero-go-arm64-2f5f349d`, SHA-256
+`a93a646bd0858b8a7b366c973012e27783da8bf69b14e2030936d0cd2240ec81`.
 
 ## Additional safety coverage
 
@@ -139,8 +172,7 @@ power-loss durability require different evidence.
 
 1. A separate hosted run is required to demonstrate runner setup, artifact
    download, package availability and the final workflow on each architecture.
-   The M2 Linux arm64 result predates these changes. No later tooling is
-   qualified there by this report.
+   The Linux arm64 evidence covers the M3 driver at `2f5f349d` only.
 2. The CLI, S3 and JSON-RPC assertions establish external behavior. They do
    not establish Go embedding API or SDK-specific behavior. Preserve the
    installed-package, historical-reader and existing release checks.

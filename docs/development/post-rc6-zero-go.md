@@ -177,12 +177,19 @@ architecture (amd64 through Rosetta). Each included 55 S3 cases across 13
 operations and 31 workspace steps. Darwin used Node 24; the Linux testbox
 used Node 22. Both used Python 3.12. The hosted matrix remains untested here.
 
-Linux amd64 and Darwin arm64 also passed the four conditional races, two
+The owner's Linux arm64 run at `2f5f349d` matched consumer job 162683339812
+with 30 passes and no skips. Combined M3: **118 passes and two approved
+Darwin waivers** across four targets at different tooling revisions. Only
+Darwin arm64 exercised the updated private-cache script at `3d40d4ac`.
+See the [platform evidence](m3-audit.md#platform-evidence) for the exact scope.
+
+Both Linux architectures and Darwin arm64 also passed the four conditional races, two
 partial-upload signal cases, seven editor SIGKILL cuts, reader integrity
 and lock lifecycle. Darwin arm64 additionally exercised five-minute idle
 expiry with three stdio readers and one disconnected HTTP reader. These
 extra probes have separate results and do not increase the selector count.
-The worktree board holds the comparison at `@blob:m3-archive-assertions`.
+The worktree board holds the initial three-target comparison at
+`@blob:m3-archive-assertions` and fresh install at `@blob:m3-private-cache`.
 
 ### What a consumer can rely on so far
 
