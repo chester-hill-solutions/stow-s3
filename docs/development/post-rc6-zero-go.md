@@ -224,16 +224,19 @@ Darwin arm64 rehearsal used Node 24 and Python 3.12. Use a fresh directory
 outside any checkout, unset Go environment overrides and check that `go`,
 `gofmt` and `gccgo` cannot resolve on the build PATH. Export tracked files
 without a Git checkout or installed dependencies. Keep the tracked SDK
-`dist/` for archive qualification:
+`dist/` for archive qualification.
+
+Run from the repository root with `export_dir` set to a new absolute path.
+The exporter reads committed HEAD and refuses to overwrite a directory.
 
 ```sh
-git archive HEAD -- . ':(exclude)*.go' ':(exclude).go-version' \
-  ':(exclude)go.mod' ':(exclude)go.sum' ':(exclude)**/go.mod' ':(exclude)**/go.sum' \
-  ':(exclude)go.work' ':(exclude)go.work.sum' | tar -xf - -C "$export_dir"
+scripts/export-native.sh "$export_dir"
+# In the isolated build environment, before building and after staging dependencies:
+scripts/export-native.sh --check "$export_dir"
 ```
 
-This removed 862 source files and six module, checksum and toolchain files
-from the export. Check the result again after dependency staging: the locked
+At the M5 base this excluded 862 source files and six module, checksum and
+toolchain files from the export. Check the result again after dependency staging: the locked
 SDK lint dependency `flatted` also ships `golang/pkg/flatted/flatted.go`.
 Stage the frozen, script-disabled Bun install outside the export with a
 private cache. Copy its dependencies through the same filename exclusions
@@ -280,9 +283,49 @@ Linux amd64 testbox job `job-v9ofqj4d` ran the filtered export with Node 22
 and Python 3.12. All 77 native tests passed. The frozen RC6 launcher run
 matched consumer 162683338857: 30 archive passes, all 15 safety groups,
 26 variants, real expiry and private-cache cleanup. The final verifier
-rejected all 114 single-record mutations on this log too. The pinned Blood
-compiler was unavailable on PATH, so the Linux evidence covers the frozen
-archive only. See `@blob:m5-linux-qualification`.
+rejected all 114 single-record mutations on this log too. That job used only
+the frozen archive. See `@blob:m5-linux-qualification`.
+
+**Linux amd64 source build.** Testbox `job-ibtee7f9` built the 257 product
+inputs from `ff971a9d` without patches. Doctor, the manylinux 2.34 wheel
+and installed JS carrier/SDK passed. Both installed executables matched
+the new binary. All 12 WASM exports and nine imports matched the tracked
+module by name and kind; the packaged module matched the new bytes.
+The new archive passed 30 checks and 15 safety groups with all 26 variant
+receipts, including four real idle expiries. Replaying the log rejected
+all 226 single-record deletions and duplications. See `@blob:m5-linux-source`
+for source and product inventory digests, compiler and artifact hashes, and
+named results. The job included the export checker in addition to the
+1,749 filtered files. The committed checker regenerated the same 1,749
+files byte for byte when tested against that base.
+
+Node 22 skipped seven host tests requiring WebAssembly JavaScript Promise
+Integration. Rebuilding under Node 24.22.3 in `job-49fjrurh` produced
+identical CLI, WASM, SDK and carrier hashes. All 18 runtime tests passed
+without skips, as did the installed SDK and MCP resource, editing and
+checkpoint checks. The first combined install (`job-jl497hbo`) hit three
+registry 404s for newer AWS packages. The successful disposable consumer
+used the 23 AWS and Smithy versions from the SDK lock and the existing
+MCP SDK 1.32.1. Unconstrained resolution remains unverified. See
+`@blob:m5-linux-node24`.
+
+Use an isolated Ubuntu 24.04 directory.
+Verify the Blood 0.0.26 `blood-0.0.26-linux-x86_64.tar.gz` SHA-256
+`48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6`
+before extracting it with its standard library. For `clang-18`, `lld-18`
+and `libclang-common-18-dev`, take Filename and SHA256 from the same
+`apt-cache show` record. Verify each Ubuntu archive before extracting it
+with `dpkg-deb -x` into one private prefix. Prepend its `usr/lib/llvm-18/bin`
+and the compiler directory to the Go-free PATH. Use a private
+`XDG_CACHE_HOME`, set `BLOOD` to the extracted executable, run
+`(cd blood && blood pkg fetch)`, then
+`BLOOD_CPU=generic BLOOD_NO_RELR=1 make build build-wasm`.
+Use the wheel builder’s `--target linux-amd64` ABI check. Supply the
+new archive and its own extracted executable to the launcher alongside
+the pinned historical readers. Keep these receipts separate from the
+frozen rehearsal comparison. The native tarball includes timestamps;
+compare the executable and installed bytes separately from the archive
+digest.
 
 Native checks include `node scripts/check-version.mjs`,
 `node scripts/check-state-machines.mjs --typescript-only` and
