@@ -42,7 +42,18 @@ def confirm_inputs(expected):
         check(os.access(path, os.X_OK), f"not executable: {path}")
 
 
-def run(target, version, archive, directory, work=ROOT, qualify=False):
+def shipment_check(candidate, env):
+    lines = stage([sys.executable, "-B", ROOT / "conformance/native/empty_put.py", candidate], env, 120)
+    expected = [line for mode in ("plain", "workspace") for line in (
+        f"RUN empty PUT {mode}",
+        "verified automatic Expect, empty PUT and replacement readback",
+        "verified overflow key absent",
+        f"PASS empty PUT {mode}: 507 InsufficientStorage",
+    )]
+    check(lines == expected, "incomplete or unexpected shipment receipts")
+
+
+def run(target, version, archive, directory, work=ROOT, qualify=False, shipment=False):
     check(archive.name == f"stow-{target}.tar.gz", "archive target mismatch")
     candidate = directory / "stow-s3"
     expected = {candidate: digest(executable(read(archive), target))}
@@ -60,6 +71,9 @@ def run(target, version, archive, directory, work=ROOT, qualify=False):
         doctor(json.loads(result), candidate.resolve(strict=True), target, version)
         stage([work / "scripts/check-native-archive.sh", *expected], env, 1200, capture=False)
         confirm_inputs(expected)
+        if shipment:
+            shipment_check(candidate, env)
+            confirm_inputs(expected)
         if qualify:
             from qualification import REQUIRED, verify_safety
 
@@ -84,5 +98,6 @@ if __name__ == "__main__":
     parser.add_argument("archive", type=Path)
     parser.add_argument("directory", type=Path)
     parser.add_argument("work", type=Path)
+    parser.add_argument("--shipment", action="store_true")
     parser.add_argument("--qualify", action="store_true")
     run(**vars(parser.parse_args()))

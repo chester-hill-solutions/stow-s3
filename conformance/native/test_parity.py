@@ -15,7 +15,8 @@ class ParityTests(unittest.TestCase):
         self.assertIn("runner: ubuntu-24.04-arm", consumer)
         self.assertIn("TARGET: ${{ matrix.target }}", consumer)
         self.assertEqual(consumer.count("run: scripts/check-native-parity.sh"), 1)
-        index = consumer.index("run: scripts/check-native-parity.sh")
+        index = consumer.index("run: scripts/check-native-parity.sh --shipment\n")
+        self.assertIn("needs.consumer.result == 'success'", workflow.split("\n  release:\n")[1])
         for gate in ("Test the downloaded native archive", "Rehearse migration and rollback",
                      "Run clean wheel consumer", "node smoke-mcp-consumer.mjs"):
             self.assertLess(consumer.index(gate), index)

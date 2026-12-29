@@ -62,7 +62,7 @@ class QualificationTests(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 reader.expiry(binary)
 
-    def test_archive_cannot_change_an_input_before_safety(self):
+    def test_archive_identity_and_shipment_receipts_are_mandatory(self):
         from parity import run
         from identity import PINS
 
@@ -82,9 +82,16 @@ class QualificationTests(unittest.TestCase):
             with (patch("parity.executable", return_value=b"original"),
                   patch("parity.reader", return_value=b"original"),
                   patch("parity.subprocess.check_output", return_value=b"{}"),
-                  patch("parity.doctor"), patch("parity.stage", side_effect=replace_reader) as invoke,
-                  redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "SHA-256 mismatch")):
-                run("linux-amd64", "1", archive, root, qualify=True)
+                  patch("parity.doctor"), patch("parity.stage", return_value=[]) as invoke,
+                  redirect_stdout(io.StringIO())):
+                with self.assertRaisesRegex(ValueError, "shipment receipts"):
+                    run("linux-amd64", "1", archive, root, shipment=True)
+                self.assertEqual(invoke.call_count, 2)
+                self.assertEqual(invoke.call_args.args[0][-2:], [ROOT / "conformance/native/empty_put.py", root / "stow-s3"])
+                invoke.reset_mock()
+                invoke.side_effect = replace_reader
+                with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                    run("linux-amd64", "1", archive, root, qualify=True)
             invoke.assert_called_once()
             env = invoke.call_args.args[1]
             self.assertEqual(env["TMPDIR"], env["HOME"])

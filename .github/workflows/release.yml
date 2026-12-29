@@ -337,10 +337,10 @@ jobs:
         with:
           version: "0.13.4"
           enable-cache: false
-      - name: Compare standalone archive selectors on the packed consumer host
+      - name: Compare native archives and require default SDK empty PUTs
         env:
           TARGET: ${{ matrix.target }}
-        run: scripts/check-native-parity.sh
+        run: scripts/check-native-parity.sh --shipment
 
   live_gate:
     name: Live provider gate

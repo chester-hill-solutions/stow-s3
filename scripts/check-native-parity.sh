@@ -8,8 +8,8 @@ archive="dist/native/stow-$TARGET.tar.gz"
 if [[ $# == 2 && $1 == --qualify && $2 == /* ]]; then
   archive=$2
   set -- --qualify
-elif [[ $# != 0 ]]; then
-  echo "usage: $0 [--qualify /absolute/path/to/stow-\$TARGET.tar.gz]" >&2
+elif [[ $# -gt 1 || ( $# == 1 && $1 != --shipment ) ]]; then
+  echo "usage: $0 [--shipment | --qualify /absolute/path/to/stow-\$TARGET.tar.gz]" >&2
   exit 2
 fi
 unset NODE_PATH NODE_OPTIONS PYTHONHOME PYTHONPATH VIRTUAL_ENV
