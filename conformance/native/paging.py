@@ -1,5 +1,6 @@
 """The durable profiles of conformance/internal/listingwalk, using real server restarts."""
 
+import signal
 import tempfile
 from pathlib import Path
 from urllib.parse import unquote
@@ -7,7 +8,7 @@ from urllib.parse import unquote
 from botocore.exceptions import ClientError
 
 from listeners import prepare_workspace
-from native_process import running
+from native_process import running, server
 from stores import ok, require, s3_client
 
 BUCKET = "workspace"
@@ -125,11 +126,13 @@ def paging(binary, workspace):
             args = ["workspace", "serve", "--id", wid, "--registry-dir", registry]
         else:
             args = ["serve", "--port", "0", "--data-dir", base / "data"]
-        with running(binary, args, workspace=workspace) as ready, s3_client(ready) as client:
+        with server(binary, args, workspace=workspace) as (ready, process), s3_client(ready) as client:
             if not workspace:
                 ok(client.create_bucket(Bucket=BUCKET))
             ids = [create(client, KEY) for _ in range(8)]
             before = entries(listing(client))
+            process.send_signal(signal.SIGTERM)
+            require(process.wait(timeout=10) == 0, "multipart owner failed to drain")
         with running(binary, args, workspace=workspace) as ready, s3_client(ready) as client:
             require(len(before) == 8 and entries(listing(client)) == before, "reopen changed upload order")
             yield "reopened"

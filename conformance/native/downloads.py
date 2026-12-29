@@ -151,6 +151,9 @@ def check_selection(srv):
             if status == 206:
                 require(data == b"a" * (4 * MIB) and reply["Content-Range"] == "bytes 2-4194305/12582912",
                         "wrong selected range")
+            if status == 416:
+                require(reply.get_all("Content-Range") == ["bytes */12582912"]
+                        and b"<Code>InvalidRange</Code>" in data, "wrong unsatisfiable range response")
             if status == 304:
                 require(not data and reply["ETag"] == tag, "wrong conditional response")
 
