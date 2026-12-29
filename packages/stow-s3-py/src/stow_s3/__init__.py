@@ -67,7 +67,7 @@ from .workspace import (
     run_workspace_command,
 )
 
-__version__ = "0.5.0-rc.5"
+__version__ = "0.5.0-rc.6"
 
 __all__ = [
     "ServedWorkspace",

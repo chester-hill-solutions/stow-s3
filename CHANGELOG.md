@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.5.0-rc.6 (unreleased)
+
+- Report a confirmed local commit when mirror delivery fails. Return an error
+  for incomplete upstream listings so callers can retry the affected page.
+- Reject unsupported conditional deletes and multipart completion before
+  mutation. Require a fresh listing if an upload marker disappears.
+- Check cache ownership before eviction. Require a fresh data path for
+  TypeScript reset options.
+- Request a fresh connection after an empty, nonchunked PUT with
+  `Expect: 100-continue` from AWS CLI 2.27.1.
+
+See the [upgrade notes](docs/releases/v0.5.0-rc.6.md) for compatibility
+and recovery details. Stable remains `0.4.4`.
+
 ## 0.5.0-rc.5 — 2026-12-26
 
 - Add [offline migration](docs/guides/filesystem-store.md#move-a-044-store-to-blood)
