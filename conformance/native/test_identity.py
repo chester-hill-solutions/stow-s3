@@ -98,7 +98,8 @@ class IdentityTests(unittest.TestCase):
         for index, line in enumerate(lines):
             if not line.startswith(("RUN ", "PROBE ", "PASS ")):
                 continue
-            changes = [[], [line, line], ["SKIP " + line.split()[1]], ["summary: all passed"]]
+            changes = [[], [line, line], ["summary: all passed"]]
+            changes.extend([state + line.split()[1]] for state in ("FAIL ", "SKIP "))
             if line.startswith("PROBE "):
                 changes += [[line.replace(" abc", " wrong")], [line.replace(line.split()[2], "0")]]
             for change in changes:

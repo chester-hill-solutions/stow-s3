@@ -550,12 +550,25 @@ part; memory has no cross-process persistence.
 26 variants per host, rejecting 112 invalid receipts each. Both listeners
 reproduced #239 on each host. Primary `@blob:m9-extra-platforms-774f7eda`,
 SHA-256 `28e02e39206d3c65b7ab6de99556f530c699d7e6b986ffa7a3dfb55443d91f70`.
-M10 has no result for these two targets.
+At `653d1206`, local exact RC6 runs confirmed M10 encoding and migration:
+Linux arm64 passed eight protocol groups and 19 historical checks; macOS
+Intel (Rosetta) passed eight and 18 with one approved waiver. Each rejected
+81 invalid results. Primary `@blob:m10-extra-platforms-653d1206`, SHA-256
+`6fe20ba5324899375f7b3cd347b1fea1ce484d4472265e6a0a6b4972eb769ad6`.
 
 **Milestone 11.** Build runs the native build and Node tooling tests without
 Go. Packaging copies Go sources as data. Lint runs `make lint` (static
 library and pinned vet), then downloads, builds and test-compiles
 `benchmark/go` against the local SDK. All four required jobs stay independent.
+
+**Milestone 12.** The archive verifier requires ordered RUN, executable
+SHA-256 and completion count, then PASS for registry (17 verbs), workspace
+(26 CLI calls in 31 steps) and corpus (55 cases). Local RC6 Linux amd64
+passed 30 checks; Darwin arm64 passed 29 with the filename waiver. Both
+still fail `--shipment` on #239. Keep hosted Go selectors until final hosted
+parity. Go 1.25.6 `ignore ./packages/stow-s3/node_modules` preserved wildcard
+discovery with locked flatted 3.4.4 but admitted explicit dependency package
+paths. Retain the nested module boundary.
 
 **Source dependency graph** (tracked imports, Makefile and workflow calls;
 no module resolution). The ordinary/plain binaries and WASM build directly
