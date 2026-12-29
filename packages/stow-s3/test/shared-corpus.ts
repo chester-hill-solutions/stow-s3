@@ -22,7 +22,8 @@ import {
   type UploadPartCommandOutput,
   S3Client,
 } from "@aws-sdk/client-s3";
-import { Stow, type StowInstance } from "../dist/index.js";
+import { startStowWithReady } from "../dist/start.js";
+import type { StowInstance } from "../dist/index.js";
 import { assertFailure, assertMetadata } from "./shared-corpus-assert.js";
 import { runBucketLifecycle, runBatchDelete } from "./shared-corpus-buckets.js";
 import { runMultipartFailure } from "./shared-corpus-multipart-negative.js";
@@ -44,7 +45,7 @@ export interface CorpusRunSummary {
   operations: Record<string, number>;
 }
 
-export async function runSharedCorpus(backend: CorpusBackend): Promise<CorpusRunSummary> {
+export async function runSharedCorpus(backend: CorpusBackend, passed?: (id: string) => void): Promise<CorpusRunSummary> {
   const corpus = await loadCorpus();
   const operations: Record<string, number> = {};
   let expectedErrors = 0;
@@ -53,6 +54,7 @@ export async function runSharedCorpus(backend: CorpusBackend): Promise<CorpusRun
     if (testCase.expect.status >= 400) expectedErrors += 1;
     try {
       await runCorpusCase(testCase, backend);
+      passed?.(testCase.id);
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       throw new Error(
@@ -65,7 +67,7 @@ export async function runSharedCorpus(backend: CorpusBackend): Promise<CorpusRun
   return { cases: corpus.cases.length, expectedErrors, operations };
 }
 
-async function loadCorpus(): Promise<Corpus> {
+export async function loadCorpus(): Promise<Corpus> {
   const text = await readFile(
     new URL("../../../conformance/corpus/cases.json", import.meta.url),
     "utf8",
@@ -89,12 +91,14 @@ async function runCorpusCase(testCase: CorpusCase, backend: CorpusBackend): Prom
   let instance: StowInstance | undefined;
   let client: S3Client | undefined;
   try {
-    instance = await Stow.start({
+    const startup = await startStowWithReady({
       dataDir,
       buckets: corpusBuckets(testCase),
       port: 0,
       backend,
     });
+    instance = startup.instance;
+    assert.equal(startup.ready.backend, backend);
     client = new S3Client(instance.awsSdkV3Config());
     await seedCorpus(client, testCase);
     await runCorpusOperation(client, testCase);

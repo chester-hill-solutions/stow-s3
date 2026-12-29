@@ -2,14 +2,18 @@
 # Run after packed consumers. Do not install into or clean the checkout.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-: "${RUNNER_TEMP:?}" "${RELEASE_VERSION:?}" "${TARGET:?}"
+if [[ $# == 1 && $1 == --corpus ]]; then
+  RUNNER_TEMP=${RUNNER_TEMP:-${TMPDIR:-/tmp}}
+else
+  : "${RUNNER_TEMP:?}" "${RELEASE_VERSION:?}" "${TARGET:?}"
+  archive="dist/native/stow-$TARGET.tar.gz"
+fi
 [[ $RUNNER_TEMP == /* ]] || { echo 'RUNNER_TEMP must be absolute' >&2; exit 2; }
-archive="dist/native/stow-$TARGET.tar.gz"
 if [[ $# == 2 && $1 == --qualify && $2 == /* ]]; then
   archive=$2
   set -- --qualify
-elif [[ $# -gt 1 || ( $# == 1 && $1 != --shipment ) ]]; then
-  echo "usage: $0 [--shipment | --qualify /absolute/path/to/stow-\$TARGET.tar.gz]" >&2
+elif [[ $# -gt 1 || ( $# == 1 && $1 != --shipment && $1 != --corpus ) ]]; then
+  echo "usage: $0 [--corpus | --shipment | --qualify /absolute/path/to/stow-\$TARGET.tar.gz]" >&2
   exit 2
 fi
 unset NODE_PATH NODE_OPTIONS PYTHONHOME PYTHONPATH VIRTUAL_ENV
@@ -42,6 +46,15 @@ for (const [file, data] of [["package.json", pkg], ["package-lock.json", lock]])
 }
 JS
 (cd "$work/$sdk" && BUN_INSTALL_CACHE_DIR="$work/bun-cache" bun install --frozen-lockfile --ignore-scripts)
+if [[ ${1:-} == --corpus ]]; then
+  for var in "${!AWS_@}" "${!STOW_@}"; do
+    if [[ -n $var ]]; then unset "$var"; fi
+  done
+  bin="$PWD/bin"
+  (cd "$work/$sdk" && HOME="$work" TMPDIR="$work" node --import tsx test/native-archive.ts \
+    "$bin/stow-s3" "$bin/stow-blood-plain")
+  exit
+fi
 uv venv --no-config --python "$(command -v python3)" "$work/env"
 uv pip install --no-config --python "$work/env/bin/python" --require-hashes --only-binary :all: \
   -r conformance/native/parity-requirements.txt
