@@ -130,3 +130,17 @@ exit 23
                     modules.unlink()
                 else:
                     self.assertFalse(modules.exists() or modules.is_symlink())
+
+    def test_native_ci_rejects_partial_or_reordered_matrix(self):
+        import json
+        from ci import ROOT, verify_corpus
+
+        cases = json.loads((ROOT / "conformance/corpus/cases.json").read_text())["cases"]
+        lines = [f"PASS TestSharedCorpus/{variant}/{case['id']}"
+                 for variant in ("ordinary/filesystem", "ordinary/memory", "plain/filesystem", "plain/memory")
+                 for case in cases] + ["PASS TestSharedCorpus"]
+        verify_corpus(lines)
+        for altered in ([], lines[-1:], lines[:-1], lines[55:], lines + lines[:1],
+                        lines[1:2] + lines[:1] + lines[2:], lines + ["SKIP TestOther"]):
+            with self.assertRaises(ValueError):
+                verify_corpus(altered)

@@ -50,6 +50,7 @@ if [[ ${1:-} == --corpus ]]; then
   for var in "${!AWS_@}" "${!STOW_@}"; do
     if [[ -n $var ]]; then unset "$var"; fi
   done
+  scripts/export-native.sh --check "$work/$sdk"
   bin="$PWD/bin"
   (cd "$work/$sdk" && HOME="$work" TMPDIR="$work" node --import tsx test/native-archive.ts \
     "$bin/stow-s3" "$bin/stow-blood-plain")

@@ -29,6 +29,10 @@ test("CI keeps independent checks and compiles the benchmark module after pinned
     assert.doesNotMatch(job.replace("        if: runner.os != 'Windows'\n        shell: bash", ""), /^ +(?:needs|if|continue-on-error):/m);
     return job;
   });
+  const native = jobs.find(block => block.startsWith("native:\n"));
+  assert.ok(native?.includes("      - *setup-flypassed\n"));
+  assert.doesNotMatch(native, /setup-go|\.go-version|(?:needs|if|continue-on-error|shell):/);
+  assert.match(native, /setup-blood.*setup-node.*setup-python.*setup-bun.*setup-uv.*- run: scripts\/check-native-ci\.sh\n/s);
   assert.doesNotMatch(build, /setup-go|\.go-version|blood-build|benchmark\/go|\bgo\s/);
   assert.match(build, /setup-blood.*run: make build\n.*setup-node.*run: make test-benchmark\n/s);
   assert.match(lint, /setup-go.*go-version-file: \.go-version.*setup-blood.*run: make lint\n.*working-directory: benchmark\/go\n        run: \|\n/s);

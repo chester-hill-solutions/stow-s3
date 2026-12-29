@@ -76,14 +76,18 @@ def run(target, version, archive, directory, work=ROOT, qualify=False, shipment=
             shipment_check(candidate, env)
             confirm_inputs(expected)
         if qualify:
-            from qualification import REQUIRED, verify_safety
+            safety_check(candidate, env, expected)
 
-            print("Running native safety checks including real five-minute reader expiry", flush=True)
-            lines = stage([sys.executable, "-B", ROOT / "conformance/native/qualification.py", candidate],
-                          env, 600)
-            verify_safety(lines)
-            confirm_inputs(expected)
-            print(f"Accounted for {len(REQUIRED)} required native safety checks")
+
+def safety_check(candidate, env, expected):
+    from qualification import REQUIRED, verify_safety
+
+    print("Running native safety checks including real five-minute reader expiry", flush=True)
+    lines = stage([sys.executable, "-B", ROOT / "conformance/native/qualification.py", candidate],
+                  env, 600)
+    verify_safety(lines)
+    confirm_inputs(expected)
+    print(f"Accounted for {len(REQUIRED)} required native safety checks")
 
 
 def terminate(signum, frame):
