@@ -52,16 +52,22 @@ EDITOR_DETAILS = (
 
 EXPIRY_DETAILS = ("verified reader http", *(["verified reader stdio"] * 3))
 
+SERVER_DETAILS = {
+    "TestBloodNativeConcurrentConditionalPut": RACE_DETAILS[:4],
+    "TestBloodTransportStopDuringUpload": RACE_DETAILS[4:],
+    "TestBloodServePipelineReturnsDownloadCredit": tuple(
+        f"verified pipeline credit {mode}" for mode in ("plain", "tls", "workspace")),
+    "TestBloodServeTLSOverlappingDownloads": ("verified TLS overlap 1", "verified TLS overlap 2"),
+    "TestBloodServeMultipartReservations": (
+        "verified multipart reservations workspace", "verified multipart reservations native"),
+    "TestBloodServeNativeMultipartRecovery": ("verified native multipart repair and cleanup",),
+}
+
 DETAILS = (
-    *RACE_DETAILS,
+    *(line for group in SERVER_DETAILS.values() for line in group),
     *EDITOR_DETAILS,
     *(line for group in READER_DETAILS.values() for line in group),
     *EXPIRY_DETAILS,
-    *(f"verified pipeline credit {mode}" for mode in ("plain", "tls", "workspace")),
-    "verified TLS overlap 1",
-    "verified TLS overlap 2",
-    "verified multipart reservations workspace",
-    "verified multipart reservations native",
 )
 
 
@@ -78,7 +84,10 @@ def in_store(check, binary):
         return check(binary, Path(folder))
 
 
-def reader_probes(expiry=True):
+def process_probes(expiry=True):
+    import downloads
+    import multipart
+    import safety
     import reader
     import reader_close
     import reader_pressure
@@ -89,28 +98,25 @@ def reader_probes(expiry=True):
         "TestBloodCheckpointReaderRequestDeadline": reader_pressure.deadline,
         "TestBloodCheckpointReaderBackpressure": reader_pressure.backpressure,
         **({EXPIRY: reader.expiry} if expiry else {}),
+        "TestBloodNativeConcurrentConditionalPut": safety.competition,
+        "TestBloodTransportStopDuringUpload": safety.partial_uploads,
+        "TestBloodServePipelineReturnsDownloadCredit": downloads.pipeline_credit,
+        "TestBloodServeTLSOverlappingDownloads": downloads.tls_overlap,
+        "TestBloodServeMultipartReservations": multipart.reservations,
+        "TestBloodServeNativeMultipartRecovery": multipart.recovery,
     }
 
 
 def probes():
-    import downloads
     import editor_kill
-    import multipart
-    import safety
     from guarded import check_guarded
     from readback import check_readback
 
     return {
         "TestGuardedMCP": partial(in_store, check_guarded),
         "TestLoopbackReadback": partial(in_store, check_readback),
-        "TestBloodNativeConcurrentConditionalPut": safety.competition,
-        "TestBloodTransportStopDuringUpload": safety.partial_uploads,
         "TestBloodEditorKillBoundaries": editor_kill.check,
-        **reader_probes(),
-        "TestBloodServePipelineReturnsDownloadCredit": downloads.pipeline_credit,
-        "TestBloodServeTLSOverlappingDownloads": downloads.tls_overlap,
-        "TestBloodServeMultipartReservations": multipart.reservations,
-        "TestBloodServeNativeMultipartRecovery": multipart.recovery,
+        **process_probes(),
     }
 
 

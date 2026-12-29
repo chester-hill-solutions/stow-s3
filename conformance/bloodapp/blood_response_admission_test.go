@@ -6,11 +6,9 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -210,122 +208,6 @@ func TestBloodServeSharedDownloadBudget(t *testing.T) {
 				return true
 			})
 			bloodAwaitAdmission(t, endpoint)
-		})
-	}
-}
-
-// Pipelining transfers the request slot directly. Once a new PUT is reading
-// a body, the previous GET must have returned its download credit.
-func TestBloodServePipelineReturnsDownloadCredit(t *testing.T) {
-	binary := os.Getenv("STOW_BLOOD_APP")
-	if binary == "" {
-		t.Skip("STOW_BLOOD_APP not set")
-	}
-	for _, mode := range []string{"plain", "tls", "workspace"} {
-		t.Run(mode, func(t *testing.T) {
-			srv := startBloodDownloads(t, binary, mode, "--max-concurrent-requests", "2", "--max-request-bytes", "20971520")
-			body := strings.Repeat("d", 12<<20)
-			srv.seed("key", body)
-			raw, r, res := bloodPauseDownload(t, srv.client, srv.bucket, srv.tr.TLSClientConfig, "upload")
-			got, err := io.ReadAll(res.Body)
-			bloodMust(t, err, "read first GET")
-			bloodCheck(t, string(got) == body, "first response truncated")
-			bloodMust(t, res.Body.Close(), "close first response")
-			interim, err := http.ReadResponse(r, nil)
-			bloodMust(t, err, "pipelined Continue")
-			bloodCheck(t, interim.StatusCode == 100, "upload: %s", interim.Status)
-			_ = interim.Body.Close()
-			out, err := srv.client.GetObject(t.Context(), &s3.GetObjectInput{
-				Bucket: aws.String(srv.bucket), Key: aws.String("key"),
-			}, func(o *s3.Options) { o.RetryMaxAttempts = 1 })
-			bloodMust(t, err, "download while pipelined upload is waiting")
-			defer out.Body.Close()
-			next, err := io.ReadAll(out.Body)
-			bloodMust(t, err, "read second GET")
-			bloodCheck(t, string(next) == body, "second response truncated")
-			bloodMust(t, raw.Close(), "drop upload")
-			bloodAwaitAdmission(t, srv.endpoint)
-		})
-	}
-}
-
-// Both signed requests travel in the first TLS flight. The pinned transport
-// can admit the second while the first is still buffered as ciphertext.
-// The other connection has a free request slot but no download bytes.
-func TestBloodServeTLSOverlappingDownloads(t *testing.T) {
-	binary := os.Getenv("STOW_BLOOD_APP")
-	if binary == "" {
-		t.Skip("STOW_BLOOD_APP not set")
-	}
-	for _, slots := range []string{"1", "2"} {
-		t.Run(slots, func(t *testing.T) {
-			var srv bloodDownloadServer
-			var entered chan struct{}
-			body := strings.Repeat("abcdefgh", 1<<20)
-			next := "download"
-			if slots == "2" {
-				// Gate the probe on an actual second reservation. A HEAD on a
-				// different connection can otherwise race the pipelined worker.
-				next = "cold"
-				entered = make(chan struct{})
-				signal := sync.OnceFunc(func() { close(entered) })
-				origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if r.Method != http.MethodGet || r.URL.Path != "/bucket/cold" {
-						t.Errorf("unexpected origin request: %s %s", r.Method, r.URL.Path)
-						w.WriteHeader(http.StatusBadRequest)
-						return
-					}
-					w.Header().Set("ETag", `"upstream"`)
-					w.Header().Set("Content-Length", "8388608")
-					_, _ = io.WriteString(w, body)
-					signal()
-				}))
-				t.Cleanup(origin.Close)
-				srv = startBloodDownloadsFrom(t, binary, "tls", append(bloodRunThroughEnv(origin.URL), "STOW_REVALIDATE=false"), "--max-concurrent-requests", slots, "--mode=run-through", "--cache-dir", t.TempDir())
-			} else {
-				srv = startBloodDownloads(t, binary, "tls", "--max-concurrent-requests", slots)
-			}
-			srv.seed("key", body)
-			srv.seed("one", "1")
-			raw, r, res := bloodPauseDownload(t, srv.client, srv.bucket, srv.tr.TLSClientConfig, next)
-			defer raw.Close()
-			if slots == "2" {
-				select {
-				case <-entered:
-				case <-time.After(8 * time.Second):
-					t.Fatal("second signed download did not reach upstream")
-				}
-				// Wait for the completed fill and check that metadata is available.
-				_, err := srv.client.HeadObject(t.Context(), &s3.HeadObjectInput{
-					Bucket: aws.String(srv.bucket), Key: aws.String("cold"),
-				})
-				bloodMust(t, err, "retained HEAD")
-				resp := srv.get(t, "one")
-				bloodCheckSlowDown(t, resp)
-				_ = resp.Body.Close()
-			} else {
-				assertBloodSlowDown(t, srv.endpoint, http.MethodGet, "/_stow/health")
-			}
-			got, err := io.ReadAll(res.Body)
-			bloodMust(t, err, "first TLS object")
-			bloodMust(t, res.Body.Close(), "close first TLS object")
-			bloodCheck(t, string(got) == body, "first TLS download truncated")
-			second, err := http.ReadResponse(r, res.Request)
-			bloodMust(t, err, "second TLS response")
-			defer second.Body.Close()
-			if slots == "1" {
-				bloodCheckSlowDown(t, second)
-			} else {
-				bloodCheck(t, second.StatusCode == http.StatusOK, "second TLS download: %s", second.Status)
-				// The first write has drained. The idle slot can use exactly its
-				// eight MiB even though the second write is still blocked.
-				bloodCheck(t, bloodClientBody(t, t.Context(), srv.client, srv.bucket, "key") == body, "returned credit")
-				got, err = io.ReadAll(second.Body)
-				bloodMust(t, err, "second TLS object")
-				bloodCheck(t, string(got) == body, "second TLS download truncated")
-			}
-			bloodAwaitAdmission(t, srv.endpoint)
-			bloodCheck(t, bloodClientBody(t, t.Context(), srv.client, srv.bucket, "key") == body, "recovered TLS download")
 		})
 	}
 }

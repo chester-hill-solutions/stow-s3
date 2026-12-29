@@ -44,14 +44,18 @@ override STOW_BLOOD_APP := $(value STOW_BLOOD_APP)
 export STOW_BLOOD_APP
 endif
 
-# Require affirmative receipts for parent exits, editor cuts and checkpoint readers.
+# One isolated, hash-checked SDK environment for the entire mixed process suite.
 define check_processes
 	@binary="$(1)"; \
 	proof=$$(python3 -BS -c 'import hashlib, pathlib, sys; p = pathlib.Path(sys.argv[1]).absolute(); print(hashlib.sha256(p.read_bytes()).hexdigest(), p)' "$$binary") || exit 1; \
-	log=$$(python3 -BS conformance/native/lifecycle.py --processes "$$binary") || { printf '%s\n' "$$log"; exit 1; }; \
+	envdir=$$(mktemp -d) || exit 1; trap 'rm -rf "$$envdir"' EXIT; \
+	uv venv --no-config --no-python-downloads --python 3.12 "$$envdir" && \
+	uv pip install --no-config --python "$$envdir/bin/python" --require-hashes --only-binary :all: \
+		-r conformance/native/parity-requirements.txt || exit 1; \
+	log=$$("$$envdir/bin/python" -EsB conformance/native/lifecycle.py --processes "$$binary") || { printf '%s\n' "$$log"; exit 1; }; \
 	printf '%s\n' "$$log"; \
 	expiry=; if [ "$${STOW_TEST_READER_EXPIRY:-}" = 1 ]; then expiry=" including expiry"; fi; \
-	test -n "$$proof" && test "$$(printf '%s\n' "$$log" | tail -1)" = "Verified parent watches, editor recovery and readers$${expiry}: $$proof"
+	test -n "$$proof" && test "$$(printf '%s\n' "$$log" | tail -1)" = "Verified parent watches, editor recovery, readers and server safety$${expiry}: $$proof"
 endef
 
 .PHONY: test-blood-processes

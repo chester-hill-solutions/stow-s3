@@ -73,13 +73,15 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - &parity-python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: "1.4.4"
-      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+      - &parity-uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
         with:
           version: "0.13.4"
           enable-cache: false
@@ -121,6 +123,8 @@ jobs:
           cache: true
       - name: Set up Blood
         uses: ./.github/actions/setup-blood
+      - *parity-python
+      - *parity-uv
 
       - name: Blood checks, application tests and conformance
         run: make test-blood
@@ -187,6 +191,8 @@ jobs:
           cache: true
       - name: Set up Blood
         uses: ./.github/actions/setup-blood
+      - *parity-python
+      - *parity-uv
 
       - name: Conformance
         run: make test-conformance
@@ -392,6 +398,8 @@ jobs:
           cache: true
       - name: Set up Blood
         uses: ./.github/actions/setup-blood
+      - *parity-python
+      - *parity-uv
 
       - name: Build Blood application
         run: make blood-app-dev

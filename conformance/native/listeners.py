@@ -3,12 +3,25 @@
 import json
 import ssl
 import subprocess
+import sys
 import tempfile
+from functools import cache
 from contextlib import contextmanager
 from pathlib import Path
 
 from native_process import child_env, running
 
+
+@cache
+def openssl():
+    if sys.platform == "darwin":
+        for prefix in ("/opt/homebrew", "/usr/local"):
+            tool = Path(prefix) / "opt/openssl@3/bin/openssl"
+            if tool.is_file():
+                return tool
+    if not subprocess.check_output(["openssl", "version"], timeout=5).startswith(b"OpenSSL "):
+        raise RuntimeError("TLS fixtures require OpenSSL, not LibreSSL")
+    return "openssl"
 
 def prepare_workspace(binary, base, destination="seed.txt", body="seed", *, bucket="workspace", working=""):
     source = base / "seed.txt"
@@ -42,9 +55,9 @@ def listener(binary, mode, slots, limit=None, *, memory=False, origin=None):
                 config.write_text("[req]\ndistinguished_name=dn\nx509_extensions=ext\n"
                                   "[dn]\n[ext]\nsubjectAltName=DNS:localhost\n"
                                   "extendedKeyUsage=serverAuth\nkeyUsage=digitalSignature,keyEncipherment\n")
-                subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey",
+                subprocess.run([openssl(), "ecparam", "-name", "prime256v1", "-genkey",
                                 "-noout", "-out", key], check=True, timeout=10)
-                subprocess.run(["openssl", "req", "-new", "-x509", "-key", key, "-config", config,
+                subprocess.run([openssl(), "req", "-new", "-x509", "-key", key, "-config", config,
                                 "-out", cert, "-days", "1", "-subj", "/CN=localhost"],
                                check=True, timeout=10)
                 args.extend(["--tls-cert", cert, "--tls-key", key])

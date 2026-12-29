@@ -279,29 +279,3 @@ func bloodObserveDrain(t *testing.T, endpoint string) func() {
 		})
 	}
 }
-
-// Interrupt an admitted PUT before the final bytes arrive. Reopening the
-// same directory checks both listener shutdown and storage lock release.
-func TestBloodTransportStopDuringUpload(t *testing.T) {
-	for _, shards := range []string{"1", "2"} {
-		t.Run(shards, func(t *testing.T) {
-			args := []string{"serve", "--port", "0", "--data-dir", t.TempDir(), "--http-shards", shards}
-			fields, cmd := startTestBlood(t, nil, args...)
-			client := s3TestClient(fields["endpoint"], fields["access_key"], fields["secret_key"])
-			bloodClientCreateBucket(t, t.Context(), client, "bucket")
-			bloodClientPut(t, t.Context(), client, "key", "original")
-			putURL := bloodTransportPutURL(t, client)
-			conn, resp := bloodRequestWire(t, "PUT", putURL, "Content-Length: 32\r\nExpect: 100-continue\r\n", "")
-			_ = resp.Body.Close()
-			bloodCheck(t, resp.StatusCode == 100, "expected Continue: %s", resp.Status)
-			_, err := io.WriteString(conn, "partial")
-			bloodMust(t, err, "send partial PUT")
-			bloodMust(t, cmd.Process.Signal(syscall.SIGTERM), "signal")
-			_ = conn.Close()
-			bloodWaitForShutdown(t, cmd)
-			ready, _ := startTestBlood(t, nil, args...)
-			reopened := s3TestClient(ready["endpoint"], ready["access_key"], ready["secret_key"])
-			bloodCheck(t, bloodClientBody(t, t.Context(), reopened, "bucket", "key") == "original", "partial PUT published bytes")
-		})
-	}
-}

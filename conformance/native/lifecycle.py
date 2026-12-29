@@ -36,27 +36,7 @@ def sdk_read(ready, seed):
             ok(client.list_buckets())
 
 
-def curl_read(ready, seed):
-    # Mixed Go test jobs already have curl but no Python SDK environment.
-    import re
-    from xml.etree import ElementTree
-
-    endpoint = ready["endpoint"].rstrip("/")
-    require(re.fullmatch(r"http://127\.0\.0\.1:[0-9]+", endpoint), "expected loopback server")
-    key = ready.get("access_key") or ready["access_key_id"]
-    secret = ready.get("secret_key") or ready["secret_access_key"]
-    url = endpoint + ("/workspace/seed.txt" if seed else "/")
-    reply = subprocess.check_output(["curl", "-q", "-fsS", "--noproxy", "*", "--aws-sigv4",
-                                     "aws:amz:us-east-1:s3", "-u", f"{key}:{secret}",
-                                     "-w", "%{http_code}", url], env=child_env(), timeout=15)
-    require(reply[-3:] == b"200", "expected HTTP 200")
-    if seed:
-        require(reply[:-3] == b"seed", "workspace reopen")
-    else:
-        require(ElementTree.fromstring(reply[:-3]).tag.endswith("ListAllMyBucketsResult"), "bucket list")
-
-
-def parent_exit(binary, workspace, read_ready=sdk_read):
+def parent_exit(binary, workspace):
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder)
         args = ["serve", "--port", "0", "--backend", "memory"]
@@ -69,7 +49,7 @@ def parent_exit(binary, workspace, read_ready=sdk_read):
         with subprocess.Popen(["cat"], stdin=subprocess.PIPE, env=child_env()) as watched:
             try:
                 with server(binary, [*args, "--parent-pid", str(watched.pid)], workspace=workspace) as (ready, app):
-                    read_ready(ready, False)
+                    sdk_read(ready, False)
                     if workspace:
                         run(binary, "workspace", "checkpoint", *identity, home=root)
                         for op in ("serve", "resume", "destroy"):
@@ -83,7 +63,7 @@ def parent_exit(binary, workspace, read_ready=sdk_read):
                     watched.kill()
         if workspace:
             with running(binary, args, workspace=True) as ready:
-                read_ready(ready, True)
+                sdk_read(ready, True)
     print(f"verified parent {'workspace' if workspace else 'memory'} {binary}")
 
 
@@ -150,40 +130,40 @@ def revisions(_, executable):
         fixture(executable, Path(folder))
 
 
-def parent_probes(read_ready):
+def parent_probes():
     return {
-        "TestBloodServeExitsWhenParentGone": partial(parent_exit, workspace=False, read_ready=read_ready),
-        "TestBloodWorkspaceServeExitsWhenParentGone": partial(parent_exit, workspace=True, read_ready=read_ready),
+        "TestBloodServeExitsWhenParentGone": partial(parent_exit, workspace=False),
+        "TestBloodWorkspaceServeExitsWhenParentGone": partial(parent_exit, workspace=True),
     }
 
 
 def check_processes(binary):
     import editor_kill
     from identity import digest, read
-    from qualification import EDITOR_DETAILS, EXPIRY, EXPIRY_DETAILS, READER_DETAILS, reader_probes
+    from qualification import EDITOR_DETAILS, EXPIRY, EXPIRY_DETAILS, READER_DETAILS, SERVER_DETAILS, process_probes
 
     sha = digest(read(binary))
     editor = "TestBloodEditorKillBoundaries"
     expiry = os.getenv("STOW_TEST_READER_EXPIRY") == "1"
-    names = (*PARENTS, editor, *READER_DETAILS) + ((EXPIRY,) if expiry else ())
+    names = (*PARENTS, editor, *READER_DETAILS, *SERVER_DETAILS) + ((EXPIRY,) if expiry else ())
     lines = run_verified(binary, names, {
-        **parent_probes(curl_read), editor: editor_kill.check, **reader_probes(expiry),
+        **parent_probes(), editor: editor_kill.check, **process_probes(expiry),
     })
     expected = [line for name, mode in zip(PARENTS, ("memory", "workspace"))
                 for line in (f"RUN {name}", f"verified parent {mode} {binary}", f"PASS {name}")]
     expected.extend([f"RUN {editor}", *EDITOR_DETAILS, f"editor binary {binary}", f"PASS {editor}"])
-    for name, details in READER_DETAILS.items():
+    for name, details in (READER_DETAILS | SERVER_DETAILS).items():
         expected.extend([f"RUN {name}", *details, f"PASS {name}"])
     if expiry:
         expected.extend([f"RUN {EXPIRY}", *EXPIRY_DETAILS, f"PASS {EXPIRY}"])
     require(lines == expected and digest(read(binary)) == sha, "wrong or incomplete process checks")
     suffix = " including expiry" if expiry else ""
-    print(f"Verified parent watches, editor recovery and readers{suffix}: {sha} {binary}")
+    print(f"Verified parent watches, editor recovery, readers and server safety{suffix}: {sha} {binary}")
 
 
 def probes(executable):
     return {
-        **parent_probes(sdk_read),
+        **parent_probes(),
         "TestStoreLockExcludesAnotherProcess": owner_death,
         "TestPlainEmbeddedReopen": lambda _: exchange(ROOT / "bin/stow-blood-plain", executable),
         "TestEmbeddedRevisions": partial(revisions, executable=executable),

@@ -29,7 +29,7 @@ class QualificationTests(unittest.TestCase):
 
     def test_requires_individual_starts_completions_and_four_expiries(self):
         lines = [f"{state} {name}" for name in REQUIRED for state in ("RUN", "PASS")]
-        self.assertEqual(len(DETAILS), 30)
+        self.assertEqual(len(DETAILS), 31)
         lines.extend(DETAILS)
         verify_safety(lines)
         for i, line in enumerate(lines):
@@ -49,7 +49,7 @@ class QualificationTests(unittest.TestCase):
             binary.write_bytes(b"selected")
             binary.chmod(0o700)
             sha = digest(binary.read_bytes())
-            proof = f"Verified parent watches, editor recovery and readers: {sha} {binary}"
+            proof = f"Verified parent watches, editor recovery, readers and server safety: {sha} {binary}"
             shim = root / "python3"
             shim.write_text("""#!/bin/sh
 if [ "$2" != conformance/native/lifecycle.py ]; then exec "$PYTHON" "$@"; fi
@@ -58,11 +58,20 @@ printf '%s\\n' "$RECEIPT"
 exit "$STATUS"
 """)
             shim.chmod(0o700)
+            uv = root / "uv"
+            uv.write_text("""#!/bin/sh
+case "$1" in
+  venv) for dir do :; done; mkdir "$dir/bin" && ln -s "$PWD/python3" "$dir/bin/python" ;;
+  pip) [ "$*" = "pip install --no-config --python $5 --require-hashes --only-binary :all: -r conformance/native/parity-requirements.txt" ] ;;
+  *) exit 1 ;;
+esac
+""")
+            uv.chmod(0o700)
             env = dict(PATH=f"{root}:/usr/bin:/bin", PYTHON=sys.executable, SELECTED=str(binary))
             for target in ("test", "test-race"):
                 cmd = ["make", "-f", str(ROOT / "Makefile"), "-o", "blood-build", "-o", "blood-app",
                        "PINNED_GO=true", target]
-                for receipt in (proof, proof.replace("readers:", "readers including expiry:")):
+                for receipt in (proof, proof.replace("safety:", "safety including expiry:")):
                     result = subprocess.run([*cmd, "STOW_TEST_READER_EXPIRY=1"], cwd=root, capture_output=True,
                                             env=dict(env, STOW_BLOOD_APP=str(binary), RECEIPT=receipt, STATUS="0"),
                                             timeout=10)
@@ -79,42 +88,44 @@ exit "$STATUS"
                                              (receipt == proof and status == 0), result)
                             self.assertFalse((root / "injected").exists())
 
-    def test_process_gate_requires_both_modes_and_every_editor_outcome(self):
+    def test_process_gate_requires_every_variant(self):
         import lifecycle
-        from qualification import EDITOR_DETAILS, READER_DETAILS, EXPIRY, EXPIRY_DETAILS
+        from qualification import EDITOR_DETAILS, READER_DETAILS, SERVER_DETAILS, EXPIRY, EXPIRY_DETAILS
 
         binary = Path(__file__)
 
-        def parent(path, workspace, read_ready):
+        def parent(path, workspace):
             print(f"verified parent {'workspace' if workspace else 'memory'} {path}")
 
         def editor(path):
             print(*EDITOR_DETAILS, f"editor binary {path}", sep="\n")
 
-        def readers(expiry):
+        self.assertEqual([len(group) for group in SERVER_DETAILS.values()], [4, 2, 3, 2, 2, 1])
+
+        def processes(expiry):
             checks = {name: (lambda _, group=group: print(*group, sep="\n"))
-                      for name, group in READER_DETAILS.items()}
+                      for name, group in (READER_DETAILS | SERVER_DETAILS).items()}
             if expiry:
                 checks[EXPIRY] = lambda _: print(*EXPIRY_DETAILS, sep="\n")
             return checks
 
         with (redirect_stdout(io.StringIO()), patch("lifecycle.parent_exit", parent),
-              patch("qualification.reader_probes", readers), patch.dict(os.environ, STOW_TEST_READER_EXPIRY="0"),
+              patch("qualification.process_probes", processes), patch.dict(os.environ, STOW_TEST_READER_EXPIRY="0"),
               patch("editor_kill.check", editor)):
             for flag in ("0", "1"):
                 with patch.dict(os.environ, STOW_TEST_READER_EXPIRY=flag):
                     lifecycle.check_processes(binary)
-                    checks = readers(flag == "1")
+                    checks = processes(flag == "1")
                     for name in checks:
                         for wrong in (lambda _: None, lambda _: print("verified reader wrong")):
                             with (patch.dict(checks, {name: wrong}),
-                                  patch("qualification.reader_probes", return_value=checks),
+                                  patch("qualification.process_probes", return_value=checks),
                                   self.assertRaises(AssertionError)):
                                 lifecycle.check_processes(binary)
             for target in ("lifecycle.parent_exit", "editor_kill.check"):
                 with patch(target, return_value=None), self.assertRaises(AssertionError):
                     lifecycle.check_processes(binary)
-            with (patch("lifecycle.parent_exit", side_effect=lambda path, **_: parent(path, False, None)),
+            with (patch("lifecycle.parent_exit", side_effect=lambda path, **_: parent(path, False)),
                   self.assertRaises(AssertionError)):
                 lifecycle.check_processes(binary)
             with (patch("editor_kill.check", side_effect=lambda _: editor(Path("wrong"))),

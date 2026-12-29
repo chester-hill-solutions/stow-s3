@@ -153,3 +153,4 @@ def recovery(binary):
         with store(binary, root) as client:
             _complete(client, pending, part["ETag"], data)
         require(not os.path.lexists(path), "completed upload left staged bytes")
+    print("verified native multipart repair and cleanup")
