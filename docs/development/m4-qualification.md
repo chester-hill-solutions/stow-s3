@@ -19,7 +19,11 @@ once for the whole invocation. Package installation needs access to the
 configured package sources. All safety fixtures use local processes, files
 and loopback connections.
 
-With no arguments the existing consumer step runs the archive checks only.
+**M4 alone cannot clear shipment.** The release consumer uses `--shipment`
+to require a separate [default SDK check](post-rc6-zero-go.md#milestone-6-release-and-quality-checks)
+on the same extracted binary. It does not use M4’s adjusted quota request.
+
+With no arguments the launcher runs the archive checks only.
 `--qualify` adds a mandatory second stage after successful archive checks.
 The additional argument must be an absolute archive path. The launcher
 checks executable bytes, pinned reader checksum files, execute permissions

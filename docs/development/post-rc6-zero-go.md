@@ -47,8 +47,9 @@ been compared and the owner clears the change.
 
 ## Consumer bridge
 
-The known development checkout replacement points at a moving tree. For an
-interim pin, export the full base commit into a new private, versioned directory
+The owner accepts `fe9af036` as a reproducible local compatibility snapshot
+for the duration of the FUSE spike’s migration. There is no maintained public
+Go release line. Export the full base commit into a private, versioned directory
 outside this repository. Verify the archive source, build `make blood-build`
 there with Blood 0.0.26 for the consuming host, and keep the header and archive
 together. The consumer owner can point its local module replacement at that
@@ -58,8 +59,20 @@ layout. A module version alone does not supply the generated library.
 Check the resolved `pkg/stow` directory and linked module replacement before
 launching anything. An offline macOS arm64 build of the unchanged
 `examples/storage-dogfood` consumer against this export succeeded with Go
-1.25.6 and cgo enabled. This establishes the pin mechanism only. The separate
-FUSE project has not been changed or qualified by this work.
+1.25.6 and cgo enabled.
+
+The consumer owner verified unchanged `stow-fuse-spike` sources against a
+private export of `fe9af036` on Darwin arm64 with Go 1.25.6, cgo and Blood
+0.0.26. All 13 tests passed, including request replay, concurrent writer
+refusal and ENOSPC. All 21 Stow package paths resolved inside the export
+and linked symbols were checked. The spike’s indirect graph was stale:
+after redirecting the temporary replacement, offline
+`go mod tidy -modfile=probe.mod` aligned 12 indirect AWS/Smithy versions.
+Every `probe.sum` entry was in the frozen `go.sum`; `-mod=readonly` tests
+then passed. The owner removed the scratch tree. The verified pin has **not**
+been applied: the sibling and its moving replacement remain unchanged.
+Primary receipt: `@blob:zero-go-fuse-compat-fe9af036`, SHA-256
+`ced2f2af46dd37ba9aae903727f3f6c3e2e7f08e1551323e399683ce9ea88946`.
 
 For migration, compare the native object MCP read-for-save, save and resolve
 operations with the consumer's actual contract. Verify observed absence, stale
@@ -195,8 +208,8 @@ The worktree board holds the initial three-target comparison at
 
 Use the [native safety qualification](m4-qualification.md) to run the archive
 and additional probes with one installation. The command requires the exact
-archive, version, platform and extracted runner inputs. The existing consumer
-step keeps its original archive scope.
+archive, version, platform and extracted runner inputs. M6 adds a separate shipment
+requirement after the original archive stage.
 
 Linux amd64 testbox job `job-chr0rv6w` closed the M3 admission gap at
 `35cd90ff`. It ran the private-cache script against the exact candidate and
@@ -212,9 +225,8 @@ execution is separate from the earlier queue timeouts.
 `Expect: 100-continue` and zero content length it raised `ConnectionClosedError`
 after a `BadStatusLine` beginning with `Date:`. Omitting only `Expect` for
 that empty PUT yielded HTTP 507 `InsufficientStorage`. The fixture checks
-this adjusted request. The observation establishes an interoperability
-failure on that refusal path; it does not identify which side caused it or
-establish how successful empty writes behave. No client default changed.
+this adjusted request. The M6 shipment check below covers the default request
+and successful empty writes separately.
 
 ### Milestone 5: filtered source and product rehearsal
 
@@ -334,13 +346,70 @@ The archived Go inventory and page remain available; full generation still
 requires the Go source. The file-size, lint, duplication and type-escape
 ratchets used read-only Git history against `fe9af036` via `GIT_DIR`,
 `GIT_WORK_TREE` and `STOW_BASELINE_REF`. A source archive alone cannot
-establish historical debt. The full install-surface gate correctly refuses
-the filtered tree because it still advertises `pkg/stow`. Keep that check,
-the existing CI, coverage and release gates until the owner decides the
-compatibility API, replacement coverage and remaining platform policy.
+establish historical debt. At M5 the full install-surface gate refused
+the filtered tree because it still advertised `pkg/stow`. M6 separates the
+missing source path from the published documentation claims.
 `make test-blood` includes Go conformance, and `make standards` includes
 race, Go quality, full API generation and coverage. Neither is a native-only
 entry point. Keep the per-package and overall statement floors in force.
+
+### Milestone 6: release and quality checks
+
+**Shipment is blocked on [the default SDK refusal](https://github.com/chester-hill-solutions/stow-s3/issues/239#issuecomment-8197397036).**
+Run the independent check with the M4 hash-pinned Python environment:
+
+```sh
+python3 -B conformance/native/empty_put.py "$candidate"
+```
+
+Each release consumer runs `scripts/check-native-parity.sh --shipment`.
+After the archive stage the supervisor rechecks the candidate against the
+downloaded archive, runs the probe with a two-minute bound and checks the
+receipts and executable identities again. Both listeners must pass. Neither
+archive-only nor `--qualify` supplies these shipment receipts.
+
+On the authenticated Darwin arm64 RC6 binary, boto3/botocore 1.45.8 sent
+automatic `Expect: 100-continue` with zero content length. Both listeners
+accepted an empty object with capacity, returned its replacement bytes
+and left the over-quota key absent. Both raised `ConnectionClosedError`
+at capacity. A private control with the two HTTP 507 reason-phrase changes
+passed both typed `507 InsufficientStorage` checks. No retries or header
+edits are allowed. See `@blob:m6-empty-put-darwin`. Require a supported
+upstream fix, rebuild and requalify the exact outputs before shipment.
+
+**Shared commands.** After staging the M5 SDK dependencies, use these
+commands in either checkout layout. The plan job runs the first two.
+
+```sh
+node scripts/check-version.mjs
+RELEASE_VERSION=v0.5.0-rc.6 node scripts/release-plan.mjs
+node scripts/check-install-surface.mjs
+node scripts/check-state-machines.mjs
+node scripts/generate-api-reference.mjs --check
+```
+
+The release plan and native build already use Node and Blood. Browser
+qualification now omits Go setup: the build uses Blood for CLI and WASM,
+and Node runs the editor and Playwright. Consent, credentials, cleanup
+and provider checks are unchanged. A remaining Go source or module marker,
+including a nested module, keeps compatibility checks active. A filtered
+export checks all advertised install claims, omitting only the `pkg/stow`
+source path. It checks the archived Go headings against the inventory,
+regenerates other declarations in memory and allows no SDK state-machine
+exemptions. Mixed trees retain Go version and ownership checks, full API
+generation and the historical state-machine baseline.
+
+**Cutover order.** Keep these gates until their consumers have evidence
+or an explicit retirement decision. Remove each setup step last.
+
+| Order | Current consumer | Existing comparison and remaining gap |
+| --- | --- | --- |
+| 1 | Release `consumer`: Go archive and migration selectors | Compare all 30 names and future additions on all four hosts, with authenticated historical readers, installed packages and only the approved Darwin waiver. Keep the separate shipment check. |
+| 2 | CI `blood`, `conformance`, `filesystem-platforms` and Darwin | M3/M4 cover the object corpus, workspace CLI, leases and failure paths. Compare plain and embedded backends, storage dogfood, parent exit, filesystem locking and platform skips. Windows skips give no workspace assurance. |
+| 3 | `live.yml` and `conformance/live-provider.sh` | The Go mirror drives upstream writes. Native readback and loopback controls do not establish safe conditional mirror writes. Preserve consent, exact refusals, receipts and verified cleanup before replacing the driver. |
+| 4 | CI `build`, `lint`, Darwin, examples and benchmark module | Retain Go build/vet, cgo linkage, nested module and example compilation until consumers migrate. Direct C ABI checks cover storage contracts only. The performance workflow still uses the Go embedded driver; decide its disposition separately. |
+| 5 | CI `test`, `standards` and release `test` | `test-all` and `standards` still need Go race, format, vet, quality, full API and state scans. Native contention tests cannot detect every data race. Compare race and fault coverage before retiring these gates. |
+| 6 | `check-coverage` and its pinned toolchain | Preserve the recorded 15,589/19,646 statements (79.35%), 27 package floors and `internal/embedded` ownership mapping to `pkg/stow`. Blood 0.0.26 lacks statement coverage. Agree on instrumentation, thresholds and ownership before changing the ratchet. |
 
 ### What a consumer can rely on so far
 
@@ -398,5 +467,5 @@ authority to enable live writes or replace the existing provider gate.
   no statement coverage mode. Passing scenario counts cannot establish the
   current covered-statement floor.
 - Complete the adapter and consumer inventory, recovery and quota checks,
-  supported migration or pin lifetime, provider harness and remaining packaging
+  remaining consumer migrations, provider harness and remaining packaging
   changes. Require explicit approval before retiring any API or gate.
