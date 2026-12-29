@@ -77,6 +77,14 @@ The SDK profile includes atomic `If-None-Match: *` and `If-Match` conditional PU
 Header names, encodings, response headers, multipart behavior and error codes are normative in the shared corpus.
 <!-- repo-only:end -->
 
+After authentication, DeleteObject, DeleteObjects and CompleteMultipartUpload
+refuse `If-Match`, `If-None-Match`, `If-Modified-Since`, `If-Unmodified-Since`,
+`x-amz-if-match-size` and `x-amz-if-match-last-modified-time` with
+`501 NotImplemented`. A batch containing an object with `ETag`, `Size` or
+`LastModifiedTime` is refused as a whole. No local change, cache invalidation,
+part consumption or outbox preparation occurs. Authentication errors take
+precedence, including a signed empty value rejected as a missing header.
+
 COPY supports source conditions. Destination `If-Match` and `If-None-Match`
 conditions return `501 NotImplemented` before mutation; atomic destination
 comparison is not exposed by the current copy-store interface. GET/HEAD apply
@@ -100,6 +108,18 @@ completion claim, so it refuses one rather than verifying it. Existing multipart
 is unchanged.
 
 <!-- repo-only:start -->
+The native and workspace servers accept an algorithm declaration at multipart
+initiation. Send digest values with the part or at completion. A digest supplied
+at initiation is refused before an upload ID is issued. Completion checks any
+per-part XML checksum against that part's bytes during assembly. A refused
+completion leaves the upload available for correction and retry.
+
+These servers require checksum claims on writes to be sent as headers, not
+query parameters. COPY cannot verify an explicit checksum against the bytes
+it will publish. Omit checksum declarations, digest headers and Content-MD5
+on COPY; otherwise the request is refused before copying. Ordinary COPY and
+its source conditions are unchanged.
+
 [ADR 0024](../adr/0024-multipart-checksums-are-object-state.md) records the decision.
 <!-- repo-only:end -->
 
@@ -206,7 +226,13 @@ Unsupported selectors such as `versions`, `cors`, `ownershipControls`,
 `publicAccessBlock` and `policyStatus` return S3 XML errors instead of listing.
 An explicitly supplied `list-type` other than `2` is refused.
 
-**V2 required response fields:** `Name`, `Prefix`, `KeyCount`, `MaxKeys`, `IsTruncated`, `Contents[]` (when non-empty: `Key`, `LastModified`, `ETag`, `Size`, `StorageClass` = `STANDARD`), optional `CommonPrefixes[]` (`Prefix`), `ContinuationToken` (echo if sent), `NextContinuationToken` (if truncated), `Delimiter`, `EncodingType`.
+**V2 required response fields:** `Name`, `Prefix`, `KeyCount`, `MaxKeys`, `IsTruncated`, `Contents[]` (when non-empty: `Key`, `LastModified` when known, `ETag`, `Size`, `StorageClass` = `STANDARD`), optional `CommonPrefixes[]` (`Prefix`), `ContinuationToken` (echo if sent), `NextContinuationToken` (if truncated), `Delimiter`, `EncodingType`.
+
+For both LIST versions, retain local object times and known origin times.
+The Blood server in this checkout omits `LastModified` when the upstream
+omits it. Reopened watch rows preserve supplied dates. A restored cache-only
+row has only a local insertion time, so it omits the origin date. An empty
+XML date can cause the SDK to reject the entire page.
 
 **V2 pagination contract:**
 - Default `max-keys` = 1000; server MAY use a lower internal page size but MUST honor `IsTruncated` + `NextContinuationToken` semantics.
@@ -237,6 +263,13 @@ An explicitly supplied `list-type` other than `2` is refused.
 - `UploadPart` MAY accept `Content-MD5` for validation; mismatch → `400 Bad Request`.
 - Incomplete uploads do not appear in `ListObjectsV2` until completed.
 - Aborted or expired uploads MUST NOT leave ghost objects.
+- List pending uploads by key, initiation time and upload ID. Pass both returned
+  markers unchanged to resume after a live upload. A key marker alone skips
+  the entire key. A delimiter group counts as one result.
+- If the key and upload ID no longer identify a live upload in scope, return
+  `400 InvalidArgument`. Discard both markers and restart the listing.
+  An upload ID alone cannot establish initiation order. Pause mutations
+  for a complete inventory; pagination does not freeze the store.
 
 ### 1.5 Presigned URLs
 
@@ -520,7 +553,10 @@ GET/HeadObject flow (readThroughCache):
    - 200 → persist to local backend, then serve
 ```
 
-**ListObjectsV2 in run-through:**
+**ListObjects and ListObjectsV2 in run-through:**
+- A failed or incomplete live scan returns `502 BadGateway`. Retry the same
+  page. Explicit offline listings and complete watched scopes remain available.
+  Pending deletes suppress remote rows before grouping.
 - Returns **union** of local keys and upstream keys (deduplicated by key name).
 - For duplicate keys, **local metadata wins** for `ETag`/`Size`/`LastModified` in listing (local is authoritative for dev).
 - The merged result is ordered by key, then `max-keys` and `continuation-token` are applied to the merged set. Continuation tokens are opaque; a client resumes by returning a token it received and MUST NOT construct one.
@@ -531,6 +567,9 @@ GET/HeadObject flow (readThroughCache):
   Confirmed absence becomes an expected-absence condition.
   If upstream changes, the local mutation remains committed and the outbox reports a terminal conflict.
   A precondition failure MUST NOT be retried as a transport failure.
+  A failed delivery after local commit returns `500 InternalError` with
+  a local commit warning, including terminal upstream refusals. Inspect
+  both versions and the outbox before issuing another mutation.
   If observation fails, the local mutation commits but propagation is refused.
   Existing v2 entries without a baseline also fail rather than writing unconditionally.
   Put, copy, multipart completion and delete use the captured condition.
@@ -616,6 +655,7 @@ Unauthorized requests return `404`. Without a configured token, outbox mutations
 | `416` | Invalid range |
 | `500` | InternalError, including an object whose state the store could not determine |
 | `501` | Unsupported S3 API |
+| `502` | BadGateway, including a failed or incomplete live listing |
 
 ---
 
@@ -644,7 +684,7 @@ body counts toward this bound. It is a per-request bound, including each multipa
 part, independent of stored-data quotas. Oversized bodies return the S3
 `EntityTooLarge` error. One exception applies to the standalone application:
 when an oversized chunk declaration arrives after the headers, the Blood
-0.0.22 HTTP parser can reject it with a plain `413` before application code
+0.0.26 HTTP parser can reject it with a plain `413` before application code
 can produce an XML error. The byte limit still applies.
 
 Upstream endpoints must use HTTPS. HTTP is permitted by default only for literal

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -233,7 +234,21 @@ func PaginateParts(items []PartInfo, opts ListPartsOptions) *ListPartsResult {
 	return result
 }
 
-func PaginateMultipartUploads(items []MultipartUpload, opts MultipartListOptions) *MultipartListResult {
+func afterLiveUpload(items []MultipartUpload, opts MultipartListOptions) (int, error) {
+	if opts.KeyMarker == "" || opts.UploadIDMarker == "" {
+		return 0, nil
+	}
+	// An opaque ID cannot recover initiation order once its upload is gone.
+	index := slices.IndexFunc(items, func(u MultipartUpload) bool {
+		return u.Key == opts.KeyMarker && u.UploadID == opts.UploadIDMarker
+	})
+	if index < 0 || !strings.HasPrefix(opts.KeyMarker, opts.Prefix) {
+		return 0, ErrInvalidUploadMarker
+	}
+	return index + 1, nil
+}
+
+func PaginateMultipartUploads(items []MultipartUpload, opts MultipartListOptions) (*MultipartListResult, error) {
 	maxUploads := maxUploadsOrDefault(opts.MaxUploads)
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].Key != items[j].Key {
@@ -252,36 +267,37 @@ func PaginateMultipartUploads(items []MultipartUpload, opts MultipartListOptions
 		UploadIDMarker: opts.UploadIDMarker,
 		MaxUploads:     maxUploads,
 	}
-	lastKey := ""
-	lastUploadID := ""
-	for _, upload := range items {
-		if opts.Prefix != "" && !strings.HasPrefix(upload.Key, opts.Prefix) {
+	start, err := afterLiveUpload(items, opts)
+	if err != nil {
+		return nil, err
+	}
+	var lastKey, lastID string
+	for _, upload := range items[start:] {
+		if !strings.HasPrefix(upload.Key, opts.Prefix) {
 			continue
 		}
-		if opts.KeyMarker != "" {
-			if upload.Key < opts.KeyMarker {
+		group := commonPrefixFor(upload.Key, opts.Prefix, opts.Delimiter)
+		if group != "" {
+			if group <= opts.KeyMarker || group == lastKey {
 				continue
 			}
-			if upload.Key == opts.KeyMarker && opts.UploadIDMarker != "" && upload.UploadID <= opts.UploadIDMarker {
-				continue
-			}
+		} else if upload.Key < opts.KeyMarker || (upload.Key == opts.KeyMarker && start == 0) {
+			continue
 		}
-		if len(result.Uploads) >= maxUploads {
+		if len(result.Uploads)+len(result.CommonPrefixes) == maxUploads {
 			result.IsTruncated = true
-			if lastKey != "" {
-				result.NextKeyMarker = lastKey
-				result.NextUploadIDMarker = lastUploadID
-			} else {
-				result.NextKeyMarker = upload.Key
-				result.NextUploadIDMarker = upload.UploadID
-			}
+			result.NextKeyMarker, result.NextUploadIDMarker = lastKey, lastID
 			break
 		}
-		result.Uploads = append(result.Uploads, upload)
-		lastKey = upload.Key
-		lastUploadID = upload.UploadID
+		if group != "" {
+			result.CommonPrefixes = append(result.CommonPrefixes, group)
+			lastKey, lastID = group, ""
+		} else {
+			result.Uploads = append(result.Uploads, upload)
+			lastKey, lastID = upload.Key, upload.UploadID
+		}
 	}
-	return result
+	return result, nil
 }
 
 // PaginateObjects applies ListObjectsV2 continuation/delimiter/max-keys semantics

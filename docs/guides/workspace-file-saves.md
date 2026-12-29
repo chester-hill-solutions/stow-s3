@@ -19,7 +19,7 @@ The advisory writer Session does not fence those other writers.
 
 ## Connect
 
-Use the v0.4.0 native executable or build from source. The workspace must already be
+Use the v0.4.4 native executable or build from source. The workspace must already be
 registered, with the selected directories present.
 
 ```sh
@@ -39,7 +39,9 @@ parents; it adds no directory creation, rename, deletion, append or patch tool.
 The server claims one registered owner and shares its editor across clients.
 Another live owner prevents startup. Registered permissions and storage quotas
 remain authoritative; capture byte/file settings do not replace them. A
-read-only owner can observe and resolve but cannot save. Editing refuses object,
+read-only owner can observe and resolve settled requests. Saving, replaying a
+save and recovering a pending request require both read and write access.
+If a session opened read-only, reopen it after a write grant. Editing refuses object,
 resource-only, selected-checkpoint and browser modes. Existing file resources
 remain reads and do not mint comparison tokens.
 
@@ -83,7 +85,10 @@ deadline capped at ten seconds or the configured timeout, whichever is shorter.
 Two clients observing the same basis cannot both commit a replacement. A stale
 basis is a conflict. Release a no-longer-needed basis with
 stow_workspace_file_release_observation; invalid or expired tokens refuse.
-Releasing a token does not remove a retained save result.
+Releasing a token does not remove a retained save result. Keep the same
+native editor session for observation and save. Starting a fresh stdio
+process for each call invalidates the observation. After a restart, resolve
+an earlier save with its original request key and path.
 
 Retention holds at most 1,024 terminal requests and one pending request within
 an 8 MiB charged journal budget, with 64 KiB per record. Full retention refuses
@@ -95,14 +100,28 @@ receipt eviction; preserve the journal whenever a result is uncertain.
 Interpret outcome independently from MCP isError. Only committed confirms the
 save; a known committed effect remains committed if later bookkeeping fails.
 Results contain the original generation and metadata, not historical bytes.
+If the server cannot check the receipt because access changed or the
+workspace is busy, resolution can return `unknown`. Restore authorized
+access and resolve again before deciding whether to write.
 After a known not_committed result, a deliberately new save uses a fresh
 observation and new request key; the original key retains its original meaning.
 
-After a lost reply, keep the original request key and stop new writes. On
-restart add --recover-file-saves to the same editing configuration. Every root
-containing save records requires this explicit recovery selection, including a
-terminal-only journal. Ordinary startup refuses it. Then call
-stow_workspace_file_resolve_save:
+After a lost reply, stop new writes and keep the original path and request key.
+If the editor is still connected, resolve there. If it stopped, confirm that the
+old writer is gone and keep the same workspace, roots and coordination settings.
+
+| State on reopen | Next action |
+| --- | --- |
+| Settled journal with matching identity and no pending record | Since [0.4.3](../releases/v0.4.3.md), ordinary editing startup can reopen it. Resolve any reply the caller missed. Earlier versions required explicit recovery even for settled records. |
+| Pending or unverifiable journal | Preserve the workspace and journal. Use the same editing configuration with `--recover-file-saves` to attempt resolution. Keep other writers stopped. |
+| Missing receipt, failed verification or `unknown` | Hold the task for operator review. Do not delete the journal, recapture, switch keys or replay the agent turn. |
+
+On the Blood server, `stow_workspace_inspect` reports the registered directory,
+bucket and limits. It can succeed while a pending save blocks resume. Even if
+an older tool description promises recovery information, use the original
+request key to find out whether a save committed.
+
+For a file save, call `stow_workspace_file_resolve_save`:
 
 ```json
 {"path":"docs/notes.md","request_key":"caller-generated-unique-key"}
@@ -126,7 +145,10 @@ stow_checkpoint_create with its workspace_id and a distinct persisted
 request_key. Wait for a committed checkpoint result and retain its checkpoint
 identity. File saving does not implicitly capture, run an agent or assert task
 success. Interrupted checkpoint capture uses the existing checkpoint resolve
-workflow; it is a separate request from the file save.
+workflow: call `stow_checkpoint_resolve` with the original workspace ID, capture
+key and options. Read `capture.checkpoint.id` only after `outcome: "committed"`.
+For keyed CLI capture use [the same arguments with `--resolve`](portable-workspace-usage.md#portable-capture-and-reconciliation).
+If the receipt is missing, keep the last confirmed ID and pause the next turn.
 
 See the [editing contract](../contracts/workspace-editing-contract.md) for
 operation semantics and refusal rules.

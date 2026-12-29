@@ -4,6 +4,6 @@ const ready = loadBrowserWasmBridge();
 // The first request reports initialization failures through the transport.
 void ready.catch(() => undefined);
 serveEmbeddedWorker(globalThis, ready.then((bridge) => ({
-    callBinary: (metadata, data) => bridge.callBinaryAsync(metadata, data),
+    callBinary: bridge.callBinaryAsync,
 })));
 //# sourceMappingURL=browser-wasm-worker.js.map

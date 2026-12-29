@@ -1,0 +1,128 @@
+namespace stow_blood;
+
+test "multipart declarations reject unknown algorithms and orphan values before initiation" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = new_state("memory", "")
+        create_bucket(mut s, "bucket")?
+        let revision = s.revision
+        for alg in ["BOGUS", "   "] {
+            assert create_multipart(mut s, "bucket", "key", "", [], alg, "") is .Err(e) && e.code == "ChecksumError"
+        }
+        assert create_multipart(mut s, "bucket", "key", "", [], "", "NhCmhg==") is .Err(e) && e.code == "ChecksumError"
+        assert s.revision == revision && s.buckets[0].uploads.is_empty()
+    }
+}
+
+test "multipart declarations reject unknown completion algorithms and preserve algorithm-only behavior" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let s = new_state("memory", "")
+        create_bucket(mut s, "bucket")?
+        for alg in ["", "crc32"] {
+            let u = create_multipart(mut s, "bucket", "key", "", [], alg, "")?
+            let part = upload_part(mut s, u.upload_id, 1, std.bytes.of_str("hello"))?
+            let refs: Vec<PartRef> = [PartRef { part_number: 1, etag: part.etag }]
+            let revision = s.revision
+            assert complete_multipart(mut s, u.upload_id, refs, "BOGUS", "", "") is .Err(e) && e.code == "ChecksumError"
+            assert s.revision == revision
+            let meta = complete_multipart(mut s, u.upload_id, refs, "CRC32", "", "")?
+            assert meta.checksum_algorithm == normalize_algorithm(alg)
+            assert meta.checksum_value == (if alg == "" { "" } else { "NhCmhg==" })
+        }
+    }
+}
+
+test "multipart declarations cannot override a stored checksum and valid legacy values still verify" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let s = new_state("memory", "")
+        create_bucket(mut s, "bucket")?
+        let u = create_multipart(mut s, "bucket", "key", "", [], "CRC32", "AAAAAA==")?
+        let part = upload_part(mut s, u.upload_id, 1, std.bytes.of_str("hello"))?
+        let refs: Vec<PartRef> = [PartRef { part_number: 1, etag: part.etag }]
+        let revision = s.revision
+        assert complete_multipart(mut s, u.upload_id, refs, "CRC32", "NhCmhg==", "") is .Err(e) && e.code == "ChecksumMismatch"
+        assert complete_multipart(mut s, u.upload_id, refs, "", "", "") is .Err(e) && e.code == "ChecksumMismatch"
+        // Older records can contain declarations current initiation refuses.
+        for alg in ["BOGUS", ""] {
+            s.buckets[0].uploads[0].checksum_algorithm = alg.clone()
+            assert complete_multipart(mut s, u.upload_id, refs, "CRC32", "NhCmhg==", "") is .Err(e) && e.code == "ChecksumError"
+            assert complete_multipart(mut s, u.upload_id, refs, "", "", "") is .Err(e) && e.code == "ChecksumError"
+        }
+        assert s.revision == revision && head_object(s, "bucket", "key").is_err()
+        s.buckets[0].uploads[0].checksum_algorithm = "CRC32"
+        s.buckets[0].uploads[0].checksum_value = "NhCmhg=="
+        assert complete_multipart(mut s, u.upload_id, refs, "SHA1", "", "") is .Err(e) && e.code == "ChecksumMismatch"
+        let meta = complete_multipart(mut s, u.upload_id, refs, "", "", "")?
+        assert meta.checksum_algorithm == "CRC32" && meta.checksum_value == "NhCmhg=="
+    }
+}
+
+test "multipart completion checks resident bytes, leaves failures retryable and handles stored empty parts" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let s = new_state("memory", "")
+        create_bucket(mut s, "bucket")?
+        let u = create_multipart(mut s, "bucket", "key", "", [], "", "")?
+        let id = u.upload_id
+        let part = upload_part(mut s, id, 1, std.bytes.of_str("stored"))?
+        let refs: Vec<PartRef> = [PartRef { part_number: 1, etag: part.etag }]
+        // A metadata-only verifier or a fallback reader must not hide a
+        // damaged resident part. Both the receipt and the upload survive.
+        s.buckets[0].uploads[0].parts[0].data[0] = 33
+        assert complete_multipart(mut s, id, refs, "", "", "") is .Err(e) && e.code == "InvalidPart"
+        assert head_object(s, "bucket", "key").is_err()
+        let _ = upload_part(mut s, id, 1, std.bytes.of_str("stored"))?
+        assert complete_multipart(mut s, id, refs, "SHA256", "bad", "FULL_OBJECT") is .Err(e) && e.code == "ChecksumMismatch"
+        let upload: view UploadEntry = s.buckets[0].uploads[0]
+        let assembled = assemble_multipart(upload, refs, "", "", "") { _part =>
+            Result<Vec<u8>, StoreError>.Err(fail_code("UnexpectedRead", "resident part reloaded"))
+        }?
+        assert std.bytes.eq(assembled.data, "stored")
+        let _ = upload_part(mut s, id, 1, [])?
+        refs[0].etag = etag_for(b"")
+        let _ = complete_multipart(mut s, id, refs, "", "", "")?
+        assert get_object(s, "bucket", "key")?.data.is_empty()
+        assert get_multipart(s, id).is_err()
+    }
+}
+
+test "multipart validates the requested descriptors before reading any data" {
+    let upload = blank_upload()
+    let one = PartEntry { part_number: 1, etag: etag_for(b"one"), size: 5_242_880, last_modified: "", data: [] }
+    let refs: Vec<PartRef> = [PartRef { part_number: 1, etag: one.etag.clone() }, PartRef { part_number: 3, etag: "missing" }]
+    upload.parts.push(move one)
+    for _ in 0..2 {
+        let result = assemble_multipart(upload, refs, "", "", "") { _part =>
+            Result<Vec<u8>, StoreError>.Err(fail_code("UnexpectedRead", "unvalidated descriptors"))
+        }
+        assert result is .Err(e) && e.code == "InvalidPart"
+        refs.swap(0, 1)
+    }
+}
+
+test "part selection never trusts a claimed length for its initial allocation" {
+    let upload = blank_upload()
+    let row = PartEntry { part_number: 5, etag: etag_for(b"tiny"), size: std.u64.MAX, last_modified: "", data: [] }
+    let refs: Vec<PartRef> = [PartRef { part_number: 5, etag: row.etag.clone() }]
+    upload.parts.push(move row)
+    let result = assemble_multipart(upload, refs, "", "", "") { _part =>
+        Result<Vec<u8>, StoreError>.Ok(std.bytes.of_str("tiny"))
+    }
+    assert result is .Err(e) && e.code == "InvalidPart"
+}
+
+test "part pages sort borrowed positions and return only the requested descriptors" {
+    let upload = blank_upload()
+    for n in [11u64, 7, 1, 3] {
+        upload.parts.push(PartEntry {
+            part_number: n, etag: "e${n}", size: 4, last_modified: "t${n}", data: std.bytes.of_str("data"),
+        })
+    }
+    let page = part_page(upload, 1, 2)
+    assert page.parts.len() == 2 && page.is_truncated && page.next_part_number_marker == 7
+    assert page.parts[0].etag == "e3" && page.parts[1].last_modified == "t7"
+    assert page.parts[0].data.is_empty() && page.parts[1].data.is_empty()
+    assert upload.parts[0].part_number == 11 && std.bytes.eq(upload.parts[0].data, "data")
+    let tail = part_page(upload, page.next_part_number_marker, 0)
+    assert tail.parts.len() == 1 && !tail.is_truncated && tail.next_part_number_marker == 0
+    assert tail.max_parts == 1000 && tail.parts[0].part_number == 11
+    assert part_page(upload, 11, 2000).parts.is_empty()
+}

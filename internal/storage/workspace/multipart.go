@@ -397,7 +397,7 @@ func (s *Store) ListMultipartUploads(ctx context.Context, bucket string, opts st
 	if err != nil {
 		return nil, err
 	}
-	return storage.PaginateMultipartUploads(uploads, opts), nil
+	return storage.PaginateMultipartUploads(uploads, opts)
 }
 
 // scanUploads reads every staged upload for a bucket.

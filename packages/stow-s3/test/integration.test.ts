@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -265,33 +265,35 @@ integration("integration", { skip: !stowBinaryAvailable() }, () => {
     }
   });
 
-  // A reset is only allowed on a directory stow created, and the marker is
-  // written by the server on start. So the first run establishes ownership and
-  // the second proves the reset takes effect.
-  it("resets a data directory stow created, and refuses one it did not", async () => {
-    const dataDir = await mkdtemp(join(tmpdir(), "stow-reset-"));
-    const first = await Stow.start({ dataDir, buckets: ["uploads"], port: 0 });
-    await first.putFixture("uploads", "stale.txt", "stale");
-    await first.stop();
-
-    const second = await Stow.start({ dataDir, buckets: ["uploads"], port: 0, resetOwnedData: true });
-    try {
-      const remaining = await second.snapshotObjects("uploads");
-      assert.deepEqual(remaining.map((item) => item.key), []);
-    } finally {
-      await second.stop();
+  it("preserves active and stopped stores on either reset flag", async t => {
+    const root = await mkdtemp(join(tmpdir(), "stow-reset-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const dataDir = join(root, "store");
+    const first = await Stow.start({ dataDir, buckets: ["uploads"], resetOwnedData: true });
+    const lock = join(dataDir, ".stow.lock");
+    const sentinel = join(dataDir, "keep.txt");
+    const identity = await stat(lock, { bigint: true });
+    async function refuseBoth() {
+      for (const flag of ["resetOwnedData", "cleanSlate"] as const) {
+        await assert.rejects(Stow.start({ dataDir, [flag]: true }).then(server => server.stop()), StowOwnershipError);
+        assert.equal((await stat(lock, { bigint: true })).ino, identity.ino);
+        assert.equal(await readFile(sentinel, "utf8"), "keep");
+      }
     }
-
-    // The same option on a directory stow never touched must refuse rather
-    // than recursively delete it.
-    const foreign = await mkdtemp(join(tmpdir(), "stow-foreign-"));
-    const keep = join(foreign, "keep.txt");
-    await writeFile(keep, "not stow data", "utf8");
-    await assert.rejects(
-      () => Stow.start({ dataDir: foreign, port: 0, resetOwnedData: true }),
-      StowOwnershipError,
-    );
-    assert.equal(await readFile(keep, "utf8"), "not stow data");
+    try {
+      await first.putFixture("uploads", "original", "original");
+      await writeFile(sentinel, "keep");
+      await refuseBoth();
+    } finally {
+      await first.stop();
+    }
+    await refuseBoth();
+    const reopened = await Stow.start({ dataDir });
+    try {
+      assert.deepEqual((await reopened.snapshotObjects("uploads")).map(o => o.key), ["original"]);
+    } finally {
+      await reopened.stop();
+    }
   });
 });
 

@@ -1,0 +1,72 @@
+namespace stow_blood;
+
+test "signed and unsigned PUTs persist the exact body and independently enforce checksums" {
+    for signed in [false, true] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let s = body_fixture()?
+            let body = PutPayload.new(std.bytes.of_str("two"))
+            let expected = std.crypto.sha256(b"two")
+            if signed { assert body.sha256() == expected }
+            let opts = PutOptions.default()
+            opts.checksum_algorithm = "SHA256"
+            opts.checksum_value = std.enc.base64_str(expected, std.enc.Base64.Standard)
+            let prepared = PutPayload.prepare(move body, opts.clone())
+            assert prepared.body.digest.is_some() == signed
+            let _ = publish_prepared_object(mut s, "bucket", "key", move prepared)?
+            check_body("two")?
+            let bad = PutPayload.new(std.bytes.of_str("three"))
+            if signed { assert bad.sha256() != expected }
+            let attempt = PutPayload.prepare(move bad, move opts)
+            assert publish_prepared_object(mut s, "bucket", "key", move attempt) is .Err(e) && e.code == "ChecksumMismatch"
+            check_body("two")?
+        }
+    }
+}
+
+test "consumed or separately committed payloads cannot carry an old proof into publication" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = body_fixture()?
+        let original = PutPayload.new(std.bytes.of_str("other"))
+        let first = original.sha256()
+        let bytes = PutPayload.into_vec(move original)
+        bytes[0] = 79
+        let next = PutPayload.new(move bytes)
+        assert next.digest.is_none()
+        assert next.sha256() != first
+        let put = PutPayload.prepare(move next, PutOptions.default())
+        let meta = put_prepared_object(mut s, "bucket", "key", move put)?
+        let row = get_object(s, "bucket", "key")?
+        let stale = VersionDigest { bucket: "bucket", key: "key", version: "${meta.version_id}x", digest: first }
+        assert publication_digest(row, .Some(stale)) == snapshot_digest("Other")
+        persist_state(mut s)?
+        check_body("Other")?
+    }
+}
+
+priv fn verify_test_hash(hash: () -> [u8; 32], expected: [u8; 32]) {
+    assert hash() == expected && hash() == expected
+}
+
+test "payload admission binds lazy hashes to one immutable body and drops ignored data" {
+    let source = std.bytes.of_str("before")
+    let expected = std.crypto.sha256(source)
+    let (n, retained) = PutPayload.admit<u64, StoreError>(source) { hash =>
+        verify_test_hash(hash, expected)
+        .Ok((6, true))
+    }?
+    assert n == retained.len() && retained.digest == .Some(expected)
+    source[0] = 65
+    assert retained.view_of()[0] == 98 && retained.sha256() == expected
+    let (_, ignored) = PutPayload.admit<u64, StoreError>(source) { hash =>
+        verify_test_hash(hash, std.crypto.sha256(source))
+        .Ok((0, false))
+    }?
+    assert ignored.len() == 0 && ignored.digest.is_none()
+    let (_, unsigned) = PutPayload.admit<u64, StoreError>(source) { _ => .Ok((0, true)) }?
+    assert unsigned.len() == 6 && unsigned.digest.is_none()
+    let refused = PutPayload.admit<u64, StoreError>(source) { hash =>
+        verify_test_hash(hash, std.crypto.sha256(source))
+        .Err(fail_code("InvalidArgument", "refused"))
+    }
+    assert refused is .Err(e) && e.message == "refused"
+}

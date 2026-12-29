@@ -123,41 +123,26 @@ pub fn compute_checksum(algorithm: str, data: [u8]) -> Result<str, str> {
 /// `compute` mirrors PutOptions.ComputeChecksum; `algorithm` and `value` are
 /// the caller's inputs. Answers the normalized algorithm and resolved value.
 pub fn resolve_put_checksum(compute: bool, algorithm: str, value: str, data: [u8]) -> Result<(str, str), StoreError> {
-    let alg: str = normalize_algorithm(algorithm)
-    if !compute {
-        if alg == "" && value == "" {
-            return Result<(str, str), StoreError>.Ok(("", ""))
-        }
-        if alg == "" || value == "" {
-            return Result<(str, str), StoreError>.Err(StoreError { code: "ChecksumError", message: "checksum algorithm and value must be supplied together" })
-        }
-        let computed: Result<str, str> = compute_checksum(alg, data)
-        match computed {
-            .Ok(v) => {
-                if v != value {
-                    return Result<(str, str), StoreError>.Err(StoreError { code: "ChecksumMismatch", message: "checksum mismatch" })
-                }
-                return Result<(str, str), StoreError>.Ok((alg, value.clone()))
-            },
-            .Err(message) => return Result<(str, str), StoreError>.Err(StoreError { code: "ChecksumError", message }),
+    put_checksum(compute, algorithm, value, data, .None)
+}
+
+priv fn put_checksum(compute: bool, algorithm: str, value: str, data: [u8], verified: Option<[u8; 32]>) -> Result<(str, str), StoreError> {
+    let alg = normalize_algorithm(algorithm)
+    if alg == "" && value == "" { return .Ok(("", "")) }
+    if !compute && (alg == "" || value == "") {
+        return .Err(fail_code("ChecksumError", "checksum algorithm and value must be supplied together"))
+    }
+    if alg == "" { return .Err(fail_code("ChecksumError", "checksum value requires an algorithm")) }
+    let computed = if alg == "SHA256" && verified is .Some(digest) {
+        std.enc.base64_str(digest, std.enc.Base64.Standard)
+    } else {
+        match compute_checksum(alg, data) {
+            .Ok(sum) => sum,
+            .Err(message) => return .Err(fail_code("ChecksumError", message)),
         }
     }
-    if alg == "" {
-        if value != "" {
-            return Result<(str, str), StoreError>.Err(StoreError { code: "ChecksumError", message: "checksum value requires an algorithm" })
-        }
-        return Result<(str, str), StoreError>.Ok(("", ""))
-    }
-    let computed: Result<str, str> = compute_checksum(alg, data)
-    match computed {
-        .Ok(v) => {
-            if value != "" && value != v {
-                return Result<(str, str), StoreError>.Err(StoreError { code: "ChecksumMismatch", message: "checksum mismatch" })
-            }
-            return Result<(str, str), StoreError>.Ok((alg, v))
-        },
-        .Err(message) => return Result<(str, str), StoreError>.Err(StoreError { code: "ChecksumError", message }),
-    }
+    if value != "" && value != computed { return .Err(fail_code("ChecksumMismatch", "checksum mismatch")) }
+    .Ok((alg, computed))
 }
 
 /// Resolves the checksum of an assembled multipart object: an algorithm

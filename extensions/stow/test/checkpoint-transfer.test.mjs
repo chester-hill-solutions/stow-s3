@@ -5,6 +5,9 @@ import { runReceiverContinuation } from "../../../examples/workspace-resources/r
 test("portable checkpoint adoption exposes exact bytes under the receiver identity", async () => {
   const result = await runReceiverContinuation();
   assert.equal(result.status, "passed");
+  assert.equal(result.missing_archive_refused, true);
+  assert.equal(result.continued_difference, 0);
+  assert.match(result.archive_sha256, /^[a-f0-9]{64}$/);
   assert.equal(result.source_paths_removed, true);
   assert.notEqual(result.source_workspace_id, result.receiver_workspace_id);
   assert.equal(result.imported_source_checkpoint_id, result.source_checkpoint_id);

@@ -1,6 +1,7 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from '@modelcontextprotocol/ext-apps';
 import { OpenAIExtensions } from '@openai/mcp-extensions/app';
 import '@openai/mcp-extensions/app/styles.css';
+import { attachedUris, attachmentUpdate } from './composer';
 
 type Item = { type: 'resource_link'; uri: string; name: string; mimeType: string; size: number };
 type Page = { bucket: string; items: Item[]; truncated: boolean; next_cursor?: string; max_bytes: number };
@@ -51,7 +52,6 @@ const rows = element<HTMLUListElement>('#objects');
 const status = element<HTMLElement>('#status');
 const preview = element<HTMLElement>('#preview');
 const next = element<HTMLButtonElement>('#next');
-const selected = new Map<string, Item>();
 let page: Page | undefined;
 let sequence = 0;
 let previewSequence = 0;
@@ -68,6 +68,7 @@ function parsePage(value: unknown): Page {
 
 function render(value: unknown) {
   page = parsePage(value);
+  const selected = attachedUris(extensions.modelContext?.getCurrent());
   element('#bucket').textContent = page.bucket;
   rows.replaceChildren();
   for (const item of page.items) {
@@ -81,7 +82,9 @@ function render(value: unknown) {
     attach.checked = selected.has(item.uri);
     attach.disabled = !extensions.modelContext || attachmentBusy;
     attach.setAttribute('aria-label', `Attach ${item.name} to composer context`);
-    attach.addEventListener('change', () => { void changeAttachment(item, attach.checked); });
+    attach.addEventListener('change', () => {
+      changeAttachment(item, attach.checked).catch(() => message('The reference could not be attached.'));
+    });
     row.append(open, attach);
     rows.append(row);
   }
@@ -115,38 +118,30 @@ async function showPreview(item: Item) {
   } catch { if (current === previewSequence) preview.textContent = `${item.name}\n\nPreview unavailable: the object may be missing or exceed the preview limit.`; }
 }
 
-function reconcileAttachments() {
-  const context = extensions.modelContext?.getCurrent();
-  if (context === undefined) return;
-  selected.clear();
-  for (const content of context?.content ?? []) {
-    if (content.type === 'resource_link') selected.set(content.uri, content as Item);
-  }
-  if (page) render(page);
-}
-
 async function changeAttachment(item: Item, checked: boolean) {
   const context = extensions.modelContext;
   if (!context || attachmentBusy) return;
-  reconcileAttachments();
-  const updated = new Map(selected);
-  if (checked) updated.set(item.uri, item); else updated.delete(item.uri);
-  if (updated.size > 10) { if (page) render(page); message('Attach up to 10 object references at a time.'); return; }
+  const update = attachmentUpdate(context.getCurrent(), item, checked);
+  if (!update) {
+    if (page) render(page);
+    message('Attach up to 10 object references at a time.');
+    return;
+  }
   attachmentBusy = true;
   if (page) render(page);
   try {
-    await context.update({ content: [...updated.values()] });
-    reconcileAttachments();
-  } catch { attachmentBusy = false; if (page) render(page); message('The reference could not be attached.'); return; }
-  finally { attachmentBusy = false; }
-  if (page) render(page);
+    await context.update(update);
+  } finally {
+    attachmentBusy = false;
+    if (page) render(page);
+  }
 }
 
 function applyHostContext() {
   const context = app.getHostContext();
   if (context?.theme) applyDocumentTheme(context.theme);
   if (context?.styles?.variables) applyHostStyleVariables(context.styles.variables);
-  reconcileAttachments();
+  if (page) render(page);
 }
 element('#search').addEventListener('submit', event => { event.preventDefault(); void load(); });
 next.addEventListener('click', () => { void load(page?.next_cursor); });
@@ -154,5 +149,5 @@ app.addEventListener('hostcontextchanged', applyHostContext);
 app.ontoolresult = result => { try { render(result.structuredContent); } catch { message('Object listing is unavailable.'); } };
 await app.connect();
 applyHostContext();
-if (page) render(page); else await load();
+if (!page) await load();
 }

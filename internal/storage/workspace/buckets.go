@@ -155,7 +155,7 @@ func (s *Store) CreateBucket(_ context.Context, name string) error {
 
 // DeleteBucket removes an empty bucket. The workspace bucket cannot be removed:
 // it is the directory the caller is working in.
-func (s *Store) DeleteBucket(_ context.Context, name string) error {
+func (s *Store) DeleteBucket(ctx context.Context, name string) error {
 	if err := s.checkOpen(); err != nil {
 		return err
 	}
@@ -171,7 +171,7 @@ func (s *Store) DeleteBucket(_ context.Context, name string) error {
 	if !s.bucketExists(name) {
 		return storage.ErrBucketNotFound
 	}
-	if err := s.requireEmptyBucket(name); err != nil {
+	if err := s.requireEmptyBucket(ctx, name); err != nil {
 		return err
 	}
 	return os.Remove(dir)
@@ -181,8 +181,8 @@ func (s *Store) DeleteBucket(_ context.Context, name string) error {
 // an upload in progress. An upload counts: a bucket is not empty while a caller
 // is midway through writing into it, and removing the directory under them
 // would strand the upload with nowhere to complete.
-func (s *Store) requireEmptyBucket(bucket string) error {
-	objects, err := s.listAll(bucket)
+func (s *Store) requireEmptyBucket(ctx context.Context, bucket string) error {
+	objects, err := s.listAll(ctx, bucket)
 	if err != nil {
 		return err
 	}

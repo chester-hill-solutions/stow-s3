@@ -1,0 +1,190 @@
+/// Claim, reconcile and retry committed writes in per-key order.
+namespace stow_blood;
+
+priv fn rt_effective_ct(value: str) -> str {
+    if value == "" { DEFAULT_CONTENT_TYPE } else { value.clone() }
+}
+
+priv fn rt_metadata(pairs: Vec<MetaPair>) -> Option<Map<str, str>> {
+    let values: Map<str, str> = Map.new()
+    for pair in pairs {
+        let key = stored_metadata_key(std.text.ascii_lower_str(pair.key))
+        if key == "" || pair.value.contains("\r") || pair.value.contains("\n") { return .None }
+        if values.lookup(key) is .Some(value) && value != pair.value { return .None }
+        values.insert(key, pair.value.clone())
+    }
+    .Some(move values)
+}
+
+priv fn rt_meta_equal(a: Vec<MetaPair>, b: Vec<MetaPair>) -> bool {
+    let .Some(left) = rt_metadata(a) else { return false }
+    let .Some(right) = rt_metadata(b) else { return false }
+    if left.len() != right.len() { return false }
+    for name in left.keys_view() {
+        if left.lookup(name) != right.lookup(name) { return false }
+    }
+    true
+}
+
+priv fn rt_outbox_due(e: OutboxEntry, now_ns: i64) -> bool {
+    if e.prepared || e.terminal { return false }
+    match rt_parse_timestamp_ns(e.next_attempt) {
+        .Some(ts_ns) => now_ns >= ts_ns,
+        .None => true,
+    }
+}
+
+priv fn rt_outbox_delay_ns(prior_attempts: u64) -> i64 {
+    let attempts: u64 = if prior_attempts < 1u64 { 1u64 } else if prior_attempts > 6u64 { 6u64 } else { prior_attempts }
+    let ceiling_raw: u64 = 1_000_000_000u64 << (attempts - 1u64)
+    let ceiling: i64 = ceiling_raw.to_i64()
+    let floor: i64 = ceiling / 2i64
+    floor + (ceiling - floor) / 2i64
+}
+
+priv fn rt_upstream_http_status(message: str) -> i64 {
+    let lower = std.text.lower(message)
+    let marker = "http "
+    let pos = lower.find(marker) ?? return 0
+    let start = pos + marker.len()
+    let end = start
+    while end < lower.len() && lower.byte(end) >= 48u8 && lower.byte(end) <= 57u8 { end += 1 }
+    std.num.parse_i64(lower[start..end]) ?? 0i64
+}
+
+priv fn rt_outbox_error_terminal(e: StoreError) -> bool {
+    if e.code == "ObjectNotFound" || e.code == "BucketNotFound" || e.code == "PreconditionFailed" ||
+        e.code == "InvalidRequest" || e.code == "ChecksumMismatch" || e.code == "InvalidKey" {
+        return true
+    }
+    if e.code == "UpstreamError" {
+        let status: i64 = rt_upstream_http_status(e.message)
+        if status >= 400i64 && status < 500i64 && status != 408i64 && status != 429i64 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn rt_same_object(remote: ObjectMeta, local: ObjectMeta) -> bool {
+    remote.etag != "" && etag_equal(remote.etag, local.etag) &&
+        rt_effective_ct(remote.content_type) == rt_effective_ct(local.content_type) &&
+        rt_meta_equal(remote.metadata, local.metadata) &&
+        (local.checksum_value == "" || (remote.checksum_algorithm == local.checksum_algorithm && remote.checksum_value == local.checksum_value))
+}
+
+priv fn rt_send(upstream: UpstreamConfig, state: std.sync.Shared<std.sync.Mutex<StoreState>>, e: OutboxEntry) -> Result<str, StoreError> needs { std.sys.Fs, http.Client, std.sys.Clock } {
+    if e.upstream_version == "" && !e.upstream_absent {
+        return .Err(StoreError { code: "InvalidRequest", message: "upstream state unknown" })
+    }
+    let conflict = StoreError { code: "PreconditionFailed", message: "local version changed before propagation" }
+    if e.operation == "delete" {
+        // This delete already committed. Removing its local bucket leaves no
+        // replacement to protect, but says nothing about upstream success.
+        match rt_local_version(state, e.bucket, e.key) {
+            .Ok(current) => if current != "" && current != e.version { return .Err(conflict) },
+            .Err(err) => if err.code != "BucketNotFound" { return .Err(err) },
+        }
+        if e.attempted && upstream_head(upstream, e.bucket, e.key) is .Err(err) {
+            if err.code == "ObjectNotFound" { return .Ok("") }
+            return .Err(err)
+        }
+        if !e.upstream_absent { upstream_delete(upstream, e.bucket, e.key, e.upstream_version)? }
+        return .Ok("")
+    }
+    if e.operation != "put" && e.operation != "copy" && e.operation != "multipart_complete" {
+        return .Err(StoreError { code: "InvalidRequest", message: "unsupported outbox operation" })
+    }
+    let object = state.with_mutex(|mut local: StoreState| -> Result<ObjectEntry, StoreError> {
+        get_object(local, e.bucket, e.key)
+    })?
+    let version = if object.meta.version_id != "" { object.meta.version_id.clone() } else { object.meta.etag.clone() }
+    if e.version != "" && version != e.version { return .Err(conflict) }
+    if e.attempted {
+        match upstream_head(upstream, e.bucket, e.key) {
+            .Ok(remote) => if rt_same_object(remote, object.meta) { return .Ok(remote.etag) },
+            .Err(err) => if err.code != "ObjectNotFound" { return .Err(err) },
+        }
+    }
+    upstream_put(upstream, move object, e.upstream_version, if e.upstream_absent { "*" } else { "" })
+}
+
+priv fn rt_process(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mutex<StoreState>>, id: str, retry: bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client } {
+    let .Some(i) = outbox_find(rt, id) else { return true }
+    let e = rt.outbox[i].clone()
+    let now = std.time.wall_ns()
+    if !rt_outbox_due(e, now) || rt_lease_held(rt, e.claim_owner, e.claim_until, now) { return true }
+    if !(upstream_write(rt, e.bucket) is .Propagate) { return true }
+    for j in 0..i {
+        if !rt.outbox[j].terminal && rt.outbox[j].bucket == e.bucket && rt.outbox[j].key == e.key { return true }
+    }
+    // Persist the claim and attempted bit before I/O. An interrupted send
+    // must reconcile against the remote validators on its next attempt.
+    if rt.outbox_next_token == std.u64.MAX || e.attempts >= std.i64.MAX.to_u64() { return false }
+    if retry && rt_remove_entry(mut rt, e.bucket, e.key).is_err() { return false }
+    rt.outbox_next_token += 1
+    let owner = rt.outbox_owner.clone()
+    let token = rt.outbox_next_token
+    rt.outbox[i].claim_token = token
+    rt.outbox[i].claim_owner = owner.clone()
+    rt.outbox[i].claim_until = rt_lease(now)
+    rt.outbox[i].attempted = true
+    if !outbox_persist(mut rt) { return false }
+    rt.outbox_attempts += 1
+    let sent = rt_send(rt.upstream, state, e)
+    // The Go adapter can append or acknowledge unrelated keys while this
+    // request is in flight. Only finish the lease we actually acquired.
+    if !op_reload(mut rt) { return false }
+    let .Some(index) = outbox_find(rt, id) else { return false }
+    if rt.outbox[index].claim_owner != owner || rt.outbox[index].claim_token != token { return false }
+    // Keep the attempted tombstone retryable until an offline reopen is safe.
+    // The existing retry path reconciles a successful DELETE with HEAD.
+    if sent.is_ok() && e.operation == "delete" && !rt_watch_deleted(mut rt, e.bucket, e.key) {
+        sent = .Err(StoreError { code: "InternalError", message: rt.watch_last_error.clone() })
+    }
+    let delivered = sent.is_ok()
+    match sent {
+        .Ok(etag) => {
+            let deleted = e.operation == "delete"
+            rt_provenance_save(mut rt, e.bucket, e.key, etag, deleted, !deleted && etag == "")
+            let _ = rt.outbox.remove(index) ?? return false
+            rt.outbox_last_error = ""
+        },
+        .Err(err) => {
+            let terminal = rt_outbox_error_terminal(err)
+            if terminal { let _ = rt_refresh_upstream_state(mut rt, e.bucket, e.key) }
+            rt.outbox[index].claim_owner = ""
+            rt.outbox[index].claim_until = ""
+            rt.outbox[index].claim_token = 0
+            rt.outbox[index].attempts += 1
+            rt.outbox[index].last_error = err.message.clone()
+            rt.outbox[index].terminal = terminal
+            rt.outbox[index].next_attempt = if terminal { "" } else {
+                std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() + rt_outbox_delay_ns(e.attempts) })
+            }
+            rt.outbox_last_error = err.message.clone()
+        },
+    }
+    outbox_persist(mut rt) && delivered
+}
+
+priv fn runthrough_retry_outbox(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mutex<StoreState>>) -> bool needs { std.sys.Fs, std.sys.Clock, http.Client, std.sys.Process } {
+    if !op_reload(mut rt) || !runthrough_recover_prepared(mut rt, state) { return false }
+    let ids: Vec<str> = []
+    let now = std.time.wall_ns()
+    for e in rt.outbox {
+        if rt_outbox_due(e, now) { ids.push(e.id.clone()) }
+    }
+    let blocked: Set<str> = Set.new()
+    let ok = true
+    for id in ids {
+        let .Some(i) = outbox_find(rt, id) else { continue }
+        let target = rt_provenance_identity(rt.outbox[i].bucket, rt.outbox[i].key)
+        if blocked.contains(target) { continue }
+        if !rt_process(mut rt, state, id, true) {
+            let _ = blocked.insert(target)
+            ok = false
+        }
+    }
+    ok
+}

@@ -1,0 +1,141 @@
+/// A reserved descriptor distinguishes publication from a previous file
+/// with identical bytes. Before rename, recovery leaves the upload active.
+/// After rename it repairs only the recorded entry, then retires the parts.
+namespace stow_blood;
+
+priv fn ws_previous_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !(store_entry_exists(path).ok() ?? return .None) { return .Some("absent") }
+    let owner = snapshot_stamp(path)
+    if owner == "" { return .None }
+    .Some(move owner)
+}
+
+priv fn ws_entry_digest(index: WsIndex, meta: ObjectMeta) -> str {
+    wp_sha256_str(std.json.encode(wfs_entry(index, meta.bucket, meta.key)))
+}
+
+priv fn ws_stage_result(root: str, mut plan: WsCompletion, move object: WsCompletedObject, data: [u8]) -> bool needs { std.sys.Fs, std.os.Libc, ExclusiveRename } {
+    let stage = ws_result_stage(root, object.meta)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(stage), .CreateNew, 0o644) ?? return false
+    defer std.sys.Fs.close_quiet(move fd)
+    let reserved = std.sys.Fs.stat_fd(fd) ?? return false
+    object.identity = body_identity(reserved)
+    if body_stamp(reserved) == "" || reserved.len != 0 { return false }
+    let path = std.path.join(root, object.relative)
+    plan.object = .Some(move object)
+    if !ws_record_completion(root, mut plan) {
+        if snapshot_stamp(stage) == body_stamp(reserved) { std.sys.Fs.remove(stage) ?? return false }
+        return false
+    }
+    std.sys.Fs.write_all(fd, data) ?? return false
+    std.sys.Fs.sync(fd, .Stable) ?? return false
+    let .Some(pending) = plan.object else { return false }
+    let full = std.sys.Fs.stat_fd(fd) ?? return false
+    if body_stamp(full) == "" || full.len != data.len() || snapshot_stamp(stage) != body_stamp(full) ||
+        ws_previous_file(path) != .Some(pending.previous_file.clone()) { return false }
+    let base = std.os.DirFd.open_dir_nofollow(root) ?? return false
+    defer std.os.DirFd.close_quiet(move base)
+    let source = base.open_dir_at_nofollow(".stow") ?? return false
+    defer std.os.DirFd.close_quiet(move source)
+    let name = std.path.file_name(stage) ?? return false
+    let .Some(id) = full.file_id() else { return false }
+    let installed = ws_install(source, name, id, base, pending.relative.split("/"), 0, pending.previous_file == "absent") { false }
+    installed.is_ok() || installed is .Err("published")
+}
+
+/// Sync the destination, all newly created path components and the source
+/// directory before publishing a durable index or dropping any part.
+priv fn ws_fence_result(root: str, relative: str) -> bool needs { std.sys.Fs } {
+    let path = relative.clone()
+    while path != "" {
+        path = ws_parent(path)
+        if !sync_store_dir(std.path.join(root, path)) { return false }
+    }
+    sync_store_dir(std.path.join(root, ".stow"))
+}
+
+priv fn ws_confirm_result(root: str, mut index: WsIndex, object: WsCompletedObject) -> bool needs { std.sys.Fs } {
+    let path = std.path.join(root, object.relative)
+    let st = std.sys.Fs.lstat(path) ?? return false
+    if body_identity(st) != object.identity || body_stamp(st) == "" || st.len != object.meta.size ||
+        !matches_body(path, st.len, object.digest) || !ws_fence_result(root, object.relative) { return false }
+    let meta = clone_meta(object.meta)
+    meta.last_modified = std.time.format_rfc3339(st.modified)
+    let previous = ws_entry_digest(index, meta)
+    ws_index_object(mut index, meta, object.relative, object.content_etag)
+    if previous != ws_entry_digest(index, meta) {
+        if previous != object.previous_entry { return false }
+        std.sys.Fs.write_durable(ws_index_path(root), std.json.encode(index), .Stable) ?? return false
+    }
+    snapshot_stamp(path) == body_stamp(st)
+}
+
+priv fn ws_complete_upload(ctx: WsServeCtx, mut index: WsIndex, move plan: WsCompletion, upload: UploadEntry, body: MultipartBody) -> http.Response needs { std.sys.Fs, std.sys.Random, std.os.Libc, ExclusiveRename } {
+    let .Some(relative) = ws_object_path(ctx, index, upload.key) else { return ws_s3_index_error() }
+    let path = std.path.join(ctx.root, relative)
+    let .Some(previous_file) = ws_previous_file(path) else { return ws_s3_index_error() }
+    let meta = ObjectMeta {
+        bucket: ctx.bucket.clone(), key: upload.key.clone(), version_id: random_hex_32(), size: body.data.len(),
+        etag: body.etag.clone(), last_modified: "", content_type: upload.content_type.clone(),
+        metadata: clone_pairs(upload.metadata), checksum_algorithm: body.checksum_algorithm.clone(),
+        checksum_value: body.checksum_value.clone(),
+    }
+    if !wfsb_lower_hex(meta.version_id, 32) { return ws_s3_index_error() }
+    let object = WsCompletedObject {
+        previous_entry: ws_entry_digest(index, meta), previous_file, meta, relative, identity: "",
+        digest: sha256_hex(body.data), content_etag: etag_for(body.data),
+    }
+    std.sys.Fs.make_dir_all(ws_parent(path)) ?? return ws_s3_index_error()
+    if !ws_stage_result(ctx.root, mut plan, move object, body.data) { return ws_s3_index_error() }
+    let .Some(result) = plan.object else { return ws_s3_index_error() }
+    if !ws_confirm_result(ctx.root, mut index, result) || !ws_retire_upload(ctx.root, plan) {
+        return committed_error(resource_of(ctx.bucket, upload.key))
+    }
+    multipart_response(ctx.bucket, upload.key, result.meta)
+}
+
+priv fn ws_unpublished(root: str, plan: WsCompletion, object: WsCompletedObject) -> bool needs { std.sys.Fs } {
+    let stage = ws_result_stage(root, object.meta)
+    if !ws_members_match(ws_s3_part_dir(root, plan.upload), plan, false) { return false }
+    if store_entry_exists(stage).ok() ?? return false {
+        let st = std.sys.Fs.lstat(stage) ?? return false
+        if body_stamp(st) == "" || body_identity(st) != object.identity || st.len > object.meta.size { return false }
+        std.sys.Fs.remove(stage) ?? return false
+    }
+    sync_store_dir(std.path.join(root, ".stow")) && ws_clear_completion(root, plan)
+}
+
+priv fn ws_reconcile_completion(root: str, workspace: str, primary: str, mut index: WsIndex) -> bool needs { std.sys.Fs, std.os.Libc, ExclusiveRename } {
+    let path = ws_completion_path(root)
+    if !(store_entry_exists(path).ok() ?? return false) { return sync_store_dir(std.path.join(root, ".stow")) }
+    if snapshot_stamp(path) == "" { return false }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, WS_COMPLETION_LIMIT) ?? return false
+    let plan = std.json.decode_bytes<WsCompletion>(bytes.view_of()) ?? return false
+    if plan.version != 1 || plan.workspace != workspace || plan.root == "" || plan.root != dir_identity(root) ||
+        validate_upload_id(plan.upload).is_err() || plan.directory == "" || plan.files.len() > 10001 ||
+        !std.bytes.eq(bytes.view_of(), std.json.encode(plan)) { return false }
+    let seal = std.mem.take(mut plan.integrity)
+    if seal != wp_sha256_str(std.json.encode(plan)) { return false }
+    plan.integrity = move seal
+    if plan.settled.is_some() { return plan.settled == .Some(true) && plan.files.is_empty() && plan.object.is_none() && ws_clear_completion(root, plan) }
+    if !(ws_directory_present(ws_s3_upload_dir(root)) ?? return false) { return false }
+    if plan.object is .Some(object) {
+        let meta = object.meta
+        if object.identity == "" || !wfsb_lower_hex(meta.version_id, 32) || validate_bucket_name(meta.bucket).is_err() ||
+            ws_resolve_key(root, primary, meta.bucket, index, meta.key) != .Some(object.relative.clone()) { return false }
+        let target = std.path.join(root, object.relative)
+        if ws_previous_file(target) == .Some(object.previous_file.clone()) && ws_entry_digest(index, meta) == object.previous_entry {
+            return ws_unpublished(root, plan, object)
+        }
+        if store_entry_exists(ws_result_stage(root, meta)).ok() != .Some(false) ||
+            !ws_confirm_result(root, mut index, object) { return false }
+    } else {
+        // The abort takes effect at the directory rename. A prepared
+        // decision alone must leave the active upload available for retry.
+        let active = ws_s3_part_dir(root, plan.upload)
+        if store_entry_exists(active).ok() ?? return false {
+            return ws_members_match(active, plan, false) && ws_clear_completion(root, plan)
+        }
+    }
+    ws_retire_upload(root, plan)
+}

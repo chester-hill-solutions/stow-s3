@@ -17,7 +17,7 @@ def calls(monkeypatch):
     """Record every command the wrappers build, and answer each with one object."""
     recorded: list[list[str]] = []
 
-    def fake_run(command, **kwargs):
+    def fake_run(command):
         recorded.append(command)
         # The two commands that take --output do not agree about stdout, and the
         # double has to model each one rather than guessing:
@@ -38,22 +38,22 @@ def calls(monkeypatch):
     # require_stow_binary() returns a ResolvedBinary, and the wrapper passes its
     # .path into argv, so returning a bare string here left the test asserting
     # against a contract the production code does not have. It passed while
-    # subprocess.run was mocked, because nothing validated argv.
+    # child execution was mocked, because nothing validated argv.
     monkeypatch.setattr(
         workspace, "require_stow_binary", lambda: SimpleNamespace(path="/tools/stow-s3")
     )
-    monkeypatch.setattr(workspace.subprocess, "run", fake_run)
+    monkeypatch.setattr(workspace, "_capture_workspace", fake_run)
     return recorded
 
 
-def test_handoff_carries_the_team_and_the_archive(calls):
+def test_handoff_carries_the_team_and_the_archive(calls, tmp_path):
     handoff_workspace(
         "ws_1",
         registry_dir="/registry",
         team="platform",
         checkpoint_id="cp_1",
         archive="/tmp/cp.tar.gz",
-        output="/tmp/handoff.json",
+        output=str(tmp_path / "handoff.json"),
     )
 
     assert calls == [
@@ -72,7 +72,7 @@ def test_handoff_carries_the_team_and_the_archive(calls):
             "--archive",
             "/tmp/cp.tar.gz",
             "--output",
-            "/tmp/handoff.json",
+            str(tmp_path / "handoff.json"),
         ]
     ]
 
@@ -95,9 +95,9 @@ def test_adopt_names_the_document_and_the_root(calls):
     ]
 
 
-def test_a_delta_names_both_ends_and_its_destination(calls):
+def test_a_delta_names_both_ends_and_its_destination(calls, tmp_path):
     create_workspace_delta(
-        from_id="cp_base", to_id="cp_target", output="/tmp/change.stowdelta", max_bytes=4096
+        from_id="cp_base", to_id="cp_target", output=str(tmp_path / "change.stowdelta"), max_bytes=4096
     )
 
     assert calls == [
@@ -110,7 +110,7 @@ def test_a_delta_names_both_ends_and_its_destination(calls):
             "--to",
             "cp_target",
             "--output",
-            "/tmp/change.stowdelta",
+            str(tmp_path / "change.stowdelta"),
             "--max-bytes",
             "4096",
         ]
@@ -135,8 +135,8 @@ def test_applying_a_delta_always_names_its_base(calls):
 
 def test_a_conflict_from_the_cli_is_reported_rather_than_swallowed(calls, monkeypatch):
     monkeypatch.setattr(
-        workspace.subprocess,
-        "run",
+        workspace,
+        "_capture_workspace",
         lambda *_args, **_kwargs: SimpleNamespace(
             returncode=1, stdout="", stderr="delta refused: the base has diverged from the delta"
         ),

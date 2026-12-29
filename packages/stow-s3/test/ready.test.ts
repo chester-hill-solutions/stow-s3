@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { spawnReadyChild } from "./ready-fixture.ts";
+import { waitForReady } from "../dist/ready-reader.js";
 import {
   READY_PROTOCOL_VERSION,
   StowProtocolError,
@@ -96,5 +98,75 @@ describe("ready protocol", () => {
       assert.match(error.message, /multipart/);
       return true;
     });
+  });
+});
+
+describe("versioned readiness pipe", () => {
+  const limit = 256 * 1024;
+  const version = "build-🦦";
+  const json = Buffer.from(JSON.stringify({ ...VALID, binaryVersion: version }));
+  const split = json.indexOf("🦦") + 2;
+
+  async function read(chunks: Buffer[], legacy = false) {
+    const { child, pipe, close } = spawnReadyChild();
+    try {
+      assert.ok(pipe);
+      const endListeners = pipe.listenerCount("end");
+      const pending = waitForReady(child, 2000);
+      for (const chunk of chunks) pipe.emit("data", chunk);
+      if (legacy) child.stdout.emit("data", Buffer.from("STOW_READY endpoint=http://localhost access_key=a secret_key=b mode=local\n"));
+      try {
+        return await pending;
+      } finally {
+        assert.equal(pipe.listenerCount("data"), 0);
+        assert.equal(pipe.listenerCount("end"), endListeners);
+        assert.equal(child.listenerCount("exit"), 0);
+      }
+    } finally {
+      await close();
+    }
+  }
+
+  const mismatch = { code: "protocol_mismatch" };
+  for (const fragmented of [false, true]) {
+    const delivery = fragmented ? "fragmented" : "complete";
+    function chunks(bytes: number) {
+      const line = Buffer.concat([json, Buffer.alloc(bytes - json.length - 2, 32), Buffer.from("\r\n")]);
+      return fragmented ? [line.subarray(0, split), line.subarray(split, -1), line.subarray(-1)] : [line];
+    }
+
+    it(`accepts ${delivery} 256 KiB including CRLF`, async () => {
+      assert.equal((await read(chunks(limit))).message.binaryVersion, version);
+    });
+
+    it(`rejects ${delivery} 256 KiB + 1 including CRLF`, async () => {
+      await assert.rejects(read(chunks(limit + 1)), mismatch);
+    });
+  }
+
+  it("rejects malformed JSON even when followed by a valid record", async () => {
+    await assert.rejects(read([Buffer.concat([Buffer.from("{bad}\n"), json, Buffer.from("\n")])]), mismatch);
+  });
+
+  it("rejects malformed UTF-8 inside a JSON string", async () => {
+    const invalid = Buffer.from(json);
+    invalid[split] = 0xff;
+    await assert.rejects(read([invalid, Buffer.from("\n")]), mismatch);
+  });
+
+  it("ignores malformed and oversized tails after the first message", async () => {
+    const chunk = Buffer.concat([json, Buffer.from("\n"), Buffer.alloc(limit + 1, 0xff)]);
+    assert.equal((await read([chunk])).message.binaryVersion, version);
+  });
+
+  it("budgets blank lines separately and rejects oversized blanks", async () => {
+    const blank = Buffer.alloc(limit - 1, 32);
+    const rest = Buffer.concat([Buffer.from("\n\t\r\n"), json, Buffer.from("\n")]);
+    assert.equal((await read([blank, rest])).message.binaryVersion, version);
+    await assert.rejects(read([blank, Buffer.from(" "), rest]), mismatch);
+  });
+
+  it("still accepts legacy stdout while a versioned message is incomplete", async () => {
+    assert.equal((await read([json], true)).message.binaryVersion, "unknown");
   });
 });

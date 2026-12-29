@@ -13,6 +13,14 @@ default with cgo uses Blood. Without cgo or with a capacity namespace it
 uses the Go filesystem backend. Check the layout before changing build options.
 Workspaces have a [separate contract](../workspace-contract.md).
 
+When updating a cgo build, rebuild the Blood static archive and relink the
+Go application together. The adapter checks for retained replies at open.
+An older archive can report ABI version 1 and still lack
+`stow_blood_open_retaining` or `stow_blood_take_result`. If either symbol
+is unavailable, opening the Blood backend fails before a write. On macOS,
+linker options that hide all exported symbols also prevent this check.
+Keep the original directory intact and fix the linked build before reopening.
+
 > [!WARNING]
 > Use [published RC4](../releases/v0.5.0-rc.4.md) only with fresh, disposable
 > stores. It cannot migrate a 0.4.4 store. Released 0.4.4 can create an empty
@@ -21,8 +29,9 @@ Workspaces have a [separate contract](../workspace-contract.md).
 
 ## Move a 0.4.4 store to Blood
 
-Use a build that lists `migrate` in `stow-s3 --help`. Neither published
-0.4.4 nor RC4 includes this command. Use a local filesystem on Linux or macOS.
+Use [RC5](../releases/v0.5.0-rc.5.md) or a later build that lists `migrate`
+in `stow-s3 --help`. Neither 0.4.4 nor RC4 includes this command. Use a
+local filesystem on Linux or macOS.
 
 1. Stop every writer and reader, including embedded clients and MCP sessions.
    Record the bucket list, object counts, metadata, ETags, checksums and pending uploads.
@@ -107,6 +116,26 @@ or successfully opening an older Blood snapshot. It blocks 0.4.4 from creating
 a `buckets/` directory. Keep this file. Untouched RC4 directories lack it.
 The current Go filesystem backend also refuses `state.json` before initialization.
 
+## Copied Blood stores and ownership
+
+Stop all native and embedded writers before moving or copying data. Use
+one writer version at a time. Preserve the directory lock, publication
+journal, snapshot, bodies, staged parts, receipts and pending operations
+together. Never remove a lock to open a second writer.
+
+A byte-for-byte copy can have different file identities. A verified read
+does not grant permission to replace, retire or delete the file. Stow
+refuses operations that need missing ownership evidence. A pending recovery
+can also prevent open. Preserve the copy and the original, including any
+unexpected files. Restore the exact original files on the stopped source
+when available. Do not edit a snapshot, manufacture a marker or rebind a
+receipt to adopt the copy. There is no supported in-place adoption or
+managed reset. Keep managed reset experiments on synthetic data only.
+
+Use the offline migration above only for a supported 0.4.4 source copy.
+A Blood directory cannot be converted by that command. Reconcile unknown
+outcomes and retained work before moving to any replacement.
+
 ## The 0.4.4 and Go filesystem data directory
 
 `internal/storage/fs` implements `storage.Store` and owns the entire directory.
@@ -159,8 +188,9 @@ directory or whether it contains unrelated data. Check the contents before
 any reset or removal. The legacy startup routine also removes files with
 names that start with `.tmp-` throughout the tree.
 
-The Go backend can start without writing the marker. An absent marker
-blocks automatic cleanup. `scripts/check-version.mjs` checks that Go and
+The Go backend can start without writing the marker. The TypeScript reset
+helper refuses existing paths regardless of the marker.
+`scripts/check-version.mjs` checks that Go and
 `packages/stow-s3/src/ownership.ts` agree on its name.
 
 ## Durability capabilities are platform-gated

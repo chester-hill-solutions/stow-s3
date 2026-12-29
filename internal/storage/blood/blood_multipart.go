@@ -186,6 +186,7 @@ func (s *Store) ListMultipartUploads(_ context.Context, bucket string, opts stor
 	}
 	var resp struct {
 		Uploads            []wireUpload `json:"uploads"`
+		CommonPrefixes     []string     `json:"common_prefixes"`
 		Prefix             string       `json:"prefix"`
 		Delimiter          string       `json:"delimiter"`
 		KeyMarker          string       `json:"key_marker"`
@@ -199,6 +200,7 @@ func (s *Store) ListMultipartUploads(_ context.Context, bucket string, opts stor
 		return nil, fmt.Errorf("blood: decode list_multipart_uploads: %w", err)
 	}
 	result := &storage.MultipartListResult{
+		CommonPrefixes:     resp.CommonPrefixes,
 		Prefix:             resp.Prefix,
 		Delimiter:          resp.Delimiter,
 		KeyMarker:          resp.KeyMarker,

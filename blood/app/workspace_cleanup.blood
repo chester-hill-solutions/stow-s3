@@ -1,0 +1,372 @@
+/// A scan is evidence for reporting only. Removal repeats the decision under
+/// registry, capture, reader and session locks before changing anything.
+namespace stow_blood;
+
+priv struct WsCandidate {
+    record: WsRegistration,
+    age: i64,
+    idle: i64,
+    root: Option<std.sys.FileId>,
+}
+
+priv fn ws_candidate(registry: str, id: str, now: i64) -> Option<WsCandidate> needs { std.sys.Fs } {
+    let .Some((r, _)) = ws_read_registration(registry, id) else { return .None }
+    // A legacy relative path has no persisted base. Never resolve it against
+    // the cleanup process's working directory, even to decide it is absent.
+    if !r.dir.starts_with("/") || r.bucket == "" || r.ttl_seconds < 0 { return .None }
+    if r.last_used == "" { r.last_used = r.created.clone() }
+    let created = std.time.parse_rfc3339(r.created) ?? return .None
+    let used = std.time.parse_rfc3339(r.last_used) ?? return .None
+    if created.ns < 0 || used.ns < 0 { return .None }
+    let age = if created.ns > now { 0 } else { (now - created.ns) / 1_000_000_000 }
+    let idle = if used.ns > now { 0 } else { (now - used.ns) / 1_000_000_000 }
+    let root = ws_registration_identity(r)
+    .Some(WsCandidate { record: r, age, idle, root })
+}
+
+priv fn ws_registry_ids(registry: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(registry)? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
+            if ws_directory_present(registry) == .Some(false) { return .Ok([]) }
+            return .Err("workspace: cannot read registry")
+        },
+        std.sys.IoError { .. } => return .Err("workspace: cannot read registry"),
+    }
+    if !(st.kind is .Dir) { return .Err("workspace: registry is not a directory") }
+    let entries = ws_registry_entries(registry)?
+    let ids: Vec<str> = []
+    for e in entries {
+        if !ws_registry_record_entry(e) || e.name.starts_with(".") { continue }
+        ids.push(e.name[0..e.name.len()-5].clone())
+    }
+    ids.sort()
+    .Ok(ids)
+}
+
+@derive(std.Json)
+priv struct WsListing {
+    id: str, dir: str = "", bucket: str = "", created: str = "", last_used: str = "",
+    age_seconds: i64 = 0, idle_seconds: i64 = 0, ttl_seconds: i64 = 0,
+    expires_in_seconds: i64 = 0, has_ttl: bool = false, owned: bool = false, readable: bool = false,
+}
+
+priv fn ws_list_json(registry: str, team: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    match ws_catalog(registry, team) {
+        .Ok(value) => value,
+        .Err(message) => "{\"error\":${json_string(message)}}",
+    }
+}
+
+priv fn ws_catalog(registry: str, team: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.time.wall_ns()
+    let rows: Vec<WsListing> = []
+    let ids = ws_registry_ids(registry)?
+    for id in ids {
+        let .Some(c) = ws_candidate(registry, id, now) else {
+            rows.push(WsListing { id: id.clone() })
+            continue
+        }
+        let r = c.record
+        rows.push(WsListing {
+            id: r.id, dir: r.dir, bucket: r.bucket, created: r.created, last_used: r.last_used,
+            age_seconds: c.age, idle_seconds: c.idle, ttl_seconds: r.ttl_seconds,
+            expires_in_seconds: if r.ttl_seconds > 0 { r.ttl_seconds - c.idle } else { 0 },
+            has_ttl: r.ttl_seconds > 0, owned: r.owned, readable: c.root.is_some(),
+        })
+    }
+    rows.sort_by(|a: WsListing, b: WsListing| -> std.Ordering { b.idle_seconds.cmp(a.idle_seconds) })
+    let scope = if team == "" { "" } else { ",\"team\":${json_string(team)}" }
+    .Ok("{\"version\":1,\"registry_dir\":${json_string(registry)}${scope},\"count\":${rows.len()},\"results\":${std.json.encode(rows)}}")
+}
+
+@derive(Copy)
+priv enum WsRemoval { Collect, Prune, PruneAdopted, Destroy }
+
+/// Ok is an actionable decision. Only an absent path qualifies for prune.
+priv fn ws_removal_reason(c: WsCandidate, action: WsRemoval) -> Result<str, str> needs { std.sys.Fs } {
+    let r = c.record
+    if action is .Prune || action is .PruneAdopted {
+        let .Some(present) = ws_directory_present(r.dir) else { return .Err("unreadable: inspect workspace") }
+        if present { return .Err("present") }
+        if r.owned { return .Ok("pruned") }
+        if action is .PruneAdopted { return .Ok("pruned-adopted") }
+        return .Err("gone-adopted")
+    }
+    if action is .Destroy && !r.owned { return .Err("workspace store: not destructible: ${r.dir} already existed, so stow adopted it") }
+    if c.root.is_none() { return .Err("unreadable: workspace identity mismatch or missing directory") }
+    if action is .Destroy { return .Ok("destroyed") }
+    let probe = ws_probe_session(r.dir)
+    if probe < 0 { return .Err("unreadable: session lock unavailable") }
+    if probe == 1 { return .Err("in-use") }
+    if !r.owned { return .Err("adopted") }
+    if r.ttl_seconds == 0 { return .Err("no-ttl") }
+    if c.idle < r.ttl_seconds { return .Err("not-expired") }
+    .Ok("expired")
+}
+
+@derive(std.Json)
+priv struct WsReclaim { id: str, dir: str, removed: bool, reason: str }
+
+priv fn ws_sweep(args: Vec<str>, start: u64, action: WsRemoval) -> bool needs { ExclusiveRename, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    let registry = ws_registry_dir(ws_flag(args, start, "registry-dir"), ws_flag(args, start, "team"))
+    let ids = match ws_registry_ids(registry) {
+        .Ok(v) => v,
+        .Err(e) => { std.sys.Stdio.eprintln(e); return false },
+    }
+    let now = std.time.wall_ns()
+    let rows: Vec<WsReclaim> = []
+    let count: u64 = 0
+    for id in ids {
+        let row = WsReclaim { id: id.clone(), dir: "", removed: false, reason: "unreadable: invalid registry entry" }
+        if ws_candidate(registry, id, now) is .Some(c) {
+            row.dir = c.record.dir.clone()
+            match ws_removal_reason(c, action) {
+                .Err(reason) => row.reason = reason,
+                .Ok(reason) => match ws_remove_registered_workspace(registry, c, action) {
+                    .Ok(_) => { row.removed = true; row.reason = reason; count += 1 },
+                    .Err(e) => row.reason = if e.contains("live session") { "in-use" } else { "unreadable: ${e}" },
+                },
+            }
+        }
+        rows.push(row)
+    }
+    let totals = if action is .Collect { "" } else { ",\"count\":${rows.len()},\"removed\":${count}" }
+    print_out("{\"version\":1${totals},\"results\":${std.json.encode(rows)}}\n")
+    true
+}
+
+pub fn ws_collect_cmd(args: Vec<str>, start: u64) -> bool needs { ExclusiveRename, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    ws_sweep(args, start, .Collect)
+}
+
+pub fn ws_prune_cmd(args: Vec<str>, start: u64) -> bool needs { ExclusiveRename, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc } {
+    ws_sweep(args, start, if ws_flag_bool(args, start, "include-adopted") { .PruneAdopted } else { .Prune })
+}
+
+/// Walk filesystem identities so that aliases of home, cwd, the registry,
+/// and their parents receive the same protection as the original paths.
+priv fn ws_contains_directory(root: std.sys.FileId, path: str) -> bool needs { std.sys.Fs } {
+    // A symlink may leave the tree. Removing its lexical parent still
+    // breaks the registration even when the resolved root lives elsewhere.
+    let prefix = path.clone()
+    while prefix != "/" && prefix != "." {
+        let parent = std.path.parent(prefix) ?? break
+        if parent == "" || parent == prefix { break }
+        let entry = std.sys.Fs.stat(parent) ?? return true
+        let .Some(id) = entry.file_id() else { return true }
+        if id == root { return true }
+        prefix = parent
+    }
+    let current = path.clone()
+    let st = std.sys.Fs.stat(current) ?? return true
+    let .Some(first) = st.file_id() else { return true }
+    let id = first
+    loop {
+        if id == root { return true }
+        current.push("/..")
+        let parent = std.sys.Fs.stat(current) ?? return true
+        let .Some(next) = parent.file_id() else { return true }
+        if next == id { return false }
+        id = next
+    }
+}
+
+priv fn ws_cleanup_identity(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) ?? return .None
+    if !(st.kind is .Dir) { return .None }
+    st.file_id()
+}
+
+priv const WS_NOT_DESTRUCTIBLE: str = "workspace store: not destructible: overlapping registry or workspace"
+
+/// A lease for this ID says nothing about another registration nested in its
+/// tree. Resolve both directions under the registry mutation lock, including
+/// aliases through symlinked parents. Missing peers remain explicitly prunable.
+priv fn ws_require_removable(registry: str, owner: str, targets: Vec<WsDirectory>) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    if targets.is_empty() { return .Ok(()) }
+    let home = std.sys.Env.var("HOME") ?? ""
+    for target in targets {
+        if ws_contains_directory(target.identity, registry) { return .Err(WS_NOT_DESTRUCTIBLE) }
+        if ws_contains_directory(target.identity, ".") || (home != "" && ws_contains_directory(target.identity, home)) {
+            return .Err("workspace store: not destructible: protected directory")
+        }
+    }
+    ws_require_disjoint(registry, owner, targets, WS_NOT_DESTRUCTIBLE)
+}
+
+/// The hidden name binds a retired directory to its owner, checkpoint lease
+/// and filesystem identity. Both runtimes exclude .checkpoint- staging names
+/// from retention. Only cleanup for this owner may resume a partial retirement.
+priv fn ws_retired_name(id: str, cp: str, st: std.sys.Stat) -> str {
+    ".checkpoint-retired.${id}.${cp}.${wp_sha256_str(body_identity(st))}"
+}
+
+priv const WS_CHECKPOINT_CHANGED: str = "workspace: checkpoint changed"
+priv const WS_CHECKPOINT_INCOMPLETE: str = "workspace: cleanup incomplete; cannot remove checkpoint"
+
+/// An interrupted final rmdir can leave an empty retired directory. A
+/// nonempty directory always needs a valid manifest, even on retry.
+priv fn ws_retirement_manifest(dir: std.os.DirFd, path: str, cp: str, retired: bool) -> Result<Option<WcManifest>, str> needs { std.sys.Fs, std.os.Libc } {
+    if retired {
+        let list = std.sys.Fs.list_lossless(path) ?? return .Err(WS_CHECKPOINT_CHANGED)
+        if list.entries.is_empty() && list.invalid.is_empty() { return .Ok(.None) }
+    }
+    .Ok(.Some(wc_manifest_at(dir, cp)?))
+}
+
+/// Acquire every checkpoint lease before deleting the first checkpoint.
+priv fn ws_lock_cleanup_checkpoints(registry: str, id: str, holds: Vec<WshHold>, mut locks: Vec<i32>) -> Result<Vec<WsDirectory>, str> needs { std.sys.Fs, std.os.Libc } {
+    let paths: Vec<WsDirectory> = []
+    let base = std.path.join(registry, "checkpoints")
+    let .Some(present) = ws_directory_present(base) else { return .Err("workspace: unreadable checkpoint directory") }
+    if !present { return .Ok(paths) }
+    let entries = ws_registry_entries(base)?
+    let seen = Set.new<str>()
+    for entry in entries {
+        let name = entry.name
+        let retired = name.starts_with(".checkpoint-retired.${id}.")
+        if !retired && !wca_valid_id(name) { continue }
+        let cp = if retired { name.split(".").get_cloned(3) ?? return .Err(WS_CHECKPOINT_CHANGED) } else { name.clone() }
+        let path = wc_cp_dir(registry, name)
+        let dir = wc_open_checkpoint(registry, name) ?? return .Err(WS_CHECKPOINT_CHANGED)
+        defer std.os.DirFd.close_quiet(move dir)
+        let st = std.sys.stat_meta(dir.borrow().fstat() ?? return .Err(WS_CHECKPOINT_CHANGED))
+        let .Some(identity) = st.file_id() else { return .Err(WS_CHECKPOINT_CHANGED) }
+        if retired && (!wca_valid_id(cp) || name != ws_retired_name(id, cp, st)) { return .Err(WS_CHECKPOINT_CHANGED) }
+        let manifest = ws_retirement_manifest(dir, path, cp, retired)?
+        if manifest is .Some(m) && m.workspace_id != id {
+            if retired { return .Err(WS_CHECKPOINT_CHANGED) }
+            continue
+        }
+        if !seen.insert(cp.clone()) { return .Err(WS_CHECKPOINT_CHANGED) }
+        let lock = ws_lock_checkpoint_removal(registry, cp)
+        if lock < 0 { return .Err("workspace: checkpoint is in use: ${cp}") }
+        locks.push(lock)
+        if ws_recovery_hold_message(holds, "", cp) is .Some(e) { return .Err(e) }
+        paths.push(WsDirectory { path, identity })
+    }
+    .Ok(paths)
+}
+
+/// Only manifest-listed bytes and their parent directories belong to the
+/// checkpoint. Reuse the writer's descriptor-relative cleanup to leave any
+/// unexpected entries untouched. Sync the directory before dropping the manifest.
+priv fn ws_clear_checkpoint(dir: std.os.DirFd, path: str, m: WcManifest, stamp: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let index = wca_payload_index(m)
+    let owners = Map.new<str, str>()
+    let folders = Set.new<str>()
+    let _ = folders.insert("files")
+    for relative in index.keys_view() {
+        let parent = relative.clone()
+        loop {
+            let slash = parent.rfind("/") ?? break
+            parent = parent[0..slash].clone()
+            if !folders.insert(parent.clone()) { break }
+        }
+        let .Some(file) = index.get_view(relative) else { return false }
+        let .Some((data, st)) = ws_read_at(dir, relative.split("/"), 0, file.size) else { continue }
+        if data.len() != file.size || wca_sha256(data) != file.sha256 || body_stamp(st) == "" { return false }
+        owners.insert(relative.clone(), body_stamp(st))
+    }
+    for folder in folders.items_view() {
+        let st = std.sys.Fs.lstat(std.path.join(path, folder)) ?? continue
+        if !(st.kind is .Dir) || body_identity(st) == "" { return false }
+        owners.insert(folder.clone(), body_identity(st))
+    }
+    if ws_read_at(dir, ["receipt.json"], 0, MAX_CHECKPOINT_MANIFEST) is .Some((data, st)) {
+        let receipt = std.json.decode_bytes<WcReceipt>(data.view_of()) ?? return false
+        if receipt.version != 1 || receipt.workspace_id != m.workspace_id || receipt.checkpoint_id != m.id || body_stamp(st) == "" { return false }
+        owners.insert("receipt.json", body_stamp(st))
+    }
+    if ws_manifest_stamp(dir) != stamp { return false }
+    if wc_check_tree(dir, path, "", owners, true).is_none() { return false }
+    dir.sync() ?? return false
+    let list = std.sys.Fs.list_lossless(path) ?? return false
+    if !list.invalid.is_empty() || list.entries.len() != 1 || list.entries[0].name != "manifest.json" { return false }
+    if ws_manifest_stamp(dir) != stamp { return false }
+    dir.unlink_at("manifest.json", 0) ?? return false
+    true
+}
+
+priv fn ws_manifest_stamp(dir: std.os.DirFd) -> str needs { std.os.Libc } {
+    let entry = dir.fstatat("manifest.json", std.os.AT_SYMLINK_NOFOLLOW) ?? return ""
+    body_stamp(std.sys.stat_meta(entry))
+}
+
+priv fn ws_retire_checkpoint(registry: str, id: str, target: WsDirectory) -> Result<(), str> needs { ExclusiveRename, std.sys.Fs, std.os.Libc } {
+    let parent = std.os.DirFd.open_dir_nofollow(std.path.join(registry, "checkpoints")) ?? return .Err(WS_CHECKPOINT_CHANGED)
+    defer std.os.DirFd.close_quiet(move parent)
+    let name = wca_basename(target.path)
+    let dir = parent.open_dir_at_nofollow(name) ?? return .Err(WS_CHECKPOINT_CHANGED)
+    defer std.os.DirFd.close_quiet(move dir)
+    let st = std.sys.stat_meta(dir.borrow().fstat() ?? return .Err(WS_CHECKPOINT_CHANGED))
+    if st.file_id() != .Some(target.identity) { return .Err(WS_CHECKPOINT_CHANGED) }
+    let retired = !wca_valid_id(name)
+    let cp = if retired { name.split(".").get_cloned(3) ?? return .Err(WS_CHECKPOINT_CHANGED) } else { name.clone() }
+    let destination = ws_retired_name(id, cp, st)
+    let path = wc_cp_dir(registry, destination)
+    let stamp = ws_manifest_stamp(dir)
+    let manifest = ws_retirement_manifest(dir, target.path, cp, retired)?
+    if manifest is .Some(m) && (m.workspace_id != id || stamp == "" || ws_manifest_stamp(dir) != stamp) { return .Err(WS_CHECKPOINT_CHANGED) }
+    if !directory_matches(parent, dir, name, target.path) { return .Err(WS_CHECKPOINT_CHANGED) }
+    if !retired {
+        if !publish_new_entry(parent, name, parent, destination) { return .Err(WS_CHECKPOINT_INCOMPLETE) }
+    }
+    if wc_confirm_name(parent, dir, registry, destination).is_err() { return .Err(WS_CHECKPOINT_INCOMPLETE) }
+    if manifest is .Some(m) && !ws_clear_checkpoint(dir, path, m, stamp) { return .Err(WS_CHECKPOINT_INCOMPLETE) }
+    if !directory_matches(parent, dir, destination, path) { return .Err(WS_CHECKPOINT_CHANGED) }
+    parent.unlink_at(destination, std.os.AT_REMOVEDIR) ?? return .Err(WS_CHECKPOINT_INCOMPLETE)
+    parent.sync() ?? return .Err(WS_CHECKPOINT_INCOMPLETE)
+    .Ok(())
+}
+
+priv fn ws_unlock_checkpoints(locks: Vec<i32>) needs { std.sys.Fs } {
+    for lock in locks { unlock_dir(lock) }
+}
+
+priv fn ws_remove_registered_workspace(registry: str, scanned: WsCandidate, action: WsRemoval) -> Result<(), str> needs { ExclusiveRename, std.sys.Fs, std.sys.Clock, std.sys.Env, std.os.Libc } {
+    let id = scanned.record.id
+    let registry_lock = ws_lock_registry_mutation(registry)
+    if registry_lock < 0 { return .Err("workspace: workspace registry is busy") }
+    defer unlock_dir(registry_lock)
+    let capture = ws_lock_capture(registry, id)
+    if capture < 0 { return .Err("workspace: another capture of this workspace is in progress: ${id}") }
+    defer unlock_dir(capture)
+    let reader = ws_lock_reader_removal(registry, id)
+    if reader < 0 { return .Err("workspace is in use by a live session: read attachment: ${id}") }
+    defer unlock_dir(reader)
+    let holds = wsh_load(registry)?
+    if ws_recovery_hold_message(holds, id, "") is .Some(e) { return .Err(e) }
+    let changed = "workspace: registration or root changed"
+    let .Some(c) = ws_candidate(registry, id, std.time.wall_ns()) else { return .Err(changed) }
+    let r = c.record
+    if r.dir != scanned.record.dir || r.bucket != scanned.record.bucket || r.owned != scanned.record.owned || c.root != scanned.root { return .Err(changed) }
+    let _ = ws_removal_reason(c, action)?
+    let remove_root = action is .Destroy || action is .Collect
+    let session = if remove_root { ws_lock_session(r.dir) } else { -1i32 }
+    if remove_root && session < 0 { return .Err("workspace is in use by a live session: ${r.dir}") }
+    defer unlock_dir(session)
+    let locks: Vec<i32> = []
+    defer ws_unlock_checkpoints(locks)
+    let targets = ws_lock_cleanup_checkpoints(registry, id, holds, mut locks)?
+    let checkpoints = targets.len()
+    if remove_root {
+        let .Some(root) = c.root else { return .Err(changed) }
+        if ws_reserved_root(registry, r.dir) { return .Err(WS_NOT_DESTRUCTIBLE) }
+        targets.push(WsDirectory { path: r.dir.clone(), identity: root })
+    }
+    ws_require_removable(registry, id, targets)?
+    if remove_root {
+        if ws_file_save_barrier_message(r.dir, id, r.bucket) is .Some(reason) { return .Err(reason) }
+        if ws_registration_identity(r) != c.root { return .Err(changed) }
+        std.os.remove_all(r.dir) ?? return .Err("workspace: cleanup incomplete; cannot remove directory")
+    }
+    if ws_directory_present(r.dir) != .Some(false) {
+        return .Err(if remove_root { "workspace: cleanup incomplete; directory removal unconfirmed" } else { changed })
+    }
+    for i in 0..checkpoints {
+        ws_retire_checkpoint(registry, id, targets[i])?
+    }
+    std.sys.Fs.remove(ws_record_path(registry, id)) ?? return .Err("workspace: cleanup incomplete; cannot remove registration")
+    .Ok(())
+}

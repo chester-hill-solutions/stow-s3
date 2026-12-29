@@ -226,8 +226,6 @@ func (s *Store) closeLocked() error {
 	if s.fileSaveRecoveryOwner || s.fileSaveJournalBlocked {
 		return nil
 	}
-	// Close is one of only two places identity changes, so the identity document
-	// is written here alongside the index. The other is creation.
 	s.manifest.LastUsed = s.now().UTC()
 	if err := s.manifest.saveIdentity(); err != nil {
 		return err

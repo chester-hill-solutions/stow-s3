@@ -1,0 +1,50 @@
+/// Atomic no-clobber publication is shared by migration, checkpoint and
+/// workspace writers on the two supported native platforms.
+namespace stow_blood;
+
+// Plain rename can replace an empty directory that appeared during the copy.
+// Use the host's no-replace operation; unsupported filesystems must fail closed.
+pub shareable extern service ExclusiveRename {
+    @target(os: "linux") priv fn renameat2(dir: i32, old: std.ffi.CStr, parent: i32, new: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renameat2";
+    @target(os: "macos") priv fn renameatx(dir: i32, old: std.ffi.CStr, parent: i32, new: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renameatx_np";
+}
+
+priv fn publish_new_entry(source: std.os.DirFd, stage: str, parent: std.os.DirFd, destination: str) -> bool needs { ExclusiveRename } {
+    provide { std.mem.Arena } {
+        let from = std.ffi.CStr.from_str(stage) ?? return false
+        let to = std.ffi.CStr.from_str(destination) ?? return false
+        if std.os.linux() {
+            let _ = ExclusiveRename.renameat2(source.raw_fd(), from, parent.raw_fd(), to, std.os.RENAME_NOREPLACE) ?? return false
+        } else if std.os.macos() {
+            let _ = ExclusiveRename.renameatx(source.raw_fd(), from, parent.raw_fd(), to, std.os.RENAME_EXCL) ?? return false
+        } else { return false }
+    }
+    true
+}
+
+priv fn ws_file_matches(dir: std.os.DirFd, name: str, expected: std.sys.FileId) -> bool needs { std.os.Libc } {
+    let entry = std.sys.stat_meta(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) ?? return false)
+    entry.kind is .File && entry.nlink == 1 && entry.file_id() == .Some(expected)
+}
+
+// Keep staging files outside the journal and payload tree. A crash before
+// rename must not leave an unexpected document inside file-saves.
+priv fn ws_install(stage: std.os.DirFd, temp: str, expected: std.sys.FileId, parent: std.os.DirFd, parts: Vec<str>, i: u64, exclusive: bool, cancelled: () -> bool) -> Result<(), str> needs { std.os.Libc, ExclusiveRename } {
+    if i + 1 < parts.len() {
+        let next = parent.open_dir_at_nofollow(parts[i]) ?? return .Err("unknown")
+        defer std.os.DirFd.close_quiet(move next)
+        return ws_install(stage, temp, expected, next, parts, i + 1, exclusive, cancelled)
+    }
+    if cancelled() { return .Err("cancelled") }
+    if !ws_file_matches(stage, temp, expected) { return .Err("unknown") }
+    if exclusive {
+        if !publish_new_entry(stage, temp, parent, parts[i]) { return .Err("unknown") }
+    } else {
+        stage.rename_at_bytes(std.bytes.of_str(temp), parent, std.bytes.of_str(parts[i])) ?? return .Err("unknown")
+    }
+    // Once the name changed, a failed fence cannot be reported as a refusal.
+    parent.sync() ?? return .Err("published")
+    stage.sync() ?? return .Err("published")
+    if !ws_file_matches(parent, parts[i], expected) { return .Err("published") }
+    .Ok(())
+}

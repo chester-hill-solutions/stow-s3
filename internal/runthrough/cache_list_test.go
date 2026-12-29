@@ -38,10 +38,15 @@ func TestListObjectsUsesUpstreamOnlyWithLocalPrecedence(t *testing.T) {
 		Size:   99,
 		ETag:   "upstream",
 	}
-	adapter := runthrough.NewWithCache(runthrough.Config{
+	journal := runthrough.NewMemoryOutbox()
+	if _, err := journal.Enqueue(runthrough.OutboxEntry{Operation: runthrough.OutboxDelete, Bucket: "bucket", Key: "removed"}); err != nil {
+		t.Fatal(err)
+	}
+	up.objects[objectKey("bucket", "removed")] = storage.ObjectMeta{Bucket: "bucket", Key: "removed"}
+	adapter := runthrough.NewWithOutbox(runthrough.Config{
 		Policy:     runthrough.PolicyReadThroughCache,
 		Revalidate: false,
-	}, local, cache, up)
+	}, local, cache, up, journal)
 
 	result, err := adapter.ListObjectsV2(ctx, "bucket", storage.ListOptions{})
 	if err != nil {
@@ -53,10 +58,7 @@ func TestListObjectsUsesUpstreamOnlyWithLocalPrecedence(t *testing.T) {
 
 	up.listErr = errors.New("upstream unavailable")
 	result, err = adapter.ListObjectsV2(ctx, "bucket", storage.ListOptions{})
-	if err != nil {
-		t.Fatalf("fallback list: %v", err)
-	}
-	if len(result.Objects) != 2 {
-		t.Fatalf("fallback objects = %+v, want local plus cache", result.Objects)
+	if !errors.Is(err, runthrough.ErrUpstreamListing) || !errors.Is(err, up.listErr) || result != nil {
+		t.Fatalf("failed live listing = %+v, %v; want only the upstream error", result, err)
 	}
 }

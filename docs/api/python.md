@@ -49,14 +49,14 @@ with with_session() as session:
 
 ## Symbols
 
-[__version__](#__version__) · [adopt_workspace_handoff](#adopt_workspace_handoff) · [apply_workspace_delta](#apply_workspace_delta) · [BinarySource](#binarysource) · [build_child_env](#build_child_env) · [checkpoint_workspace](#checkpoint_workspace) · [collect_workspaces](#collect_workspaces) · [create_workspace_delta](#create_workspace_delta) · [DEFAULT_SESSION_MAX_BYTES](#default_session_max_bytes) · [DEFAULT_SESSION_MAX_OBJECTS](#default_session_max_objects) · [describe_source](#describe_source) · [destroy_workspace](#destroy_workspace) · [diff_workspaces](#diff_workspaces) · [export_workspace_checkpoint](#export_workspace_checkpoint) · [handoff_workspace](#handoff_workspace) · [import_workspace_checkpoint](#import_workspace_checkpoint) · [open_session](#open_session) · [parse_ready_message](#parse_ready_message) · [prepare_workspace](#prepare_workspace) · [prune_workspaces](#prune_workspaces) · [READY_PROTOCOL_VERSION](#ready_protocol_version) · [require_stow_binary](#require_stow_binary) · [resolve_stow_binary](#resolve_stow_binary) · [resolve_stow_binary_detailed](#resolve_stow_binary_detailed) · [ResolvedBinary](#resolvedbinary) · [restore_workspace_checkpoint](#restore_workspace_checkpoint) · [resume_workspace](#resume_workspace) · [run_workspace_command](#run_workspace_command) · [serve_workspace](#serve_workspace) · [ServedWorkspace](#servedworkspace) · [Session](#session) · [SESSION_GOGC](#session_gogc) · [stow_binary_available](#stow_binary_available) · [StowBinaryNotFoundError](#stowbinarynotfounderror) · [StowCapabilities](#stowcapabilities) · [StowProtocolError](#stowprotocolerror) · [StowReady](#stowready) · [with_session](#with_session) · [WorkspaceCommandError](#workspacecommanderror) · [WorkspaceJSON](#workspacejson)
+[__version__](#__version__) · [adopt_workspace_handoff](#adopt_workspace_handoff) · [apply_workspace_delta](#apply_workspace_delta) · [BinarySource](#binarysource) · [build_child_env](#build_child_env) · [checkpoint_workspace](#checkpoint_workspace) · [collect_workspaces](#collect_workspaces) · [create_workspace_delta](#create_workspace_delta) · [DEFAULT_SESSION_MAX_BYTES](#default_session_max_bytes) · [DEFAULT_SESSION_MAX_OBJECTS](#default_session_max_objects) · [describe_source](#describe_source) · [destroy_workspace](#destroy_workspace) · [diff_workspaces](#diff_workspaces) · [export_workspace_checkpoint](#export_workspace_checkpoint) · [handoff_workspace](#handoff_workspace) · [import_workspace_checkpoint](#import_workspace_checkpoint) · [list_workspaces](#list_workspaces) · [open_session](#open_session) · [parse_ready_message](#parse_ready_message) · [prepare_workspace](#prepare_workspace) · [prune_workspaces](#prune_workspaces) · [READY_PROTOCOL_VERSION](#ready_protocol_version) · [require_stow_binary](#require_stow_binary) · [resolve_stow_binary](#resolve_stow_binary) · [resolve_stow_binary_detailed](#resolve_stow_binary_detailed) · [ResolvedBinary](#resolvedbinary) · [restore_workspace_checkpoint](#restore_workspace_checkpoint) · [resume_workspace](#resume_workspace) · [run_workspace_command](#run_workspace_command) · [serve_workspace](#serve_workspace) · [ServedWorkspace](#servedworkspace) · [Session](#session) · [SESSION_GOGC](#session_gogc) · [stow_binary_available](#stow_binary_available) · [StowBinaryNotFoundError](#stowbinarynotfounderror) · [StowCapabilities](#stowcapabilities) · [StowProtocolError](#stowprotocolerror) · [StowReady](#stowready) · [with_session](#with_session) · [WorkspaceCommandError](#workspacecommanderror) · [WorkspaceJSON](#workspacejson)
 
 ## __version__
 
 
 
 ```python
-__version__ = '0.5.0-rc.4'
+__version__ = '0.5.0-rc.5'
 ```
 
 ## adopt_workspace_handoff
@@ -293,6 +293,21 @@ def import_workspace_checkpoint(archive: str, *, registry_dir: str | None=None, 
 | `max_bytes` | `int \| None` | No | None | Maximum managed object bytes; zero means unlimited. |
 | `max_files` | `int \| None` | No | None | Maximum files accepted by the archive operation. |
 | `include_sensitive` | `bool` | No | False | Explicitly permit paths rejected by the sensitive-filename filter. |
+
+Returns: `WorkspaceJSON`.
+
+## list_workspaces
+
+Enumerate the workspaces this machine knows about, quietest first.
+
+```python
+def list_workspaces(*, registry_dir: str | None=None, team: str | None=None) -> WorkspaceJSON:
+```
+
+| Parameter | Type | Required | Default | Meaning |
+| --- | --- | --- | --- | --- |
+| `registry_dir` | `str \| None` | No | None | Native registry directory for workspace metadata. |
+| `team` | `str \| None` | No | None | Registry team partition; it is not an authorization identity. |
 
 Returns: `WorkspaceJSON`.
 

@@ -1,0 +1,81 @@
+namespace stow_blood;
+
+test "sniff HTML accepts only the original signatures and delimiters" {
+    let html = "text/html; charset=utf-8"
+    let plain = "text/plain; charset=utf-8"
+    for tag in ["<!Doctype html", "<HtMl", "<head", "<script", "<iframe", "<h1", "<div", "<font",
+                "<table", "<a", "<style", "<title", "<b", "<body", "<br", "<p", "<!--"] {
+        assert detect_content_type(std.bytes.of_str("$tag>")) == html
+        assert detect_content_type(std.bytes.of_str("\t\n\x0c\r $tag attr")) == html
+        assert detect_content_type(std.bytes.of_str(tag)) == plain
+        assert detect_content_type(std.bytes.of_str("$tag\t>")) == plain
+        assert detect_content_type(std.bytes.of_str("$tag/>")) == plain
+    }
+    assert detect_content_type(b"<h2>") == plain
+    assert detect_content_type(b"<\xff>") == plain
+    assert detect_content_type(b"\x0b<a>") == "application/octet-stream"
+    assert detect_content_type(b"\t\n\x0c\r <?xml") == "text/xml; charset=utf-8"
+    assert detect_content_type(b" <?XML") == plain
+    assert detect_content_type(b" <?xm") == plain
+    assert detect_content_type(b" %PDF-") == plain
+}
+
+test "sniff magic bytes and truncated prefixes" {
+    let plain = "text/plain; charset=utf-8"
+    let binary = "application/octet-stream"
+    assert detect_content_type(b"%!PS-Adobe-") == "application/postscript"
+    assert detect_content_type(b"%PDF") == plain
+    assert detect_content_type(b"\xfe\xff\x00") == binary
+    assert detect_content_type(b"\xfe\xff\x00\x00") == "text/plain; charset=utf-16be"
+    assert detect_content_type(b"\xff\xfe\x00\x00") == "text/plain; charset=utf-16le"
+    assert detect_content_type(b"\xef\xbb\xbf\x00") == plain
+    assert detect_content_type(b"\x00\x00\x01\x00") == "image/x-icon"
+    assert detect_content_type(b"\x00\x00\x02\x00") == "image/x-icon"
+    assert detect_content_type(b"BM") == "image/bmp"
+    assert detect_content_type(b"GIF87a") == "image/gif"
+    assert detect_content_type(b"GIF89a") == "image/gif"
+    assert detect_content_type(b"GIF89") == plain
+    assert detect_content_type(b"\xff\xd8\xff") == "image/jpeg"
+    assert detect_content_type(b"ID3") == "audio/mpeg"
+    assert detect_content_type(b"OggS\x00") == "application/ogg"
+    assert detect_content_type(b"OggS\x01") == binary
+    assert detect_content_type(b"MThd\x00\x00\x00\x06") == "audio/midi"
+    assert detect_content_type(b"\x00\x00\x00\x0cftypmp42") == "video/mp4"
+    assert detect_content_type(b"\x1aE\xdf\xa3") == "video/webm"
+    assert detect_content_type(b"\x00\x01\x00\x00") == "font/ttf"
+    assert detect_content_type(b"OTTO") == "font/otf"
+    assert detect_content_type(b"ttcf") == "font/collection"
+    assert detect_content_type(b"wOFF") == "font/woff"
+    assert detect_content_type(b"wOF2") == "font/woff2"
+    assert detect_content_type(b"\x1f\x8b\x08") == "application/x-gzip"
+    assert detect_content_type(b"PK\x03\x04") == "application/zip"
+    assert detect_content_type(b"Rar!\x1a\x07\x00") == "application/x-rar-compressed"
+    assert detect_content_type(b"Rar!\x1a\x07\x01\x00") == "application/x-rar-compressed"
+    assert detect_content_type(b"Rar!\x1a\x07\x01") == binary
+    assert detect_content_type(b"\x00asm") == "application/wasm"
+}
+
+test "sniff RIFF and FORM skip exactly four size bytes" {
+    let plain = "text/plain; charset=utf-8"
+    assert detect_content_type(b"RIFF\x00\xff\x01\x80WEBPVP") == "image/webp"
+    assert detect_content_type(b"RIFF1234WEBPV") == plain
+    assert detect_content_type(b"RIFF1234AVI ") == "video/avi"
+    assert detect_content_type(b"RIFF1234AVI") == plain
+    assert detect_content_type(b"RIFF1234WAVE") == "audio/wave"
+    assert detect_content_type(b"FORM1234AIFF") == "audio/aiff"
+    assert detect_content_type(b"RIFF1234AIFF") == plain
+    assert detect_content_type(b"FORM1234WAVE") == plain
+    assert detect_content_type(b"RIFF123WAVE") == plain
+}
+
+test "sniff stops at byte 512 even inside an HTML signature" {
+    let data = std.bytes.Bytes.new()
+    for _ in 0..509u64 { data.push_byte(32u8) }
+    data.push_str("<a>")
+    data.push_byte(0u8)
+    assert detect_content_type(data.view_of()) == "text/html; charset=utf-8"
+    let shifted = std.bytes.Bytes.new()
+    shifted.push_byte(32u8)
+    shifted.push_bytes(data.view_of())
+    assert detect_content_type(shifted.view_of()) == "text/plain; charset=utf-8"
+}

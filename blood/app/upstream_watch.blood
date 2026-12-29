@@ -5,11 +5,17 @@ priv const WATCH_PAGE_KEYS: u64 = 1000u64;
 priv const WATCH_MAX_PENDING: u64 = 100000u64;
 priv const WATCH_PREFETCH_MAX_QUEUE: u64 = 4096u64;
 
+priv const WATCH_INDEX_ERROR: str = "invalid or unreadable upstream watch index";
+
 pub struct WatchScope {
     pub bucket: str,
     pub prefix: str,
     pub entries: Vec<ObjectMeta>,
     pub complete: bool,
+    pub revision: u64 = 0,
+    pub pending_revision: u64 = 0,
+    pub checkpoint_token: str = "",
+    pub page_count: u64 = 0,
     pub scan_active: bool,
     pub token: str,
     pub pending: Vec<ObjectMeta>,
@@ -54,7 +60,12 @@ priv fn rt_watch_add_scope(mut rt: RunthroughRuntime, bucket: str, prefix: str) 
     if rt_watch_scope_index(rt, bucket, prefix) is .Some(_) {
         return false
     }
-    rt.watch_scopes.push(WatchScope {
+    rt.watch_scopes.push(watch_scope(bucket, prefix))
+    true
+}
+
+priv fn watch_scope(bucket: str, prefix: str) -> WatchScope {
+    WatchScope {
         bucket: bucket.clone(),
         prefix: prefix.clone(),
         entries: Vec.new<ObjectMeta>(),
@@ -65,64 +76,31 @@ priv fn rt_watch_add_scope(mut rt: RunthroughRuntime, bucket: str, prefix: str) 
         last_attempt_ns: 0i64,
         last_complete_ns: 0i64,
         last_error: "",
-    })
-    true
+    }
 }
 
-priv fn rt_watch_ensure_scopes(mut rt: RunthroughRuntime, buckets: Vec<str>) needs { std.sys.Fs } {
-    let prefixes: Vec<str> = Vec.new<str>()
-    if rt.watch_prefixes.len() == 0u64 {
-        prefixes.push("")
-    } else {
-        for prefix in rt.watch_prefixes {
-            prefixes.push(prefix.clone())
-        }
+priv fn rt_watch_ensure_scopes(mut rt: RunthroughRuntime, buckets: Vec<str>) -> bool needs { std.sys.Fs } {
+    let prefixes: Vec<str> = if rt.watch_prefixes.is_empty() { [""] } else { rt.watch_prefixes.clone() }
+    let keep: Vec<bool> = []
+    for scope in rt.watch_scopes {
+        keep.push(buckets.contains(scope.bucket) && prefixes.contains(scope.prefix) && rt_bucket_allowed(rt, scope.bucket))
     }
-    let removed: bool = false
-    let count: u64 = rt.watch_scopes.len()
-    for rev in 0..count {
-        let idx: u64 = count - 1u64 - rev
-        let bucket: str = rt.watch_scopes[idx].bucket.clone()
-        let prefix: str = rt.watch_scopes[idx].prefix.clone()
-        let bucket_ok: bool = false
-        for bi in 0..buckets.len() {
-            if buckets[bi] == bucket { bucket_ok = true; break }
+    if keep.contains(false) {
+        if !watch_project_kept(mut rt, keep) {
+            rt.watch_last_error = "cannot reconcile upstream watch index; restore the previous watch prefixes"
+            return false
         }
-        let prefix_ok: bool = false
-        for pi in 0..prefixes.len() {
-            if prefixes[pi] == prefix { prefix_ok = true; break }
+        for rev in 0..keep.len() {
+            let i = keep.len() - 1 - rev
+            if !keep[i] { let _ = rt.watch_scopes.remove(i) ?? continue }
         }
-        if !bucket_ok || !prefix_ok || !rt_bucket_allowed(rt, bucket) {
-            let _ = try { rt.watch_scopes.swap_remove(idx)?; true } catch { std.NotFound { .. } => false }
-            removed = true
-        }
+        runthrough_watch_persist(mut rt)
     }
     for bucket in buckets {
-        if !rt_bucket_allowed(rt, bucket) {
-            continue
-        }
-        for pi in 0..prefixes.len() {
-            let _ = rt_watch_add_scope(mut rt, bucket, prefixes[pi])
-        }
+        if !rt_bucket_allowed(rt, bucket) { continue }
+        for prefix in prefixes { let _ = rt_watch_add_scope(mut rt, bucket, prefix) }
     }
-    if removed {
-        runthrough_watch_persist(rt)
-    }
-}
-
-priv fn rt_watch_meta_index(entries: Vec<ObjectMeta>, key: str) -> Option<u64> {
-    let lo: u64 = 0u64
-    let hi: u64 = entries.len()
-    while lo < hi {
-        let mid: u64 = lo + (hi - lo) / 2u64
-        let order: std.Ordering = entries[mid].key.cmp(key)
-        match order {
-            std.Ordering.Less => lo = mid + 1u64,
-            std.Ordering.Greater => hi = mid,
-            std.Ordering.Equal => return Option<u64>.Some(mid),
-        }
-    }
-    Option<u64>.None
+    true
 }
 
 priv fn rt_watch_meta_equal(left: ObjectMeta, right: ObjectMeta) -> bool {
@@ -147,128 +125,109 @@ pub fn runthrough_watch_scanning(rt: RunthroughRuntime) -> bool {
     false
 }
 
-pub fn rt_watch_cached_trusted(rt: RunthroughRuntime, bucket: str, key: str, meta: ObjectMeta, now_ns: i64) -> bool {
-    if !rt.watch_enabled || rt.watch_trust_ns <= 0i64 || rt.offline {
-        return false
-    }
-    for scope in rt.watch_scopes {
-        if scope.bucket != bucket || !scope.complete || scope.last_complete_ns <= 0i64 {
-            continue
-        }
-        if now_ns < scope.last_complete_ns || now_ns - scope.last_complete_ns > rt.watch_trust_ns {
-            continue
-        }
-        if !key.starts_with(scope.prefix) {
-            continue
-        }
-        match rt_watch_meta_index(scope.entries, key) {
-            .Some(index) => if rt_watch_meta_equal(scope.entries[index], meta) { return true },
-            .None => {},
-        }
-    }
-    false
-}
-
-pub fn runthrough_watch_list_metas(rt: RunthroughRuntime, bucket: str, prefix: str) -> Option<Vec<ObjectMeta>> {
-    if !rt.watch_enabled {
-        return Option<Vec<ObjectMeta>>.None
-    }
-    let found: bool = false
-    let out: Vec<ObjectMeta> = Vec.new<ObjectMeta>()
-    for scope in rt.watch_scopes {
-        if scope.bucket != bucket || !scope.complete {
-            continue
-        }
-        if !prefix.starts_with(scope.prefix) {
-            continue
-        }
-        found = true
-        for entry in scope.entries {
-            if prefix != "" && !entry.key.starts_with(prefix) {
-                continue
-            }
-            out.push(clone_meta(entry))
-        }
-    }
-    if found { Option<Vec<ObjectMeta>>.Some(out) } else { Option<Vec<ObjectMeta>>.None }
-}
-
 priv fn rt_watch_index_path(rt: RunthroughRuntime) -> str {
     if rt.cache_dir == "" { return "" }
     std.path.join(rt.cache_dir, "upstream-index.json")
 }
 
-pub fn runthrough_watch_load(mut rt: RunthroughRuntime) needs { std.sys.Fs } {
-    let path: str = rt_watch_index_path(rt)
-    if path == "" { return }
-    let raw_text: Option<str> = ws_read_text(path)
-    let text: str = match raw_text {
-        .Some(value) => value,
-        .None => return,
+// Reject duplicate JSON fields, including escaped spellings of one name.
+// Cursor.field alone would silently choose the first value.
+priv fn watch_unique_fields(object: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let fields = object
+    let names: Vec<str> = []
+    while fields.next_field()? is .Some(field) { names.push(field.key_str()?) }
+    names.sort()
+    for i in 1..names.len() {
+        if names[i - 1] == names[i] { return false }
     }
-    let cursor: std.json.Cursor = std.json.Cursor.new(std.bytes.of_str(text))
-    let version: u64 = rt_cu64(cursor, "version") ?? 0u64
-    if version != 1u64 { return }
-    let scopes_field: Option<std.json.Cursor> = try { cursor.opt_field("scopes")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
-    let scopes_cursor: std.json.Cursor = match scopes_field {
-        .Some(value) => value,
-        .None => return,
-    }
-    loop {
-        let next_scope: Option<std.json.Cursor> = try { scopes_cursor.next_elem()? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
-        let scope_cursor: std.json.Cursor = match next_scope {
-            .Some(value) => value,
-            .None => break,
-        }
-        let bucket: str = rt_cstr(scope_cursor, "bucket") ?? ""
-        let prefix: str = rt_cstr(scope_cursor, "prefix") ?? ""
-        let complete: bool = rt_cbool(scope_cursor, "complete") ?? false
-        if bucket == "" || !complete { continue }
-        let entries: Vec<ObjectMeta> = Vec.new<ObjectMeta>()
-        let entries_field: Option<std.json.Cursor> = try { scope_cursor.opt_field("entries")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
-        match entries_field {
-            .Some(start_cursor) => {
-                let entries_cursor: std.json.Cursor = start_cursor
-                loop {
-                    let next_entry: Option<std.json.Cursor> = try { entries_cursor.next_elem()? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
-                    let entry_cursor: std.json.Cursor = match next_entry {
-                        .Some(value) => value,
-                        .None => break,
-                    }
-                    let key: str = rt_cstr(entry_cursor, "key") ?? ""
-                    if key == "" { continue }
-                    let size: u64 = rt_cu64(entry_cursor, "size") ?? 0u64
-                    let etag: str = rt_cstr(entry_cursor, "etag") ?? ""
-                    let last_modified: str = rt_cstr(entry_cursor, "last_modified") ?? ""
-                    let content_type: str = rt_cstr(entry_cursor, "content_type") ?? ""
-                    entries.push(ObjectMeta {
-                        bucket: bucket.clone(), key, version_id: "", size, etag, content_type, last_modified,
-                        metadata: Vec.new<MetaPair>(), checksum_algorithm: "", checksum_value: "",
-                    })
-                }
-            },
-            .None => {},
-        }
-        entries.sort_by(|a: ObjectMeta, b: ObjectMeta| -> std.Ordering { a.key.cmp(b.key) })
-        let sorted: Vec<ObjectMeta> = entries
-        let _ = rt_watch_add_scope(mut rt, bucket, prefix)
-        match rt_watch_scope_index(rt, bucket, prefix) {
-            .Some(index) => {
-                rt.watch_scopes[index].entries = sorted
-                rt.watch_scopes[index].complete = true
-            },
-            .None => {},
-        }
-    }
+    true
 }
 
-pub fn runthrough_watch_persist(rt: RunthroughRuntime) needs { std.sys.Fs } {
+priv fn watch_sort_rows(mut rows: Vec<ObjectMeta>) -> bool {
+    rows.sort_by(|a: ObjectMeta, b: ObjectMeta| -> std.Ordering { a.key.cmp(b.key) })
+    for i in 1..rows.len() {
+        if rows[i - 1].key == rows[i].key { return false }
+    }
+    true
+}
+
+priv fn watch_decode_scope(saved: std.json.Cursor) -> Option<WatchScope> fails { std.json.Bad } {
+    if !watch_unique_fields(saved)? || !saved.field("complete")?.as_bool()? { return .None }
+    let bucket = saved.field("bucket")?.as_str()?
+    if validate_bucket_name(bucket).is_err() { return .None }
+    let prefix = saved.field("prefix")?.as_str()?
+    let scope = watch_scope(bucket, prefix)
+    let entries = saved.field("entries")?
+    while entries.next_elem()? is .Some(row) {
+        if scope.entries.len() >= WATCH_MAX_PENDING || !watch_unique_fields(row)? { return .None }
+        let key = row.field("key")?.as_str()?
+        if validate_key(key).is_err() || !key.starts_with(prefix) { return .None }
+        scope.entries.push(ObjectMeta {
+            bucket: bucket.clone(), key, version_id: "", size: row.u64_or("size", 0)?,
+            etag: row.str_or("etag", "")?, content_type: row.str_or("content_type", "")?,
+            last_modified: row.str_or("last_modified", "")?, metadata: [],
+            checksum_algorithm: "", checksum_value: "",
+        })
+    }
+    if !watch_sort_rows(mut scope.entries) { return .None }
+    scope.complete = true
+    .Some(move scope)
+}
+
+// An incomplete later scope can change whether an earlier key is visible.
+// Keep the original precedence order and publish the complete file at once.
+priv fn watch_decode_index(data: [u8]) -> Option<Vec<WatchScope>> fails { std.json.Bad } {
+    let end: u64 = 0
+    std.json.skip_value(data, mut end)?
+    if std.json.skip_ws(data, end) != data.len { return .None }
+    let root = std.json.Cursor.new(data)
+    if !watch_unique_fields(root)? || root.field("version")?.as_u64()? != 1 { return .None }
+    let rows = root.field("scopes")?
+    let scopes: Vec<WatchScope> = []
+    let names: Vec<(str, str)> = []
+    while rows.next_elem()? is .Some(row) {
+        let .Some(scope) = watch_decode_scope(row)? else { return .None }
+        names.push((scope.bucket.clone(), scope.prefix.clone()))
+        scopes.push(move scope)
+    }
+    names.sort()
+    for i in 1..names.len() {
+        if names[i - 1] == names[i] { return .None }
+    }
+    .Some(move scopes)
+}
+
+priv fn watch_restore(mut rt: RunthroughRuntime) -> bool needs { std.sys.Fs } {
+    let path = rt_watch_index_path(rt)
+    if path == "" { return true }
+    // Reuse the journal's no-follow regular-file read. Only absence
+    // permits an empty result; the watcher has its own durable writes.
+    let .Some(bytes) = op_read(path, false) else { return false }
+    if bytes.is_empty() { return true }
+    let .Some(scopes) = watch_decode_index(bytes) ?? .None else { return false }
+    rt.watch_scopes = move scopes
+    rt.watch_cursor = 0
+    rt.watch_prefetch_queue.clear()
+    rt.watch_fetching = ""
+    true
+}
+
+pub fn runthrough_watch_load(mut rt: RunthroughRuntime) needs { std.sys.Fs } {
+    if !watch_restore(mut rt) { rt.watch_last_error = WATCH_INDEX_ERROR }
+}
+
+pub fn runthrough_watch_persist(mut rt: RunthroughRuntime) needs { std.sys.Fs } {
     let path: str = rt_watch_index_path(rt)
     if path == "" { return }
     let out: str = "{\"version\":1,\"scopes\":["
     let first_scope: bool = true
-    for scope in rt.watch_scopes {
-        if !scope.complete { continue }
+    let order: Vec<(u64, u64)> = []
+    for i in 0..rt.watch_scopes.len() {
+        if rt.watch_scopes[i].complete { order.push((rt.watch_scopes[i].revision, i)) }
+    }
+    order.sort()
+    for pair in order {
+        let scope: view WatchScope = rt.watch_scopes[pair.1]
         if !first_scope { out.push(",") }
         first_scope = false
         out.push("{\"bucket\":")
@@ -293,8 +252,10 @@ pub fn runthrough_watch_persist(rt: RunthroughRuntime) needs { std.sys.Fs } {
         out.push("]}")
     }
     out.push("]}")
-    let _ = try { std.sys.Fs.write_atomic(path, std.bytes.of_str(out))?; true }
-        catch { std.sys.IoError { .. } => false }
+    // An outbox acknowledgement may depend on this snapshot surviving reopen.
+    rt.watch_index_dirty = try { std.sys.Fs.write_durable(path, std.bytes.of_str(out), .Stable)?; false }
+        catch { std.sys.IoError { .. } => true }
+    if rt.watch_index_dirty { rt.watch_last_error = "could not persist upstream watch index" }
 }
 
 /// Only shard zero drives the watcher. Its GET runs outside the mutex; an
@@ -308,7 +269,8 @@ priv fn rt_take_prefetch(mut rt: RunthroughRuntime, bucket: str, key: str) -> bo
 priv fn rt_watch_find_prefetch(mut rt: RunthroughRuntime) -> Option<WatchJob> {
     while rt.watch_prefetch && rt.watch_prefetch_queue.len() > 0u64 {
         let (bucket, key) = rt.watch_prefetch_queue.remove(0) ?? return .None
-        if rt_bucket_allowed(rt, bucket) {
+        if rt_bucket_allowed(rt, bucket) && !rt_pending_delete(rt, bucket, key) {
+            if rt_watch_owner(rt, bucket, key) is .Some(owner) && rt_watch_meta_index(rt.watch_scopes[owner].entries, key).is_none() { continue }
             rt.watch_fetching = rt_provenance_identity(bucket, key)
             return Option<WatchJob>.Some(WatchJob {
                 prefetch: true,
@@ -327,7 +289,11 @@ pub fn runthrough_watch_next(mut rt: RunthroughRuntime, buckets: Vec<str>, now_n
     if !UpstreamConfig.configured(rt.upstream) {
         return Option<WatchJob>.None
     }
-    rt_watch_ensure_scopes(mut rt, buckets)
+    if !rt_watch_ensure_scopes(mut rt, buckets) { return .None }
+    rt_watch_job(mut rt, now_ns)
+}
+
+priv fn rt_watch_job(mut rt: RunthroughRuntime, now_ns: i64) -> Option<WatchJob> {
     let prefetched: Option<WatchJob> = rt_watch_find_prefetch(mut rt)
     match prefetched {
         .Some(job) => return Option<WatchJob>.Some(job),
@@ -388,6 +354,7 @@ pub fn runthrough_watch_apply_error(mut rt: RunthroughRuntime, bucket: str, pref
         .Some(value) => value,
         .None => return,
     }
+    rt_watch_stop_scan(mut rt.watch_scopes[idx])
     rt.watch_scopes[idx].last_error = message.clone()
     rt.watch_scopes[idx].last_attempt_ns = now_ns
     rt.watch_last_error = message.clone()
@@ -398,83 +365,83 @@ pub fn runthrough_watch_apply_page(mut rt: RunthroughRuntime, bucket: str, prefi
         .Some(value) => value,
         .None => return,
     }
-    let incoming: u64 = result.objects.len()
-    if rt.watch_scopes[idx].pending.len() + incoming > WATCH_MAX_PENDING {
-        rt.watch_scopes[idx].scan_active = false
-        rt.watch_scopes[idx].pending = Vec.new<ObjectMeta>()
-        rt.watch_scopes[idx].token = ""
-        rt.watch_scopes[idx].last_attempt_ns = now_ns
-        rt.watch_scopes[idx].last_error = "upstream watch scan exceeded 100000 objects"
-        rt.watch_last_error = "upstream watch scan exceeded 100000 objects"
+    if !rt.watch_scopes[idx].scan_active { return }
+    if validate_bucket_name(bucket).is_err() || !result.common_prefixes.is_empty() || result.objects.len() > WATCH_PAGE_KEYS {
+        runthrough_watch_apply_error(mut rt, bucket, prefix, "invalid upstream watch page", now_ns)
         return
     }
+    if !rt_watch_advance(mut rt.watch_scopes[idx], result) {
+        runthrough_watch_apply_error(mut rt, bucket, prefix, "upstream watch continuation did not advance", now_ns)
+        return
+    }
+    if rt.watch_scopes[idx].pending.len() + result.objects.len() > WATCH_MAX_PENDING {
+        runthrough_watch_apply_error(mut rt, bucket, prefix, "upstream watch scan exceeded 100000 objects", now_ns)
+        return
+    }
+    if rt.watch_scopes[idx].pending_revision == 0 {
+        let next = rt_watch_next_revision(rt)
+        rt.watch_scopes[idx].pending_revision = next
+    }
+    let revision = rt.watch_scopes[idx].pending_revision
     for obj in result.objects {
+        if obj.bucket != bucket || validate_key(obj.key).is_err() || !obj.key.starts_with(prefix) {
+            runthrough_watch_apply_error(mut rt, bucket, prefix, "invalid key in upstream watch scan", now_ns)
+            return
+        }
         rt.watch_scopes[idx].pending.push(clone_meta(obj))
     }
-    if result.is_truncated && result.next_continuation_token != "" {
-        rt.watch_scopes[idx].token = result.next_continuation_token.clone()
+    if result.is_truncated { return }
+    let sorted_new = std.mem.replace(mut rt.watch_scopes[idx].pending, Vec.new<ObjectMeta>())
+    // Within a scan duplicate keys have no precedence.
+    if !watch_sort_rows(mut sorted_new) {
+        runthrough_watch_apply_error(mut rt, bucket, prefix, "duplicate key in upstream watch scan", now_ns)
         return
     }
-    let new_entries: Vec<ObjectMeta> = Vec.new<ObjectMeta>()
-    for entry in rt.watch_scopes[idx].pending {
-        new_entries.push(clone_meta(entry))
-    }
-    new_entries.sort_by(|a: ObjectMeta, b: ObjectMeta| -> std.Ordering { a.key.cmp(b.key) })
-    let sorted_new: Vec<ObjectMeta> = new_entries
-    let old_entries: Vec<ObjectMeta> = Vec.new<ObjectMeta>()
-    for entry in rt.watch_scopes[idx].entries {
-        old_entries.push(clone_meta(entry))
-    }
-    let scanned_count: u64 = sorted_new.len()
-    let mut_changed: u64 = 0u64
-    let prefetch_bucket: str = bucket.clone()
-    for i in 0..sorted_new.len() {
-        let previous: Option<u64> = rt_watch_meta_index(old_entries, sorted_new[i].key)
-        let changed: bool = match previous {
-            .Some(j) => !rt_watch_meta_equal(sorted_new[i], old_entries[j]),
-            .None => true,
-        }
-        if changed {
-            mut_changed += 1u64
-            if rt.watch_prefetch && (rt.max_bytes == 0 || sorted_new[i].size <= rt.max_bytes) && rt.watch_prefetch_queue.len() < WATCH_PREFETCH_MAX_QUEUE {
-                rt.watch_prefetch_queue.push((prefetch_bucket.clone(), sorted_new[i].key.clone()))
-            }
+    let omitted = rt_watch_omissions(rt, bucket, prefix, revision, sorted_new)
+    if !omitted.is_empty() {
+        if rt_invalidate_deletes(mut rt, bucket, omitted) is .Err(e) {
+            runthrough_watch_apply_error(mut rt, bucket, prefix, e.message, now_ns)
+            return
         }
     }
-    let mut_deleted: u64 = 0u64
-    for old in old_entries {
-        if rt_watch_meta_index(sorted_new, old.key) is .None {
-            mut_deleted += 1u64
-            if rt_remove_entry(mut rt, bucket, old.key) is .Err(e) {
-                rt.watch_scopes[idx].scan_active = false
-                runthrough_watch_apply_error(mut rt, bucket, prefix, e.message, now_ns)
-                return
-            }
+    let scanned_count = sorted_new.len()
+    let changed: u64 = 0
+    for entry in sorted_new {
+        if rt_watch_owner(rt, bucket, entry.key) is .Some(owner) {
+            let scope: view WatchScope = rt.watch_scopes[owner]
+            if scope.revision > revision { continue }
+            if rt_watch_meta_index(scope.entries, entry.key) is .Some(j) && rt_watch_meta_equal(entry, scope.entries[j]) { continue }
+        }
+        changed += 1
+        if rt.watch_prefetch && (rt.max_bytes == 0 || entry.size <= rt.max_bytes) && rt.watch_prefetch_queue.len() < WATCH_PREFETCH_MAX_QUEUE {
+            rt.watch_prefetch_queue.push((bucket.clone(), entry.key.clone()))
         }
     }
     rt.watch_scopes[idx].entries = sorted_new
-    rt.watch_scopes[idx].pending = Vec.new<ObjectMeta>()
-    rt.watch_scopes[idx].token = ""
-    rt.watch_scopes[idx].scan_active = false
+    rt_watch_stop_scan(mut rt.watch_scopes[idx])
     rt.watch_scopes[idx].complete = true
     rt.watch_scopes[idx].last_complete_ns = now_ns
     rt.watch_scopes[idx].last_attempt_ns = now_ns
     rt.watch_scopes[idx].last_error = ""
     rt.watch_scans += 1u64
+    rt.watch_scopes[idx].revision = revision
     rt.watch_scanned += scanned_count
-    rt.watch_changed += mut_changed
-    rt.watch_deleted += mut_deleted
+    rt.watch_changed += changed
+    rt.watch_deleted += omitted.len()
     rt.watch_last_ok_ns = now_ns
     rt.watch_last_error = ""
-    runthrough_watch_persist(rt)
+    runthrough_watch_persist(mut rt)
 }
 
-pub fn runthrough_watch_tick(runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, buckets: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+pub fn runthrough_watch_tick(shared: std.sync.Shared<std.sync.Mutex<StoreState>>, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
     let now_ns: i64 = std.time.wall_ns()
     let work_done: u64 = 0u64
     while work_done < 8u64 {
         let job: Option<WatchJob> = std.sync.Shared.with_mutex<RunthroughRuntime, Option<WatchJob>>(runtime, |mut rt: RunthroughRuntime| -> Option<WatchJob> {
-            runthrough_watch_next(mut rt, buckets.clone(), now_ns)
+            // Read names under the same lock as bucket invalidation. A later
+            // prefetch on this tick must not restore a discarded scope.
+            if work_done == 0 { return runthrough_watch_next(mut rt, watch_bucket_names(shared), now_ns) }
+            rt_watch_job(mut rt, now_ns)
         })
         let work: WatchJob = match job {
             .Some(value) => value,

@@ -3,10 +3,8 @@ package bloodapp
 import (
 	"bufio"
 	"context"
-	"crypto/tls"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -27,12 +25,15 @@ func TestBloodServeGlobalConcurrencyLimitAcrossShards(t *testing.T) {
 	if os.Getenv("STOW_BLOOD_APP") == "" {
 		t.Skip("STOW_BLOOD_APP not set")
 	}
-	for _, shards := range []string{"1", "2"} {
-		t.Run("shards-"+shards, func(t *testing.T) {
-			bloodCheckGlobalConcurrency(t, shards, false)
-		})
+	for _, tc := range []struct{ name, shards, exit string }{
+		{"shards-1", "1", "normal"},
+		{"shards-2", "2", "normal"},
+		{"single-signal-drain", "1", "signal-drain"},
+		{"signal-drain", "2", "signal-drain"},
+		{"drop-client", "2", "drop-client"},
+	} {
+		t.Run(tc.name, func(t *testing.T) { bloodCheckGlobalConcurrency(t, tc.shards, tc.exit) })
 	}
-	t.Run("signal-drain", func(t *testing.T) { bloodCheckGlobalConcurrency(t, "2", true) })
 }
 
 func bloodReadBlockedObject(ctx context.Context, client *s3.Client) error {
@@ -50,17 +51,22 @@ func bloodReadBlockedObject(ctx context.Context, client *s3.Client) error {
 	return err
 }
 
-// Hold a real worker inside an upstream GET. The second connection can land on
-// either reactor and must be refused before it can reach auth or the upstream.
-func bloodCheckGlobalConcurrency(t *testing.T, shards string, drain bool) {
+func bloodStartBlockedRead(t *testing.T, ctx context.Context, client *s3.Client, entered <-chan struct{}) <-chan error {
 	t.Helper()
-	upstreamURL, creds := startTestUpstream(t)
-	up := s3TestClient(upstreamURL, creds.AccessKeyID, creds.SecretAccessKey)
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
-	bloodClientCreateBucket(t, ctx, up, "bucket")
-	bloodClientPut(t, ctx, up, "key", "value")
+	done := make(chan error, 1)
+	go func() { done <- bloodReadBlockedObject(ctx, client) }()
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatalf("GET returned before reaching upstream: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	return done
+}
 
+func bloodHoldUpstreamGet(t *testing.T, upstreamURL string) (string, <-chan struct{}, func()) {
+	t.Helper()
 	target, err := url.Parse(upstreamURL)
 	bloodMust(t, err, "parse upstream")
 	backend := httputil.NewSingleHostReverseProxy(target)
@@ -77,105 +83,69 @@ func bloodCheckGlobalConcurrency(t *testing.T, shards string, drain bool) {
 	}))
 	t.Cleanup(proxy.Close)
 	unblock := sync.OnceFunc(func() { close(release) })
+	return proxy.URL, entered, unblock
+}
+
+// Hold a real worker inside an upstream GET. The second connection can land on
+// either reactor and must be refused before it can reach auth or the upstream.
+func bloodCheckGlobalConcurrency(t *testing.T, shards, exit string) {
+	t.Helper()
+	upstreamURL, creds := startTestUpstream(t)
+	up := s3TestClient(upstreamURL, creds.AccessKeyID, creds.SecretAccessKey)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	bloodClientCreateBucket(t, ctx, up, "bucket")
+	bloodClientPut(t, ctx, up, "key", "value")
+
+	proxyURL, entered, unblock := bloodHoldUpstreamGet(t, upstreamURL)
 	defer unblock()
 	env := []string{
-		"STOW_ENDPOINT=" + proxy.URL,
+		"STOW_ENDPOINT=" + proxyURL,
 		"STOW_ACCESS_KEY_ID=" + creds.AccessKeyID,
 		"STOW_SECRET_ACCESS_KEY=" + creds.SecretAccessKey,
 	}
 	fields, cmd := startTestBlood(t, env, "serve", "--port", "0", "--data-dir", t.TempDir(), "--cache-dir", t.TempDir(), "--mode", "run-through", "--http-shards", shards, "--max-concurrent-requests", "1")
 	client := s3TestClient(fields["endpoint"], fields["access_key"], fields["secret_key"])
 	bloodClientCreateBucket(t, ctx, client, "bucket")
-	done := make(chan error, 1)
-	go func() { done <- bloodReadBlockedObject(ctx, client) }()
-	select {
-	case <-entered:
-	case err := <-done:
-		t.Fatalf("GET returned before reaching upstream: %v", err)
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
+	var awaitDrain func()
+	if exit == "signal-drain" {
+		awaitDrain = bloodObserveDrain(t, fields["endpoint"])
+	}
+	done := bloodStartBlockedRead(t, ctx, client, entered)
+	if exit == "drop-client" {
+		cancel()
+		select {
+		case err := <-done:
+			bloodCheck(t, err != nil, "cancelled client unexpectedly received a reply")
+		case <-time.After(3 * time.Second):
+			t.Fatal("client did not close")
+		}
 	}
 	for _, path := range []string{"/bucket/key", "/_stow/health"} {
 		assertBloodSlowDown(t, fields["endpoint"], http.MethodGet, path)
 	}
 	assertBloodSlowDown(t, fields["endpoint"], http.MethodPut, "/bucket/next")
-	if drain {
+	if awaitDrain != nil {
 		bloodMust(t, cmd.Process.Signal(syscall.SIGTERM), "request graceful shutdown")
-		// Wait until the reactors have stopped accepting new work before
-		// allowing the already admitted GET to produce its reply.
-		probe := &http.Client{Timeout: 250 * time.Millisecond}
-		bloodWaitUntil(t, 3*time.Second, func() bool {
-			resp, err := probe.Get(fields["endpoint"] + "/_stow/health")
-			if err != nil {
-				return true
-			}
-			_ = resp.Body.Close()
-			return false
-		})
+		awaitDrain()
 	}
 	unblock()
+	if exit == "drop-client" {
+		bloodAwaitAdmission(t, fields["endpoint"])
+		return
+	}
 	select {
 	case err := <-done:
 		bloodMust(t, err, "first GET")
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	if drain {
+	if awaitDrain != nil {
 		bloodWaitForShutdown(t, cmd)
 		return
 	}
 	resp, body := bloodSignedRequest(t, fields, bloodS3Request{method: http.MethodGet, path: "/bucket/key"})
 	bloodCheck(t, resp.StatusCode == http.StatusOK && body == "value", "post-release response status=%d body=%s", resp.StatusCode, body)
-}
-
-// A normal Go client hides interim 100 responses. Send only a head and read the
-// very first reply so a rejected client is never told to upload a body.
-func bloodRequestHead(t *testing.T, endpoint, method, path string) (net.Conn, *http.Response) {
-	t.Helper()
-	extra := ""
-	if method == http.MethodPut {
-		extra = "Content-Length: 32\r\nExpect: 100-continue\r\n"
-	}
-	return bloodRequestWire(t, method, endpoint+path, extra, "")
-}
-
-func bloodRequestWire(t *testing.T, method, target, headers, body string) (net.Conn, *http.Response) {
-	t.Helper()
-	req, err := http.NewRequest(method, target, nil)
-	bloodMust(t, err, "request")
-	dialer := &net.Dialer{Timeout: 3 * time.Second}
-	var conn net.Conn
-	if req.URL.Scheme == "https" {
-		// The test server has a fresh self-signed loopback certificate.
-		conn, err = tls.DialWithDialer(dialer, "tcp", req.Host, &tls.Config{InsecureSkipVerify: true})
-	} else {
-		conn, err = dialer.Dial("tcp", req.Host)
-	}
-	bloodMust(t, err, "dial")
-	t.Cleanup(func() { _ = conn.Close() })
-	bloodMust(t, conn.SetDeadline(time.Now().Add(3*time.Second)), "set deadline")
-	_, err = fmt.Fprintf(conn, "%s %s HTTP/1.1\r\nHost: %s\r\n%sConnection: close\r\n\r\n%s", method, req.URL.RequestURI(), req.Host, headers, body)
-	bloodMust(t, err, "write request head")
-	resp, err := http.ReadResponse(bufio.NewReader(conn), req)
-	bloodMust(t, err, "read response")
-	return conn, resp
-}
-
-func assertBloodSlowDown(t *testing.T, endpoint, method, path string) {
-	t.Helper()
-	conn, resp := bloodRequestHead(t, endpoint, method, path)
-	defer conn.Close()
-	defer resp.Body.Close()
-	bloodCheckSlowDown(t, resp)
-}
-
-func bloodCheckSlowDown(t *testing.T, resp *http.Response) {
-	t.Helper()
-	body, err := io.ReadAll(resp.Body)
-	bloodMust(t, err, "read body")
-	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") != "1" || !strings.Contains(string(body), "<Code>SlowDown</Code>") {
-		t.Fatalf("%s %s: status=%d retry=%q body=%s", resp.Request.Method, resp.Request.URL.Path, resp.StatusCode, resp.Header.Get("Retry-After"), body)
-	}
 }
 
 func TestBloodServeAdmissionWhileReadingBody(t *testing.T) {

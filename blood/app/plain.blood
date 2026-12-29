@@ -1,0 +1,39 @@
+namespace stow_plain;
+
+// The plain executable has no outbound transport. A test stub would keep
+// a copy of every failed request, including signed headers and PUT bodies,
+// for the lifetime of the server.
+priv fn unavailable(req: http.ClientRequest) -> http.ClientError {
+    .Request {
+        method: req.method,
+        url: req.url.clone(),
+        kind: .Transport { detail: "upstream transport is unavailable in this build" },
+    }
+}
+
+priv layer NoUpstream: http.Client {
+    let issuer: http.BodyMintCap = http.next_client_issuer()
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        fail unavailable(req)
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        // This provider never issues a handle.
+        fail http.invalid_body_handle_error(.Get, "", "no upstream response")
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let _ = http.BodyHandle.unpack(issuer, move handle)
+        fail http.invalid_body_handle_error(.Get, "", "no upstream response")
+    }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let results: Vec<Result<http.ClientResponse, http.ClientError>> = []
+        for req in reqs { results.push(.Err(unavailable(req))) }
+        results
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, stow_blood.ExclusiveRename, NoUpstream, std.tasks.PoolTasks } {
+        stow_blood.run_plain()
+    }
+}

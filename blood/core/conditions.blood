@@ -1,0 +1,125 @@
+/// Object validators and conditional operation precedence.
+namespace stow_blood;
+
+priv fn strip_quotes(value: str) -> str {
+    let start: u64 = 0u64
+    let end: u64 = value.len()
+    while start < end && value.byte(start) == 34u8 { start += 1u64 }
+    while end > start && value.byte(end - 1u64) == 34u8 { end -= 1u64 }
+    value[start..end].clone()
+}
+
+priv fn starts_with_weak(value: str) -> bool {
+    value.len() >= 2u64 && (value.byte(0u64) == 119u8 || value.byte(0u64) == 87u8) && value.byte(1u64) == 47u8
+}
+
+/// Mirrors storage.ETagHeaderMatches.
+pub fn etag_header_matches(header: str, actual: str, weak: bool) -> bool {
+    let candidates: Vec<str> = header.split(",")
+    for raw in candidates {
+        let candidate: str = raw.trim()
+        if candidate == "*" {
+            return true
+        }
+        let value: str = candidate
+        if starts_with_weak(candidate) {
+            if !weak {
+                continue
+            }
+            value = candidate[2..candidate.len()]
+        }
+        if strip_quotes(value) == strip_quotes(actual) {
+            return true
+        }
+    }
+    false
+}
+
+// Ensures a statement is evaluated; used to make intent explicit at call sites.
+pub fn etag_equal(left: str, right: str) -> bool {
+    strip_quotes(left) == strip_quotes(right)
+}
+
+pub fn check_write_preconditions(if_match: str, if_none_match: str, exists: bool, etag: str) -> Result<(), StoreError> {
+    if if_match != "" {
+        if !exists || !etag_header_matches(if_match, etag, false) {
+            return Result<(), StoreError>.Err(StoreError { code: "PreconditionFailed", message: "precondition failed" })
+        }
+    }
+    if if_none_match != "" && exists && etag_header_matches(if_none_match, etag, true) {
+        return Result<(), StoreError>.Err(StoreError { code: "PreconditionFailed", message: "precondition failed" })
+    }
+    Result<(), StoreError>.Ok(())
+}
+
+priv fn month_number(name: str) -> Option<u8> {
+    if name == "Jan" { return Option<u8>.Some(1u8) }
+    if name == "Feb" { return Option<u8>.Some(2u8) }
+    if name == "Mar" { return Option<u8>.Some(3u8) }
+    if name == "Apr" { return Option<u8>.Some(4u8) }
+    if name == "May" { return Option<u8>.Some(5u8) }
+    if name == "Jun" { return Option<u8>.Some(6u8) }
+    if name == "Jul" { return Option<u8>.Some(7u8) }
+    if name == "Aug" { return Option<u8>.Some(8u8) }
+    if name == "Sep" { return Option<u8>.Some(9u8) }
+    if name == "Oct" { return Option<u8>.Some(10u8) }
+    if name == "Nov" { return Option<u8>.Some(11u8) }
+    if name == "Dec" { return Option<u8>.Some(12u8) }
+    Option<u8>.None
+}
+
+/// HTTP validators compare whole seconds. Keep this in seconds so a valid
+/// four-digit year need not fit in the nanosecond range of a Timestamp.
+priv fn http_date_seconds(raw: str) -> Option<i64> {
+    let parts = raw.split(" ")
+    if parts.len() != 6 || parts[5] != "GMT" || parts[1].len() != 2 || parts[3].len() != 4 { return .None }
+    match parts[0] {
+        "Mon," | "Tue," | "Wed," | "Thu," | "Fri," | "Sat," | "Sun," => {},
+        _ => return .None,
+    }
+    let day = std.num.parse_u64(parts[1]) ?? return .None
+    let month = month_number(parts[2]) ?? return .None
+    let year = std.num.parse_u64(parts[3]) ?? return .None
+    if day < 1 || day > 31 { return .None }
+    let date = std.time.date(year.to_i32(), std.time.Month(month), std.time.Day(day.to_u8())) ?? return .None
+    let hms = parts[4].split(":")
+    if hms.len() != 3 || hms[0].len() != 2 || hms[1].len() != 2 || hms[2].len() != 2 { return .None }
+    let hour = std.num.parse_u64(hms[0]) ?? return .None
+    let minute = std.num.parse_u64(hms[1]) ?? return .None
+    let second = std.num.parse_u64(hms[2]) ?? return .None
+    if hour > 23 || minute > 59 || second > 59 { return .None }
+    .Some(std.time.days_from_civil(date) * 86400 + (hour * 3600 + minute * 60 + second).to_i64())
+}
+
+pub fn parse_http_date_ns(raw: str) -> Option<i64> {
+    let seconds = http_date_seconds(raw) ?? return .None
+    if seconds < 0 || seconds > std.i64.MAX / 1_000_000_000 { return .None }
+    .Some(seconds * 1_000_000_000)
+}
+
+@derive(Copy)
+pub enum ObjectCondition { Satisfied, Failed, NotModified }
+
+/// Reads and copies have identical validator precedence. Only GET and HEAD
+/// can turn an unchanged representation into a successful bodyless response.
+pub fn object_condition(opts: CopyOptions, etag: str, last_modified: str) -> ObjectCondition {
+    let modified = (std.time.parse_rfc3339(last_modified) ?? std.time.Timestamp { ns: 0 }).ns / 1_000_000_000
+    if opts.source_if_match != "" {
+        if !etag_header_matches(opts.source_if_match, etag, false) { return .Failed }
+    } else if opts.source_if_unmodified_since != "" {
+        let limit = http_date_seconds(opts.source_if_unmodified_since) ?? return .Failed
+        if modified > limit { return .Failed }
+    }
+    if opts.source_if_none_match != "" {
+        if etag_header_matches(opts.source_if_none_match, etag, true) { return .NotModified }
+    } else if opts.source_if_modified_since != "" {
+        let limit = http_date_seconds(opts.source_if_modified_since) ?? return .Failed
+        if modified <= limit { return .NotModified }
+    }
+    .Satisfied
+}
+
+pub fn check_copy_source_conditions(opts: CopyOptions, etag: str, last_modified: str) -> Result<(), StoreError> {
+    if object_condition(opts, etag, last_modified) is .Satisfied { return .Ok(()) }
+    .Err(StoreError { code: "PreconditionFailed", message: "precondition failed" })
+}

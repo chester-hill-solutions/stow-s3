@@ -1,0 +1,21 @@
+namespace stow_blood;
+
+test "encoded batch delete reports only the confirmed prefix across reopen" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let s = load_state("filesystem", "/wire")?
+        create_bucket(mut s, "alpha")?
+        for key in ["a", "b"] {
+            let _ = put_object(mut s, "alpha", key, std.bytes.of_str("data"), PutOptions.default())?
+        }
+        persist_state(mut s)?
+        let malformed = dispatch(mut s, b"{\"op\":\"delete_objects\",\"bucket\":\"alpha\",\"keys_b64\":[\"YQ==\",42]}")
+        assert malformed.contains("\"error\":\"BadRequest\"")
+        assert head_object(s, "alpha", "a").is_ok()
+        let partial = dispatch(mut s, b"{\"op\":\"delete_objects\",\"bucket\":\"alpha\",\"keys_b64\":[\"YQ==\",\"/w==\",\"Yg==\"]}")
+        assert partial.contains("\"error\":\"InvalidKey\"")
+        assert partial.contains("\"deleted\":[\"a\"]")
+        let reopened = load_state("filesystem", "/wire")?
+        assert head_object(reopened, "alpha", "a").is_err()
+        assert head_object(reopened, "alpha", "b").is_ok()
+    }
+}

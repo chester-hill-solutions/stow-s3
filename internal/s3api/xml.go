@@ -187,6 +187,7 @@ type listMultipartUploadsResult struct {
 	MaxUploads         int                  `xml:"MaxUploads"`
 	IsTruncated        bool                 `xml:"IsTruncated"`
 	Uploads            []multipartUploadXML `xml:"Upload"`
+	CommonPrefixes     []commonPrefix       `xml:"CommonPrefixes"`
 }
 
 type multipartUploadXML struct {
@@ -207,7 +208,10 @@ type deleteObjectsRequest struct {
 }
 
 type deleteObjectItem struct {
-	Key string `xml:"Key"`
+	ETag             *string
+	LastModifiedTime *string
+	Size             *string
+	Key              string `xml:"Key"`
 }
 
 type completeMultipartUploadRequest struct {

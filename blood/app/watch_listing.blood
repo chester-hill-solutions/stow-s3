@@ -1,0 +1,350 @@
+/// Completed snapshots are sorted at load and at publication.
+namespace stow_blood;
+
+priv fn rt_watch_lower_bound(entries: Vec<ObjectMeta>, key: str) -> u64 {
+    let lo: u64 = 0
+    let hi = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if entries[mid].key < key { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn rt_watch_meta_index(entries: Vec<ObjectMeta>, key: str) -> Option<u64> {
+    let i = rt_watch_lower_bound(entries, key)
+    if i < entries.len() && entries[i].key == key { .Some(i) } else { .None }
+}
+
+/// The newest started, completed covering scan owns presence and absence. Persist
+/// scopes oldest first so reopening retains precedence without restoring trust.
+priv fn rt_watch_owner(rt: RunthroughRuntime, bucket: str, key: str, keep: Vec<bool> = []) -> Option<u64> {
+    let owner: Option<u64> = .None
+    for i in 0..rt.watch_scopes.len() {
+        if !keep.is_empty() && !keep[i] { continue }
+        let scope: view WatchScope = rt.watch_scopes[i]
+        if !scope.complete || scope.bucket != bucket || !key.starts_with(scope.prefix) { continue }
+        if owner is .Some(j) && rt.watch_scopes[j].revision > scope.revision { continue }
+        owner = .Some(i)
+    }
+    owner
+}
+
+pub fn rt_watch_cached_trusted(rt: RunthroughRuntime, bucket: str, key: str, meta: ObjectMeta, now_ns: i64) -> bool {
+    if !rt.watch_enabled || rt.watch_trust_ns <= 0 || rt.offline { return false }
+    if rt_pending_delete(rt, bucket, key) { return false }
+    let .Some(i) = rt_watch_owner(rt, bucket, key) else { return false }
+    let scope: view WatchScope = rt.watch_scopes[i]
+    let completed = scope.last_complete_ns
+    if completed <= 0 || now_ns < completed || now_ns - completed > rt.watch_trust_ns { return false }
+    let .Some(j) = rt_watch_meta_index(scope.entries, key) else { return false }
+    rt_watch_meta_equal(scope.entries[j], meta)
+}
+
+priv fn rt_delete_matches(e: OutboxEntry, bucket: str, prefix: str) -> bool {
+    !e.prepared && e.operation == "delete" && e.bucket == bucket && e.key.starts_with(prefix)
+}
+
+priv fn rt_pending_delete(rt: RunthroughRuntime, bucket: str, key: str) -> bool {
+    for e in rt.outbox {
+        if e.key == key && rt_delete_matches(e, bucket, "") { return true }
+    }
+    false
+}
+
+priv fn rt_list_after(opts: ListOptions) -> str {
+    if opts.continuation_token != "" { opts.continuation_token.clone() } else { opts.start_after.clone() }
+}
+
+/// Each logical name has one owner before entering the window. Keep only
+/// the smallest page plus evidence of a successor. Core projects delimiters
+/// and excludes groups at the cursor, even when their children sort later.
+priv fn rt_fold_window(move page: ListResult, mut batch: Vec<ObjectMeta>, opts: ListOptions) -> ListResult {
+    if batch.is_empty() { return page }
+    let next = paginate_objects(batch, opts)
+    batch.clear()
+    rt_merge_pages(move page, move next, opts)
+}
+
+priv fn runthrough_watch_page(rt: RunthroughRuntime, bucket: str, opts: ListOptions) -> Option<ListResult> {
+    if !rt.watch_enabled || rt_watch_owner(rt, bucket, opts.prefix).is_none() { return .None }
+    let after = rt_list_after(opts)
+    let seek = std.num.max(after.clone(), opts.prefix.clone())
+    let page = paginate_objects([], opts)
+    let batch: Vec<ObjectMeta> = []
+    for i in 0..rt.watch_scopes.len() {
+        let scope: view WatchScope = rt.watch_scopes[i]
+        if !scope.complete || scope.bucket != bucket { continue }
+        if !scope.prefix.starts_with(opts.prefix) && !opts.prefix.starts_with(scope.prefix) { continue }
+        let start = rt_watch_lower_bound(scope.entries, seek)
+        for j in start..scope.entries.len() {
+            let key: view str = scope.entries[j].key
+            if !key.starts_with(opts.prefix) { break }
+            if key <= after || (j > 0 && scope.entries[j - 1].key == key) { continue }
+            let .Some(owner) = rt_watch_owner(rt, bucket, key) else { continue }
+            if owner != i || rt_pending_delete(rt, bucket, key) { continue }
+            batch.push(clone_meta(scope.entries[j]))
+            if batch.len() == WATCH_PAGE_KEYS {
+                page = rt_fold_window(move page, mut batch, opts)
+                if page.is_truncated && key >= page.next_continuation_token { break }
+            }
+        }
+    }
+    .Some(rt_fold_window(move page, mut batch, opts))
+}
+
+/// A cache-only key can extend the index. A row in a superseded snapshot
+/// cannot restore an object omitted by a newer overlapping scan.
+priv fn rt_watch_indexed(rt: RunthroughRuntime, bucket: str, key: str, keep: Vec<bool> = []) -> bool {
+    for i in 0..rt.watch_scopes.len() {
+        if !keep.is_empty() && !keep[i] { continue }
+        let scope: view WatchScope = rt.watch_scopes[i]
+        if scope.complete && scope.bucket == bucket && key.starts_with(scope.prefix) &&
+            rt_watch_meta_index(scope.entries, key).is_some() { return true }
+    }
+    false
+}
+
+// When a covering scope is dropped, the remaining complete scopes must
+// still describe the same keys, metadata and omissions within their prefixes.
+// Prepare row references before moving anything. A refused projection leaves
+// both the in-memory index and its on-disk predecessor intact.
+priv fn watch_project_kept(mut rt: RunthroughRuntime, keep: Vec<bool>) -> bool {
+    let affected: Vec<bool> = []
+    for i in 0..keep.len() {
+        let scope: view WatchScope = rt.watch_scopes[i]
+        let overlap = false
+        if scope.complete {
+            for j in 0..keep.len() {
+                let other: view WatchScope = rt.watch_scopes[j]
+                if keep[i] == keep[j] || !other.complete || scope.bucket != other.bucket { continue }
+                if scope.prefix.starts_with(other.prefix) || other.prefix.starts_with(scope.prefix) {
+                    overlap = true
+                    break
+                }
+            }
+        }
+        affected.push(overlap)
+    }
+    if !affected.contains(true) { return true }
+    // In v1 an older indexed row also masks a cached copy when a newer
+    // scan omitted it. Refuse to erase the last evidence of that omission.
+    for e in rt.entries {
+        let .Some(owner) = rt_watch_owner(rt, e.bucket, e.key) else { continue }
+        if rt_watch_meta_index(rt.watch_scopes[owner].entries, e.key).is_some() { continue }
+        if rt_watch_owner(rt, e.bucket, e.key, keep).is_none() || !rt_watch_indexed(rt, e.bucket, e.key) { continue }
+        if !keep[owner] || !rt_watch_indexed(rt, e.bucket, e.key, keep) { return false }
+    }
+    let rows: Vec<Vec<(u64, u64)>> = []
+    for _ in keep { rows.push([]) }
+    for i in 0..keep.len() {
+        if !affected[i] { continue }
+        let scope: view WatchScope = rt.watch_scopes[i]
+        for j in 0..scope.entries.len() {
+            let key: view str = scope.entries[j].key
+            let .Some(owner) = rt_watch_owner(rt, scope.bucket, key) else { return false }
+            let target = i
+            if keep[owner] {
+                if !keep[i] { continue }
+            } else {
+                if owner != i { continue }
+                let .Some(next) = rt_watch_owner(rt, scope.bucket, key, keep) else { continue }
+                target = next
+            }
+            if rows[target].len() >= WATCH_MAX_PENDING { return false }
+            rows[target].push((i, j))
+        }
+    }
+    for i in 0..keep.len() {
+        if !keep[i] || !affected[i] { continue }
+        let entries: Vec<ObjectMeta> = []
+        for src in rows[i] {
+            entries.push(std.mem.replace(mut rt.watch_scopes[src.0].entries[src.1], empty_meta()))
+        }
+        // Each row came either from this same scope or from its sole
+        // superseding owner. Only the ordering needs to be restored.
+        entries.sort_by(|a: ObjectMeta, b: ObjectMeta| -> std.Ordering { a.key.cmp(b.key) })
+        rt.watch_scopes[i].entries = move entries
+        rt_watch_stop_scan(mut rt.watch_scopes[i])
+        rt.watch_scopes[i].last_complete_ns = 0
+        rt.watch_scopes[i].last_attempt_ns = 0
+    }
+    true
+}
+
+priv fn rt_cached_page(rt: RunthroughRuntime, bucket: str, opts: ListOptions, now: i64) -> ListResult {
+    let page = paginate_objects([], opts)
+    let batch: Vec<ObjectMeta> = []
+    let watched = rt.watch_enabled && rt_watch_owner(rt, bucket, opts.prefix).is_some()
+    for e in rt.entries {
+        if e.bucket != bucket || !e.key.starts_with(opts.prefix) { continue }
+        if e.expires_ns > 0 && e.expires_ns <= now { continue }
+        if rt_pending_delete(rt, bucket, e.key) { continue }
+        if watched && rt_watch_indexed(rt, bucket, e.key) { continue }
+        let row = clone_meta(e.meta)
+        // The cache snapshot records local insertion time for eviction.
+        // Only a live fill or a saved watch row carries the origin date.
+        if e.restored { row.last_modified = "" }
+        batch.push(move row)
+        if batch.len() == WATCH_PAGE_KEYS { page = rt_fold_window(move page, mut batch, opts) }
+    }
+    rt_fold_window(move page, mut batch, opts)
+}
+
+/// Invalidate before the local bucket goes away. Deleting the local namespace
+/// must not acknowledge, cancel or rebase independent upstream writes.
+priv fn rt_forget_bucket(mut rt: RunthroughRuntime, bucket: str) -> Result<(), StoreError> needs { std.sys.Fs } {
+    let keys: Vec<str> = []
+    for entry in rt.entries {
+        if entry.bucket == bucket { keys.push(entry.key.clone()) }
+    }
+    if !keys.is_empty() { rt_invalidate_deletes(mut rt, bucket, keys)? }
+    if rt.watch_fetching.starts_with(rt_provenance_identity(bucket, "")) { rt.watch_fetching = "" }
+    rt.watch_prefetch_queue.retain { item => item.0 != bucket }
+    let count = rt.watch_scopes.len()
+    rt.watch_scopes.retain { scope => scope.bucket != bucket }
+    if count != rt.watch_scopes.len() || rt.watch_index_dirty {
+        runthrough_watch_persist(mut rt)
+        if rt.watch_index_dirty {
+            return .Err(StoreError { code: "InternalError", message: "could not invalidate the upstream watch index" })
+        }
+    }
+    .Ok(())
+}
+
+/// A successful upstream delete supersedes even an in-flight LIST. Drop
+/// matching snapshots' old rows and restart any interrupted scans at page one.
+priv fn rt_watch_deleted(mut rt: RunthroughRuntime, bucket: str, key: str) -> bool needs { std.sys.Fs } {
+    let changed = rt.watch_index_dirty
+    for scope in mut rt.watch_scopes {
+        if scope.bucket != bucket || !key.starts_with(scope.prefix) { continue }
+        rt_watch_stop_scan(mut scope)
+        while rt_watch_meta_index(scope.entries, key) is .Some(i) {
+            let _ = scope.entries.remove(i) ?? break
+            changed = true
+        }
+    }
+    if changed { runthrough_watch_persist(mut rt) }
+    !rt.watch_index_dirty
+}
+
+priv fn rt_watch_stop_scan(mut scope: WatchScope) {
+    scope.pending.clear()
+    scope.pending_revision = 0
+    scope.checkpoint_token = ""
+    scope.page_count = 0
+    scope.scan_active = false
+    scope.token = ""
+}
+
+/// Only shard zero issues LIST, one page at a time. Reserve precedence on
+/// the first accepted page, before any other scope can start its next scan.
+/// A later child can supersede its subtree without restarting the parent.
+priv fn rt_watch_next_revision(rt: RunthroughRuntime) -> u64 {
+    let latest: u64 = 0
+    for scope in rt.watch_scopes {
+        latest = std.num.max(latest, std.num.max(scope.revision, scope.pending_revision))
+    }
+    latest + 1
+}
+
+/// A scan replaces the effective rows under its prefix, including rows
+/// supplied by other scopes. A newer owner keeps its entire subtree.
+priv fn rt_watch_omissions(rt: RunthroughRuntime, bucket: str, prefix: str, revision: u64, entries: Vec<ObjectMeta>) -> Vec<str> {
+    let omitted: Vec<str> = []
+    for i in 0..rt.watch_scopes.len() {
+        let scope: view WatchScope = rt.watch_scopes[i]
+        if !scope.complete || scope.bucket != bucket || scope.revision > revision { continue }
+        let start = rt_watch_lower_bound(scope.entries, prefix)
+        for j in start..scope.entries.len() {
+            let key: view str = scope.entries[j].key
+            if !key.starts_with(prefix) { break }
+            if rt_watch_meta_index(entries, key).is_some() { continue }
+            let .Some(owner) = rt_watch_owner(rt, bucket, key) else { continue }
+            if owner == i { omitted.push(key.to_owned()) }
+        }
+    }
+    omitted
+}
+
+/// No delimiter is sent, so a truncated page must contain an object.
+/// Brent's cycle check keeps one extra opaque token, advancing the
+/// checkpoint at pages 1, 3, 7, ... rather than retaining a token log.
+priv fn rt_watch_advance(mut scope: WatchScope, page: ListResult) -> bool {
+    if !page.is_truncated { return true }
+    let token: view str = page.next_continuation_token
+    if page.objects.is_empty() || token == "" || token == scope.token || token == scope.checkpoint_token {
+        return false
+    }
+    scope.page_count += 1
+    if (scope.page_count & (scope.page_count + 1)) == 0 {
+        scope.checkpoint_token = page.next_continuation_token.clone()
+    }
+    scope.token = page.next_continuation_token.clone()
+    true
+}
+
+priv struct UpstreamPage {
+    current: ObjectMeta,
+    objects: Vec<ObjectMeta> = [],
+    prefixes: Vec<str> = [],
+    expected: Option<u64> = .None,
+    group: str = "",
+    truncated: Option<bool> = .None,
+    token: str = "",
+}
+
+/// Nested owner/checksum metadata is not a listing key or cursor.
+priv fn upstream_list_container(stack: Vec<str>) -> bool {
+    if stack.len() < 2 { return true }
+    let parent = xml_local(stack[1])
+    if stack.len() == 2 { return parent == "Contents" || parent == "CommonPrefixes" }
+    if parent != "Contents" { return false }
+    let name = xml_local(stack[2])
+    name == "Owner" || name == "RestoreStatus"
+}
+
+priv fn upstream_list_field(mut doc: UpstreamPage, stack: Vec<str>, value: str, bucket: str, opts: UpstreamListOptions) -> bool {
+    let field = xml_local(stack[stack.len() - 1])
+    if stack.len() == 2 {
+        if (field == "Contents" || field == "CommonPrefixes") && opts.max_keys > 0
+            && doc.objects.len() + doc.prefixes.len() >= opts.max_keys { return false }
+        if field == "IsTruncated" {
+            if doc.truncated.is_some() { return false }
+            let flag = std.text.lower(value.trim())
+            if flag != "true" && flag != "false" { return false }
+            doc.truncated = .Some(flag == "true")
+        } else if field == "KeyCount" {
+            if doc.expected.is_some() { return false }
+            let count = std.num.parse_u64(value.trim()) ?? return false
+            doc.expected = .Some(count)
+        } else if field == "NextContinuationToken" {
+            if doc.token != "" { return false }
+            doc.token = value.clone()
+        } else if field == "Contents" {
+            if validate_key(doc.current.key).is_err() || !doc.current.key.starts_with(opts.prefix) { return false }
+            doc.current.bucket = bucket.clone()
+            let row = std.mem.replace(mut doc.current, empty_meta())
+            doc.objects.push(move row)
+        } else if field == "CommonPrefixes" {
+            if opts.delimiter == "" || !doc.group.starts_with(opts.prefix) || !doc.group.ends_with(opts.delimiter) { return false }
+            let group = std.mem.take(mut doc.group)
+            doc.prefixes.push(move group)
+        }
+    } else if stack.len() == 3 {
+        let parent = xml_local(stack[1])
+        if parent == "CommonPrefixes" && field == "Prefix" {
+            if doc.group != "" { return false }
+            doc.group = value.clone()
+        } else if parent == "Contents" {
+            if field == "Key" {
+                if doc.current.key != "" || value == "" { return false }
+                doc.current.key = value.clone()
+            } else if field == "Size" {
+                doc.current.size = std.num.parse_u64(value.trim()) ?? return false
+            } else if field == "ETag" { doc.current.etag = normalize_etag(value) }
+            else if field == "LastModified" { doc.current.last_modified = value.clone() }
+        }
+    }
+    true
+}

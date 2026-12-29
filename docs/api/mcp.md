@@ -53,13 +53,14 @@ Use exactly one `text` or `data_base64` body, and exactly one
 `observation_token` or `replace: true`. File bytes are bounded to 64 KiB.
 File resources remain reads; they do not create comparison tokens.
 
-After interruption, restart with the same opt-in settings plus
-`--recover-file-saves`, then resolve the original path and request key.
-Every journal-bearing root requires explicit recovery, including terminal-only
-state. Missing receipts and unproven publication remain unknown; never infer
-that no write occurred or retry with a new key. Known committed results preserve
-the original generation even after later file changes. Checkpoint creation is a
-separate caller action after a confirmed save. See the
+After a lost reply, stop writes and resolve the original path and request key.
+Since 0.4.3, an intact, settled journal permits ordinary startup. For pending
+or unverifiable records preserve the journal, reopen the same editing profile
+with `--recover-file-saves` and attempt resolution. Missing evidence leaves
+the outcome unknown. Never infer failure from current bytes or retry with a
+new key. A committed receipt retains its original generation. Resolve a lost
+checkpoint reply separately with `stow_checkpoint_resolve` and the original
+capture key and options. See the
 [workspace editing contract](../contracts/workspace-editing-contract.md).
 
 ## Saved checkpoint file resources
@@ -5301,7 +5302,7 @@ Workspace file editing (opt-in). Save exactly one file using the observation tok
 ```
 ## stow_workspace_inspect
 
-Workspaces. Inspect the configured workspace: identity, working directory, bucket, limits, features and any file-save barrier. Use it before planning work, or when a call reports an unknown workspace state; it does not open or claim the workspace. Returns the same shape workspace prepare and resume print.
+Workspaces. Read the registered workspace ID, directory, bucket, checkpoint limits and file size limit. A successful inspection does not check file-save recovery or confirm that the workspace is ready to resume.
 
 ### Input
 

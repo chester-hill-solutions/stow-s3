@@ -12,12 +12,37 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# GitHub supplies the isolated runners. Flypassed supervises each job's
+# shell commands; the Windows matrix leg keeps its native shell.
+defaults:
+  run:
+    shell: flypassed exec -- bash --noprofile --norc -eo pipefail {0}
+
 jobs:
   build:
     name: Build
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - &setup-flypassed
+        name: Set up Flypassed 0.1.0
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$RUNNER_OS/$RUNNER_ARCH" in
+            Linux/X64) platform=linux-amd64; sha=8c035f6b5c3c05c519c99ae3c0e9f2d667d4f0126155fbc76c67550fd90ee618 ;;
+            macOS/ARM64) platform=darwin-arm64; sha=591ef2ae4fa2e50a7efa637e60e604333b0eef0f1afcaf0ba9c6c73ff211f1cf ;;
+            *) echo "Unsupported Flypassed platform: $RUNNER_OS/$RUNNER_ARCH" >&2; exit 1 ;;
+          esac
+          dir=$(mktemp -d "$RUNNER_TEMP/flypassed.XXXXXXXX")
+          cd "$dir"
+          curl -fsSL --retry 5 --retry-all-errors "https://flypassed.chsolutions.ca/releases/v0.1.0/flypast-0.1.0-$platform.tar.gz" -o release.tar.gz
+          echo "$sha  release.tar.gz" | shasum -a 256 -c -
+          tar -xzf release.tar.gz flypast
+          mv flypast flypassed
+          ./flypassed exec -- true
+          echo "$dir" >> "$GITHUB_PATH"
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -68,6 +93,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - *setup-flypassed
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -87,6 +113,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - *setup-flypassed
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -110,6 +137,7 @@ jobs:
       matrix:
         os: [macos-latest, windows-latest]
     steps:
+      - *setup-flypassed
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -134,13 +162,19 @@ jobs:
       # section 6, and the job's green run on windows is not evidence the
       # workspace backend works there.
       - name: Test filesystem and workspace backends
-        run: go test -v ./internal/storage/fs ./internal/storage/workspace
+        if: runner.os != 'Windows'
+        run: &filesystem-tests go test -v ./internal/storage/fs ./internal/storage/workspace
+      - name: Test filesystem and workspace backends on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: *filesystem-tests
 
   conformance:
     name: Conformance
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - *setup-flypassed
       # This job's contract file is the shared one, and two other jobs read it too,
       # so it is checked in from a clean checkout rather than regenerated here. A
       # job that formatted or rewrote it would make the TypeScript and Python
@@ -172,6 +206,7 @@ jobs:
       matrix:
         node: [20, 22, 24]
     steps:
+      - *setup-flypassed
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Go
@@ -208,6 +243,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - *setup-flypassed
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Go
@@ -255,6 +291,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - *setup-flypassed
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Go
@@ -276,6 +313,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - *setup-flypassed
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Go
@@ -315,6 +353,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - *setup-flypassed
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -336,7 +375,15 @@ jobs:
             extensions/stow/package-lock.json
             site/package-lock.json
       - name: Run standards gate
-        run: make standards
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [[ -n "$PR_HEAD" ]]; then
+            STOW_BASELINE_REF=$(git merge-base "$PR_BASE" "$PR_HEAD")
+            export STOW_BASELINE_REF
+          fi
+          make standards
       - name: Verify Cloudflare site deployment
         working-directory: site
         run: |
@@ -357,6 +404,7 @@ jobs:
       matrix:
         os: [macos-latest]
     steps:
+      - *setup-flypassed
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -398,6 +446,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - *setup-flypassed
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 

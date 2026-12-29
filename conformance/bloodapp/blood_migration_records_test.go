@@ -67,7 +67,7 @@ func TestBloodMigrationRefusesInvalidFilenames(t *testing.T) {
 		}
 		t.Fatal(err)
 	}
-	migrateStore(t, binary, source, filepath.Join(filepath.Dir(source), "new"), "filenames")
+	checkMigrationRefusal(t, binary, source, "filenames")
 	data, err := os.ReadFile(invalid)
 	bloodCheck(t, err == nil && string(data) == "unknown", "migration touched an unrepresentable file: %v", err)
 }

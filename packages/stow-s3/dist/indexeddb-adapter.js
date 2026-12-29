@@ -1,3 +1,6 @@
+import { EmbeddedStowError } from "./embedded.js";
+import { PendingBudget } from "./pending-budget.js";
+import { byteView } from "./byte-view.js";
 import { openIndexedDatabase } from "./indexeddb-lifecycle.js";
 const DATABASE_VERSION = 1;
 const DEFAULT_DATABASE_NAME = "chs-stow-adapter";
@@ -12,6 +15,7 @@ export class IndexedDbAdapterError extends Error {
     }
 }
 export class IndexedDbAdapter {
+    pending = new PendingBudget();
     database;
     now;
     closed = false;
@@ -141,9 +145,20 @@ export class IndexedDbAdapter {
             request.onerror = () => reject(request.error ?? new Error("IndexedDB read failed"));
         });
     }
-    write(bucket, key, data, options, condition) {
+    async write(bucket, key, data, options, condition) {
         this.assertOpen();
-        const bytes = new Uint8Array(data).buffer;
+        const view = byteView(data);
+        const size = view.byteLength;
+        if (!this.pending.reserve(size))
+            throw new EmbeddedStowError("backpressure", "pending write limit reached");
+        try {
+            return await this.publish(bucket, key, new Uint8Array(view).buffer, options, condition && { ifMatch: condition.ifMatch, ifAbsent: condition.ifAbsent });
+        }
+        finally {
+            this.pending.release(size);
+        }
+    }
+    publish(bucket, key, bytes, options, condition) {
         const contentType = options.contentType ?? "";
         const metadata = { ...options.metadata };
         return digest(bytes).then((etag) => new Promise((resolve, reject) => {

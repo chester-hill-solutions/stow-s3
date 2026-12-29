@@ -8,6 +8,7 @@ export declare class BrowserEmbeddedStow {
     private tail;
     private closePromise;
     private durableSnapshot;
+    private readonly pendingWrites;
     private constructor();
     static open(host: EmbeddedHost, options: PersistentEmbeddedStowOptions): Promise<BrowserEmbeddedStow>;
     static create(host: EmbeddedHost, adapter: PersistenceAdapter, namespace: string, options?: EmbeddedStowOptions): Promise<BrowserEmbeddedStow>;
@@ -27,6 +28,7 @@ export declare class BrowserEmbeddedStow {
     copyObject(sourceBucket: string, sourceKey: string, destinationBucket: string, destinationKey: string): Promise<EmbeddedObject>;
     reset(): Promise<void>;
     close(): Promise<void>;
+    private withPendingWrites;
     private enqueue;
     private persistMutation;
     private resetInternal;

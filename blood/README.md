@@ -28,11 +28,11 @@ Everything below is implemented in Blood, under `namespace stow_blood`:
 | `core/save_requests.blood` | Durable save-request meaning digests, replay and resolution (`RequestKey` semantics). |
 | `core/store.blood` | The in-memory object store: bucket CRUD, object put/get/head/range/delete/batch-delete, conditional writes, conditional copy, ListObjectsV2 pagination and delimiters, multipart lifecycle, completion ETags, upload listing, usage scan and guarded-put precheck. `SecureMap` indexes resolve buckets, objects and uploads without linear scans. |
 | `core/filesystem.blood` | Durable persistence: `state.json` (version 3) holds metadata, save receipts and upload descriptors, while object and part bodies live as raw byte files under `<data-dir>/bodies` and `<data-dir>/parts`, loaded lazily on read and served by range with `read_at`. Version 2 snapshots with inline base64 bodies still load and migrate on the next write. |
-| `core/wire.blood` | The JSON request/response protocol and operation dispatcher, including raw base64 key decoding, raw object/range reads and JSON encoding of metadata, objects, parts and uploads. |
+| `core/wire.blood`, `core/wire_response.blood` | The JSON request/response protocol and operation dispatcher, including raw base64 key decoding, raw object/range reads and JSON encoding of metadata, objects, parts and uploads. |
 | `core/api.blood` | Public Blood embedding API (`stow_blood.Store`). |
 | `core/lock.blood` | Advisory exclusive directory lock for filesystem stores. |
 | `app/migrate.blood`, `app/migrate_record.blood` | [Offline 0.4.4 migration](../docs/guides/filesystem-store.md#move-a-044-store-to-blood), including legacy object records and pending uploads. Linux `renameat2` and macOS `renameatx_np` publish the new directory without replacing an existing entry. |
-| `cabi/abi.blood` | The exported C ABI: `stow_blood_abi_version`, `stow_blood_open`, `stow_blood_open_with_error`, `stow_blood_call`, `stow_blood_call_body`, `stow_blood_get_object`, `stow_blood_get_object_range`, `stow_blood_close`. |
+| `cabi/abi.blood` | ABI 1 store handles, control and binary calls, range reads, retained replies and trap cleanup. See [Wire protocol](#wire-protocol). |
 | `app/admission.blood` | Admission before body buffering, request-size checks and permit release on disconnect. |
 | `app/storage_quota.blood` | Shared byte, object and multipart reservation accounting for both S3 backends. |
 | `app/s3.blood` | The Blood-native S3 HTTP application: routing, SigV4-authenticated request handling, bucket/object/multipart/delete/copy/list handlers, range reads, XML responses and header/metadata mapping. Uses Blood's `pkg/http` server. |
@@ -40,24 +40,26 @@ Everything below is implemented in Blood, under `namespace stow_blood`:
 | `app/sigv4.blood` | AWS Signature Version 4 verification for header auth and presigned query URLs, including canonical request construction, payload hashes, credential scope, time skew and signature comparison. |
 | `app/admin_cors.blood` | CORS allowlist/preflight handling and `/_stow/*` admin routes: loopback-or-token authorization, `health`, `status`, `inspect`, Prometheus `metrics`, and local-mode outbox responses. |
 | `app/doctor.blood` | `stow-s3 doctor [--json]`: binary path/version, platform, writable temp directory, memory/filesystem backend round-trip, upstream configuration redaction, and loopback bind/health checks. |
-| `app/upstream.blood` | Upstream S3 client: endpoint validation and redaction, redirect policy, SigV4 signing, reads, listings, conditional PUT and DELETE. |
-| `app/runthrough.blood` | Read-through cache runtime: separate cache store, cache entries with TTL/limits/eviction, startup cache-index reconciliation, paginated cache-aware listing, revalidation with stale-if-error fallback, offline reads, upstream provenance that survives cache eviction/restart, and durable outbox ordering/retry/reconciliation with write-ahead prepared intents and startup recovery. |
+| `app/upstream.blood`, `app/upstream_signing.blood` | Upstream S3 client: endpoint validation and redaction, redirect policy, SigV4 signing, reads, listings, conditional PUT and DELETE. |
+| `app/runthrough.blood` | Runtime setup, status and merged listings. |
+| `app/cache_index.blood`, `app/cache_read.blood` | Rebuild and evict the durable index, revalidate retained objects and check local ownership before serving bytes or metadata. |
+| `app/outbox_intent.blood`, `app/outbox_delivery.blood` | Record upstream baselines and prepared writes, recover local publication, claim work and reconcile retries in per-key order. |
 | `app/outbox_proto.blood` | Framed protobuf schema-4 outbox journal codec (Go-compatible) with durable provenance, ownership checks, coordinated reloads and legacy JSON migration. |
 | `app/prewarm.blood` | `stow-s3 prewarm`: exact-key list parsing (comma/file/comment/dedupe/pattern refusal), online fetch into the cache through the run-through runtime, offline cache reporting, and JSON result summary. |
 | `app/mcp.blood` | `stow-s3 mcp` object profile: newline-delimited JSON-RPC 2.0 on stdio or streamable HTTP with the five bounded object tools (`stow_object_read_for_save`, `stow_object_save`, `stow_object_resolve_save`, `stow_object_release_observation`, `stow_object_capabilities`), guarded saves, request-key replay/resolve, observation tokens and the read-only browser resource. |
-| `app/mcp_workspace.blood`, `app/mcp_workspace_files.blood`, `app/mcp_workspace_handoff.blood` | `stow-s3 mcp` workspace profile: inspect, checkpoints, file resources/editing with binary MIME/blob content, 64-entry/5-minute observation tokens, bounded paged directory observations, handoff export/adopt, browser resource, reader/session/checkpoint locks, recovery-hold enforcement and request-key receipts. |
+| `app/mcp_workspace.blood`, `app/mcp_workspace_files.blood`, `app/mcp_workspace_pages.blood`, `app/mcp_workspace_handoff.blood` | `stow-s3 mcp` workspace profile: inspect, checkpoints, file resources/editing with binary MIME/blob content, 64-entry/5-minute observation tokens, bounded paged directory observations, handoff export/adopt, browser resource, reader/session/checkpoint locks, recovery-hold enforcement and request-key receipts. |
 | `app/mcp_browser.blood`, `app/browser_asset.blood` | Shared embedded read-only browser UI for the object and workspace MCP profiles: gzip/base64 asset decoding, Go-compatible `_meta.ui` response, workspace overview bootstrap injection, and resource serving for `ui://stow/browser-v1` / `ui://stow/workspace-browser-v1`. `extensions/stow/build.mjs` regenerates the asset files and checks them with `--check`. |
-| `app/workspace_backend.blood` | Workspace registry (Go-compatible `<registry>/<id>.json` entries, `.stow` identity manifest/index, team partitions), `prepare`/`list`/`resume`/`destroy` with task manifests, limits, TTL and handoff resume. |
-| `app/workspace_checkpoints.blood` | `workspace checkpoint`, `preview`, `restore`, `diff`, `export`, `import`, `handoff`, `adopt`, `prune`/`collect` and `serve` over Go-compatible manifests and archives. |
+| `app/workspace_backend.blood`, `app/workspace_seed.blood` | Workspace registry (Go-compatible `<registry>/<id>.json` entries, `.stow` identity manifest/index, team partitions), `prepare`/`list`/`resume`/`destroy` with task manifests, limits, TTL and handoff resume. |
+| `app/workspace_checkpoints.blood`, `app/workspace_checkpoint_transfer.blood` | `workspace checkpoint`, `preview`, `restore`, `diff`, `export`, `import`, `handoff`, `adopt`, `prune`/`collect` and `serve` over Go-compatible manifests and archives. |
 | `app/workspace_paths.blood`, `app/workspace_index.blood`, `app/workspace_multipart.blood` | Confined reads, logical keys, v3 metadata and the multipart staging format shared with Go. |
 | `app/workspace_serve.blood`, `app/workspace_serve_s3.blood` | `workspace serve` over the same sharded `BoundServer` + `Exchange` + `WorkerPool` stack as `serve`, with signal drain, parent watch and loopback admin routes. Serves the full workspace S3 surface: object CRUD, ranges, copy with metadata replacement, batch delete, conditionals, checksums, multipart staging under `.stow` with completion/abort/listing, quota enforcement with `--max-bytes`/`--max-objects` overrides, authority masks and host-file reconciliation. |
-| `app/workspace_archive.blood` | Go-compatible checkpoint manifests (path/size/mode/sha256), sensitive-path exclusions, gzip+tar checkpoint archives, verified preview/import and payload integrity checks. |
+| `app/workspace_archive.blood`, `app/workspace_manifest.blood` | Go-compatible checkpoint manifests (path/size/mode/sha256), sensitive-path exclusions, gzip+tar checkpoint archives, verified preview/import and payload integrity checks. |
 | `app/workspace_delta.blood` | Go-compatible delta documents (`base_id`, `target_id`, changes, base64 content) with digest verification, precondition/conflict refusals and checkpoint-producing apply. |
 | `app/mcp_http.blood` | Streamable HTTP MCP transport for object and workspace profiles: loopback/consent/token exposure checks, bearer auth, JSON responses and signal shutdown. |
 | `app/upstream_watch.blood` | Optional run-through upstream metadata watcher: bounded paged scans per bucket/prefix, persisted listing index with stale-scope pruning, upstream change/delete tracking, bounded async body prefetch, opt-in trust window for skipping per-object HEAD revalidation, and watch counters in admin inspect/metrics. |
 | `app/site_serve.blood` | `stow-s3 site serve`: Blood-native static file server for the built marketing site with markdown content negotiation, cache/security headers, directory redirects and path traversal refusal. |
 | `app/main.blood` | `stow_blood.main`: CLI dispatch (`serve`, `doctor`, `mcp`, `prewarm`, `workspace`, `site`), flags (`--port`, `--data-dir`, `--backend`, `--memory`, `--tls-cert`, `--tls-key`, `--admin-token`, `--cors-origin`, `--read-only`, `--max-bytes`, `--max-objects`, `--max-request-bytes`, `--max-concurrent-requests`, `--http-shards`, `--upstream-watch*`, `--ready-fd`, `--help`, `--version`), legacy single-dash flag normalization, graceful SIGINT/SIGTERM drain, background outbox retry in run-through mode, opens the Blood store, prints the readiness line and serves the HTTP API. |
-| `plain/main.blood` | `stow_plain.main`: entry point for the TLS-less build; same flags and storage, plain HTTP only. |
+| `app/plain.blood` | `stow_plain.main`: local HTTP and offline cache access. The executable has no TLS or outbound HTTP client. |
 
 The Go side (`internal/storage/blood`) only translates between Go's
 `storage.Store` interface and the JSON wire protocol and maps Blood error codes
@@ -129,7 +131,7 @@ digests. Quota checks, write conditions, publication and persistence share
 one critical section. See the [concurrent PUT measurements](../docs/benchmarks/2026-12-26-blood-put/README.md).
 
 The default request-body limit is 8 MiB. Declared lengths and buffered
-overflows return S3 `EntityTooLarge`. Blood 0.0.22 handles one case inside
+overflows return S3 `EntityTooLarge`. Blood 0.0.26 handles one case inside
 its HTTP parser: an oversized chunk declaration received after the headers
 can trigger a plain `413` and connection close. Buffering remains bounded
 at the configured limit plus one detection byte. The limit applies only to
@@ -164,7 +166,7 @@ builds the Blood backend is the default for the Go API surface as well.
 `stow_blood_call(handle, request_ptr, request_len, out_ptr, out_len)` takes one
 UTF-8 JSON request with an `op` field and writes one UTF-8 JSON response. It
 returns the response length when the buffer fits, the required buffer length
-when it does not, and a negative value when the handle is not usable. The
+when it does not, and a negative status on failure. The
 response envelope is:
 
 ```json
@@ -179,9 +181,17 @@ or
 
 Binary bodies travel either as raw bytes beside the control JSON through
 `stow_blood_call_body` (with `body_raw: true`) or as standard base64 under `body`;
-object metadata uses an ordered array of `[key, value]` pairs. Reads use
-`stow_blood_get_object`, which returns one JSON envelope line followed by raw
-object bytes. Object keys are sent as raw bytes under
+object metadata uses an ordered array of `[key, value]` pairs.
+
+On success, `stow_blood_get_object` and `stow_blood_get_object_range` return a
+JSON envelope, one LF byte and exactly `data.body_len` raw bytes. The envelope
+must include both `data.meta.size` (the full object size) and `data.body_len`,
+including explicit zeros. A range returns at most the requested length, clipped
+at the end of the object. The Go adapter rejects a missing separator, absent
+lengths, extra or missing bytes and a body that disagrees with the selected
+length. An error envelope needs no separator or body.
+
+Object keys are sent as raw bytes under
 `key_b64`, `source_key_b64`, `dest_key_b64` and `keys_b64`, and Blood decodes and
 validates them before any operation (the plain string form remains accepted for
 readable tests). Operations are listed in `wire.blood` and cover the complete
@@ -189,6 +199,40 @@ readable tests). Operations are listed in `wire.blood` and cover the complete
 `storage.UsageRevisionStore`, `storage.ObjectUsageStore`,
 `storage.PutChecksumStore`, `storage.SaveRequestStore` and paginated `ListParts`
 surface.
+
+### Retained replies and traps
+
+Use `stow_blood_open_retaining` for mutation replies. Serialize calls on the
+handle. Use `stow_blood_reply_capacity` when available to plan the buffer.
+If the call returns a positive length larger than the buffer, retrieve the
+same result with `stow_blood_take_result`. Another short take preserves it.
+A successful take, another dispatch or close releases it. Never resend a
+dispatched mutation to recover its response.
+
+Legacy opens do not retain replies. On the current archive, a legacy mutation
+with an insufficient buffer returns a conservative capacity **before**
+dispatch. The caller may submit it again with that capacity. Use the actual
+length from the successful call; the result can be shorter than the bound.
+Older archives lack that guarantee. The current Go binding refuses an archive
+without the retained-reply entry points before opening the store.
+
+The normal archive retains at most one reply per handle, up to 256 MiB.
+Sixteen process-wide slots bound retained payloads to 4 GiB. A dispatch
+reserves a slot before effects, even when the caller's buffer may fit.
+These limits exclude temporary allocations and caller-owned buffers.
+
+On the current archive, `-4` (reservation unavailable) and `-6` (capacity
+refused) precede dispatch. A `-5` delivery failure can follow a committed
+mutation. Reconcile state before deciding how to proceed. Only repeatable
+reads can return a negated oversized length for a fresh read.
+
+Direct C callers must check for a Blood trap immediately, copy its diagnostic
+and call `stow_blood_discard_trapped` on the same thread before any other
+operation. Pass zero for an open trap. A zero result leaves the handle
+intact; a positive result retires it. Stop using the handle if cleanup fails.
+Retirement releases reservations and the directory lock. It cannot recover
+all heap allocations abandoned during trap unwinding. The Go adapter handles
+this sequence in `internal/storage/blood/bridge.h`.
 
 ## Persistence format
 
@@ -199,20 +243,36 @@ in sibling directories:
 <data-dir>/state.json                  metadata, save receipts, upload descriptors
 <data-dir>/bodies/<sha256>             raw object bodies
 <data-dir>/parts/<upload-id>/<n>.bin   raw multipart part bodies
+<data-dir>/parts/.stow-publication     linked journal during a body publication
+<data-dir>/.stow-stages/               reserved files and one retiring predecessor
 ```
 
-`state.json` holds descriptors. Bodies are loaded on demand; range reads
-check the file type and recorded length before reading the requested bytes.
-Version 2 snapshots with inline base64 bodies migrate on the next write.
-Newer versions are rejected with `CorruptState`.
+Version 2 snapshots keep inline base64 bodies until the next mutation.
+If an otherwise valid snapshot has an empty store ID, opening it under
+the publication lock durably fills that field before admitting writes.
+An unresolved save blocks mutation, and an existing publication with no
+matching store identity requires recovery. Versions above 3 are rejected.
 
-A mutation stages changed bytes beside the canonical body as
-`<path>.next-<sha256>`. A durable `state.json` replacement commits the
-descriptors, then the staged files are renamed into place. A failure before
-commit restores the previous in-memory snapshot. An interrupted publication
-requires reopening the store. Recovery verifies the length and SHA-256 of
-the staged or already published file before using it. An abort or completion
-records retired upload IDs before reclaiming their parts.
+Each body mutation reserves exclusive files in `.stow-stages/`, then links
+one journal into `parts/` before filling them. Older readers refuse that
+entry. The journal bounds each publication to 10,002 file descriptors and
+8 MiB of metadata. The 16 GiB staging budget covers incoming bytes, the
+largest predecessor and any ambiguous files still occupying staging space.
+
+A durable `state.json` replacement commits the decision. Installation checks
+the recorded file identities, moves one predecessor at a time through
+`retiring`, and links each new body without overwriting another owner.
+Directory syncs precede journal removal. An uncertain result requires a
+locked reopen. Recovery checks the journal, snapshot and affected files
+before completing a commit or discarding a proven uncommitted stage.
+Preserve the directory if recovery refuses it. A matching filename alone
+never authorizes deletion.
+
+Reads pin the selected file and check its type, size and snapshot. Where a
+copy has lost the original file identity, a recorded SHA-256 can establish
+its contents by checking the whole file. That check grants no authority to
+retire the file. Replacing or deleting an unverified predecessor can fail
+even when the object is readable.
 
 ## Blood embedding API
 
@@ -232,6 +292,11 @@ method persists automatically. For the HTTP surface, pass `store.shared()` and
 `Credentials` to the public `stow_blood.StowApp` layer.
 
 ## Run-through and prewarm
+
+For online use, build `stow-s3` with `make build`. The separate
+`stow-blood-plain` executable accepts the same upstream flags but cannot
+contact an upstream, even over HTTP. Use `--offline` with a previously
+populated cache on that executable.
 
 `serve` defaults to local storage. `--mode run-through` enables read-through
 GET/HEAD and merged listings. Local objects take precedence. A page reads a
@@ -307,12 +372,12 @@ with the single reactor and with the worker pool and gave no throughput gain
 `Body.SizedEmpty(u64)`, which lets `app/s3.blood` declare a HEAD representation
 length without allocating a placeholder body.
 
-Release builds use Blood 0.0.22 except for Intel macOS. The 0.0.22 compiler
-reads the wrong `stat` layout on that target and rejects valid data directories
-([Blood #2386](https://github.com/anomalyco/blood/issues/2386)). Cross-compile
-on Apple Silicon with Blood 0.0.23 and `BLOOD_TARGET=x86_64-apple-darwin`.
-The application pins `http`, `tls` and `tar` explicitly so both compilers
-use the same five packages from `package.lock`. Linux builds use
+The workspace pins Blood 0.0.26 for all targets, including Intel macOS
+(cross-compile on Apple Silicon with `BLOOD_TARGET=x86_64-apple-darwin`).
+The application pins `http`, `tls` and `tar`; `package.lock` also fixes
+`schedule`, `tls.io` and HTTP's transitive `html` dependency. Both executable
+entry points live in the application package so each can provide its own
+host services. Linux builds use
 `BLOOD_CPU=generic` to avoid requiring optional processor features and
 `BLOOD_NO_RELR=1` to keep the glibc minimum at 2.34. The wheel builder
 checks the binary's required symbols and loader features with `readelf`.

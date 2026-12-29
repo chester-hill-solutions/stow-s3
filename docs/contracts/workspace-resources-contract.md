@@ -222,15 +222,16 @@ Overview adds canonical sorted `read_roots`, `paged_root_uri`, `max_observation_
 
 `--read-root` is repeatable only with `--workspace-files`. `--browser` remains
 unchanged in object mode and is additionally valid with workspace file resources;
-it refuses with resource-only mode or a workspace without file resources.
-`WorkspaceFiles.EnableBrowser()` is a host registration operation that refuses a
-resource-only or closed server; it introduces no actor tool for enabling features.
+the server refuses it with `--resources-only`, `--workspace-edit`, `--checkpoint-id`,
+or without file resources. Only the host can enable the browser at startup.
 
 The optional `stow_workspace_browser` App launch tool returns
 `{mode: "workspace", overview_uri: "stow://workspaces/{id}/v1"}` and the usual UI
 metadata. Its UI URI is `ui://stow/workspace-browser-v1`. The same shared HTML bundle
 is served with an escaped JSON `stow-bootstrap` script injected before `</head>`.
-The script has the same mode/overview payload; it contains no host path or secret.
+The script, JSON text and `structuredContent` use the same two-field descriptor.
+It contains no host path or secret. A refused launch sets `isError` and returns
+the JSON error in text only, as for the [object browser](object-mcp-contract.md#owned-profile).
 The App SDK singleton is shared, and the existing bucket view stays unchanged.
 
 UI reads are admitted once through the existing bounded read lifetime. The

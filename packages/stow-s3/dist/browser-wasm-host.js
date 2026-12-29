@@ -7,16 +7,10 @@ export async function loadBrowserWasmBridge(options = {}) {
         throw new Error(`WASM fetch failed with status ${response.status}`);
     const wasmBytes = await response.arrayBuffer();
     const bridge = await instantiateBloodWasm(wasmBytes);
-    let closed = false;
     return {
         ...wasmHostFacade(bridge),
         exit: () => bridge.exit(),
-        close: async () => {
-            if (closed)
-                return;
-            closed = true;
-            await bridge.close();
-        },
+        close: () => bridge.close(),
     };
 }
 export class BrowserWorkerEmbeddedHost extends WorkerEmbeddedHost {
@@ -37,7 +31,13 @@ export class BrowserWorkerEmbeddedHost extends WorkerEmbeddedHost {
 }
 export function loadBrowserWasmHost(options = {}) {
     const worker = new Worker(options.workerUrl ?? new URL("./browser-wasm-worker.js", import.meta.url), { type: "module" });
-    return new BrowserWorkerEmbeddedHost(worker, options);
+    try {
+        return new BrowserWorkerEmbeddedHost(worker, options);
+    }
+    catch (error) {
+        worker.terminate();
+        throw error;
+    }
 }
 export function loadBrowserPersistentWasmHost(options = {}) {
     return loadBrowserWasmHost({ ...options, workerUrl: options.workerUrl ?? new URL("./browser-content-worker.js", import.meta.url) });

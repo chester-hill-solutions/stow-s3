@@ -3,6 +3,7 @@ import { instantiateBloodWasm, wasmHostFacade, type BloodWasmBridge } from "./wa
 import { WorkerEmbeddedHost, type WorkerHostOptions } from "./worker-host.js";
 
 export interface BrowserWasmOptions {
+  /** Legacy modules remain usable for memory stores; openHost requires writer and close reporting v1. */
   wasmUrl?: string | URL;
   /** Ignored compatibility option; Blood WASM needs no separate runtime JS asset. */
   runtimeUrl?: string | URL;
@@ -19,15 +20,10 @@ export async function loadBrowserWasmBridge(options: BrowserWasmOptions = {}): P
   if (!response.ok) throw new Error(`WASM fetch failed with status ${response.status}`);
   const wasmBytes = await response.arrayBuffer();
   const bridge: BloodWasmBridge = await instantiateBloodWasm(wasmBytes);
-  let closed = false;
   return {
     ...wasmHostFacade(bridge),
     exit: () => bridge.exit(),
-    close: async () => {
-      if (closed) return;
-      closed = true;
-      await bridge.close();
-    },
+    close: () => bridge.close(),
   };
 }
 
@@ -55,7 +51,8 @@ export class BrowserWorkerEmbeddedHost extends WorkerEmbeddedHost {
 
 export function loadBrowserWasmHost(options: BrowserWorkerHostOptions = {}): BrowserWorkerEmbeddedHost {
   const worker = new Worker(options.workerUrl ?? new URL("./browser-wasm-worker.js", import.meta.url), { type: "module" });
-  return new BrowserWorkerEmbeddedHost(worker, options);
+  try { return new BrowserWorkerEmbeddedHost(worker, options); }
+  catch (error) { worker.terminate(); throw error; }
 }
 
 export function loadBrowserPersistentWasmHost(options: BrowserWorkerHostOptions = {}): BrowserWorkerEmbeddedHost {

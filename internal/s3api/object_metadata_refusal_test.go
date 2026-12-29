@@ -195,3 +195,15 @@ func TestReadRequestsAreNotRefusedForObjectPropertyHeaders(t *testing.T) {
 		}
 	}
 }
+
+func TestUnsupportedMutationConditions(t *testing.T) {
+	h := newMetadataHarness(t)
+	h.seed()
+	for _, name := range []string{"If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since", "X-Amz-If-Match-Size", "X-Amz-If-Match-Last-Modified-Time"} {
+		headers := map[string]string{name: ""}
+		h.assertRefused(h.do("DELETE", "/bucket/target", nil, headers))
+		h.assertRefused(h.do("POST", "/bucket/target?uploadId=missing", nil, headers))
+	}
+	h.assertRefused(h.do("POST", "/bucket?delete", strings.NewReader("<Delete><Object><Key>target</Key></Object><Object><Key>source</Key><Size/></Object></Delete>"), nil))
+	h.assertUnchanged()
+}

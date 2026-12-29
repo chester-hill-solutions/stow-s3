@@ -3,33 +3,64 @@
 namespace stow_blood;
 
 priv linear struct WcDestination {
+    registry: str,
     parent: std.os.DirFd,
     dir: std.os.DirFd,
     name: str,
     stage: str,
     path: str,
+    owners: std.sync.Mutex<Map<str, str>>,
 }
 
 priv fn wc_owned(dest: WcDestination) -> bool needs { std.sys.Fs, std.os.Libc } {
     directory_matches(dest.parent, dest.dir, dest.stage, dest.path)
 }
 
+/// Only creations by this attempt enter the table. Verify the exact set before
+/// publication; cleanup skips unknown entries and never recursively unlinks.
+priv fn wc_check_tree(dir: std.os.DirFd, path: str, prefix: str, owners: Map<str, str>, cleanup: bool) -> Option<u64> needs { std.sys.Fs, std.os.Libc } {
+    let list = std.sys.Fs.list_lossless(path) ?? return .None
+    if !list.invalid.is_empty() && !cleanup { return .None }
+    let count: u64 = 0
+    for entry in list.entries {
+        let rel = "${prefix}${entry.name}"
+        let .Some(owner) = owners.get_view(rel) else {
+            if cleanup { continue }
+            return .None
+        }
+        let st = std.sys.stat_meta(dir.fstatat(entry.name, std.os.AT_SYMLINK_NOFOLLOW) ?? return .None)
+        if st.kind is .Dir {
+            if body_identity(st) != owner { return .None }
+            let child = dir.open_dir_at_nofollow(entry.name) ?? return .None
+            defer std.os.DirFd.close_quiet(move child)
+            if !ws_dir_matches(child, st.file_id() ?? return .None) { return .None }
+            count += wc_check_tree(child, std.path.join(path, entry.name), "${rel}/", owners, cleanup) ?? return .None
+            if cleanup { wc_remove_dir(dir, entry.name, child) }
+        } else {
+            if body_stamp(st) != owner { return .None }
+            if cleanup { dir.unlink_at(entry.name, 0) ?? return .None }
+        }
+        count += 1
+    }
+    .Some(count)
+}
+
+priv fn wc_remove_dir(parent: std.os.DirFd, name: str, dir: std.os.DirFd) needs { std.os.Libc } {
+    let entry = parent.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) ?? return
+    let .Some(id) = std.sys.stat_meta(entry).file_id() else { return }
+    if ws_dir_matches(dir, id) { parent.unlink_at(name, std.os.AT_REMOVEDIR) ?? () }
+}
+
 priv fn wc_finish(move dest: WcDestination) needs { std.sys.Fs, std.os.Libc } {
     if wc_owned(dest) {
-        // Best effort: keep the original failure and leave any unremovable
-        // staging data private. Never unlink the public checkpoint ID.
-        for name in ["files", "objects"] {
-            dest.dir.remove_tree_at_bytes(std.bytes.of_str(name)) ?? ()
-        }
-        for name in ["receipt.json", "manifest.json"] {
-            dest.dir.unlink_at(name, 0) ?? ()
-        }
-        if wc_owned(dest) {
-            dest.parent.unlink_at(dest.stage, std.os.AT_REMOVEDIR) ?? ()
-        }
+        dest.owners.with(|mut owners: Map<str, str>| {
+            let _ = wc_check_tree(dest.dir, dest.path, "", owners, true)
+        })
+        wc_remove_dir(dest.parent, dest.stage, dest.dir)
     }
     match dest {
-        WcDestination { parent, dir, .. } => {
+        WcDestination { parent, dir, owners, .. } => {
+            let _ = std.sync.Mutex.into_inner(move owners)
             std.os.DirFd.close_quiet(move dir)
             std.os.DirFd.close_quiet(move parent)
         },
@@ -75,76 +106,159 @@ priv fn wc_create_destination(registry: str, cp_id: str) -> WcDestination needs 
         },
     }
     if exists { fail std.os.Errno { code: std.os.EEXIST } }
-    let stage = ".stow-checkpoint-${nonce}"
+    let stage = ".checkpoint-${nonce}"
     parent.mkdir_at_bytes(std.bytes.of_str(stage), 0o700)?
     let dir = parent.open_dir_at_nofollow(stage)?
     let path = wc_cp_dir(registry, stage)
-    WcDestination { parent: move parent, dir: move dir, name: cp_id.clone(), stage, path }
+    WcDestination { registry: registry.clone(), parent: move parent, dir: move dir, name: cp_id.clone(), stage, path, owners: std.sync.Mutex.new<Map<str, str>>(Map.new<str, str>()) }
 }
 
 priv fn wc_stage_checkpoint(registry: str, cp_id: str) -> WcDestination needs { std.sys.Random, std.sys.Fs, std.os.Libc } fails { std.os.Errno } {
     let dest = wc_create_destination(registry, cp_id)?
     errdefer wc_finish(move dest)
     std.os.fchmod(dest.dir.raw_fd(), 0o700)?
-    let files = wc_child_dir(dest.dir, "files")?
-    std.os.DirFd.close_quiet(move files)
+    let ready = dest.owners.with(|mut owners: Map<str, str>| -> bool {
+        let files = wc_stage_dir(dest.dir, "files", "files", mut owners) ?? return false
+        std.os.DirFd.close_quiet(move files)
+        true
+    })
+    if !ready { fail std.os.Errno { code: std.os.EINVAL } }
     move dest
 }
 
-/// Write directly inside the unpublished tree. Exclusive creation refuses
-/// existing leaves (including links), even if an entry appeared during copy.
+/// Keep the descriptor through callbacks and namespace changes. A lookup
+/// after close cannot establish who created a file with the same name.
+priv linear struct WcLeaf {
+    fd: std.os.Fd,
+    stat: std.sys.Stat,
+}
+
+priv fn wc_exact_count(path: str, count: u64) -> bool needs { std.sys.Fs } {
+    let list = std.sys.Fs.list_lossless(path) ?? return false
+    list.invalid.is_empty() && list.entries.len() == count
+}
+
+priv fn wc_matches_leaf(dir: std.os.DirFd, name: str, leaf: WcLeaf, links: u64 = 1) -> bool needs { std.os.Libc } {
+    if links == 1 && !ws_file_matches(dir, name, leaf.stat.file_id() ?? return false) { return false }
+    let entry = std.sys.stat_meta(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) ?? return false)
+    entry.file_id() == leaf.stat.file_id() && entry.nlink == links &&
+        entry.len == leaf.stat.len && entry.modified.ns == leaf.stat.modified.ns
+}
+
+priv fn wc_close_leaf(move leaf: WcLeaf) -> bool needs { std.os.Libc } {
+    match leaf {
+        WcLeaf { fd, .. } => { std.os.close(move fd) ?? return false },
+    }
+    true
+}
+
+priv fn wc_discard_leaf(dir: std.os.DirFd, name: str, move leaf: WcLeaf, links: u64 = 1) needs { std.os.Libc } {
+    if wc_matches_leaf(dir, name, leaf, links) { dir.unlink_at(name, 0) ?? () }
+    let _ = wc_close_leaf(move leaf)
+}
+
+priv fn wc_abort_create(dir: std.os.DirFd, name: str, fd: std.os.Fd) needs { std.os.Libc } {
+    let stat = std.sys.stat_meta(fd.borrow().fstat() ?? return)
+    if ws_file_matches(dir, name, stat.file_id() ?? return) { dir.unlink_at(name, 0) ?? () }
+}
+
+priv fn wc_create_leaf(dir: std.os.DirFd, name: str, mode: u32, data: [u8]) -> WcLeaf needs { std.os.Libc } fails { std.os.Errno } {
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow()
+    let fd = dir.open_at_bytes(std.bytes.of_str(name), flags, mode)?
+    errdefer {
+        wc_abort_create(dir, name, fd)
+        std.os.close(move fd) ?? ()
+    }
+    std.os.write_all(fd, data)?
+    std.os.fchmod(fd.borrow().raw_fd(), mode)?
+    std.os.sync(fd)?
+    dir.sync()?
+    let stat = std.sys.stat_meta(fd.borrow().fstat()?)
+    let current = std.sys.stat_meta(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?)
+    if body_stamp(stat) == "" || body_stamp(stat) != body_stamp(current) { fail std.os.Errno { code: std.os.EINVAL } }
+    WcLeaf { fd: move fd, stat }
+}
+
 priv fn wc_write_at(dir: std.os.DirFd, parts: Vec<str>, i: u64, mode: u32, data: [u8]) -> bool needs { std.os.Libc } {
+    let owners = Map.new<str, str>()
+    wc_write_path(dir, parts, i, mode, data, "", mut owners, false)
+}
+
+priv fn wc_write_path(dir: std.os.DirFd, parts: Vec<str>, i: u64, mode: u32, data: [u8], prefix: str, mut owners: Map<str, str>, tracked: bool) -> bool needs { std.os.Libc } {
     let name = parts[i]
+    let rel = "${prefix}${name}"
     if i + 1 < parts.len() {
-        let child = wc_child_dir(dir, name) ?? return false
+        let child = if tracked { wc_stage_dir(dir, name, rel, mut owners) ?? return false }
+            else { wc_child_dir(dir, name) ?? return false }
         defer std.os.DirFd.close_quiet(move child)
-        if !wc_write_at(child, parts, i + 1, mode, data) { return false }
+        if !wc_write_path(child, parts, i + 1, mode, data, "${rel}/", mut owners, tracked) { return false }
         let current = dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) ?? return false
         let .Some(id) = std.sys.stat_meta(current).file_id() else { return false }
         return ws_dir_matches(child, id)
     }
-    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow()
-    let fd = dir.open_at_bytes(std.bytes.of_str(name), flags, mode) ?? return false
-    let ready = try {
-        std.os.write_all(fd, data)?
-        std.os.fchmod(fd.borrow().raw_fd(), mode)?
-        std.os.sync(fd)?
-        let file = std.sys.stat_meta(fd.borrow().fstat()?)
-        let entry = std.sys.stat_meta(dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)?)
-        file.nlink == 1 && file.file_id().is_some() && file.file_id() == entry.file_id()
-    } catch { std.os.Errno { .. } => false }
-    std.os.close(move fd) ?? return false
-    if !ready { return false }
-    dir.sync() ?? return false
-    true
+    if owners.contains(rel) { return false }
+    let leaf = wc_create_leaf(dir, name, mode, data) ?? return false
+    owners.insert(rel, body_stamp(leaf.stat))
+    wc_close_leaf(move leaf)
+}
+
+priv fn wc_stage_dir(parent: std.os.DirFd, name: str, rel: str, mut owners: Map<str, str>) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    let fresh = !owners.contains(rel)
+    if fresh { parent.mkdir_at_bytes(std.bytes.of_str(name), 0o700)? }
+    let dir = parent.open_dir_at_nofollow(name)?
+    errdefer std.os.DirFd.close_quiet(move dir)
+    let id = body_identity(std.sys.stat_meta(dir.borrow().fstat()?))
+    if id == "" { fail std.os.Errno { code: std.os.EINVAL } }
+    if fresh {
+        owners.insert(rel.clone(), id)
+        std.os.fchmod(dir.raw_fd(), 0o700)?
+        parent.sync()?
+    } else if owners.get_view(rel) != .Some(id) { fail std.os.Errno { code: std.os.EINVAL } }
+    move dir
 }
 
 priv fn wc_write_checkpoint(dest: WcDestination, relative: str, data: [u8]) -> bool needs { std.sys.Fs, std.os.Libc } {
     if !wc_owned(dest) || !wca_valid_path(relative) { return false }
     let mode: u32 = if relative.starts_with("files/") { 0o400 } else { 0o600 }
-    wc_write_at(dest.dir, relative.split("/"), 0, mode, data) && wc_owned(dest)
+    let written = dest.owners.with(|mut owners: Map<str, str>| -> bool {
+        wc_write_path(dest.dir, relative.split("/"), 0, mode, data, "", mut owners, true)
+    })
+    written && wc_owned(dest)
 }
 
 priv const WC_PUBLICATION_UNKNOWN: str = "checkpoint publication could not be confirmed; preserve the registry and verify the checkpoint before retrying"
 
-priv fn wc_confirm_publication(dest: WcDestination) -> Result<(), str> needs { std.sys.Fs, std.os.Libc } {
-    let root = std.path.parent(dest.path) ?? return .Err(WC_PUBLICATION_UNKNOWN)
-    dest.parent.sync() ?? return .Err(WC_PUBLICATION_UNKNOWN)
-    if !directory_matches(dest.parent, dest.dir, dest.name, std.path.join(root, dest.name)) {
-        return .Err(WC_PUBLICATION_UNKNOWN)
-    }
+priv fn wc_confirm_name(parent: std.os.DirFd, dir: std.os.DirFd, registry: str, name: str) -> Result<(), str> needs { std.sys.Fs, std.os.Libc } {
+    parent.sync() ?? return .Err(WC_PUBLICATION_UNKNOWN)
+    if !directory_matches(parent, dir, name, wc_cp_dir(registry, name)) { return .Err(WC_PUBLICATION_UNKNOWN) }
     .Ok(())
+}
+
+priv fn wc_confirm_publication(dest: WcDestination) -> Result<(), str> needs { std.sys.Fs, std.os.Libc } {
+    wc_confirm_name(dest.parent, dest.dir, dest.registry, dest.name)
+}
+
+/// Archive publication owns registry and capture through comparison and commit.
+priv fn wc_commit_checkpoint(dest: WcDestination, manifest: WcManifest, text: str, cancelled: () -> bool) -> Result<(), str> needs { ExclusiveRename, std.sys.Fs, std.os.Libc } {
+    wc_admit_checkpoint(dest.registry, manifest.workspace_id, manifest.bytes)?
+    wc_publish_admitted(dest, manifest, text, cancelled)
 }
 
 /// All writers use the same no-replace rename. Re-read through the original
 /// descriptor so a replaced payload directory cannot be accepted as a capture.
-priv fn wc_commit_checkpoint(dest: WcDestination, manifest: WcManifest, text: str) -> Result<(), str> needs { ExclusiveRename, std.sys.Fs, std.os.Libc } {
+priv fn wc_publish_admitted(dest: WcDestination, manifest: WcManifest, text: str, cancelled: () -> bool) -> Result<(), str> needs { ExclusiveRename, std.sys.Fs, std.os.Libc } {
     if manifest.id != dest.name || text.len() > MAX_CHECKPOINT_MANIFEST || !wc_write_checkpoint(dest, "manifest.json", std.bytes.of_str(text)) {
         return .Err("write checkpoint manifest failed")
     }
     if wc_verify_payload_at(dest.dir, manifest) is .Some(message) { return .Err(message) }
-    if !wc_owned(dest) || !publish_directory(dest.parent, dest.stage, dest.name) {
-        return .Err("checkpoint destination already exists or cannot be published")
-    }
+    let refused = "checkpoint destination already exists or cannot be published"
+    if !wc_owned(dest) { return .Err(refused) }
+    // Once the rename succeeds, only confirmation can determine the outcome.
+    if cancelled() { return .Err("cancelled") }
+    let intact = dest.owners.with(|mut owners: Map<str, str>| -> bool {
+        wc_check_tree(dest.dir, dest.path, "", owners, false) == .Some(owners.len())
+    })
+    if !intact || !wc_owned(dest) { return .Err(refused) }
+    if !publish_new_entry(dest.parent, dest.stage, dest.parent, dest.name) { return .Err(refused) }
     wc_confirm_publication(dest)
 }

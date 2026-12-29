@@ -177,49 +177,70 @@ stow-s3 workspace resume --id "$ID"</code></pre>
         <div class="fixture-body" id="agent-checkout">
           <div>
             <h3>1. Declare the task checkout</h3>
-            <p>In a fresh directory, save this as <code>task.json</code>. Git fetches the URL first; Stow resolves the local clone's <code>HEAD</code> and prepares a separate detached checkout.</p>
+            <p>In a fresh directory, save this as <code>task.json</code>. Git stages the tracked files from a fresh clone. Stow gives the agent a separate copy without Git history or remote settings.</p>
             <div class="fixture-code">
               <div class="fixture-code-heading"><span class="code-file">task.json</span><span class="code-language">JSON</span><button type="button" data-copy="#fixture-agent-manifest" hidden>Copy</button></div>
-              <pre tabindex="0" aria-label="Disposable agent task manifest"><code id="fixture-agent-manifest" data-language="json">{
+              <pre tabindex="0" role="region" aria-label="Agent task manifest"><code id="fixture-agent-manifest" data-language="json">{
   "version": 1,
   "root": "./tasks/task-42",
   "working_directory": "repo",
-  "repositories": [{
-    "source": "./source-repo",
-    "destination": "repo",
-    "ref": "HEAD"
-  }],
-  "ttl_seconds": 3600,
+  "inputs": [{ "source": "./seed", "destination": "repo" }],
   "registry_dir": "./stow-registry"
 }</code></pre>
             </div>
-            <p class="fixture-note">Your host starts the agent in the returned working directory and controls its process permissions. Expiry requires a collection call; it does not delete the workspace automatically. <a href="/docs/task-manifests/#from-a-github-url">Git input limits and cleanup.</a></p>
+            <p class="fixture-note">Run each block from the directory containing <code>task.json</code>. <a href="/docs/task-manifests/#from-a-github-url">Git input limits and cleanup</a>.</p>
           </div>
           <div>
             <h3>2. Fetch and prepare</h3>
             <p>Replace the URL and branch. These commands use Git, Stow, and <code>jq</code> to read the returned IDs.</p>
             <div class="fixture-code">
               <div class="fixture-code-heading"><span class="code-file">prepare.sh</span><span class="code-language">Shell</span><button type="button" data-copy="#fixture-agent-prepare" hidden>Copy</button></div>
-              <pre tabindex="0" aria-label="Clone GitHub repository and prepare task"><code id="fixture-agent-prepare" data-language="bash">git clone --depth 1 --branch main \
+              <pre tabindex="0" role="region" aria-label="Clone GitHub repository and prepare task"><code id="fixture-agent-prepare" data-language="bash">(
+set -eu
+git clone --depth 1 --branch main \
   https://github.com/your-org/your-repo.git source-repo
-mkdir -p tasks
-stow-s3 workspace prepare --manifest task.json &gt; task-ready.json
-jq -r .working_directory task-ready.json
-# Run your agent in that directory.</code></pre>
+mkdir seed tasks
+git -C source-repo checkout-index --all --prefix="$PWD/seed/"
+stow-s3 workspace prepare --manifest "$PWD/task.json" &gt; task-ready.json
+jq -e '.working_directory, .registry_dir, .workspace_id' task-ready.json
+)</code></pre>
             </div>
-            <h3>3. Save the result, then dispose</h3>
-            <p>Stop the agent's writers, then checkpoint and export before cleanup. The archive is kept; the task directory and its internal checkpoints are removed.</p>
+            <p>Check the inputs and any exclusions in <code>task-ready.json</code>. Launch the agent in <code>working_directory</code>. Keep this file for the next step.</p>
+            <h3>3. Save and inspect the archive</h3>
+            <p>Pause all writers. Keep the workspace and checkpoint if any step fails. Check the preview for the files you need.</p>
             <div class="fixture-code">
               <div class="fixture-code-heading"><span class="code-file">finish.sh</span><span class="code-language">Shell</span><button type="button" data-copy="#fixture-agent-finish" hidden>Copy</button></div>
-              <pre tabindex="0" aria-label="Checkpoint export and disposable checkout cleanup"><code id="fixture-agent-finish" data-language="bash">WORKSPACE_ID=$(jq -r .workspace_id task-ready.json)
+              <pre tabindex="0" role="region" aria-label="Capture, export and inspect the checkpoint"><code id="fixture-agent-finish" data-language="bash">(
+set -eu
+WORKSPACE_ID=$(jq -er .workspace_id task-ready.json)
+REGISTRY=$(jq -er .registry_dir task-ready.json)
 stow-s3 workspace checkpoint --id "$WORKSPACE_ID" \
-  --registry-dir ./stow-registry &gt; checkpoint.json
-CHECKPOINT_ID=$(jq -r .checkpoint_id checkpoint.json)
+  --registry-dir "$REGISTRY" &gt; checkpoint.json
+CHECKPOINT_ID=$(jq -er .checkpoint_id checkpoint.json)
 stow-s3 workspace export --checkpoint-id "$CHECKPOINT_ID" \
-  --registry-dir ./stow-registry --output result.tar.gz
-stow-s3 workspace destroy --id "$WORKSPACE_ID" \
-  --registry-dir ./stow-registry</code></pre>
+  --registry-dir "$REGISTRY" --output result.tar.gz
+stow-s3 workspace preview --archive result.tar.gz
+)</code></pre>
             </div>
+            <h3>4. Verify a restored file</h3>
+            <p>After a successful export, replace <code>README.md</code> with a file you need. Restore to a fresh directory and compare its bytes against the paused workspace.</p>
+            <div class="fixture-code">
+              <div class="fixture-code-heading"><span class="code-file">verify.sh</span><span class="code-language">Shell</span><button type="button" data-copy="#fixture-agent-verify" hidden>Copy</button></div>
+              <pre tabindex="0" role="region" aria-label="Verify a file in a separate restore"><code id="fixture-agent-verify" data-language="bash">(
+set -eu
+FILE=README.md
+CHECKPOINT_ID=$(jq -er .checkpoint_id checkpoint.json)
+WORK=$(jq -er .working_directory task-ready.json)
+VERIFY=$(mktemp -d "$PWD/verify.XXXXXX")
+stow-s3 workspace import --archive result.tar.gz \
+  --registry-dir "$VERIFY/registry"
+stow-s3 workspace restore --checkpoint-id "$CHECKPOINT_ID" \
+  --registry-dir "$VERIFY/registry" --root "$VERIFY/restored"
+cmp "$WORK/$FILE" "$VERIFY/restored/repo/$FILE"
+printf 'Verified %s in %s\n' "$FILE" "$VERIFY/restored"
+)</code></pre>
+            </div>
+            <p>Verify every required result and retain the archive outside the task directory. Only then consider <a href="/docs/task-manifests/#workspace-cleanup">separate cleanup</a>. Removing a workspace also removes its checkpoints.</p>
           </div>
         </div>
       </details>

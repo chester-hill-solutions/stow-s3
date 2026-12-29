@@ -54,7 +54,8 @@ func migrationServer(t *testing.T, binary, dir string) (map[string]string, *exec
 func migrationSnapshot(t *testing.T, dir string) map[string]string {
 	t.Helper()
 	entries := make(map[string]string)
-	err := fs.WalkDir(os.DirFS(dir), ".", func(path string, entry fs.DirEntry, err error) error {
+	// Walk OS paths directly: io/fs rejects the invalid UTF-8 names under test.
+	err := filepath.WalkDir(dir, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -64,9 +65,13 @@ func migrationSnapshot(t *testing.T, dir string) map[string]string {
 		}
 		var data []byte
 		if info.Mode().IsRegular() {
-			data, err = os.ReadFile(filepath.Join(dir, path))
+			data, err = os.ReadFile(path)
 		}
-		entries[path] = fmt.Sprintf("%v %x", info.Mode(), sha256.Sum256(data))
+		name, relErr := filepath.Rel(dir, path)
+		if relErr != nil {
+			return relErr
+		}
+		entries[filepath.ToSlash(name)] = fmt.Sprintf("%v %x", info.Mode(), sha256.Sum256(data))
 		return err
 	})
 	bloodMust(t, err, "snapshot "+dir)

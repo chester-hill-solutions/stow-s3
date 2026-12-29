@@ -1,0 +1,143 @@
+namespace stow_wasm;
+
+// Compute the exact binary reply against the object we will actually read.
+// A host pin or a borrowed memory entry stays valid throughout this decision.
+priv struct ReadPlan {
+    reader: WasmReadSession,
+    start: u64,
+    length: u64,
+    result: str,
+}
+
+priv fn plan_read(req: WasmRequest, meta: stow_blood.ObjectMeta, mode: u32) -> Result<ReadPlan, OpResult> needs { std.sys.Random } {
+    let ranged = req.op == "getObjectRange"
+    let start = if ranged { req.range.offset.to_u64() } else { 0u64 }
+    let length = if ranged { req.range.length.to_u64() } else { meta.size }
+    if start > meta.size || length > meta.size - start {
+        return .Err(op_err("runtime_error", "object range exceeds object size"))
+    }
+    let reader = WasmReadSession { token: "", host_token: "", data: [], offset: 0, size: meta.size }
+    let result = if mode == 0 { "" } else { object_result_json(meta, b"") }
+    let streaming = req.op == "openObjectRead"
+    if streaming {
+        reader.token = stow_blood.random_hex_32()
+        result = "{\"token\":${json_str(reader.token)},\"object\":${result}}"
+    } else {
+        admit_reply(req, result, length)?
+    }
+    .Ok(ReadPlan { reader, start, length, result })
+}
+
+priv fn read_memory(rt: WasmRuntime, req: WasmRequest, mode: u32) -> Result<ReadPlan, OpResult> needs { std.sys.Random, std.sys.Fs } {
+    match stow_blood.lookup_object(rt.memory, req.bucket, req.key) {
+        .Ok(obj) => {
+            let plan = plan_read(req, obj.meta, mode)?
+            // A memory stream copies the whole object before granting a token.
+            // Host grants own just a pin and retain the normal delivery rollback.
+            if req.op == "openObjectRead" { admit_reply(req, plan.result, 0)? }
+            let bytes = match stow_blood.entry_window(rt.memory, obj, plan.start, plan.length) {
+                .Ok(value) => value,
+                .Err(e) => return .Err(map_store_error(e)),
+            }
+            if mode == 0 { plan.result = object_result_json(obj.meta, bytes) }
+            plan.reader.data = move bytes
+            .Ok(plan)
+        },
+        .Err(e) => .Err(map_store_error(e)),
+    }
+}
+
+priv fn read_host(mut rt: WasmRuntime, req: WasmRequest, mode: u32) -> Result<ReadPlan, OpResult> needs { WasmHost, std.sys.Random } {
+    let opened = host_open_read(mut rt, req.bucket, req.key)?
+    let plan = match plan_read(req, opened.1, mode) {
+        .Ok(value) => value,
+        .Err(e) => {
+            let _ = release_host(mut rt, "closeObject", opened.0)
+            return .Err(e)
+        },
+    }
+    plan.reader.host_token = opened.0
+    if req.op == "openObjectRead" { return .Ok(plan) }
+    let result = read_window(rt.host_id, plan.reader, plan.start, plan.length)
+    let closed = release_host(mut rt, "closeObject", plan.reader.host_token)
+    plan.reader.data = result?
+    if !closed.ok { return .Err(closed) }
+    if mode == 0 { plan.result = object_result_json(opened.1, plan.reader.data) }
+    .Ok(plan)
+}
+
+priv fn read_window(host_id: u64, reader: WasmReadSession, start: u64, length: u64) -> Result<Vec<u8>, OpResult> needs { WasmHost } {
+    if start > reader.size || length > reader.size - start {
+        return .Err(op_err("runtime_error", "object range exceeds object size"))
+    }
+    if reader.host_token == "" { return .Ok(reader.data.slice(start, start + length)) }
+    let data: Vec<u8> = []
+    while data.len() < length {
+        let take = std.num.min(CHUNK_LIMIT, length - data.len())
+        match host_read_all_chunk(host_id, reader.host_token, start + data.len(), take) {
+            .Ok(chunk) => {
+                if take == length { return .Ok(chunk) }
+                data.push_bytes(chunk)
+            },
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok(data)
+}
+
+priv fn read_object(mut rt: WasmRuntime, req: WasmRequest, mode: u32) -> OpResult needs { WasmHost, std.sys.Random, std.sys.Fs } {
+    let ranged = req.op == "getObjectRange"
+    let streaming = req.op == "openObjectRead"
+    if ranged {
+        if req.range.length > CHUNK_LIMIT.to_i64() { return op_err("runtime_error", "binary object range exceeds 262144 bytes") }
+        if req.range.offset < 0 || req.range.length < 0 { return op_err("runtime_error", "object range exceeds object size") }
+    }
+    if streaming {
+        if mode != 2u32 { return op_err("runtime_error", "object streams require asynchronous dispatch") }
+        if stream_count(rt) >= MAX_STREAMS { return op_err("quota_exceeded", "stow: runtime quota exceeded") }
+    }
+    let prepared = if rt.backend == "host" { read_host(mut rt, req, mode) } else { read_memory(rt, req, mode) }
+    let plan = match prepared {
+        .Ok(value) => value,
+        .Err(e) => return e,
+    }
+    if streaming {
+        rt.reads.push(move plan.reader)
+        return op_ok_result(plan.result)
+    }
+    if mode == 0 { return op_ok_result(plan.result) }
+    op_ok_data(plan.result, plan.reader.data)
+}
+
+priv fn read_chunk(mut rt: WasmRuntime, req: WasmRequest, mode: u32) -> OpResult needs { WasmHost } {
+    if mode == 0u32 || req.length < 1 || req.length > CHUNK_LIMIT.to_i64() {
+        return op_err("runtime_error", "invalid stream chunk length")
+    }
+    let .Some(idx) = read_session_index(rt, req.token) else { return op_err("runtime_error", "object stream is not open") }
+    let offset = rt.reads[idx].offset
+    let remaining = rt.reads[idx].size - offset
+    let result = "{\"eof\":${json_bool(remaining == 0)}}"
+    let take = std.num.min(req.length.to_u64(), remaining)
+    if admit_reply(req, result, take) is .Err(e) { return e }
+    if remaining == 0 { return op_ok_data(result, []) }
+    match read_window(rt.host_id, rt.reads[idx], offset, take) {
+        .Ok(chunk) => {
+            rt.reads[idx].offset += take
+            op_ok_data(result, chunk)
+        },
+        .Err(e) => e,
+    }
+}
+
+priv fn close_reader(mut rt: WasmRuntime, token: str) -> OpResult needs { WasmHost } {
+    let .Some(idx) = read_session_index(rt, token) else { return op_ok_void() }
+    // Explicit close is retryable. Keep the pin and its stream slot until
+    // the host acknowledges release or the runtime drains the session.
+    if rt.reads[idx].host_token != "" {
+        let request = release_request("closeObject", rt.reads[idx].host_token)
+        let reply = host_call(rt.host_id, request, b"")
+        if !reply.ok { return op_err(reply.code, reply.message) }
+    }
+    let _ = rt.reads.swap_remove(idx) ?? return op_ok_void()
+    op_ok_void()
+}

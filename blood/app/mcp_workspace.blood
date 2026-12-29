@@ -89,34 +89,8 @@ pub fn mcp_args_are_workspace(args: Vec<str>, start: u64) -> bool {
     browser && !object
 }
 
-priv fn mcpw_tools_json(edit: bool, browser: bool, export_root: str, adopt_root: str) -> str {
-    let out: str = "{\"tools\":["
-    out.push("{\"name\":\"stow_workspace_inspect\",\"title\":\"Inspect a workspace\",\"description\":\"Inspect the configured workspace: identity, working directory, bucket, limits, features and any file-save barrier. Use it before planning work, or when a call reports an unknown workspace state; it does not open or claim the workspace. Returns the same shape workspace prepare and resume print.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"workspace_id\":{\"type\":\"string\"}},\"required\":[\"workspace_id\"],\"additionalProperties\":false},\"outputSchema\":{\"type\":\"object\",\"properties\":{\"version\":{\"type\":\"integer\"},\"outcome\":{\"type\":\"string\"},\"workspace\":{\"type\":[\"null\",\"object\"],\"properties\":{\"workspace_id\":{\"type\":\"string\"},\"directory\":{\"type\":\"string\"},\"bucket\":{\"type\":\"string\"},\"max_checkpoint_bytes\":{\"type\":\"integer\"},\"max_checkpoints\":{\"type\":\"integer\"},\"max_file_bytes\":{\"type\":\"integer\"}},\"required\":[\"workspace_id\",\"directory\",\"bucket\",\"max_checkpoint_bytes\",\"max_checkpoints\",\"max_file_bytes\"],\"additionalProperties\":false},\"capture\":{\"type\":[\"null\",\"object\"],\"properties\":{\"checkpoint\":{\"type\":\"object\",\"properties\":{\"version\":{\"type\":\"integer\"},\"objects\":{\"type\":\"integer\"},\"id\":{\"type\":\"string\"},\"workspace_id\":{\"type\":\"string\"},\"parent_id\":{\"type\":\"string\"},\"created\":{\"type\":\"string\"},\"files\":{\"type\":\"integer\"},\"bytes\":{\"type\":\"integer\"},\"excluded\":{\"type\":[\"null\",\"array\"],\"items\":{\"type\":\"string\"}}},\"required\":[\"id\",\"workspace_id\",\"parent_id\",\"created\",\"files\",\"bytes\",\"excluded\"],\"additionalProperties\":false},\"replayed\":{\"type\":\"boolean\"},\"outcome\":{\"type\":\"string\"}},\"required\":[\"checkpoint\",\"replayed\",\"outcome\"],\"additionalProperties\":false},\"checkpoint_id\":{\"type\":\"string\"},\"entries\":{\"type\":[\"null\",\"array\"],\"items\":{\"type\":\"object\",\"properties\":{\"object\":{\"type\":[\"null\",\"object\"],\"properties\":{\"bucket\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"payload\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"sha256\":{\"type\":\"string\"},\"content_type\":{\"type\":\"string\"},\"metadata\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"checksum_algorithm\":{\"type\":\"string\"},\"checksum_value\":{\"type\":\"string\"},\"checksum_type\":{\"type\":\"string\"}},\"required\":[\"bucket\",\"key\",\"payload\",\"size\",\"sha256\",\"content_type\"],\"additionalProperties\":false},\"bucket\":{\"type\":\"string\"},\"object_change\":{\"type\":[\"null\",\"object\"],\"properties\":{\"bucket\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"from\":{\"type\":[\"null\",\"object\"],\"properties\":{\"bucket\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"payload\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"sha256\":{\"type\":\"string\"},\"content_type\":{\"type\":\"string\"},\"metadata\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"checksum_algorithm\":{\"type\":\"string\"},\"checksum_value\":{\"type\":\"string\"},\"checksum_type\":{\"type\":\"string\"}},\"required\":[\"bucket\",\"key\",\"payload\",\"size\",\"sha256\",\"content_type\"],\"additionalProperties\":false},\"to\":{\"type\":[\"null\",\"object\"],\"properties\":{\"bucket\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"payload\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"sha256\":{\"type\":\"string\"},\"content_type\":{\"type\":\"string\"},\"metadata\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"checksum_algorithm\":{\"type\":\"string\"},\"checksum_value\":{\"type\":\"string\"},\"checksum_type\":{\"type\":\"string\"}},\"required\":[\"bucket\",\"key\",\"payload\",\"size\",\"sha256\",\"content_type\"],\"additionalProperties\":false}},\"required\":[\"bucket\",\"key\",\"kind\"],\"additionalProperties\":false},\"bucket_change\":{\"type\":[\"null\",\"object\"],\"properties\":{\"bucket\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"}},\"required\":[\"bucket\",\"kind\"],\"additionalProperties\":false},\"kind\":{\"type\":\"string\"},\"file\":{\"type\":[\"null\",\"object\"],\"properties\":{\"path\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"mode\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295},\"sha256\":{\"type\":\"string\"}},\"required\":[\"path\",\"size\",\"mode\",\"sha256\"],\"additionalProperties\":false},\"change\":{\"type\":[\"null\",\"object\"],\"properties\":{\"path\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"from\":{\"type\":[\"null\",\"object\"],\"properties\":{\"path\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"mode\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295},\"sha256\":{\"type\":\"string\"}},\"required\":[\"path\",\"size\",\"mode\",\"sha256\"],\"additionalProperties\":false},\"to\":{\"type\":[\"null\",\"object\"],\"properties\":{\"path\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"mode\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295},\"sha256\":{\"type\":\"string\"}},\"required\":[\"path\",\"size\",\"mode\",\"sha256\"],\"additionalProperties\":false}},\"required\":[\"path\",\"kind\"],\"additionalProperties\":false},\"excluded\":{\"type\":\"string\"}},\"required\":[\"kind\"],\"additionalProperties\":false}},\"next_cursor\":{\"type\":\"string\"},\"handoff\":{\"type\":[\"null\",\"object\"],\"properties\":{\"version\":{\"type\":\"integer\"},\"workspace_id\":{\"type\":\"string\"},\"checkpoint_id\":{\"type\":\"string\"},\"registry_dir\":{\"type\":\"string\"},\"team\":{\"type\":\"string\"},\"archive\":{\"type\":[\"null\",\"object\"],\"properties\":{\"path\":{\"type\":\"string\"},\"sha256\":{\"type\":\"string\"},\"bytes\":{\"type\":\"integer\"},\"files\":{\"type\":\"integer\"}},\"required\":[\"path\",\"sha256\",\"bytes\",\"files\"],\"additionalProperties\":false}},\"required\":[\"version\",\"workspace_id\"],\"additionalProperties\":false},\"bundle\":{\"type\":\"string\"},\"origin_checkpoint_id\":{\"type\":\"string\"},\"error\":{\"type\":[\"null\",\"object\"],\"properties\":{\"code\":{\"type\":\"string\"},\"phase\":{\"type\":\"string\"},\"attempts\":{\"type\":\"integer\"},\"retryable\":{\"type\":\"boolean\"},\"message\":{\"type\":\"string\"}},\"required\":[\"code\",\"phase\",\"attempts\",\"retryable\",\"message\"],\"additionalProperties\":false}},\"required\":[\"version\",\"outcome\"],\"additionalProperties\":false}},")
-    out.push("{\"name\":\"stow_checkpoint_create\",\"title\":\"Create a checkpoint\",\"description\":\"Capture the workspace's current files into a new checkpoint. Persist a random request key before calling and reuse it to reconcile a lost reply instead of capturing again. Stop known writers first: this is a quiescent capture, not a live snapshot. Returns outcome, checkpoint id, file and byte totals, and excluded paths.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"workspace_id\":{\"type\":\"string\"},\"request_key\":{\"type\":\"string\"},\"parent_id\":{\"type\":\"string\"},\"max_bytes\":{\"type\":\"integer\"},\"max_files\":{\"type\":\"integer\"}},\"required\":[\"workspace_id\",\"request_key\"],\"additionalProperties\":false},\"outputSchema\":{\"type\":\"object\",\"properties\":{\"version\":{\"type\":\"integer\"},\"outcome\":{\"type\":\"string\"},\"workspace\":{\"type\":[\"null\",\"object\"],\"properties\":{\"workspace_id\":{\"type\":\"string\"},\"directory\":{\"type\":\"string\"},\"bucket\":{\"type\":\"string\"},\"max_checkpoint_bytes\":{\"type\":\"integer\"},\"max_checkpoints\":{\"type\":\"integer\"},\"max_file_bytes\":{\"type\":\"integer\"}},\"required\":[\"workspace_id\",\"directory\",\"bucket\",\"max_checkpoint_bytes\",\"max_checkpoints\",\"max_file_bytes\"],\"additionalProperties\":false},\"capture\":{\"type\":[\"null\",\"object\"],\"properties\":{\"checkpoint\":{\"type\":\"object\",\"properties\":{\"version\":{\"type\":\"integer\"},\"objects\":{\"type\":\"integer\"},\"id\":{\"type\":\"string\"},\"workspace_id\":{\"type\":\"string\"},\"parent_id\":{\"type\":\"string\"},\"created\":{\"type\":\"string\"},\"files\":{\"type\":\"integer\"},\"bytes\":{\"type\":\"integer\"},\"excluded\":{\"type\":[\"null\",\"array\"],\"items\":{\"type\":\"string\"}}},\"required\":[\"id\",\"workspace_id\",\"parent_id\",\"created\",\"files\",\"bytes\",\"excluded\"],\"additionalProperties\":false},\"replayed\":{\"type\":\"boolean\"},\"outcome\":{\"type\":\"string\"}},\"required\":[\"checkpoint\",\"replayed\",\"outcome\"],\"additionalProperties\":false},\"checkpoint_id\":{\"type\":\"string\"},\"entries\":{\"type\":[\"null\",\"array\"],\"items\":{\"type\":\"object\",\"properties\":{\"object\":{\"type\":[\"null\",\"object\"],\"properties\":{\"bucket\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"payload\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"sha256\":{\"type\":\"string\"},\"content_type\":{\"type\":\"string\"},\"metadata\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"checksum_algorithm\":{\"type\":\"string\"},\"checksum_value\":{\"type\":\"string\"},\"checksum_type\":{\"type\":\"string\"}},\"required\":[\"bucket\",\"key\",\"payload\",\"size\",\"sha256\",\"content_type\"],\"additionalProperties\":false},\"bucket\":{\"type\":\"string\"},\"object_change\":{\"type\":[\"null\",\"object\"],\"properties\":{\"bucket\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"from\":{\"type\":[\"null\",\"object\"],\"properties\":{\"bucket\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"payload\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"sha256\":{\"type\":\"string\"},\"content_type\":{\"type\":\"string\"},\"metadata\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"checksum_algorithm\":{\"type\":\"string\"},\"checksum_value\":{\"type\":\"string\"},\"checksum_type\":{\"type\":\"string\"}},\"required\":[\"bucket\",\"key\",\"payload\",\"size\",\"sha256\",\"content_type\"],\"additionalProperties\":false},\"to\":{\"type\":[\"null\",\"object\"],\"properties\":{\"bucket\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"payload\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"sha256\":{\"type\":\"string\"},\"content_type\":{\"type\":\"string\"},\"metadata\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"checksum_algorithm\":{\"type\":\"string\"},\"checksum_value\":{\"type\":\"string\"},\"checksum_type\":{\"type\":\"string\"}},\"required\":[\"bucket\",\"key\",\"payload\",\"size\",\"sha256\",\"content_type\"],\"additionalProperties\":false}},\"required\":[\"bucket\",\"key\",\"kind\"],\"additionalProperties\":false},\"bucket_change\":{\"type\":[\"null\",\"object\"],\"properties\":{\"bucket\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"}},\"required\":[\"bucket\",\"kind\"],\"additionalProperties\":false},\"kind\":{\"type\":\"string\"},\"file\":{\"type\":[\"null\",\"object\"],\"properties\":{\"path\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"mode\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295},\"sha256\":{\"type\":\"string\"}},\"required\":[\"path\",\"size\",\"mode\",\"sha256\"],\"additionalProperties\":false},\"change\":{\"type\":[\"null\",\"object\"],\"properties\":{\"path\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"from\":{\"type\":[\"null\",\"object\"],\"properties\":{\"path\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"mode\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295},\"sha256\":{\"type\":\"string\"}},\"required\":[\"path\",\"size\",\"mode\",\"sha256\"],\"additionalProperties\":false},\"to\":{\"type\":[\"null\",\"object\"],\"properties\":{\"path\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"mode\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295},\"sha256\":{\"type\":\"string\"}},\"required\":[\"path\",\"size\",\"mode\",\"sha256\"],\"additionalProperties\":false}},\"required\":[\"path\",\"kind\"],\"additionalProperties\":false},\"excluded\":{\"type\":\"string\"}},\"required\":[\"kind\"],\"additionalProperties\":false}},\"next_cursor\":{\"type\":\"string\"},\"handoff\":{\"type\":[\"null\",\"object\"],\"properties\":{\"version\":{\"type\":\"integer\"},\"workspace_id\":{\"type\":\"string\"},\"checkpoint_id\":{\"type\":\"string\"},\"registry_dir\":{\"type\":\"string\"},\"team\":{\"type\":\"string\"},\"archive\":{\"type\":[\"null\",\"object\"],\"properties\":{\"path\":{\"type\":\"string\"},\"sha256\":{\"type\":\"string\"},\"bytes\":{\"type\":\"integer\"},\"files\":{\"type\":\"integer\"}},\"required\":[\"path\",\"sha256\",\"bytes\",\"files\"],\"additionalProperties\":false}},\"required\":[\"version\",\"workspace_id\"],\"additionalProperties\":false},\"bundle\":{\"type\":\"string\"},\"origin_checkpoint_id\":{\"type\":\"string\"},\"error\":{\"type\":[\"null\",\"object\"],\"properties\":{\"code\":{\"type\":\"string\"},\"phase\":{\"type\":\"string\"},\"attempts\":{\"type\":\"integer\"},\"retryable\":{\"type\":\"boolean\"},\"message\":{\"type\":\"string\"}},\"required\":[\"code\",\"phase\",\"attempts\",\"retryable\",\"message\"],\"additionalProperties\":false}},\"required\":[\"version\",\"outcome\"],\"additionalProperties\":false}},")
-    out.push("{\"name\":\"stow_checkpoint_resolve\",\"title\":\"Resolve a checkpoint capture\",\"description\":\"Return the result of a previous checkpoint capture using its original key and options, without capturing again. Use it after a timeout or an uncertain reply; a missing receipt is not proof that no checkpoint exists. Returns the same result with replayed true.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"workspace_id\":{\"type\":\"string\"},\"request_key\":{\"type\":\"string\"},\"parent_id\":{\"type\":\"string\"},\"max_bytes\":{\"type\":\"integer\"},\"max_files\":{\"type\":\"integer\"}},\"required\":[\"workspace_id\",\"request_key\"],\"additionalProperties\":false},\"outputSchema\":{\"type\":\"object\",\"properties\":{\"version\":{\"type\":\"integer\"},\"outcome\":{\"type\":\"string\"},\"workspace\":{\"type\":[\"null\",\"object\"],\"properties\":{\"workspace_id\":{\"type\":\"string\"},\"directory\":{\"type\":\"string\"},\"bucket\":{\"type\":\"string\"},\"max_checkpoint_bytes\":{\"type\":\"integer\"},\"max_checkpoints\":{\"type\":\"integer\"},\"max_file_bytes\":{\"type\":\"integer\"}},\"required\":[\"workspace_id\",\"directory\",\"bucket\",\"max_checkpoint_bytes\",\"max_checkpoints\",\"max_file_bytes\"],\"additionalProperties\":false},\"capture\":{\"type\":[\"null\",\"object\"],\"properties\":{\"checkpoint\":{\"type\":\"object\",\"properties\":{\"version\":{\"type\":\"integer\"},\"objects\":{\"type\":\"integer\"},\"id\":{\"type\":\"string\"},\"workspace_id\":{\"type\":\"string\"},\"parent_id\":{\"type\":\"string\"},\"created\":{\"type\":\"string\"},\"files\":{\"type\":\"integer\"},\"bytes\":{\"type\":\"integer\"},\"excluded\":{\"type\":[\"null\",\"array\"],\"items\":{\"type\":\"string\"}}},\"required\":[\"id\",\"workspace_id\",\"parent_id\",\"created\",\"files\",\"bytes\",\"excluded\"],\"additionalProperties\":false},\"replayed\":{\"type\":\"boolean\"},\"outcome\":{\"type\":\"string\"}},\"required\":[\"checkpoint\",\"replayed\",\"outcome\"],\"additionalProperties\":false},\"checkpoint_id\":{\"type\":\"string\"},\"entries\":{\"type\":[\"null\",\"array\"],\"items\":{\"type\":\"object\",\"properties\":{\"object\":{\"type\":[\"null\",\"object\"],\"properties\":{\"bucket\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"payload\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"sha256\":{\"type\":\"string\"},\"content_type\":{\"type\":\"string\"},\"metadata\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"checksum_algorithm\":{\"type\":\"string\"},\"checksum_value\":{\"type\":\"string\"},\"checksum_type\":{\"type\":\"string\"}},\"required\":[\"bucket\",\"key\",\"payload\",\"size\",\"sha256\",\"content_type\"],\"additionalProperties\":false},\"bucket\":{\"type\":\"string\"},\"object_change\":{\"type\":[\"null\",\"object\"],\"properties\":{\"bucket\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"from\":{\"type\":[\"null\",\"object\"],\"properties\":{\"bucket\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"payload\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"sha256\":{\"type\":\"string\"},\"content_type\":{\"type\":\"string\"},\"metadata\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"checksum_algorithm\":{\"type\":\"string\"},\"checksum_value\":{\"type\":\"string\"},\"checksum_type\":{\"type\":\"string\"}},\"required\":[\"bucket\",\"key\",\"payload\",\"size\",\"sha256\",\"content_type\"],\"additionalProperties\":false},\"to\":{\"type\":[\"null\",\"object\"],\"properties\":{\"bucket\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"payload\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"sha256\":{\"type\":\"string\"},\"content_type\":{\"type\":\"string\"},\"metadata\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"checksum_algorithm\":{\"type\":\"string\"},\"checksum_value\":{\"type\":\"string\"},\"checksum_type\":{\"type\":\"string\"}},\"required\":[\"bucket\",\"key\",\"payload\",\"size\",\"sha256\",\"content_type\"],\"additionalProperties\":false}},\"required\":[\"bucket\",\"key\",\"kind\"],\"additionalProperties\":false},\"bucket_change\":{\"type\":[\"null\",\"object\"],\"properties\":{\"bucket\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"}},\"required\":[\"bucket\",\"kind\"],\"additionalProperties\":false},\"kind\":{\"type\":\"string\"},\"file\":{\"type\":[\"null\",\"object\"],\"properties\":{\"path\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"mode\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295},\"sha256\":{\"type\":\"string\"}},\"required\":[\"path\",\"size\",\"mode\",\"sha256\"],\"additionalProperties\":false},\"change\":{\"type\":[\"null\",\"object\"],\"properties\":{\"path\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"from\":{\"type\":[\"null\",\"object\"],\"properties\":{\"path\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"mode\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295},\"sha256\":{\"type\":\"string\"}},\"required\":[\"path\",\"size\",\"mode\",\"sha256\"],\"additionalProperties\":false},\"to\":{\"type\":[\"null\",\"object\"],\"properties\":{\"path\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"mode\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295},\"sha256\":{\"type\":\"string\"}},\"required\":[\"path\",\"size\",\"mode\",\"sha256\"],\"additionalProperties\":false}},\"required\":[\"path\",\"kind\"],\"additionalProperties\":false},\"excluded\":{\"type\":\"string\"}},\"required\":[\"kind\"],\"additionalProperties\":false}},\"next_cursor\":{\"type\":\"string\"},\"handoff\":{\"type\":[\"null\",\"object\"],\"properties\":{\"version\":{\"type\":\"integer\"},\"workspace_id\":{\"type\":\"string\"},\"checkpoint_id\":{\"type\":\"string\"},\"registry_dir\":{\"type\":\"string\"},\"team\":{\"type\":\"string\"},\"archive\":{\"type\":[\"null\",\"object\"],\"properties\":{\"path\":{\"type\":\"string\"},\"sha256\":{\"type\":\"string\"},\"bytes\":{\"type\":\"integer\"},\"files\":{\"type\":\"integer\"}},\"required\":[\"path\",\"sha256\",\"bytes\",\"files\"],\"additionalProperties\":false}},\"required\":[\"version\",\"workspace_id\"],\"additionalProperties\":false},\"bundle\":{\"type\":\"string\"},\"origin_checkpoint_id\":{\"type\":\"string\"},\"error\":{\"type\":[\"null\",\"object\"],\"properties\":{\"code\":{\"type\":\"string\"},\"phase\":{\"type\":\"string\"},\"attempts\":{\"type\":\"integer\"},\"retryable\":{\"type\":\"boolean\"},\"message\":{\"type\":\"string\"}},\"required\":[\"code\",\"phase\",\"attempts\",\"retryable\",\"message\"],\"additionalProperties\":false}},\"required\":[\"version\",\"outcome\"],\"additionalProperties\":false}},")
-    out.push("{\"name\":\"stow_checkpoint_inspect\",\"title\":\"Inspect a checkpoint\",\"description\":\"Inspect bounded pages of a saved checkpoint's entries and excluded paths. Use it to answer what a checkpoint contains before restoring or handing it off; it does not read file contents. Returns one page plus a cursor.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"checkpoint_id\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"cursor\":{\"type\":\"string\"}},\"required\":[\"checkpoint_id\"],\"additionalProperties\":false},\"outputSchema\":{\"type\":\"object\",\"properties\":{\"version\":{\"type\":\"integer\"},\"outcome\":{\"type\":\"string\"},\"workspace\":{\"type\":[\"null\",\"object\"],\"properties\":{\"workspace_id\":{\"type\":\"string\"},\"directory\":{\"type\":\"string\"},\"bucket\":{\"type\":\"string\"},\"max_checkpoint_bytes\":{\"type\":\"integer\"},\"max_checkpoints\":{\"type\":\"integer\"},\"max_file_bytes\":{\"type\":\"integer\"}},\"required\":[\"workspace_id\",\"directory\",\"bucket\",\"max_checkpoint_bytes\",\"max_checkpoints\",\"max_file_bytes\"],\"additionalProperties\":false},\"capture\":{\"type\":[\"null\",\"object\"],\"properties\":{\"checkpoint\":{\"type\":\"object\",\"properties\":{\"version\":{\"type\":\"integer\"},\"objects\":{\"type\":\"integer\"},\"id\":{\"type\":\"string\"},\"workspace_id\":{\"type\":\"string\"},\"parent_id\":{\"type\":\"string\"},\"created\":{\"type\":\"string\"},\"files\":{\"type\":\"integer\"},\"bytes\":{\"type\":\"integer\"},\"excluded\":{\"type\":[\"null\",\"array\"],\"items\":{\"type\":\"string\"}}},\"required\":[\"id\",\"workspace_id\",\"parent_id\",\"created\",\"files\",\"bytes\",\"excluded\"],\"additionalProperties\":false},\"replayed\":{\"type\":\"boolean\"},\"outcome\":{\"type\":\"string\"}},\"required\":[\"checkpoint\",\"replayed\",\"outcome\"],\"additionalProperties\":false},\"checkpoint_id\":{\"type\":\"string\"},\"entries\":{\"type\":[\"null\",\"array\"],\"items\":{\"type\":\"object\",\"properties\":{\"object\":{\"type\":[\"null\",\"object\"],\"properties\":{\"bucket\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"payload\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"sha256\":{\"type\":\"string\"},\"content_type\":{\"type\":\"string\"},\"metadata\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"checksum_algorithm\":{\"type\":\"string\"},\"checksum_value\":{\"type\":\"string\"},\"checksum_type\":{\"type\":\"string\"}},\"required\":[\"bucket\",\"key\",\"payload\",\"size\",\"sha256\",\"content_type\"],\"additionalProperties\":false},\"bucket\":{\"type\":\"string\"},\"object_change\":{\"type\":[\"null\",\"object\"],\"properties\":{\"bucket\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"from\":{\"type\":[\"null\",\"object\"],\"properties\":{\"bucket\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"payload\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"sha256\":{\"type\":\"string\"},\"content_type\":{\"type\":\"string\"},\"metadata\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"checksum_algorithm\":{\"type\":\"string\"},\"checksum_value\":{\"type\":\"string\"},\"checksum_type\":{\"type\":\"string\"}},\"required\":[\"bucket\",\"key\",\"payload\",\"size\",\"sha256\",\"content_type\"],\"additionalProperties\":false},\"to\":{\"type\":[\"null\",\"object\"],\"properties\":{\"bucket\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"payload\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"sha256\":{\"type\":\"string\"},\"content_type\":{\"type\":\"string\"},\"metadata\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"checksum_algorithm\":{\"type\":\"string\"},\"checksum_value\":{\"type\":\"string\"},\"checksum_type\":{\"type\":\"string\"}},\"required\":[\"bucket\",\"key\",\"payload\",\"size\",\"sha256\",\"content_type\"],\"additionalProperties\":false}},\"required\":[\"bucket\",\"key\",\"kind\"],\"additionalProperties\":false},\"bucket_change\":{\"type\":[\"null\",\"object\"],\"properties\":{\"bucket\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"}},\"required\":[\"bucket\",\"kind\"],\"additionalProperties\":false},\"kind\":{\"type\":\"string\"},\"file\":{\"type\":[\"null\",\"object\"],\"properties\":{\"path\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"mode\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295},\"sha256\":{\"type\":\"string\"}},\"required\":[\"path\",\"size\",\"mode\",\"sha256\"],\"additionalProperties\":false},\"change\":{\"type\":[\"null\",\"object\"],\"properties\":{\"path\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"from\":{\"type\":[\"null\",\"object\"],\"properties\":{\"path\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"mode\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295},\"sha256\":{\"type\":\"string\"}},\"required\":[\"path\",\"size\",\"mode\",\"sha256\"],\"additionalProperties\":false},\"to\":{\"type\":[\"null\",\"object\"],\"properties\":{\"path\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"mode\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295},\"sha256\":{\"type\":\"string\"}},\"required\":[\"path\",\"size\",\"mode\",\"sha256\"],\"additionalProperties\":false}},\"required\":[\"path\",\"kind\"],\"additionalProperties\":false},\"excluded\":{\"type\":\"string\"}},\"required\":[\"kind\"],\"additionalProperties\":false}},\"next_cursor\":{\"type\":\"string\"},\"handoff\":{\"type\":[\"null\",\"object\"],\"properties\":{\"version\":{\"type\":\"integer\"},\"workspace_id\":{\"type\":\"string\"},\"checkpoint_id\":{\"type\":\"string\"},\"registry_dir\":{\"type\":\"string\"},\"team\":{\"type\":\"string\"},\"archive\":{\"type\":[\"null\",\"object\"],\"properties\":{\"path\":{\"type\":\"string\"},\"sha256\":{\"type\":\"string\"},\"bytes\":{\"type\":\"integer\"},\"files\":{\"type\":\"integer\"}},\"required\":[\"path\",\"sha256\",\"bytes\",\"files\"],\"additionalProperties\":false}},\"required\":[\"version\",\"workspace_id\"],\"additionalProperties\":false},\"bundle\":{\"type\":\"string\"},\"origin_checkpoint_id\":{\"type\":\"string\"},\"error\":{\"type\":[\"null\",\"object\"],\"properties\":{\"code\":{\"type\":\"string\"},\"phase\":{\"type\":\"string\"},\"attempts\":{\"type\":\"integer\"},\"retryable\":{\"type\":\"boolean\"},\"message\":{\"type\":\"string\"}},\"required\":[\"code\",\"phase\",\"attempts\",\"retryable\",\"message\"],\"additionalProperties\":false}},\"required\":[\"version\",\"outcome\"],\"additionalProperties\":false}},")
-    out.push("{\"name\":\"stow_checkpoint_diff\",\"title\":\"Compare checkpoints\",\"description\":\"Compare two checkpoints in the configured workspace and report added, changed and deleted paths. Use it to summarise what a task changed; it does not compare working files against a checkpoint. Returns the diff document.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"from_id\":{\"type\":\"string\"},\"to_id\":{\"type\":\"string\"},\"limit\":{\"type\":\"integer\"},\"cursor\":{\"type\":\"string\"}},\"required\":[\"from_id\",\"to_id\"],\"additionalProperties\":false},\"outputSchema\":{\"type\":\"object\",\"properties\":{\"version\":{\"type\":\"integer\"},\"outcome\":{\"type\":\"string\"},\"workspace\":{\"type\":[\"null\",\"object\"],\"properties\":{\"workspace_id\":{\"type\":\"string\"},\"directory\":{\"type\":\"string\"},\"bucket\":{\"type\":\"string\"},\"max_checkpoint_bytes\":{\"type\":\"integer\"},\"max_checkpoints\":{\"type\":\"integer\"},\"max_file_bytes\":{\"type\":\"integer\"}},\"required\":[\"workspace_id\",\"directory\",\"bucket\",\"max_checkpoint_bytes\",\"max_checkpoints\",\"max_file_bytes\"],\"additionalProperties\":false},\"capture\":{\"type\":[\"null\",\"object\"],\"properties\":{\"checkpoint\":{\"type\":\"object\",\"properties\":{\"version\":{\"type\":\"integer\"},\"objects\":{\"type\":\"integer\"},\"id\":{\"type\":\"string\"},\"workspace_id\":{\"type\":\"string\"},\"parent_id\":{\"type\":\"string\"},\"created\":{\"type\":\"string\"},\"files\":{\"type\":\"integer\"},\"bytes\":{\"type\":\"integer\"},\"excluded\":{\"type\":[\"null\",\"array\"],\"items\":{\"type\":\"string\"}}},\"required\":[\"id\",\"workspace_id\",\"parent_id\",\"created\",\"files\",\"bytes\",\"excluded\"],\"additionalProperties\":false},\"replayed\":{\"type\":\"boolean\"},\"outcome\":{\"type\":\"string\"}},\"required\":[\"checkpoint\",\"replayed\",\"outcome\"],\"additionalProperties\":false},\"checkpoint_id\":{\"type\":\"string\"},\"entries\":{\"type\":[\"null\",\"array\"],\"items\":{\"type\":\"object\",\"properties\":{\"object\":{\"type\":[\"null\",\"object\"],\"properties\":{\"bucket\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"payload\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"sha256\":{\"type\":\"string\"},\"content_type\":{\"type\":\"string\"},\"metadata\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"checksum_algorithm\":{\"type\":\"string\"},\"checksum_value\":{\"type\":\"string\"},\"checksum_type\":{\"type\":\"string\"}},\"required\":[\"bucket\",\"key\",\"payload\",\"size\",\"sha256\",\"content_type\"],\"additionalProperties\":false},\"bucket\":{\"type\":\"string\"},\"object_change\":{\"type\":[\"null\",\"object\"],\"properties\":{\"bucket\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"from\":{\"type\":[\"null\",\"object\"],\"properties\":{\"bucket\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"payload\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"sha256\":{\"type\":\"string\"},\"content_type\":{\"type\":\"string\"},\"metadata\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"checksum_algorithm\":{\"type\":\"string\"},\"checksum_value\":{\"type\":\"string\"},\"checksum_type\":{\"type\":\"string\"}},\"required\":[\"bucket\",\"key\",\"payload\",\"size\",\"sha256\",\"content_type\"],\"additionalProperties\":false},\"to\":{\"type\":[\"null\",\"object\"],\"properties\":{\"bucket\":{\"type\":\"string\"},\"key\":{\"type\":\"string\"},\"payload\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"sha256\":{\"type\":\"string\"},\"content_type\":{\"type\":\"string\"},\"metadata\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"}},\"checksum_algorithm\":{\"type\":\"string\"},\"checksum_value\":{\"type\":\"string\"},\"checksum_type\":{\"type\":\"string\"}},\"required\":[\"bucket\",\"key\",\"payload\",\"size\",\"sha256\",\"content_type\"],\"additionalProperties\":false}},\"required\":[\"bucket\",\"key\",\"kind\"],\"additionalProperties\":false},\"bucket_change\":{\"type\":[\"null\",\"object\"],\"properties\":{\"bucket\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"}},\"required\":[\"bucket\",\"kind\"],\"additionalProperties\":false},\"kind\":{\"type\":\"string\"},\"file\":{\"type\":[\"null\",\"object\"],\"properties\":{\"path\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"mode\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295},\"sha256\":{\"type\":\"string\"}},\"required\":[\"path\",\"size\",\"mode\",\"sha256\"],\"additionalProperties\":false},\"change\":{\"type\":[\"null\",\"object\"],\"properties\":{\"path\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"from\":{\"type\":[\"null\",\"object\"],\"properties\":{\"path\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"mode\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295},\"sha256\":{\"type\":\"string\"}},\"required\":[\"path\",\"size\",\"mode\",\"sha256\"],\"additionalProperties\":false},\"to\":{\"type\":[\"null\",\"object\"],\"properties\":{\"path\":{\"type\":\"string\"},\"size\":{\"type\":\"integer\"},\"mode\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":4294967295},\"sha256\":{\"type\":\"string\"}},\"required\":[\"path\",\"size\",\"mode\",\"sha256\"],\"additionalProperties\":false}},\"required\":[\"path\",\"kind\"],\"additionalProperties\":false},\"excluded\":{\"type\":\"string\"}},\"required\":[\"kind\"],\"additionalProperties\":false}},\"next_cursor\":{\"type\":\"string\"},\"handoff\":{\"type\":[\"null\",\"object\"],\"properties\":{\"version\":{\"type\":\"integer\"},\"workspace_id\":{\"type\":\"string\"},\"checkpoint_id\":{\"type\":\"string\"},\"registry_dir\":{\"type\":\"string\"},\"team\":{\"type\":\"string\"},\"archive\":{\"type\":[\"null\",\"object\"],\"properties\":{\"path\":{\"type\":\"string\"},\"sha256\":{\"type\":\"string\"},\"bytes\":{\"type\":\"integer\"},\"files\":{\"type\":\"integer\"}},\"required\":[\"path\",\"sha256\",\"bytes\",\"files\"],\"additionalProperties\":false}},\"required\":[\"version\",\"workspace_id\"],\"additionalProperties\":false},\"bundle\":{\"type\":\"string\"},\"origin_checkpoint_id\":{\"type\":\"string\"},\"error\":{\"type\":[\"null\",\"object\"],\"properties\":{\"code\":{\"type\":\"string\"},\"phase\":{\"type\":\"string\"},\"attempts\":{\"type\":\"integer\"},\"retryable\":{\"type\":\"boolean\"},\"message\":{\"type\":\"string\"}},\"required\":[\"code\",\"phase\",\"attempts\",\"retryable\",\"message\"],\"additionalProperties\":false}},\"required\":[\"version\",\"outcome\"],\"additionalProperties\":false}}")
-    let fragment: str = ""
-    if edit { fragment.push(mcpwf_tools_json_fragment()) }
-    let handoff: str = mcpwh_tools_fragment(export_root, adopt_root)
-    if handoff != "" {
-        if fragment != "" { fragment.push(",") }
-        fragment.push(handoff)
-    }
-    if browser {
-        if fragment != "" { fragment.push(",") }
-        fragment.push("{\"name\":\"stow_workspace_browser\",\"title\":\"Stow workspace browser\",\"description\":\"Open the read-only workspace browser through bounded resources. Use it when a human wants to look at the working files; it never edits or saves. Returns a launch descriptor pointing at the workspace overview resource.\",\"inputSchema\":{\"type\":\"object\",\"additionalProperties\":false},\"annotations\":{\"title\":\"Stow workspace browser\",\"readOnlyHint\":true,\"openWorldHint\":false},\"outputSchema\":{\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\"},\"overview_uri\":{\"type\":\"string\"}},\"required\":[\"mode\",\"overview_uri\"],\"additionalProperties\":false}}")
-    }
-    if fragment != "" {
-        out.push(",")
-        out.push(fragment)
-    }
-    out.push("]}")
-    out
-}
-
-priv fn mcpw_error_result(code: str, message: str) -> str {
-    let out: str = "{\"version\":1,\"outcome\":\"failed\",\"error\":{\"code\":"
+priv fn mcpw_error_result(code: str, message: str, outcome: str = "failed") -> str {
+    let out: str = "{\"version\":1,\"outcome\":${json_string(outcome)},\"error\":{\"code\":"
     out.push(json_string(code))
     out.push(",\"phase\":\"validation\",\"attempts\":0,\"retryable\":false,\"message\":")
     out.push(json_string(message))
@@ -124,19 +98,29 @@ priv fn mcpw_error_result(code: str, message: str) -> str {
     out
 }
 
-priv fn mcpw_tool_call(registry: str, wid: str, export_root: str, adopt_root: str, browser: bool, edit: bool, files: bool, max_bytes_cfg: i64, max_files_cfg: i64, max_file_bytes_cfg: i64, timeout_ns: u64, read_roots: Vec<str>, write_roots: Vec<str>, name: str, args: std.json.Cursor) -> str needs { ExclusiveRename, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+/// Workspace tools return structured JSON. Only a top-level error denotes
+/// failure; data inside metadata or a checkpoint may itself be named "error".
+priv fn mcp_json_response(id_raw: str, result_body: str, refusal: McpReplyKind = .Refusal) -> str {
+    let error = std.json.Cursor.new(result_body).opt_field("error") ?? return mcp_json_error_response(id_raw, -32603, "invalid tool result")
+    let kind: McpReplyKind = if error.is_some() { refusal } else { .Success }
+    if mcp_bounded_tool(id_raw, result_body, kind) is .Some(response) { return response }
+    let outcome = ws_field(result_body, "outcome")
+    let minimal = if refusal is .FileRefusal { mcpwf_error("response_too_large", outcome) } else { mcpw_error_result("response_too_large", "response too large", outcome) }
+    mcp_encode_tool(id_raw, minimal, refusal)
+}
+
+priv fn mcpw_tool_call(registry: str, wid: str, cfg: McpWorkspaceProfileConfig, name: str, args: std.json.Cursor, id_raw: str) -> str needs { ExclusiveRename, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
     let requested_id: str = mcp_arg_str(args, "workspace_id")
     if requested_id != "" && requested_id != wid {
+        if name.starts_with("stow_workspace_file_") { return mcpwf_refusal(name, "invalid") }
         return mcpw_error_result("invalid_request", "workspace is outside the configured scope")
     }
-    let record: Option<str> = ws_read_text(ws_record_path(registry, wid))
-    let rec: str = match record { .Some(v) => v, .None => return mcpw_error_result("invalid_request", "workspace not found") }
+    if mcpwf_tool_call(registry, wid, cfg, name, args, id_raw) is .Some(value) { return value }
+    let .Some(rec) = ws_read_text(ws_record_path(registry, wid)) else { return mcpw_error_result("invalid_request", "workspace not found") }
+    if ws_field(rec, "id") != wid { return mcpw_error_result("invalid_request", "workspace registration changed") }
     if name == "stow_workspace_browser" {
-        if !browser { return mcpw_error_result("invalid_request", "workspace browser is not enabled") }
-        let out: str = "{\"version\":1,\"outcome\":\"ok\",\"mode\":\"workspace\",\"overview_uri\":"
-        out.push(json_string("stow://workspaces/${wid}/v1"))
-        out.push("}")
-        return out
+        if !cfg.browser { return mcpw_error_result("invalid_request", "workspace browser is not enabled") }
+        return mcp_workspace_browser_launch("stow://workspaces/${wid}/v1")
     }
     if name == "stow_workspace_inspect" {
         let out: str = "{\"version\":1,\"outcome\":\"ok\",\"workspace\":{\"workspace_id\":"
@@ -147,201 +131,133 @@ priv fn mcpw_tool_call(registry: str, wid: str, export_root: str, adopt_root: st
         out.push(json_string(ws_field(rec, "bucket")))
         let cap_bytes: u64 = ws_u64(rec, "max_checkpoint_bytes")
         let cap_count: u64 = ws_u64(rec, "max_checkpoints")
-        out.push(",\"max_checkpoint_bytes\":${cap_bytes},\"max_checkpoints\":${cap_count},\"max_file_bytes\":${max_file_bytes_cfg}}}")
+        out.push(",\"max_checkpoint_bytes\":${cap_bytes},\"max_checkpoints\":${cap_count},\"max_file_bytes\":${cfg.max_file_bytes}}}")
         return out
     }
-    match mcpwc_tool_call(registry, wid, max_bytes_cfg, max_files_cfg, max_file_bytes_cfg, timeout_ns, name, args) {
-        .Some(value) => return value,
-        .None => {},
-    }
-    match mcpwf_tool_call(registry, wid, name, max_file_bytes_cfg, edit, read_roots, write_roots, args) {
-        .Some(value) => return value,
-        .None => {},
-    }
-    match mcpwh_tool_call(registry, wid, export_root, adopt_root, name, args) {
-        .Some(value) => return value,
-        .None => {},
-    }
+    if mcpwc_tool_call(registry, wid, cfg.max_bytes, cfg.max_files, cfg.max_file_bytes, cfg.timeout_ns, name, args) is .Some(value) { return value }
+    if mcpwh_tool_call(registry, wid, cfg.export_root, cfg.adopt_root, name, args, cfg.timeout_ns) is .Some(value) { return value }
     mcpw_error_result("invalid_request", "unknown workspace tool")
 }
 
-priv fn mcpw_line_admission_kind(method: str, params_field: Option<std.json.Cursor>) -> u64 {
-    if method == "resources/read" {
-        match params_field {
-            .Some(params) => {
-                let uri: str = mcp_arg_str(params, "uri")
-                if uri == "ui://stow/workspace-browser-v1" || uri.starts_with("stow://workspaces/") { return 1u64 }
-            },
-            .None => {},
-        }
-    } else if method == "tools/call" {
-        match params_field {
-            .Some(params) => {
-                let name: str = mcp_arg_str(params, "name")
-                if name == "stow_workspace_browser" { return 3u64 }
-                if name.starts_with("stow_workspace_file_") { return 2u64 }
-            },
-            .None => {},
+priv fn mcpw_uri(raw: [u8]) -> str fails { std.json.Bad } {
+    let params = std.json.Cursor.new(raw)
+    let uri = ""
+    loop {
+        let .Some(field) = params.next_field()? else { return uri }
+        if field.key_str()? == "uri" {
+            if uri != "" { return "" }
+            uri = field.value.as_str()?
+            if uri == "" { return "" }
         }
     }
-    0u64
 }
 
-priv fn mcpw_handle_line(registry: str, wid: str, edit: bool, files: bool, browser: bool, export_root: str, adopt_root: str, resources_only: bool, max_bytes_cfg: i64, max_files_cfg: i64, max_file_bytes_cfg: i64, timeout_ns: u64, read_roots: Vec<str>, write_roots: Vec<str>, cp: McpCheckpointConfig, line: [u8]) -> Option<str> needs { ExclusiveRename, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
-    let root: std.json.Cursor = std.json.Cursor.new(line)
-    let id_field: Option<std.json.Cursor> = try { root.opt_field("id")? } catch { std.json.Bad { .. } => return Option<str>.Some(mcp_json_error_response("null", -32700i64, "parse error")) }
-    let id_raw: str = match id_field {
-        .Some(cursor) => match try { Option<[u8]>.Some(cursor.raw()?) } catch { std.json.Bad { .. } => Option<[u8]>.None } {
-            .Some(raw) => std.text.from_utf8_lossy(raw),
-            .None => "null",
-        },
-        .None => "null",
+@derive(Copy)
+priv struct McpReaderBusy {}
+
+/// Both transports and file tools compete for the same eight active slots.
+/// A new directory observation also takes the single scanner slot.
+priv fn mcpw_slot(registry: str, wid: str, kind: str, limit: u64 = 8) -> i32 needs { std.sys.Fs } fails { McpReaderBusy } {
+    let fd = ws_lock_slots(registry, wid, kind, limit)
+    if fd < 0 { fail McpReaderBusy {} }
+    fd
+}
+
+/// Only saved reads produce a delivery that must be rechecked at handoff.
+/// Unknown, inaccessible and expired resources have one public response.
+priv fn mcpw_read_resource(registry: str, wid: str, cfg: McpWorkspaceProfileConfig, deadline: u64, uri: str, id_raw: str, mut delivery: Option<McpSavedDelivery>) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } fails { McpReaderBusy } {
+    if !cfg.resources_only && uri == "stow://guides/checkpoints/v1" {
+        return .Some(mcp_reader_encode(id_raw, uri, mcpwcp_text_content("text/plain", WORKSPACE_GUIDE)))
     }
-    let method: str = mcp_arg_str(root, "method")
-    if method == "" { return Option<str>.None }
-    let params_field: Option<std.json.Cursor> = try { root.opt_field("params")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }
-    let admission_kind: u64 = mcpw_line_admission_kind(method.clone(), params_field)
-    let admission_fd: i32 = if admission_kind != 0u64 { ws_lock_slots(registry, wid, "active", 8u64) } else { -1i32 }
-    if admission_kind != 0u64 && admission_fd < 0i32 {
-        if admission_kind == 2u64 {
-            return Option<str>.Some(mcp_json_response(id_raw, mcpwf_error("unavailable")))
+    let browser = uri == "ui://stow/workspace-browser-v1"
+    if !browser && !uri.starts_with("stow://workspaces/") { return .None }
+    let cp = cfg.cp.clone()
+    cp.deadline = deadline
+    if cp.active && mcp_reader_stopped(cp) { return .None }
+    let fd = mcpw_slot(registry, wid, "active")?
+    defer unlock_dir(fd)
+    if browser {
+        if !cfg.browser { return .None }
+        let .Some(html) = mcp_workspace_browser_html("stow://workspaces/${wid}/v1") else {
+            return .Some(mcp_json_error_response(id_raw, -32603, "browser UI unavailable"))
         }
-        if admission_kind == 3u64 {
-            return Option<str>.Some(mcp_json_response(id_raw, mcpw_error_result("unavailable", "workspace reader busy")))
-        }
-        return Option<str>.Some(mcp_json_error_response(id_raw, -32603i64, "workspace reader busy"))
+        return .Some(mcp_simple_result(id_raw, mcp_browser_ui_result_json(uri, html)))
     }
-    defer unlock_dir(admission_fd)
+    if cp.active {
+        let response = mcpwcp_resource_read(registry, wid, cp, uri, id_raw) ?? return .None
+        delivery = .Some(McpSavedDelivery { deadline: cp.deadline, id_raw: id_raw.clone() })
+        return .Some(move response)
+    }
+    if !cfg.files { return .None }
+    let content = mcpwf_resource_read(registry, wid, cfg, uri, id_raw)? ?? return .None
+    let response = mcp_reader_encode(id_raw, uri, content)
+    if response.len() > MCP_MAX_RESPONSE_BYTES { return .None }
+    .Some(move response)
+}
+
+priv fn mcpw_handle_body(registry: str, wid: str, cfg: McpWorkspaceProfileConfig, line: [u8], closed: bool, mut delivery: Option<McpSavedDelivery>) -> Option<str> needs { std.tasks.Tasks, ExclusiveRename, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let deadline = if closed || !cfg.cp.active { 0u64 } else {
+        std.num.min<u64>(cfg.cp.deadline, std.sys.Clock.now() + std.num.min<u64>(cfg.timeout_ns, 10_000_000_000))
+    }
+    let request = match mcp_decode_request(line) { .Ok(v) => v, .Err(error) => return .Some(error) }
+    let id_raw = request.id
+    if id_raw == "" { return .None }
+    let method = request.method
+    let raw: [u8] = if request.params_end == 0 { b"{}" } else { line[request.params_begin..request.params_end] }
+    if method == "tools/call" {
+        if cfg.resources_only { return .Some(mcp_json_error_response(id_raw, -32601, "method not found")) }
+        let fields = mcp_call_fields(raw) ?? .None
+        let .Some((name, args)) = fields else { return .Some(mcp_json_error_response(id_raw, -32602, "invalid params")) }
+        let refusal = mcp_refusal_kind(name)
+        let file = refusal is .FileRefusal
+        let encoded = args.raw() ?? return .Some(mcp_json_error_response(id_raw, -32602, "invalid params"))
+        if encoded.len > MCP_MAX_RESPONSE_BYTES || name.len() > 128 {
+            let error = if file { mcpwf_refusal(name, "payload_too_large") } else { mcpw_error_result("payload_too_large", "arguments too large") }
+            return .Some(mcp_json_response(id_raw, error, refusal))
+        }
+        if !(mcpw_valid_args(cfg, name, encoded) ?? false) {
+            let error = if file { mcpwf_refusal(name, "invalid") } else { mcpw_error_result("invalid_request", "invalid arguments") }
+            return .Some(mcp_json_response(id_raw, error, refusal))
+        }
+        let fd = if file || refusal is .BrowserRefusal {
+            mcpw_slot(registry, wid, "active") ?? {
+                let error = if file { mcpwf_refusal(name, "unavailable") } else { mcpw_error_result("unavailable", "workspace reader busy") }
+                return .Some(mcp_json_response(id_raw, error, refusal))
+            }
+        } else { -1i32 }
+        defer unlock_dir(fd)
+        let body = mcp_dispatch_tool(registry, wid, cfg, name, args, id_raw)
+        return .Some(mcp_json_response(id_raw, body, refusal))
+    }
     if method == "initialize" {
-        let protocol: str = "2025-11-25"
-        match params_field {
-            .Some(params) => { let req: str = mcp_arg_str(params, "protocolVersion"); if req != "" { protocol = req } },
-            .None => {},
-        }
-        let result: str = "{\"protocolVersion\":"
-        result.push(json_string(protocol))
-        result.push(",\"capabilities\":{\"tools\":{\"listChanged\":false},\"resources\":{}},\"serverInfo\":{\"name\":\"stow-storage\",\"version\":\"1\"},\"instructions\":")
-        result.push(json_string(WORKSPACE_GUIDE))
-        result.push("}")
-        return Option<str>.Some(mcp_simple_result(id_raw, result))
+        return .Some(mcp_simple_result(id_raw, mcp_initialize(std.json.Cursor.new(raw), .Workspace)))
     }
-    if method.starts_with("notifications/") { return Option<str>.None }
     if method == "ping" { return Option<str>.Some(mcp_simple_result(id_raw, "{}")) }
     if method == "prompts/list" { return Option<str>.Some(mcp_simple_result(id_raw, "{\"prompts\":[]}")) }
-    if method == "tools/list" {
-        if resources_only { return Option<str>.Some(mcp_simple_result(id_raw, "{\"tools\":[]}")) }
-        return Option<str>.Some(mcp_simple_result(id_raw, mcpw_tools_json(edit, browser, export_root, adopt_root)))
-    }
+    if method == "tools/list" { return .Some(mcp_simple_result(id_raw, mcpw_tools_json(cfg))) }
     if method == "resources/list" {
-        let checkpoint_overview_uri: str = "stow://workspaces/${wid}/checkpoints/${cp.checkpoint_id}/v1"
-        if resources_only {
-            let only: str = "{\"resources\":[{\"uri\":"
-            if cp.active {
-                only.push(json_string(checkpoint_overview_uri))
-                only.push(",\"name\":\"Checkpoint overview\",\"mimeType\":\"application/json\"}]}")
-            } else {
-                only.push(json_string("stow://workspaces/${wid}/v1"))
-                only.push(",\"name\":\"Workspace overview\",\"mimeType\":\"application/json\"}]}")
-            }
-            return Option<str>.Some(mcp_simple_result(id_raw, only))
+        let out: str = "{\"resources\":["
+        if !cfg.resources_only {
+            out.push("{\"uri\":\"stow://guides/checkpoints/v1\",\"name\":\"Checkpoint workflow\",\"mimeType\":\"text/plain\"}")
         }
-        let out: str = "{\"resources\":[{\"uri\":\"stow://guides/checkpoints/v1\",\"name\":\"Checkpoint workflow\",\"mimeType\":\"text/plain\"}"
-        if cp.active {
-            out.push(",{\"uri\":")
-            out.push(json_string(checkpoint_overview_uri))
-            out.push(",\"name\":\"Checkpoint overview\",\"mimeType\":\"application/json\"}")
-        } else if files {
-            out.push(",{\"uri\":")
-            out.push(json_string("stow://workspaces/${wid}/v1"))
-            out.push(",\"name\":\"Workspace overview\",\"mimeType\":\"application/json\"}")
+        if cfg.files {
+            if !cfg.resources_only { out.push(",") }
+            let uri = if cfg.cp.active { "stow://workspaces/${wid}/checkpoints/${cfg.cp.checkpoint_id}/v1" } else { "stow://workspaces/${wid}/v1" }
+            let name = if cfg.cp.active { "Checkpoint overview" } else { "Workspace overview" }
+            out.push("{\"uri\":${json_string(uri)},\"name\":\"${name}\",\"mimeType\":\"application/json\"}")
         }
-        if browser {
+        if cfg.browser {
             out.push(",{\"uri\":\"ui://stow/workspace-browser-v1\",\"name\":\"Stow workspace browser\",\"mimeType\":\"text/html; profile=mcp-app\"}")
         }
         out.push("]}")
         return Option<str>.Some(mcp_simple_result(id_raw, out))
     }
     if method == "resources/read" {
-        let uri: str = match params_field {
-            .Some(params) => mcp_arg_str(params, "uri"),
-            .None => "",
-        }
-        if uri == "ui://stow/workspace-browser-v1" {
-            if !browser { return Option<str>.Some(mcp_json_error_response(id_raw, -32602i64, "resource not found")) }
-            let overview_uri: str = "stow://workspaces/${wid}/v1"
-            match mcp_workspace_browser_html(overview_uri) {
-                .Some(html) => return Option<str>.Some(mcp_simple_result(id_raw, mcp_browser_ui_result_json(uri, html))),
-                .None => return Option<str>.Some(mcp_json_error_response(id_raw, -32603i64, "browser UI unavailable")),
-            }
-        }
-        if cp.active && uri.starts_with("stow://workspaces/") {
-            let content_opt: Option<McpCheckpointContent> = mcpwcp_resource_read(registry, wid, cp, uri.clone())
-            let content: McpCheckpointContent = match content_opt {
-                .Some(v) => v,
-                .None => return Option<str>.Some(mcp_json_error_response(id_raw, -32602i64, "resource not found")),
-            }
-            let result: str = "{\"contents\":[{\"uri\":"
-            result.push(json_string(uri))
-            result.push(",\"mimeType\":")
-            result.push(json_string(content.mime_type.clone()))
-            if content.is_blob {
-                result.push(",\"blob\":")
-                result.push(json_string(content.blob_b64.clone()))
-            } else {
-                result.push(",\"text\":")
-                result.push(json_string(content.text.clone()))
-            }
-            result.push("}]}")
-            return Option<str>.Some(mcp_simple_result(id_raw, result))
-        }
-        if uri.starts_with("stow://workspaces/") {
-            let page_kind: u64 = mcpwf_page_lock_kind(wid, uri.clone())
-            let scan_fd: i32 = if page_kind == 1u64 { ws_lock_slots(registry, wid, "scan", 1u64) } else { -1i32 }
-            if page_kind == 1u64 && scan_fd < 0i32 {
-                return Option<str>.Some(mcp_json_error_response(id_raw, -32603i64, "workspace reader busy"))
-            }
-            let scratch_fd: i32 = if page_kind > 0u64 { ws_lock_slots(registry, wid, "scratch", 8u64) } else { -1i32 }
-            if page_kind > 0u64 && scratch_fd < 0i32 {
-                unlock_dir(scan_fd)
-                return Option<str>.Some(mcp_json_error_response(id_raw, -32603i64, "workspace reader busy"))
-            }
-            let content_opt: Option<McpCheckpointContent> = mcpwf_resource_read(registry, wid, uri.clone(), edit, max_file_bytes_cfg, read_roots, write_roots)
-            unlock_dir(scratch_fd)
-            unlock_dir(scan_fd)
-            let content: McpCheckpointContent = match content_opt {
-                .Some(v) => v,
-                .None => return Option<str>.Some(mcp_json_error_response(id_raw, -32602i64, "resource not found")),
-            }
-            let result: str = "{\"contents\":[{\"uri\":"
-            result.push(json_string(uri))
-            result.push(",\"mimeType\":")
-            result.push(json_string(content.mime_type.clone()))
-            if content.is_blob {
-                result.push(",\"blob\":")
-                result.push(json_string(content.blob_b64.clone()))
-            } else {
-                result.push(",\"text\":")
-                result.push(json_string(content.text.clone()))
-            }
-            result.push("}]}")
-            return Option<str>.Some(mcp_simple_result(id_raw, result))
-        }
-        let result: str = "{\"contents\":[{\"uri\":\"stow://guides/checkpoints/v1\",\"mimeType\":\"text/plain\",\"text\":"
-        result.push(json_string(WORKSPACE_GUIDE))
-        result.push("}]}")
-        return Option<str>.Some(mcp_simple_result(id_raw, result))
+        let uri = mcpw_uri(raw) ?? ""
+        let reply = mcpw_read_resource(registry, wid, cfg, deadline, uri, id_raw, mut delivery)
+            ?? return .Some(mcp_json_error_response(id_raw, -32603, "workspace reader busy"))
+        return .Some(reply ?? mcp_json_error_response(id_raw, -32602, "resource not found"))
     }
-    if method == "tools/call" {
-        let params: std.json.Cursor = match params_field { .Some(v) => v, .None => return Option<str>.Some(mcp_json_error_response(id_raw, -32602i64, "invalid params")) }
-        let name: str = mcp_arg_str(params, "name")
-        let args_cursor: std.json.Cursor = match try { params.opt_field("arguments")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None } {
-            .Some(v) => v,
-            .None => std.json.Cursor.new(std.bytes.of_str("{}")),
-        }
-        let body: str = mcpw_tool_call(registry, wid, export_root, adopt_root, browser, edit, files, max_bytes_cfg, max_files_cfg, max_file_bytes_cfg, timeout_ns, read_roots, write_roots, name, args_cursor)
-        return Option<str>.Some(mcp_json_response(id_raw, body))
-    }
-    if id_field is .None { return Option<str>.None }
     Option<str>.Some(mcp_json_error_response(id_raw, -32601i64, "method not found"))
 }
 
@@ -359,13 +275,51 @@ pub struct McpWorkspaceProfileConfig {
     read_roots: Vec<str>,
     write_roots: Vec<str>,
     cp: McpCheckpointConfig,
+    owner: Option<WfsEditor>,
 }
 
-pub fn mcpw_handle_body(registry: str, wid: str, cfg: McpWorkspaceProfileConfig, body: [u8]) -> Option<str> needs { ExclusiveRename, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
-    mcpw_handle_line(registry, wid, cfg.edit, cfg.files, cfg.browser, cfg.export_root, cfg.adopt_root, cfg.resources_only, cfg.max_bytes, cfg.max_files, cfg.max_file_bytes, cfg.timeout_ns, cfg.read_roots, cfg.write_roots, cfg.cp, body)
+/// Resolve profile restrictions before opening the registry or taking leases.
+priv fn mcpw_validate_flags(flags: McpWorkspaceFlags) -> Result<u64, str> {
+    if !flags.workspace_files {
+        if flags.resources_only { return .Err("--resources-only requires --workspace-files") }
+        if flags.checkpoint_selected { return .Err("--checkpoint-id requires --workspace-files") }
+    }
+    if flags.checkpoint_selected && flags.checkpoint_id == "" {
+        return .Err("--checkpoint-id requires a non-empty checkpoint ID")
+    }
+    if !flags.workspace_files && !flags.read_roots.is_empty() { return .Err("--read-root requires --workspace-files") }
+    if flags.browser {
+        if !flags.workspace_files { return .Err("--browser requires --workspace-files outside object mode") }
+        if flags.resources_only { return .Err("--browser is incompatible with --resources-only") }
+        if flags.checkpoint_selected { return .Err("--browser is incompatible with --checkpoint-id") }
+    }
+    if flags.workspace_edit {
+        if !flags.workspace_files || flags.resources_only || flags.checkpoint_selected || flags.browser {
+            return .Err("--workspace-edit requires mutable workspace file mode without browser or checkpoint selection")
+        }
+        if flags.write_roots.is_empty() || flags.coordination != "host_quiesced" {
+            return .Err("--workspace-edit requires --write-root and --coordination host_quiesced")
+        }
+    } else {
+        if !flags.write_roots.is_empty() { return .Err("--write-root requires --workspace-edit") }
+        if flags.coordination != "" { return .Err("--coordination requires --workspace-edit") }
+        if flags.recover_file_saves { return .Err("--recover-file-saves requires --workspace-edit") }
+        if flags.max_file_bytes != 0 { return .Err("--max-file-bytes requires --workspace-edit") }
+    }
+    if flags.registry_dir == "" || flags.workspace_id == "" || flags.timeout == "" {
+        return .Err("MCP requires an explicit registry, workspace ID and timeout")
+    }
+    let timeout = wc_duration_ns(flags.timeout) ?? 0
+    if flags.max_bytes <= 0 || flags.max_files <= 0 || timeout == 0 {
+        return .Err("MCP requires positive capture bounds and timeout")
+    }
+    if flags.max_file_bytes < 0 || flags.max_file_bytes > 1_048_576 {
+        return .Err("workspace file bound must be between 0 and 1048576")
+    }
+    .Ok(timeout)
 }
 
-pub fn run_mcp_workspace(args: Vec<str>, start: u64) -> u8 needs { ExclusiveRename, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Poll, std.os.Libc } {
+pub fn run_mcp_workspace(args: Vec<str>, start: u64) -> u8 needs { std.tasks.Tasks, ExclusiveRename, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Poll, std.os.Libc } {
     let flags: McpWorkspaceFlags = mcpw_parse_flags(args, start)
     if flags.version { print_out("stow-s3 ${STOW_VERSION}\n"); return 0u8 }
     if flags.help {
@@ -377,123 +331,26 @@ pub fn run_mcp_workspace(args: Vec<str>, start: u64) -> u8 needs { ExclusiveRena
         return 0u8
     }
     if flags.error != "" { std.sys.Stdio.eprintln("mcp: ${flags.error}"); return 1u8 }
-    let raw_token: str = flags.mcp_token.clone()
-    if raw_token != "" && std.text.trim(raw_token) == "" {
-        std.sys.Stdio.eprintln("mcp: --mcp-token must not contain only whitespace")
-        return 1u8
-    }
-    let token: str = std.text.trim(raw_token).clone()
-    if token == "" {
-        match std.sys.Env.var("STOW_MCP_TOKEN") {
-            .Some(value) => { token = std.text.trim(value).clone() },
-            .None => {},
-        }
-    }
-    if flags.resources_only && !flags.workspace_files {
-        std.sys.Stdio.eprintln("--resources-only requires --workspace-files")
-        return 1u8
-    }
-    if flags.checkpoint_selected && !flags.workspace_files {
-        std.sys.Stdio.eprintln("--checkpoint-id requires --workspace-files")
-        return 1u8
-    }
-    if flags.checkpoint_selected && flags.checkpoint_id == "" {
-        std.sys.Stdio.eprintln("--checkpoint-id requires a non-empty checkpoint ID")
-        return 1u8
-    }
-    if flags.read_roots.len() > 0u64 && !flags.workspace_files {
-        std.sys.Stdio.eprintln("--read-root requires --workspace-files")
-        return 1u8
-    }
-    if flags.browser && !flags.workspace_files {
-        std.sys.Stdio.eprintln("--browser requires --workspace-files outside object mode")
-        return 1u8
-    }
-    if flags.browser && flags.resources_only {
-        std.sys.Stdio.eprintln("--browser is incompatible with --resources-only")
-        return 1u8
-    }
-    if flags.browser && flags.checkpoint_selected {
-        std.sys.Stdio.eprintln("--browser is incompatible with --checkpoint-id")
-        return 1u8
-    }
-    if flags.workspace_edit && (!flags.workspace_files || flags.resources_only || flags.checkpoint_selected || flags.browser) {
-        std.sys.Stdio.eprintln("--workspace-edit requires mutable workspace file mode without browser or checkpoint selection")
-        return 1u8
-    }
-    if flags.workspace_edit && (flags.write_roots.len() == 0u64 || flags.coordination != "host_quiesced") {
-        std.sys.Stdio.eprintln("--workspace-edit requires --write-root and --coordination host_quiesced")
-        return 1u8
-    }
-    if !flags.workspace_edit && flags.write_roots.len() > 0u64 {
-        std.sys.Stdio.eprintln("--write-root requires --workspace-edit")
-        return 1u8
-    }
-    if !flags.workspace_edit && flags.coordination != "" {
-        std.sys.Stdio.eprintln("--coordination requires --workspace-edit")
-        return 1u8
-    }
-    if !flags.workspace_edit && flags.recover_file_saves {
-        std.sys.Stdio.eprintln("--recover-file-saves requires --workspace-edit")
-        return 1u8
-    }
-    if !flags.workspace_edit && flags.max_file_bytes != 0i64 {
-        std.sys.Stdio.eprintln("--max-file-bytes requires --workspace-edit")
-        return 1u8
-    }
-    if flags.registry_dir == "" || flags.workspace_id == "" || flags.timeout == "" {
-        std.sys.Stdio.eprintln("MCP requires an explicit registry, workspace ID and timeout")
-        return 1u8
-    }
-    let timeout_ns = wc_duration_ns(flags.timeout) ?? 0u64
-    if flags.max_bytes <= 0i64 || flags.max_files <= 0i64 || timeout_ns == 0 {
-        std.sys.Stdio.eprintln("MCP requires positive capture bounds and timeout")
-        return 1u8
-    }
-    if flags.max_file_bytes < 0i64 || flags.max_file_bytes > 1048576i64 {
-        std.sys.Stdio.eprintln("workspace file bound must be between 0 and 1048576")
-        return 1u8
+    let .Some(token) = mcp_token(flags.mcp_token) else { return 1 }
+    let timeout_ns = match mcpw_validate_flags(flags) {
+        .Ok(timeout) => timeout,
+        .Err(message) => { std.sys.Stdio.eprintln(message); return 1 },
     }
     let max_file_bytes_cfg: i64 = if flags.max_file_bytes == 0i64 { 65536i64 } else { flags.max_file_bytes }
-    let workspace_record: str = match ws_read_text(ws_record_path(flags.registry_dir, flags.workspace_id)) {
-        .Some(v) => v,
-        .None => {
-            std.sys.Stdio.eprintln("mcp: workspace not found: ${flags.workspace_id}")
-            return 1u8
-        },
+    let lease = McpReaderLease {}
+    defer mcp_reader_close(mut lease)
+    let .Some((workspace_record, checkpoint_cfg)) = mcp_reader_prepare(mut lease, flags) else {
+        if flags.checkpoint_selected { std.sys.Stdio.eprintln("mcp: checkpoint resources unavailable") }
+        return 1u8
     }
-    let checkpoint_cfg: McpCheckpointConfig = if flags.checkpoint_selected {
-        let cp_roots: Vec<str> = flags.read_roots.clone()
-        match mcpwcp_prepare(flags.registry_dir.clone(), flags.workspace_id.clone(), flags.checkpoint_id.clone(), cp_roots) {
-            .Ok(v) => v,
-            .Err(_) => {
-                std.sys.Stdio.eprintln("mcp: checkpoint resources unavailable")
-                return 1u8
-            },
-        }
-    } else {
-        mcpwcp_inactive()
+    let root = ws_field(workspace_record, "root")
+    if flags.workspace_files && !flags.checkpoint_selected && !mcpwf_valid_roots(root, flags.read_roots, flags.write_roots) {
+        std.sys.Stdio.eprintln("mcp: invalid workspace roots")
+        return 1u8
     }
-    if flags.workspace_edit && !flags.recover_file_saves {
-        let root: str = ws_field(workspace_record.clone(), "root")
-        match ws_file_save_barrier_message(root, flags.workspace_id.clone(), ws_field(workspace_record.clone(), "bucket")) {
-            .Some(_) => {
-                std.sys.Stdio.eprintln("workspace editing unavailable")
-                return 1u8
-            },
-            .None => {},
-        }
-    }
-    let _reader_lock: i32 = if flags.workspace_files {
-        let lock: i32 = ws_lock_reader_shared(flags.registry_dir.clone(), flags.workspace_id.clone())
-        if lock < 0i32 {
-            std.sys.Stdio.eprintln("mcp: workspace resources unavailable")
-            return 1u8
-        }
-        lock
-    } else { -1i32 }
+    let pinned: Option<std.sys.FileId> = if flags.workspace_edit { ws_root_id(root) } else { .None }
     let _session_lock: i32 = if flags.workspace_edit {
-        let root: str = ws_field(workspace_record, "root")
+        if pinned.is_none() { return 1u8 }
         let lock: i32 = ws_lock_session(root)
         if lock < 0i32 {
             std.sys.Stdio.eprintln("mcp: workspace editing unavailable")
@@ -501,60 +358,34 @@ pub fn run_mcp_workspace(args: Vec<str>, start: u64) -> u8 needs { ExclusiveRena
         }
         lock
     } else { -1i32 }
-    let _checkpoint_lock: i32 = if checkpoint_cfg.active {
-        let lock: i32 = ws_lock_checkpoint_shared(flags.registry_dir.clone(), checkpoint_cfg.checkpoint_id.clone())
-        if lock < 0i32 {
-            std.sys.Stdio.eprintln("mcp: checkpoint resources unavailable")
+    defer unlock_dir(_session_lock)
+    let owner: Option<WfsEditor> = if flags.workspace_edit {
+        if ws_root_id(root) != pinned { return 1u8 }
+        let .Some(editor) = mcp_open_editor(flags.registry_dir, flags.workspace_id, workspace_record, flags.recover_file_saves) else {
+            std.sys.Stdio.eprintln("workspace editing unavailable: pending or unverifiable file-save journal; preserve it, stop writers and use --recover-file-saves to resolve the original path and request key before any new save")
             return 1u8
         }
-        lock
-    } else { -1i32 }
+        .Some(move editor)
+    } else { .None }
+    defer wfs_close(flags.registry_dir, owner)
+    let profile_cfg: McpWorkspaceProfileConfig = McpWorkspaceProfileConfig {
+        edit: flags.workspace_edit,
+        files: flags.workspace_files,
+        browser: flags.browser,
+        resources_only: flags.resources_only,
+        export_root: flags.export_root.clone(),
+        adopt_root: flags.adopt_root.clone(),
+        max_bytes: flags.max_bytes,
+        max_files: flags.max_files,
+        max_file_bytes: max_file_bytes_cfg,
+        timeout_ns: timeout_ns,
+        read_roots: flags.read_roots.clone(),
+        write_roots: flags.write_roots.clone(),
+        cp: checkpoint_cfg,
+        owner: owner.clone(),
+    }
     if flags.http_addr != "" {
-        let profile_cfg: McpWorkspaceProfileConfig = McpWorkspaceProfileConfig {
-            edit: flags.workspace_edit,
-            files: flags.workspace_files,
-            browser: flags.browser,
-            resources_only: flags.resources_only,
-            export_root: flags.export_root.clone(),
-            adopt_root: flags.adopt_root.clone(),
-            max_bytes: flags.max_bytes,
-            max_files: flags.max_files,
-            max_file_bytes: max_file_bytes_cfg,
-            timeout_ns: timeout_ns,
-            read_roots: flags.read_roots.clone(),
-            write_roots: flags.write_roots.clone(),
-            cp: checkpoint_cfg,
-        }
-        return run_mcp_workspace_http(profile_cfg, flags.registry_dir, flags.workspace_id, flags.http_addr, token, flags.allow_insecure_remote)
+        return run_mcp_workspace_http(mut lease, profile_cfg, flags.registry_dir, flags.workspace_id, flags.http_addr, token, flags.allow_insecure_remote)
     }
-    let buffer: std.bytes.Bytes = std.bytes.Bytes.new()
-    loop {
-        let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
-        let got: u64 = try { std.sys.Stdio.read_in(mut chunk)? } catch { std.sys.IoError { .. } => return 1u8 }
-        if got == 0u64 { break }
-        buffer.push_bytes(chunk.view_of())
-        loop {
-            let view: [u8] = buffer.view_of()
-            let newline: Option<u64> = Option<u64>.None
-            for i in 0..view.len { if view[i] == 10u8 { newline = Option<u64>.Some(i); break } }
-            match newline {
-                .None => break,
-                .Some(nl) => {
-                    let line: Vec<u8> = view[0..nl].to_vec()
-                    buffer.consume(nl + 1u64)
-                    if line.len() > 0u64 {
-                        match mcpw_handle_line(flags.registry_dir, flags.workspace_id, flags.workspace_edit, flags.workspace_files, flags.browser, flags.export_root, flags.adopt_root, flags.resources_only, flags.max_bytes, flags.max_files, max_file_bytes_cfg, timeout_ns, flags.read_roots, flags.write_roots, checkpoint_cfg, line) {
-                            .Some(response) => {
-                                let wire: str = response.clone()
-                                wire.push("\n")
-                                try { std.sys.Stdio.write_out(std.bytes.of_str(wire))? } catch { std.sys.IoError { .. } => return 1u8 }
-                            },
-                            .None => {},
-                        }
-                    }
-                },
-            }
-        }
-    }
-    0u8
+    mcp_workspace_stdio(mut lease, profile_cfg, flags.registry_dir, flags.workspace_id)
 }

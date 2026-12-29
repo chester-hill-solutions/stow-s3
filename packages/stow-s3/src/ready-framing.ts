@@ -1,34 +1,36 @@
-/**
- * Framing for the versioned readiness protocol.
- *
- * The protocol writes exactly one JSON object per line to the readiness
- * descriptor. A pipe delivers that line in arbitrarily sized pieces, so a reader
- * must accumulate until it sees the newline that terminates the record.
- *
- * This is separate from the reader only so it can be tested directly. The
- * failure it prevents is subtle: parsing the trailing unterminated fragment
- * hands a partial record to the JSON parser, and the syntax error that follows
- * is thrown from a stream callback where it rejects nothing, leaving startup to
- * hang until its timeout.
- */
+import { isUtf8 } from "node:buffer";
+import { StowProtocolError } from "./ready.js";
 
-export interface FramedRecords {
-  /** Complete, newline-terminated records, with the terminators removed. */
-  records: string[];
-  /** The unterminated tail, which must be carried into the next read. */
-  rest: string;
-}
+const MAX_READY_RECORD_BYTES = 256 * 1024;
 
-/**
- * Split an accumulated buffer into the records it has completed and the
- * remainder it still needs.
- *
- * A record is only complete once a newline follows it. The final element of the
- * split is either an empty string, when the buffer ended exactly on a newline,
- * or a fragment that is carried forward.
- */
-export function takeCompleteRecords(buffer: string): FramedRecords {
-  const parts = buffer.split(/\r?\n/);
-  const rest = parts.pop() ?? "";
-  return { records: parts, rest };
+/** Return the first nonblank line, charging each line for its LF and any CR. */
+export function createReadyFramer(): (chunk: Buffer) => string | undefined {
+  const record = Buffer.alloc(MAX_READY_RECORD_BYTES);
+  let size = 0;
+
+  return (chunk) => {
+    let offset = 0;
+    while (offset < chunk.length) {
+      // Bound both the search and the copy, even for a huge trailing chunk.
+      const remaining = record.length - size;
+      const window = chunk.subarray(offset, offset + remaining);
+      const newline = window.indexOf(0x0a);
+      if (newline < 0) {
+        if (window.length === remaining) {
+          throw new StowProtocolError("protocol_mismatch", `readiness record exceeded ${record.length} bytes including newline`);
+        }
+        size += window.copy(record, size);
+        return;
+      }
+
+      size += window.copy(record, size, 0, newline);
+      if (!isUtf8(record.subarray(0, size))) {
+        throw new StowProtocolError("protocol_mismatch", "readiness record is not valid UTF-8");
+      }
+      const line = record.toString("utf8", 0, record[size - 1] === 0x0d ? size - 1 : size);
+      if (line.trim().length > 0) return line;
+      size = 0;
+      offset += newline + 1;
+    }
+  };
 }

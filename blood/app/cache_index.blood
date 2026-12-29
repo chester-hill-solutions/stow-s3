@@ -1,0 +1,250 @@
+/// The durable cache and its in-memory index change together under the runtime lock.
+namespace stow_blood;
+
+// Persist the origin validator atomically with the cached version. A colon
+// cannot occur in an HTTP metadata name. Strip this private trailer on open.
+priv const CACHE_ORIGIN: str = ":stow-origin-etag"
+
+pub struct CacheEntry {
+    priv has_origin: bool = false,
+    priv restored: bool = false,
+    pub bucket: str,
+    pub key: str,
+    pub meta: ObjectMeta,
+    pub stored_version: str = "",
+    pub stored_etag: str = "",
+    pub accessed_ns: i64,
+    pub expires_ns: i64,
+}
+
+priv fn rt_entry_index(rt: RunthroughRuntime, bucket: str, key: str) -> Option<u64> {
+    for i in 0..rt.entries.len() {
+        if rt.entries[i].bucket == bucket && rt.entries[i].key == key {
+            return Option<u64>.Some(i)
+        }
+    }
+    Option<u64>.None
+}
+
+/// Forget a key only after its durable record is gone. Otherwise a restart
+/// could bring back a value which an acknowledged delete had invalidated.
+priv fn rt_delete_cached(mut rt: RunthroughRuntime, index: u64) -> Result<(), StoreError> needs { std.sys.Fs } {
+    let entry = rt.entries[index]
+    if rt.cache.delete_object(entry.bucket, entry.key) is .Err(e) {
+        if e.code != "ObjectNotFound" && e.code != "BucketNotFound" {
+            return .Err(StoreError { code: "InternalError", message: "could not invalidate the stored cache entry" })
+        }
+    }
+    let _ = rt.entries.swap_remove(index) ?? return .Err(StoreError { code: "InternalError", message: "missing cache entry" })
+    .Ok(())
+}
+
+priv fn rt_remove_entry(mut rt: RunthroughRuntime, bucket: str, key: str) -> Result<(), StoreError> needs { std.sys.Fs } {
+    let _ = rt_take_prefetch(mut rt, bucket, key)
+    let .Some(index) = rt_entry_index(rt, bucket, key) else { return .Ok(()) }
+    rt_delete_cached(mut rt, index)
+}
+
+/// Publish a batch invalidation in one cache snapshot. Do not drop the
+/// in-memory entries if the snapshot cannot be replaced.
+priv fn rt_invalidate_deletes(mut rt: RunthroughRuntime, bucket: str, keys: Vec<str>) -> Result<(), StoreError> needs { std.sys.Fs } {
+    if keys.len() == 1 { return rt_remove_entry(mut rt, bucket, keys[0]) }
+    let targets = Set.new<str>()
+    for key in keys {
+        let _ = rt_take_prefetch(mut rt, bucket, key)
+        let _ = targets.insert(key.clone())
+    }
+    let indexes: Vec<u64> = []
+    for i in 0..rt.entries.len() {
+        if rt.entries[i].bucket == bucket && targets.contains(rt.entries[i].key) { indexes.push(i) }
+    }
+    if indexes.is_empty() { return .Ok(()) }
+    if rt.cache.delete_objects(bucket, keys).error.is_some() {
+        return .Err(StoreError { code: "InternalError", message: "could not invalidate stored cache entries" })
+    }
+    while !indexes.is_empty() {
+        let index = indexes.pop() ?? break
+        let _ = rt.entries.swap_remove(index) ?? return .Err(StoreError { code: "InternalError", message: "missing cache entry" })
+    }
+    .Ok(())
+}
+
+priv fn cache_entry(origin: ObjectMeta, stored: ObjectMeta, accessed: i64, ttl: i64) -> CacheEntry {
+    CacheEntry {
+        bucket: stored.bucket.clone(), key: stored.key.clone(), meta: clone_meta(origin),
+        stored_version: stored.version_id.clone(), stored_etag: stored.etag.clone(),
+        accessed_ns: accessed, expires_ns: if ttl > 0 { std.i64.saturating_add(accessed, ttl) } else { 0 },
+    }
+}
+
+/// Reconstruct the in-memory index once, from the durable cache. A failed
+/// eviction must stop startup before announcing a quota we cannot enforce.
+priv fn runthrough_reconcile_cache(mut rt: RunthroughRuntime) -> Result<(), StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.time.wall_ns()
+    for pair in rt.cache.list_buckets()? {
+        let opts = ListOptions.default()
+        opts.max_keys = 1000
+        loop {
+            let page = rt.cache.list_objects(pair.0, opts)?
+            for obj in page.objects {
+                let accessed = rt_parse_timestamp_ns(obj.last_modified).unwrap_or(if rt.ttl_ns > 0 { 0i64 } else { now })
+                let item = cache_entry(obj, obj, accessed, rt.ttl_ns)
+                item.restored = true
+                let n = item.meta.metadata.len()
+                if n > 0 && item.meta.metadata[n - 1].key == CACHE_ORIGIN {
+                    let origin = item.meta.metadata.pop() ?? return .Err(rt_unproved_body())
+                    item.meta.etag = origin.value
+                    item.has_origin = true
+                }
+                rt.entries.push(move item)
+            }
+            if !page.is_truncated || page.next_continuation_token == "" { break }
+            opts.continuation_token = page.next_continuation_token.clone()
+        }
+    }
+    rt_evict(mut rt)
+}
+
+priv fn rt_evict(mut rt: RunthroughRuntime) -> Result<(), StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    // Reopen and the outermost prewarm release have no incoming version.
+    let plan = rt_eviction_plan(rt, .None, std.time.wall_ns())?
+    rt.cache.evict_cache_objects(plan.victims)?
+    rt_apply_evictions(mut rt, plan)
+}
+
+pub fn runthrough_cache_put(mut rt: RunthroughRuntime, bucket: str, key: str, entry: ObjectEntry, prefetch: bool = false) -> Result<(), StoreError> needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    rt_fill_cache(mut rt, bucket, key, entry, prefetch)?
+    rt_observe_fill(mut rt, bucket, key, entry.meta.etag, prefetch)
+}
+
+priv fn rt_observe_fill(mut rt: RunthroughRuntime, bucket: str, key: str, etag: str, prefetch: bool = false) -> Result<(), StoreError> needs { std.sys.Fs } {
+    // The caller cannot accept a new validator until fill and eviction
+    // succeed. Discard an unjournaled fill before releasing the runtime lock.
+    if rt_observe_read(mut rt, bucket, key, etag, false, prefetch) is .Err(e) {
+        rt_remove_entry(mut rt, bucket, key)?
+        return .Err(e)
+    }
+    .Ok(())
+}
+
+priv struct CacheAdmission {
+    swaps: Vec<u64> = [],
+    victims: Vec<(str, str, str)> = [],
+    discard: bool = false,
+}
+
+priv fn rt_plan_victim(rt: RunthroughRuntime, mut plan: CacheAdmission, fill: Option<(u64, u64)>, position: u64, j: u64) -> Result<(), StoreError> needs { std.sys.Fs } {
+    plan.swaps.push(position)
+    if fill is .Some((slot, _)) && j == slot {
+        plan.discard = true
+    } else {
+        rt_verify_cached(rt, j)?
+        let e: view CacheEntry = rt.entries[j]
+        plan.victims.push((e.bucket.clone(), e.key.clone(), e.stored_version.clone()))
+    }
+    .Ok(())
+}
+
+/// Freeze one expiry decision before publication. Project slot swaps only
+/// under pressure; replay them on the real index after durable success.
+priv fn rt_eviction_plan(rt: RunthroughRuntime, fill: Option<(u64, u64)>, now: i64) -> Result<CacheAdmission, StoreError> needs { std.sys.Fs } {
+    let plan = CacheAdmission {}
+    if rt.evictions_held != 0 || (rt.max_bytes == 0 && rt.max_objects == 0 && rt.ttl_ns == 0) {
+        return .Ok(move plan)
+    }
+    let count = rt.entries.len()
+    let (slot, size) = fill.unwrap_or((count, 0u64))
+    if fill.is_some() && slot == count { count += 1 }
+    let bytes = size
+    let expired = false
+    if rt.max_bytes > 0 || rt.ttl_ns > 0 {
+        for i in 0..rt.entries.len() {
+            if i == slot { continue }
+            let deadline = rt.entries[i].expires_ns
+            if deadline > 0 && deadline <= now {
+                expired = true
+            } else {
+                bytes = std.u64.saturating_add(bytes, rt.entries[i].meta.size)
+            }
+        }
+    }
+    if !expired && (rt.max_objects == 0 || count <= rt.max_objects) &&
+        (rt.max_bytes == 0 || bytes <= rt.max_bytes) { return .Ok(move plan) }
+
+    // Use the first minimum in the projected swap order, including ties.
+    let slots: Vec<u64> = []
+    for i in 0..count { slots.push(i) }
+    let i: u64 = 0
+    while expired && i < slots.len() {
+        let j = slots[i]
+        if j != slot && rt.entries[j].expires_ns > 0 && rt.entries[j].expires_ns <= now {
+            rt_plan_victim(rt, mut plan, fill, i, j)?
+            let _ = slots.swap_remove(i) ?? return .Err(rt_unproved_body())
+        } else { i += 1 }
+    }
+    while (rt.max_bytes > 0 && bytes > rt.max_bytes) || (rt.max_objects > 0 && slots.len() > rt.max_objects) {
+        let oldest: u64 = 0
+        let time = std.i64.MAX
+        for k in 0..slots.len() {
+            let access = if slots[k] == slot { now } else { rt.entries[slots[k]].accessed_ns }
+            if access < time {
+                oldest = k
+                time = access
+            }
+        }
+        let j = slots.swap_remove(oldest) ?? return .Err(rt_unproved_body())
+        rt_plan_victim(rt, mut plan, fill, oldest, j)?
+        if rt.max_bytes > 0 { bytes -= if j == slot { size } else { rt.entries[j].meta.size } }
+    }
+    .Ok(move plan)
+}
+
+priv fn rt_fill_cache(mut rt: RunthroughRuntime, bucket: str, key: str, entry: ObjectEntry, prefetch: bool = false) -> Result<(), StoreError> needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    if !prefetch { let _ = rt_take_prefetch(mut rt, bucket, key) }
+    let prior = rt_entry_index(rt, bucket, key)
+    // Refuse a replacement before losing the retained body if the journal
+    // is already unreadable. Observation still rechecks after publication.
+    if prior.is_some() && !op_reload(mut rt) { return .Err(journal_error()) }
+    if rt.max_bytes > 0 && entry.meta.size > rt.max_bytes {
+        return rt_remove_entry(mut rt, bucket, key)
+    }
+    let now_ns: i64 = std.time.wall_ns()
+    let plan = rt_eviction_plan(rt, .Some((prior.unwrap_or(rt.entries.len()), entry.meta.size)), now_ns)?
+    if rt.cache.create_bucket(bucket) is .Err(e) && e.code != "BucketExists" { return .Err(e) }
+    let opts: PutOptions = PutOptions.default()
+    opts.content_type = entry.meta.content_type.clone()
+    opts.metadata = clone_pairs(entry.meta.metadata)
+    opts.metadata.push(MetaPair { key: CACHE_ORIGIN, value: entry.meta.etag.clone() })
+    opts.checksum_algorithm = entry.meta.checksum_algorithm.clone()
+    opts.checksum_value = entry.meta.checksum_value.clone()
+    let stored = if plan.swaps.is_empty() {
+        rt.cache.put_object(bucket, key, entry.data, opts)?
+    } else {
+        rt.cache.put_cache_object(bucket, key, entry.data, opts, plan.victims, plan.discard)?
+    }
+    let item = cache_entry(entry.meta, stored, now_ns, rt.ttl_ns)
+    item.has_origin = true
+    match prior {
+        .Some(i) => rt.entries[i] = move item,
+        .None => rt.entries.push(move item),
+    }
+    rt_apply_evictions(mut rt, plan)
+}
+
+priv fn rt_apply_evictions(mut rt: RunthroughRuntime, plan: CacheAdmission) -> Result<(), StoreError> {
+    for position in plan.swaps {
+        let _ = rt.entries.swap_remove(position) ?? return .Err(rt_unproved_body())
+        rt.evictions += 1
+    }
+    .Ok(())
+}
+
+pub fn runthrough_hold_evictions(mut rt: RunthroughRuntime) -> () {
+    rt.evictions_held += 1u64
+}
+
+pub fn runthrough_release_evictions(mut rt: RunthroughRuntime) -> Result<(), StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    if rt.evictions_held > 0u64 { rt.evictions_held -= 1u64 }
+    if rt.evictions_held == 0u64 { rt_evict(mut rt)? }
+    .Ok(())
+}

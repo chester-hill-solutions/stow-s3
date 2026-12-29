@@ -1,7 +1,7 @@
 """A disposable S3 session backed by the native stow server.
 
 The session owns the child process. Closing it stops the server and, for a
-directory the session created itself, removes it, and the server watches the
+directory the session created itself, attempts empty removal. The server watches the
 parent so that a client which is killed rather than closed does not leave an
 orphan behind.
 
@@ -15,7 +15,6 @@ from __future__ import annotations
 import contextlib
 import os
 import secrets
-import shutil
 import subprocess
 import tempfile
 import threading
@@ -25,13 +24,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any
 
+from ._session_directory import SessionDirectory, warn_cleanup
 from .bin import require_stow_binary
-from .ready import StowProtocolError, StowReady, parse_ready_message
+from .ready import PROTOCOL_MISMATCH, StowProtocolError, StowReady, parse_ready_message
 
 #: Defaults derived from measurement, not chosen by feel. See
 #: docs/benchmarks/session-baseline.md.
 DEFAULT_SESSION_MAX_BYTES = 16 * 1024 * 1024
 DEFAULT_SESSION_MAX_OBJECTS = 1000
+
+# Ordinary readiness is bounded on the wire, including CR (if present) and LF.
+_MAX_READY_BYTES = 256 * 1024
 
 #: How long to wait for the server to report readiness.
 STARTUP_TIMEOUT_SECONDS = 15.0
@@ -81,10 +84,11 @@ def _read_tail(handle: IO[bytes] | None, limit: int = MAX_DIAGNOSTIC_BYTES) -> s
     if handle is None:
         return ""
     try:
-        handle.seek(0, os.SEEK_END)
-        size = handle.tell()
-        handle.seek(max(0, size - limit))
-        return handle.read().decode(errors="replace")
+        # The child's writer shares this file offset. Read a bounded snapshot
+        # without seeking underneath it or following a continuously growing log.
+        fd = handle.fileno()
+        size = os.fstat(fd).st_size
+        return os.pread(fd, limit, max(0, size - limit)).decode(errors="replace")
     except (OSError, ValueError):
         return ""
 
@@ -116,6 +120,9 @@ class Session:
     _stdout_log: IO[bytes] | None = field(default=None, repr=False)
     _stderr_log: IO[bytes] | None = field(default=None, repr=False)
     _closed: bool = field(default=False, repr=False)
+
+    _directory: SessionDirectory | None = field(default=None, init=False, repr=False, compare=False)
+    _close_lock: Any = field(default_factory=threading.RLock, init=False, repr=False, compare=False)
 
     @property
     def stdout_text(self) -> str:
@@ -164,29 +171,60 @@ class Session:
         )
 
     def close(self) -> None:
-        """Stop the server and delete its data directory.
+        """Stop the server and attempt to remove its own empty temporary directory.
 
-        Safe to call more than once, and safe to call while the server is already
-        gone, because a session must never raise on the way out and mask the
-        error that caused the caller to leave.
+        Cleanup is best effort and idempotent. A retained directory is reported
+        through RuntimeWarning, without replacing a caller's exception.
         """
-        if self._closed:
-            return
-        # The dataclass is frozen because a session describes a server that was
-        # already started; lifecycle state is the one thing that must change.
-        object.__setattr__(self, "_closed", True)
-        _stop_process(self._process)
-        # Only ever remove a directory this session created. A caller may pass
-        # their own data_dir, and the two failure paths in open_session already
-        # guard on owned_dir for exactly that reason; close() did not, so a
-        # supplied directory was deleted on the success path and preserved on
-        # the failure ones. The TypeScript client checks the same flag.
-        if self.owns_data_dir:
-            shutil.rmtree(self.data_dir, ignore_errors=True)
-        for handle in (self._stdout_log, self._stderr_log):
-            if handle is not None:
-                with contextlib.suppress(OSError, ValueError):
-                    handle.close()
+        with self._close_lock:
+            if self._closed:
+                return
+            object.__setattr__(self, "_closed", True)
+            _dispose(self._process, self._directory, self._stdout_log, self._stderr_log)
+
+
+def _dispose(
+    process: subprocess.Popen[bytes] | None,
+    directory: SessionDirectory | None,
+    stdout_log: IO[bytes] | None,
+    stderr_log: IO[bytes] | None,
+    *,
+    spawn_attempted: bool = True,
+    failure: BaseException | None = None,
+    started: float = 0,
+) -> None:
+    deadline = time.monotonic() + STOP_GRACE_SECONDS + STOP_WAIT_SECONDS
+    stopped = not spawn_attempted
+    try:
+        if process is not None:
+            _stop_process(process)
+            stopped = process.poll() is not None
+    except BaseException as error:
+        # A wait can itself be interrupted. Make a final bounded attempt,
+        # but never authorize directory removal on this uncertain path.
+        if process is not None:
+            with contextlib.suppress(BaseException):
+                process.kill()
+            with contextlib.suppress(BaseException):
+                remaining = max(0.0, deadline - time.monotonic())
+                process.wait(timeout=min(STOP_WAIT_SECONDS, remaining))
+        if not isinstance(error, Exception):
+            raise
+        warn_cleanup(f"Could not stop session server: {error}")
+    finally:
+        try:
+            if directory is not None:
+                directory.dispose(stopped)
+            elif process is not None and not stopped:
+                warn_cleanup("Session server shutdown unconfirmed")
+        finally:
+            if failure is not None:
+                with contextlib.suppress(Exception):
+                    _attach_diagnostics(failure, stderr_log, started)
+            for handle in (stdout_log, stderr_log):
+                if handle is not None:
+                    with contextlib.suppress(Exception):
+                        handle.close()
 
 
 def _stop_process(process: subprocess.Popen[bytes], grace_seconds: float = STOP_GRACE_SECONDS) -> None:
@@ -211,6 +249,8 @@ def _read_ready_line(
     stdout_log: IO[bytes] | None,
     stderr_log: IO[bytes] | None,
     timeout: float,
+    *,
+    max_bytes: int | None = None,
 ) -> str:
     """Read one line from the readiness pipe without letting a hang block us.
 
@@ -218,18 +258,35 @@ def _read_ready_line(
     is used and the process is left to be killed by the caller's cleanup if it
     never writes. This function owns ``read_fd`` and closes it exactly once.
     """
-    captured: list[str] = []
+    # Workspace probes one byte past its explicit limit. Ordinary records
+    # must already include LF when the buffer fills.
+    read_size = _MAX_READY_BYTES if max_bytes is None else max_bytes + 1
+    captured: list[bytes] = []
     failure: list[BaseException] = []
+
+    # The starting thread and reader compete for a single descriptor only
+    # if start() fails or is interrupted. Never close a live reader's fd.
+    pending = [read_fd]
 
     def read() -> None:
         try:
-            with os.fdopen(read_fd, "r", encoding="utf-8") as stream:
-                captured.append(stream.readline())
+            if not pending:
+                return
+            fd = pending.pop()
+            with contextlib.ExitStack() as cleanup:
+                cleanup.callback(os.close, fd)
+                stream = cleanup.enter_context(os.fdopen(fd, "rb", closefd=False))
+                captured.append(stream.readline(read_size))
         except BaseException as error:  # noqa: BLE001 - surfaced on the main thread
             failure.append(error)
 
-    reader = threading.Thread(target=read, name="stow-ready-reader", daemon=True)
-    reader.start()
+    try:
+        reader = threading.Thread(target=read, name="stow-ready-reader", daemon=True)
+        reader.start()
+    except BaseException:
+        with contextlib.suppress(IndexError, OSError):
+            os.close(pending.pop())
+        raise
     reader.join(timeout)
     # The descriptor is closed by the reader's own context manager, so there is
     # deliberately nothing to close here. If the reader is still blocked, closing
@@ -242,13 +299,32 @@ def _read_ready_line(
         )
     if failure:
         raise failure[0]
-    if not captured or not captured[0].strip():
+    raw = captured.pop() if captured else b""
+    try:
+        if max_bytes is not None and len(raw) > max_bytes:
+            raise ValueError("workspace readiness exceeds limit")
+        if raw and not raw.endswith(b"\n"):
+            if max_bytes is None and len(raw) == _MAX_READY_BYTES:
+                raise StowProtocolError(PROTOCOL_MISMATCH, "readiness exceeds limit")
+            raise StowProtocolError(PROTOCOL_MISMATCH, "readiness record ended without a newline")
+        line = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        if max_bytes is not None:
+            raise
+        line = None
+    finally:
+        del raw  # Keep credentials out of traceback locals.
+
+    # Raising inside the handler would chain the decoder error and its input.
+    if line is None:
+        raise StowProtocolError(PROTOCOL_MISMATCH, "readiness is not valid UTF-8")
+    if not line.strip():
         raise StowProtocolError(
             "internal",
             "the stow server exited before reporting readiness: "
             f"exit={process.poll()}\nstderr:\n{_read_tail(stderr_log)}",
         )
-    return captured[0]
+    return line
 
 
 def _server_args(binary: str, data_dir: Path, ready_fd: int, max_bytes: int, max_objects: int, backend: str) -> list[str]:
@@ -285,8 +361,8 @@ def open_session(
     """Start a server and return a session that owns it.
 
     With no ``data_dir`` the session creates a temporary directory, uses the
-    memory backend, and removes that directory on close: it is disposable, and
-    nothing written through it outlives the process. When the caller supplies
+    memory backend, and tries to remove the empty directory on close.
+    Stored objects expire with the process. When the caller supplies
     ``data_dir``, that directory is the caller's storage and the session uses the
     filesystem backend, so objects persist and a later session opened on the same
     directory reads them. The session does not remove a caller-supplied
@@ -302,65 +378,46 @@ def open_session(
     if max_request_bytes is not None and (type(max_request_bytes) is not int or max_request_bytes <= 0):
         raise ValueError("max_request_bytes must be a positive integer")
     binary = require_stow_binary()
-    owned_dir: Path | None = None
-    if data_dir is None:
-        owned_dir = Path(tempfile.mkdtemp(prefix="stow-session-"))
-        target = owned_dir
-    else:
-        target = Path(data_dir)
-        target.mkdir(parents=True, exist_ok=True)
-
-    read_fd, write_fd = os.pipe()
-    os.set_inheritable(write_fd, True)
-    # A session that created its own temporary directory is disposable, so it
-    # keeps its bytes in memory. A directory the caller named is the caller's
-    # storage: the session persists objects there rather than holding them in
-    # memory and dropping them when it closes, which is what makes a reopened
-    # session see what the previous one wrote.
-    backend = "memory" if owned_dir is not None else "filesystem"
-    command = _server_args(binary.path, target, write_fd, max_bytes, max_objects, backend)
-    if max_concurrent_requests is not None:
-        command.extend(["--max-concurrent-requests", str(max_concurrent_requests)])
-    if max_request_bytes is not None:
-        command.extend(["--max-request-bytes", str(max_request_bytes)])
+    directory = None
+    process = None
+    stdout_log = stderr_log = None
+    read_fd = write_fd = -1
+    spawn_attempted = False
     started = time.monotonic()
-    # The server's own output goes to temporary files rather than pipes. A pipe
-    # cannot be read without blocking until the buffer fills or the child exits,
-    # so a live server's output would be unreadable exactly when it is most
-    # useful. Files also survive the server exiting, for the failure path.
-    stdout_log = tempfile.TemporaryFile()
-    stderr_log = tempfile.TemporaryFile()
     try:
+        if data_dir is None:
+            directory = SessionDirectory()
+            target = directory.path
+        else:
+            target = Path(data_dir)
+            target.mkdir(parents=True, exist_ok=True)
+
+        read_fd, write_fd = os.pipe()
+        backend = "memory" if directory is not None else "filesystem"
+        command = _server_args(binary.path, target, write_fd, max_bytes, max_objects, backend)
+        if max_concurrent_requests is not None:
+            command.extend(["--max-concurrent-requests", str(max_concurrent_requests)])
+        if max_request_bytes is not None:
+            command.extend(["--max-request-bytes", str(max_request_bytes)])
+        # File-backed logs cannot block a child on a full pipe.
+        stdout_log = tempfile.TemporaryFile()
+        stderr_log = tempfile.TemporaryFile()
+        env = build_child_env()
+        # Interruption inside Popen can leave a child without a returned handle.
+        spawn_attempted = True
         process = subprocess.Popen(
             command,
             stdout=stdout_log,
             stderr=stderr_log,
             pass_fds=(write_fd,),
-            env=build_child_env(),
+            env=env,
         )
-    except BaseException:
-        # write_fd is closed by the finally below, not here. It used to be closed
-        # in both, and when the spawn failed the second close raised EBADF from
-        # inside the finally - which does not merely add a confusing extra error,
-        # it replaces the exception on its way out. A caller whose binary was
-        # missing was told the descriptor was bad, so every diagnosis of "the
-        # server would not start" began from the wrong error.
-        os.close(read_fd)
-        stdout_log.close()
-        stderr_log.close()
-        if owned_dir is not None:
-            shutil.rmtree(owned_dir, ignore_errors=True)
-        raise
-    finally:
-        # The child owns the write end now. Closing our copy is what makes the
-        # reader see EOF if the child dies before it writes. This runs on both
-        # paths, which is why the except above leaves it alone.
-        os.close(write_fd)
-
-    try:
-        line = _read_ready_line(read_fd, process, stdout_log, stderr_log, STARTUP_TIMEOUT_SECONDS)
+        writer, write_fd = write_fd, -1
+        os.close(writer)
+        reader, read_fd = read_fd, -1
+        line = _read_ready_line(reader, process, stdout_log, stderr_log, STARTUP_TIMEOUT_SECONDS)
         ready: StowReady = parse_ready_message(line)
-        return Session(
+        session = Session(
             endpoint=ready.endpoint,
             access_key_id=ready.access_key_id,
             secret_access_key=ready.secret_access_key,
@@ -373,20 +430,24 @@ def open_session(
             binary_version=ready.binary_version,
             protocol_version=ready.protocol_version,
             capabilities=ready.capabilities,
-            owns_data_dir=owned_dir is not None,
+            owns_data_dir=directory is not None,
             _process=process,
             _stdout_log=stdout_log,
             _stderr_log=stderr_log,
         )
+        object.__setattr__(session, "_directory", directory)
+        return session
     except BaseException as error:
-        _stop_process(process)
-        for handle in (stdout_log, stderr_log):
-            with contextlib.suppress(OSError, ValueError):
-                handle.close()
-        if owned_dir is not None:
-            shutil.rmtree(owned_dir, ignore_errors=True)
-        _attach_diagnostics(error, stderr_log, started)
-        raise error
+        for fd in (write_fd, read_fd):
+            if fd >= 0:
+                with contextlib.suppress(BaseException):
+                    os.close(fd)
+        with contextlib.suppress(BaseException):
+            _dispose(
+                process, directory, stdout_log, stderr_log,
+                spawn_attempted=spawn_attempted, failure=error, started=started,
+            )
+        raise
 
 
 def _attach_diagnostics(error: BaseException, stderr_log: IO[bytes] | None, started: float) -> None:
@@ -395,12 +456,15 @@ def _attach_diagnostics(error: BaseException, stderr_log: IO[bytes] | None, star
     A session that will not start produces a stack trace, which is the exact
     thing `stow doctor` and this message exist to improve on.
     """
-    detail = _read_tail(stderr_log).strip()
-    if not detail:
+    # Timeout and empty-pipe errors already include a live stderr snapshot.
+    detail = _read_tail(stderr_log)
+    if not detail.strip() or str(error).endswith("stderr:\n" + detail):
         return
-    error.add_note(
-        f"the stow server reported after {time.monotonic() - started:.1f}s:\n{detail}"
-    )
+    note = f"the stow server reported after {time.monotonic() - started:.1f}s:\n{detail.strip()}"
+    if hasattr(error, "add_note"):
+        error.add_note(note)
+    else:  # Python 3.10
+        setattr(error, "__notes__", [*getattr(error, "__notes__", []), note])
 
 
 @contextlib.contextmanager
@@ -416,5 +480,9 @@ def with_session(
     session = open_session(max_bytes=max_bytes, max_objects=max_objects, data_dir=data_dir, max_request_bytes=max_request_bytes, max_concurrent_requests=max_concurrent_requests)
     try:
         yield session
-    finally:
+    except BaseException:
+        with contextlib.suppress(BaseException):
+            session.close()
+        raise
+    else:
         session.close()

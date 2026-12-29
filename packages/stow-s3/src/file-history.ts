@@ -1,4 +1,5 @@
-import { enqueueOperation, operationQueues, type OperationQueues } from "./operation-queue.js";
+import { byteView } from "./byte-view.js";
+import { enqueueOperation, enqueueSnapshot, operationQueues, type OperationQueues } from "./operation-queue.js";
 import type { BrowserEmbeddedStow } from "./persistent-embedded.js";
 import { currentVersion, fileStatus } from "./file-history-format.js";
 import { FileHistoryStorage } from "./file-history-storage.js";
@@ -64,13 +65,22 @@ export class BrowserFileHistory {
     key: string, data: Uint8Array, options: FileSaveOptions,
     result: (record: FileHistoryRecord) => Promise<T>,
   ): Promise<T> {
-    const captured = new Uint8Array(data);
-    const capturedOptions = structuredClone(options);
-    return this.enqueue(async () => {
-      const previous = await this.storage.load(key);
-      const record = await this.storage.append(key, previous, captured, capturedOptions);
-      return result(record);
+    return enqueueSnapshot(this.queue, 1, reserve => {
+      const view = byteView(data);
+      reserve(view.byteLength);
+      const bytes = new Uint8Array(view);
+      const { label, contentType, metadata } = options;
+      const captured = { label, contentType, metadata: metadata && { ...metadata } };
+      return (this.appendCaptured<T>).bind(this, key, bytes, captured, result);
     });
+  }
+
+  private async appendCaptured<T>(
+    key: string, data: Uint8Array, options: FileSaveOptions,
+    result: (record: FileHistoryRecord) => Promise<T>,
+  ): Promise<T> {
+    const previous = await this.storage.load(key);
+    return result(await this.storage.append(key, previous, data, options));
   }
 
   status(key: string): Promise<FileHistoryStatus> {

@@ -20,21 +20,27 @@ test "upstream watch lists and persists a completed metadata index" {
                 },
                 .None => {},
             }
-            runthrough_watch_persist(rt)
+            runthrough_watch_persist(mut rt)
             let loaded: RunthroughRuntime = RunthroughRuntime.disabled()
             loaded.cache_dir = "/cache"
             loaded.watch_enabled = true
             runthrough_watch_load(mut loaded)
-            let listed: bool = match runthrough_watch_list_metas(loaded, "bucket", "docs/") {
-                .Some(items) => items.len() == 1u64 && items[0u64].key == "docs/a.txt" && items[0u64].etag == "\"e1\"",
+            let listed: bool = match runthrough_watch_page(loaded, "bucket", watch_test_options("docs/")) {
+                .Some(items) => items.objects.len() == 1u64 && items.objects[0u64].key == "docs/a.txt" && items.objects[0u64].etag == "\"e1\"",
                 .None => false,
             }
-            let outside_ok: bool = runthrough_watch_list_metas(loaded, "bucket", "other/") is .None
-            let uncovered_ok: bool = runthrough_watch_list_metas(loaded, "bucket", "") is .None
+            let outside_ok: bool = runthrough_watch_page(loaded, "bucket", watch_test_options("other/")) is .None
+            let uncovered_ok: bool = runthrough_watch_page(loaded, "bucket", watch_test_options("")) is .None
             added && listed && outside_ok && uncovered_ok && runthrough_watch_entry_count(loaded) == 1u64
         } catch { std.sys.IoError { .. } => false }
         assert ok
     }
+}
+
+priv fn watch_test_options(prefix: str) -> ListOptions {
+    let opts = ListOptions.default()
+    opts.prefix = prefix.clone()
+    opts
 }
 
 priv fn watch_test_meta(key: str, etag: str, size: u64) -> ObjectMeta {
@@ -107,9 +113,9 @@ test "upstream watch prunes stale scopes and persists the pruned index" {
             seeded.upstream.access_key = "AK"
             seeded.upstream.secret_key = "SK"
             let keep_docs: bool = watch_test_seed_scope(mut seeded, "keep", "docs/", "docs/a.txt")
-            let keep_other: bool = watch_test_seed_scope(mut seeded, "keep", "other/", "other.txt")
-            let drop_docs: bool = watch_test_seed_scope(mut seeded, "drop", "docs/", "drop.txt")
-            runthrough_watch_persist(seeded)
+            let keep_other: bool = watch_test_seed_scope(mut seeded, "keep", "other/", "other/other.txt")
+            let drop_docs: bool = watch_test_seed_scope(mut seeded, "drop", "docs/", "docs/drop.txt")
+            runthrough_watch_persist(mut seeded)
 
             let loaded: RunthroughRuntime = RunthroughRuntime.disabled()
             loaded.cache_dir = "/cache"
@@ -121,14 +127,14 @@ test "upstream watch prunes stale scopes and persists the pruned index" {
             loaded.watch_prefixes.push("docs/")
             runthrough_watch_load(mut loaded)
             let loaded_all: bool = loaded.watch_scopes.len() == 3u64
-            rt_watch_ensure_scopes(mut loaded, ["keep"])
+            assert rt_watch_ensure_scopes(mut loaded, ["keep"])
             let pruned_in_memory: bool = loaded.watch_scopes.len() == 1u64 &&
                 loaded.watch_scopes[0u64].bucket == "keep" &&
                 loaded.watch_scopes[0u64].prefix == "docs/" &&
                 loaded.watch_scopes[0u64].entries.len() == 1u64 &&
                 loaded.watch_scopes[0u64].entries[0u64].key == "docs/a.txt"
-            let persisted_list: bool = match runthrough_watch_list_metas(loaded, "keep", "docs/") {
-                .Some(items) => items.len() == 1u64 && items[0u64].key == "docs/a.txt",
+            let persisted_list: bool = match runthrough_watch_page(loaded, "keep", watch_test_options("docs/")) {
+                .Some(items) => items.objects.len() == 1u64 && items.objects[0u64].key == "docs/a.txt",
                 .None => false,
             }
 
@@ -151,5 +157,334 @@ test "upstream watch prunes stale scopes and persists the pruned index" {
             true
         } catch { std.sys.IoError { .. } => false }
         assert ok
+    }
+}
+
+test "watch trusts only the current completed revision including absence" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs } {
+        let rt = RunthroughRuntime.disabled()
+        rt.watch_enabled = true
+        rt.watch_trust_ns = 100
+        rt.offline = false
+        let key = "docs/sub/a"
+        assert watch_test_seed_scope(mut rt, "bucket", "docs/", key)
+        assert watch_test_seed_scope(mut rt, "bucket", "docs/sub/", key)
+        rt.watch_scopes[0].revision = 2
+        rt.watch_scopes[0].last_complete_ns = 20
+        rt.watch_scopes[1].last_complete_ns = 10
+        rt.watch_scopes[0].entries[0].etag = "new"
+        let old = watch_test_meta(key, "\"e1\"", 5)
+        assert !rt_watch_cached_trusted(rt, "bucket", key, old, 21)
+        assert rt_watch_cached_trusted(rt, "bucket", key, watch_test_meta(key, "new", 5), 21)
+        rt.watch_scopes[0].entries.clear()
+        assert !rt_watch_cached_trusted(rt, "bucket", key, old, 22)
+        rt.watch_scopes[1].scan_active = true
+        let page = paginate_objects([watch_test_meta(key, "partial", 1)], ListOptions.default())
+        page.is_truncated = true
+        runthrough_watch_apply_page(mut rt, "bucket", "docs/sub/", page, 23)
+        assert rt.watch_scopes[1].last_complete_ns == 10
+        assert rt.watch_scopes[1].last_error != ""
+    }
+}
+test "overlap publication survives interruption, scope changes, and offline reopen" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs, std.sys.Clock.Fixed } {
+        let rt = RunthroughRuntime.disabled()
+        rt.watch_enabled = true
+        rt.cache_dir = "/"
+        let key = "docs/sub/a"
+        let opts = watch_test_options("docs/")
+        assert watch_test_seed_scope(mut rt, "bucket", "docs/", key)
+        assert watch_test_seed_scope(mut rt, "bucket", "docs/sub/", key)
+        rt.watch_scopes[0].scan_active = true
+        let partial = paginate_objects([watch_test_meta(key, "partial", 2)], opts)
+        partial.is_truncated = true
+        partial.next_continuation_token = "next"
+        runthrough_watch_apply_page(mut rt, "bucket", "docs/", partial, 10)
+        let .Some(before) = runthrough_watch_page(rt, "bucket", opts) else { assert false; return }
+        assert before.key_count == 1 && before.objects[0].etag == "\"e1\""
+        runthrough_watch_apply_error(mut rt, "bucket", "docs/", "interrupted", 11)
+        assert rt.watch_scopes[0].pending.is_empty() && rt.watch_scopes[0].token == ""
+        rt.watch_scopes[0].scan_active = true
+        let updated = paginate_objects([watch_test_meta(key, "latest", 3)], opts)
+        runthrough_watch_apply_page(mut rt, "bucket", "docs/", updated, 12)
+        let loaded = RunthroughRuntime.disabled()
+        loaded.watch_enabled = true
+        loaded.cache_dir = "/"
+        runthrough_watch_load(mut loaded)
+        let .Some(reopened) = runthrough_watch_page(loaded, "bucket", opts) else { assert false; return }
+        assert reopened.key_count == 1 && reopened.objects[0].etag == "latest"
+        assert runthrough_watch_page(loaded, "other", opts).is_none()
+        rt.watch_scopes[1].scan_active = true
+        runthrough_watch_apply_page(mut rt, "bucket", "docs/sub/", paginate_objects([], opts), 13)
+        let .Some(deleted) = runthrough_watch_page(rt, "bucket", opts) else { assert false; return }
+        assert deleted.key_count == 0 && !deleted.is_truncated
+        rt.entries.push(CacheEntry { bucket: "bucket", key: key.clone(), meta: watch_test_meta(key, "old", 2), accessed_ns: 1, expires_ns: 0 })
+        assert rt_cached_page(rt, "bucket", opts, 14).key_count == 0
+    }
+}
+
+test "watched pages resolve cache expiry, local metadata and grouped continuation" {
+    provide { std.sys.Random.Fixed } {
+        let rt = RunthroughRuntime.disabled()
+        rt.watch_enabled = true
+        let key = "docs/a"
+        assert watch_test_seed_scope(mut rt, "bucket", "docs/", key)
+        rt.watch_scopes[0].entries.push(watch_test_meta("docs/b/1", "1", 1))
+        rt.watch_scopes[0].entries.push(watch_test_meta("docs/b/2", "2", 1))
+        let now: i64 = 10
+        for name in ["docs/z", "docs/a", "docs/0", "docs/b/3"] {
+            rt.entries.push(CacheEntry {
+                bucket: "bucket", key: name.clone(), meta: watch_test_meta(name, "cache", 2),
+                accessed_ns: now, expires_ns: if name == "docs/0" { now } else { 0 },
+            })
+        }
+        let opts = watch_test_options("docs/")
+        opts.max_keys = 2
+        opts.delimiter = "/"
+        let .Some(watched) = runthrough_watch_page(rt, "bucket", opts) else { assert false; return }
+        let remote = rt_merge_pages(move watched, rt_cached_page(rt, "bucket", opts, now), opts)
+        assert remote.objects[0].etag == "\"e1\""
+        let local = paginate_objects([watch_test_meta(key, "local", 9)], opts)
+        let merged = rt_merge_pages(move local, move remote, opts)
+        assert merged.objects[0].etag == "local" && merged.common_prefixes.len() == 1
+        assert merged.key_count == 2 && merged.next_continuation_token == "docs/b/"
+        opts.continuation_token = merged.next_continuation_token.clone()
+        opts.start_after = "docs/z"
+        let .Some(next) = runthrough_watch_page(rt, "bucket", opts) else { assert false; return }
+        let last = rt_merge_pages(move next, rt_cached_page(rt, "bucket", opts, now), opts)
+        assert last.key_count == 1 && last.objects[0].key == "docs/z" && !last.is_truncated
+    }
+}
+
+test "committed delete masks watched and cached versions before limiting and cancels stale publication" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let rt = RunthroughRuntime.disabled()
+        rt.watch_enabled = true
+        assert watch_test_seed_scope(mut rt, "bucket", "docs/", "docs/a")
+        rt.watch_scopes[0].entries.push(watch_test_meta("docs/b", "keep", 2))
+        rt.watch_scopes[0].scan_active = true
+        let opts = watch_test_options("docs/")
+        opts.max_keys = 1
+        let old = watch_test_meta("docs/a", "old", 2)
+        rt.entries.push(CacheEntry { bucket: "bucket", key: "docs/a", meta: clone_meta(old), accessed_ns: 0, expires_ns: 0 })
+        let entry = std.json.decode<OutboxEntry>(r#"{"id":"1","operation":"delete","bucket":"bucket","key":"docs/a"}"#) catch { std.json.Bad { .. } => { assert false; return } }
+        rt.outbox.push(entry)
+        let .Some(page) = runthrough_watch_page(rt, "bucket", opts) else { assert false; return }
+        assert page.objects[0].key == "docs/b" && !page.is_truncated
+        assert rt_cached_page(rt, "bucket", opts, 1).key_count == 0
+        assert rt_watch_deleted(mut rt, "bucket", "docs/a")
+        rt.outbox.clear()
+        runthrough_watch_apply_page(mut rt, "bucket", "docs/", paginate_objects([old], opts), 12)
+        let .Some(after) = runthrough_watch_page(rt, "bucket", opts) else { assert false; return }
+        assert after.objects[0].key == "docs/b" && !after.is_truncated
+    }
+}
+
+priv fn watch_test_scheduler() -> RunthroughRuntime needs { std.sys.Random } {
+    let rt = RunthroughRuntime.disabled()
+    rt.enabled = true
+    rt.offline = false
+    rt.watch_enabled = true
+    rt.watch_interval_ns = 100
+    rt.watch_prefixes = ["docs/", "docs/sub/"]
+    rt.upstream.endpoint = "http://127.0.0.1:1"
+    rt.upstream.access_key = "AK"
+    rt.upstream.secret_key = "SK"
+    rt
+}
+
+test "a newer child deletion fences the first parent page while the wider scope finishes" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let rt = watch_test_scheduler()
+        rt.cache_dir = "/"
+        rt.watch_trust_ns = 1000
+        let opts = watch_test_options("docs/")
+        let old = watch_test_meta("docs/sub/a", "old", 1)
+        let .Some(parent) = runthrough_watch_next(mut rt, ["bucket"], 100) else { assert false; return }
+        assert parent.prefix == "docs/"
+        let first = paginate_objects([clone_meta(old)], opts)
+        first.is_truncated = true
+        first.next_continuation_token = "A"
+        runthrough_watch_apply_page(mut rt, "bucket", parent.prefix, first, 100)
+        let .Some(child) = runthrough_watch_next(mut rt, ["bucket"], 101) else { assert false; return }
+        assert child.prefix == "docs/sub/"
+        runthrough_watch_apply_page(mut rt, "bucket", child.prefix, paginate_objects([], opts), 101)
+        let .Some(last) = runthrough_watch_next(mut rt, ["bucket"], 200) else { assert false; return }
+        assert last.prefix == parent.prefix && last.token == "A"
+        let tail = paginate_objects([watch_test_meta("docs/z", "keep", 2)], opts)
+        runthrough_watch_apply_page(mut rt, "bucket", last.prefix, tail, 200)
+        let .Some(page) = runthrough_watch_page(rt, "bucket", opts) else { assert false; return }
+        assert page.key_count == 1
+        assert page.objects[0].key == "docs/z" && !page.is_truncated
+        assert !rt_watch_cached_trusted(rt, "bucket", old.key, old, 201)
+        let loaded = RunthroughRuntime.disabled()
+        loaded.watch_enabled = true
+        loaded.cache_dir = "/"
+        runthrough_watch_load(mut loaded)
+        let .Some(reopened) = runthrough_watch_page(loaded, "bucket", opts) else { assert false; return }
+        assert reopened.key_count == 1 && reopened.objects[0].key == "docs/z"
+    }
+}
+
+test "overlap omissions evict parent cache rows before offline delimiter walks" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let rt = watch_test_scheduler()
+        rt.cache_dir = "/cache"
+        rt.cache = Store.open_filesystem(rt.cache_dir)?
+        rt.cache.create_bucket("bucket")?
+        let gone = "docs/sub/gone/a"
+        for key in [gone.clone(), "docs/sub/gone/b", "docs/sub/z"] {
+            let _ = rt.cache.put_object("bucket", key, std.bytes.of_str("cache"), PutOptions.default())?
+        }
+        runthrough_reconcile_cache(mut rt)?
+        assert watch_test_seed_scope(mut rt, "bucket", "docs/", gone)
+        rt.watch_scopes[0].entries.push(watch_test_meta("docs/sub/gone/b", "old", 5))
+        let opts = watch_test_options("docs/")
+        let .Some(parent) = runthrough_watch_next(mut rt, ["bucket"], 100) else { assert false; return }
+        let first = paginate_objects([watch_test_meta("docs/a", "keep", 1)], opts)
+        first.is_truncated = true
+        first.next_continuation_token = "A"
+        runthrough_watch_apply_page(mut rt, "bucket", parent.prefix, first, 100)
+        assert rt.entries.len() == 3
+        let .Some(child) = runthrough_watch_next(mut rt, ["bucket"], 101) else { assert false; return }
+        assert child.prefix == "docs/sub/"
+        runthrough_watch_apply_page(mut rt, "bucket", child.prefix, paginate_objects([], opts), 101)
+        assert rt.watch_deleted == 2 && rt.entries.len() == 1 && rt.entries[0].key == "docs/sub/z"
+        let .Some(last) = runthrough_watch_next(mut rt, ["bucket"], 200) else { assert false; return }
+        assert last.prefix == parent.prefix && last.token == "A"
+        runthrough_watch_apply_page(mut rt, "bucket", last.prefix, paginate_objects([], opts), 200)
+        assert rt.watch_deleted == 2 && rt.watch_scans == 2
+        assert runthrough_list_page(rt, "bucket", opts)?.key_count == 2
+
+        let loaded = watch_test_scheduler()
+        loaded.offline = true
+        loaded.cache_dir = rt.cache_dir.clone()
+        loaded.cache = Store.open_filesystem(loaded.cache_dir)?
+        runthrough_reconcile_cache(mut loaded)?
+        runthrough_watch_load(mut loaded)
+        assert loaded.entries.len() == 1 && loaded.entries[0].key == "docs/sub/z"
+        opts.prefix = child.prefix.clone()
+        opts.delimiter = "/"
+        opts.max_keys = 1
+        let page = runthrough_list_page(loaded, "bucket", opts)?
+        assert page.key_count == 1 && !page.is_truncated && page.common_prefixes.is_empty()
+        assert page.objects[0].key == "docs/sub/z"
+        let local = paginate_objects([watch_test_meta(gone, "local", 1)], opts)
+        let merged = rt_merge_pages(move local, move page, opts)
+        assert merged.is_truncated && merged.next_continuation_token == "docs/sub/gone/"
+        opts.continuation_token = merged.next_continuation_token.clone()
+        let tail = runthrough_list_page(loaded, "bucket", opts)?
+        assert tail.key_count == 1 && tail.objects[0].key == "docs/sub/z" && !tail.is_truncated
+    }
+}
+
+test "older parent omission preserves the newer child cache until a fresh parent scan" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let rt = watch_test_scheduler()
+        let key = "docs/sub/a"
+        let opts = watch_test_options("docs/")
+        assert watch_test_seed_scope(mut rt, "bucket", "docs/", key)
+        assert rt_watch_add_scope(mut rt, "bucket", "docs/sub/")
+        rt.entries.push(CacheEntry { bucket: "bucket", key: key.clone(), meta: watch_test_meta(key, "child", 1), accessed_ns: 1, expires_ns: 0 })
+        rt.watch_scopes[0].scan_active = true
+        let partial = paginate_objects([watch_test_meta("docs/a", "keep", 1)], opts)
+        partial.is_truncated = true
+        partial.next_continuation_token = "A"
+        runthrough_watch_apply_page(mut rt, "bucket", "docs/", partial, 100)
+        rt.watch_scopes[1].scan_active = true
+        let child = paginate_objects([watch_test_meta(key, "child", 1)], opts)
+        runthrough_watch_apply_page(mut rt, "bucket", "docs/sub/", child, 101)
+        runthrough_watch_apply_page(mut rt, "bucket", "docs/", paginate_objects([], opts), 200)
+        assert rt.watch_deleted == 0 && rt.entries.len() == 1
+        rt.watch_scopes[0].scan_active = true
+        let fresh = paginate_objects([watch_test_meta("docs/a", "keep", 1)], opts)
+        runthrough_watch_apply_page(mut rt, "bucket", "docs/", fresh, 300)
+        assert rt.watch_deleted == 1 && rt.entries.is_empty()
+    }
+}
+
+test "conflicting rows across watch pages preserve the last complete scan" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let rt = watch_test_scheduler()
+        rt.cache_dir = "/"
+        rt.watch_prefetch = true
+        let opts = watch_test_options("docs/")
+        assert watch_test_seed_scope(mut rt, "bucket", "docs/", "docs/keep")
+        rt.watch_scopes[0].scan_active = true
+        let first = paginate_objects([watch_test_meta("docs/a", "old", 1)], opts)
+        first.is_truncated = true
+        first.next_continuation_token = "next"
+        runthrough_watch_apply_page(mut rt, "bucket", "docs/", first, 100)
+        let last = paginate_objects([watch_test_meta("docs/a", "new", 2)], opts)
+        runthrough_watch_apply_page(mut rt, "bucket", "docs/", last, 200)
+        assert rt.watch_scans == 0 && rt.watch_last_error != ""
+        assert rt.watch_prefetch_queue.is_empty() && !runthrough_watch_scanning(rt)
+        let .Some(page) = runthrough_watch_page(rt, "bucket", opts) else { assert false; return }
+        assert page.key_count == 1 && page.objects[0].key == "docs/keep"
+    }
+}
+
+test "empty truncated A B A cycle cannot keep a scan active or publish a partial index" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let rt = watch_test_scheduler()
+        rt.watch_prefixes = ["docs/"]
+        assert watch_test_seed_scope(mut rt, "bucket", "docs/", "docs/keep")
+        let opts = watch_test_options("docs/")
+        let .Some(initial) = runthrough_watch_next(mut rt, ["bucket"], 100) else { assert false; return }
+        assert initial.token == ""
+        for token in ["A", "B", "A"] {
+            let page = paginate_objects([], opts)
+            page.is_truncated = true
+            page.next_continuation_token = token.clone()
+            runthrough_watch_apply_page(mut rt, "bucket", "docs/", page, 100)
+        }
+        assert !runthrough_watch_scanning(rt)
+        assert rt.watch_scans == 0 && rt.watch_last_error != ""
+        assert rt.watch_scopes[0].token == "" && rt.watch_scopes[0].pending.is_empty()
+        assert rt.watch_scopes[0].entries[0].key == "docs/keep"
+        let .Some(retry) = runthrough_watch_next(mut rt, ["bucket"], 200) else { assert false; return }
+        assert retry.token == ""
+    }
+}
+
+test "a nonempty A B A cycle discards the pending scan and releases its checkpoint" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let rt = watch_test_scheduler()
+        rt.watch_prefixes = ["docs/"]
+        let opts = watch_test_options("docs/")
+        let now: i64 = 100
+        for token in ["A", "B", "A"] {
+            let .Some(job) = runthrough_watch_next(mut rt, ["bucket"], now) else { assert false; return }
+            let page = paginate_objects([watch_test_meta("docs/${now}", "row", 1)], opts)
+            page.is_truncated = true
+            page.next_continuation_token = token.clone()
+            runthrough_watch_apply_page(mut rt, "bucket", job.prefix, page, now)
+            now += 100
+        }
+        assert !runthrough_watch_scanning(rt) && rt.watch_scans == 0
+        assert rt.watch_last_error != "" && rt.watch_scopes[0].pending.is_empty()
+        assert rt.watch_scopes[0].checkpoint_token == "" && rt.watch_scopes[0].pending_revision == 0
+        let .Some(retry) = runthrough_watch_next(mut rt, ["bucket"], now) else { assert false; return }
+        assert retry.token == ""
+        runthrough_watch_apply_page(mut rt, "bucket", retry.prefix, paginate_objects([], opts), now)
+        assert rt.watch_scans == 1 && rt.watch_last_error == ""
+    }
+}
+
+test "watch delete retries the index write even after the in-memory row is gone" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let rt = RunthroughRuntime.disabled()
+        rt.cache_dir = "/cache"
+        assert watch_test_seed_scope(mut rt, "bucket", "", "gone")
+        std.sys.write_text("/cache", "blocked")?
+        assert !rt_watch_deleted(mut rt, "bucket", "gone")
+        assert rt.watch_index_dirty && rt.watch_scopes[0].entries.is_empty()
+        std.sys.Fs.remove("/cache")?
+        std.sys.Fs.make_dir_all("/cache")?
+        assert rt_watch_deleted(mut rt, "bucket", "gone")
+        let loaded = RunthroughRuntime.disabled()
+        loaded.cache_dir = "/cache"
+        runthrough_watch_load(mut loaded)
+        assert loaded.watch_scopes.len() == 1 && loaded.watch_scopes[0].entries.is_empty()
     }
 }

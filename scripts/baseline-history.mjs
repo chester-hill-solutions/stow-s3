@@ -1,10 +1,9 @@
 import { execFileSync } from "node:child_process";
 
-export function readPreviousBaseline(repoRoot, relativePath) {
+export function resolveBaselineRef(repoRoot) {
   const ref = process.env.STOW_BASELINE_REF?.trim() || "HEAD^";
-  let resolved;
   try {
-    resolved = execFileSync("git", ["rev-parse", "--verify", ref], {
+    return execFileSync("git", ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`], {
       cwd: repoRoot,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
@@ -12,17 +11,27 @@ export function readPreviousBaseline(repoRoot, relativePath) {
   } catch {
     throw new Error(`Cannot resolve ratchet base ${ref}; check out full history (fetch-depth: 0) or set STOW_BASELINE_REF`);
   }
+}
 
-  let data;
+export function readPreviousFile(repoRoot, relativePath, resolved) {
   try {
-    data = execFileSync("git", ["show", `${resolved}:${relativePath}`], {
+    return execFileSync("git", ["cat-file", "blob", `${resolved}:${relativePath}`], {
       cwd: repoRoot,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
+      maxBuffer: 16 * 1024 * 1024,
     });
-  } catch {
-    // The first baseline may legitimately have no parent version.
+  } catch (error) {
+    // Only a new path is allowed to have no history. In particular, an
+    // unavailable object or a failed read must not disable the ratchet.
+    if (execFileSync("git", ["ls-tree", "--name-only", resolved, "--", relativePath], {
+      cwd: repoRoot, encoding: "utf8",
+    })) throw error;
     return null;
   }
-  return JSON.parse(data);
+}
+
+export function readPreviousBaseline(repoRoot, relativePath, resolved = resolveBaselineRef(repoRoot)) {
+  const data = readPreviousFile(repoRoot, relativePath, resolved);
+  return data === null ? null : JSON.parse(data);
 }

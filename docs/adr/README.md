@@ -13,7 +13,7 @@ Use the [usage guides](../README.md) for supported APIs and the
 | [0003](0003-embedded-runtime.md) | Embedded runtime and capability profiles | `accepted` | — | — |
 | [0004](0004-agent-session-contract.md) | Agent session contract | `accepted` | — | — |
 | [0005](0005-live-write-requires-explicit-consent.md) | A policy is not consent to write upstream | `accepted` | 0002 (section 5, only as to what constitutes live-write consent) | — |
-| [0006](0006-owned-data-directory-reset.md) | A reset deletes only a data directory stow created | `accepted` | — | — |
+| [0006](0006-owned-data-directory-reset.md) | Reset requires a fresh data directory | `accepted` | — | — |
 | [0007](0007-workspace-is-the-default.md) | The workspace is the default; S3 is an opt-in facade | `accepted` | — | — |
 | [0008](0008-workspace-backend-real-files.md) | A workspace stores objects as real files, with metadata in one manifest | `accepted` | — | — |
 | [0009](0009-workspace-outlives-process.md) | A workspace outlives the process that created it | `accepted` | — | — |

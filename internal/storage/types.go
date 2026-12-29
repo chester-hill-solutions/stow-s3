@@ -108,6 +108,7 @@ type MultipartListOptions struct {
 }
 
 type MultipartListResult struct {
+	CommonPrefixes     []string
 	Uploads            []MultipartUpload
 	Prefix             string
 	Delimiter          string

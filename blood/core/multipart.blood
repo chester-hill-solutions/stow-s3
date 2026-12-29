@@ -1,0 +1,375 @@
+/// Multipart mutation, part verification and completion.
+namespace stow_blood;
+
+pub struct ChecksumClaim {
+    pub upload_alg: str,
+    pub upload_val: str,
+    pub claim_alg: str,
+    pub claim_val: str,
+    pub claim_type: str,
+}
+
+pub struct PartRef {
+    pub part_number: u64,
+    pub etag: str,
+    pub checksum_algorithm: str = "",
+    pub checksum_value: str = "",
+}
+
+pub struct ListUploadsOptions {
+    pub prefix: str,
+    pub delimiter: str,
+    pub key_marker: str,
+    pub upload_id_marker: str,
+    pub max_uploads: u64,
+}
+
+pub struct ListPartsResult {
+    pub parts: Vec<PartEntry>,
+    pub part_number_marker: u64,
+    pub next_part_number_marker: u64,
+    pub max_parts: u64,
+    pub is_truncated: bool,
+}
+
+priv fn remove_upload_at(mut s: StoreState, bi: u64, ui: u64) {
+    if bi >= s.buckets.len() || ui >= s.buckets[bi].uploads.len() {
+        return
+    }
+    let removed_id: str = s.buckets[bi].uploads[ui].upload_id.clone()
+    if s.kind == "filesystem" {
+        for pi in 0..s.buckets[bi].uploads[ui].parts.len() { remember_part(mut s, bi, ui, pi) }
+        s.retired_uploads.push(removed_id.clone())
+    }
+    let _ = try { s.buckets[bi].uploads.swap_remove(ui)? } catch { std.NotFound { .. } => return }
+    let _ = std.SecureMap.remove(mut s.buckets[bi].upload_index, removed_id.clone())
+    let _ = std.SecureMap.remove(mut s.upload_bucket, removed_id)
+    if ui < s.buckets[bi].uploads.len() {
+        let moved_id: str = s.buckets[bi].uploads[ui].upload_id.clone()
+        s.buckets[bi].upload_index.insert(moved_id.clone(), ui)
+        s.upload_bucket.insert(moved_id, bi)
+    }
+}
+
+pub fn validate_upload_id(upload_id: str) -> Result<(), StoreError> {
+    if upload_id.len() != 32u64 {
+        return Result<(), StoreError>.Err(StoreError { code: "InvalidUpload", message: "invalid multipart upload id" })
+    }
+    for i in 0..upload_id.len() {
+        let c: u8 = upload_id.byte(i)
+        let ok: bool = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+        if !ok {
+            return Result<(), StoreError>.Err(StoreError { code: "InvalidUpload", message: "invalid multipart upload id" })
+        }
+    }
+    Result<(), StoreError>.Ok(())
+}
+
+pub fn composite_etag(part_etags: Vec<str>) -> str {
+    let digests: Vec<u8> = Vec.new<u8>()
+    for etag in part_etags {
+        let raw: Vec<u8> = try { std.enc.hex_decode_vec(strip_quotes(etag))? } catch { std.Malformed { .. } => Vec.new<u8>() }
+        for b in raw {
+            digests.push(b)
+        }
+    }
+    let digest: [u8; 16] = std.crypto.md5(digests)
+    "\"${std.enc.hex_str(digest)}-${part_etags.len()}\""
+}
+
+pub fn completion_etag(part_etags: Vec<str>) -> str {
+    if part_etags.len() == 1u64 {
+        return part_etags[0].clone()
+    }
+    composite_etag(part_etags)
+}
+
+pub fn validate_part_numbers(parts: Vec<PartRef>) -> Result<(), StoreError> {
+    if parts.len() == 0u64 {
+        return Result<(), StoreError>.Err(StoreError { code: "InvalidPart", message: "invalid multipart part" })
+    }
+    let previous: u64 = 0u64
+    for p in parts {
+        if p.part_number < 1u64 || p.part_number > 10000u64 || p.part_number <= previous {
+            return Result<(), StoreError>.Err(StoreError { code: "InvalidPart", message: "invalid multipart part" })
+        }
+        previous = p.part_number
+    }
+    Result<(), StoreError>.Ok(())
+}
+
+pub fn checksum_supported(algorithm: str) -> bool {
+    let alg = normalize_algorithm(algorithm)
+    alg == "CRC32" || alg == "CRC32C" || alg == "CRC64NVME" || alg == "SHA1" || alg == "SHA256"
+}
+
+/// Check persisted declarations too: older uploads bypassed initiation checks.
+priv fn multipart_algorithm(algorithm: str, value: str) -> Result<str, StoreError> {
+    if algorithm == "" && value == "" { return .Ok("") }
+    if !checksum_supported(algorithm) {
+        return .Err(fail_code("ChecksumError", "multipart checksum requires a supported algorithm"))
+    }
+    .Ok(normalize_algorithm(algorithm))
+}
+
+pub fn apply_checksum_claim(claim: ChecksumClaim) -> Result<(str, str), StoreError> {
+    if claim.claim_type != "" && normalize_algorithm(claim.claim_type) != "FULL_OBJECT" {
+        return .Err(fail_code("ChecksumTypeUnsupported", "multipart checksum type is not supported"))
+    }
+    let stored = multipart_algorithm(claim.upload_alg, claim.upload_val)?
+    let requested = multipart_algorithm(claim.claim_alg, "")?
+    if claim.claim_type != "" && stored == "" && claim.claim_val == "" {
+        return .Err(fail_code("ChecksumError", "checksum type requires an object checksum"))
+    }
+    if stored != "" && requested != "" && stored != requested {
+        return .Err(fail_code("ChecksumMismatch", "checksum mismatch"))
+    }
+    // An algorithm alone at completion cannot add a checksum to an ordinary upload.
+    if claim.claim_val == "" { return .Ok((stored, claim.upload_val.clone())) }
+    if requested == "" || (claim.upload_val != "" && claim.upload_val != claim.claim_val) {
+        return .Err(fail_code("ChecksumMismatch", "checksum mismatch"))
+    }
+    .Ok((requested, claim.claim_val.clone()))
+}
+
+pub fn create_multipart(mut s: StoreState, bucket: str, key: str, content_type: str, metadata: Vec<MetaPair>, checksum_algorithm: str, checksum_value: str) -> Result<UploadEntry, StoreError> needs { std.sys.Clock, std.sys.Random } {
+    validate_bucket_name(bucket)?
+    validate_key(key)?
+    check_mutable(s)?
+    let bi: u64 = bucket_index_or_fail(s, bucket)?
+    let algorithm = multipart_algorithm(checksum_algorithm, checksum_value)?
+    let upload_id: str = random_hex_32()
+    let upload: UploadEntry = UploadEntry {
+        upload_id: upload_id,
+        bucket: bucket.clone(),
+        key: key.clone(),
+        initiated: now_rfc3339(),
+        content_type: content_type.clone(),
+        metadata: clone_pairs(metadata),
+        checksum_algorithm: algorithm,
+        checksum_value: checksum_value.clone(),
+        parts: Vec.new<PartEntry>(),
+    }
+    s.buckets[bi].uploads.push(clone_upload(upload))
+    let ui: u64 = s.buckets[bi].uploads.len() - 1u64
+    let uid: str = s.buckets[bi].uploads[ui].upload_id.clone()
+    s.buckets[bi].upload_index.insert(uid.clone(), ui)
+    s.upload_bucket.insert(uid, bi)
+    s.revision += 1u64
+    Result<UploadEntry, StoreError>.Ok(upload)
+}
+
+priv fn upload_location(s: StoreState, upload_id: str) -> Result<(u64, u64), StoreError> {
+    validate_upload_id(upload_id)?
+    check_readable(s)?
+    let .Some(loc) = find_upload_loc(s, upload_id) else {
+        return .Err(fail_code("UploadNotFound", "multipart upload not found"))
+    }
+    .Ok(loc)
+}
+
+pub fn get_multipart(s: StoreState, upload_id: str) -> Result<UploadEntry, StoreError> {
+    let (bi, ui) = upload_location(s, upload_id)?
+    Result<UploadEntry, StoreError>.Ok(clone_upload(s.buckets[bi].uploads[ui]))
+}
+
+pub fn upload_part(mut s: StoreState, upload_id: str, part_number: u64, move data: Vec<u8>) -> Result<PartEntry, StoreError> needs { std.sys.Clock } {
+    check_mutable(s)?
+    if part_number < 1u64 || part_number > 10000u64 {
+        return Result<PartEntry, StoreError>.Err(StoreError { code: "InvalidPart", message: "invalid multipart part" })
+    }
+    let (bi, ui) = upload_location(s, upload_id)?
+    let etag: str = etag_for(data)
+    let size: u64 = data.len()
+    let last_modified: str = now_rfc3339()
+    let existing: Option<u64> = for i in 0..s.buckets[bi].uploads[ui].parts.len() {
+        if s.buckets[bi].uploads[ui].parts[i].part_number == part_number {
+            break Option<u64>.Some(i)
+        }
+    } else { Option<u64>.None }
+    let stored: PartEntry = PartEntry {
+        part_number: part_number,
+        etag: etag.clone(),
+        size: size,
+        last_modified: last_modified.clone(),
+        data: move data,
+    }
+    match existing {
+        .Some(i) => {
+            remember_part(mut s, bi, ui, i)
+            s.buckets[bi].uploads[ui].parts[i] = stored
+        },
+        .None => { s.buckets[bi].uploads[ui].parts.push(stored) },
+    }
+    s.revision += 1u64
+    Result<PartEntry, StoreError>.Ok(PartEntry {
+        part_number: part_number,
+        etag: etag,
+        size: size,
+        last_modified: last_modified,
+        data: Vec.new<u8>(),
+    })
+}
+
+pub fn abort_multipart(mut s: StoreState, upload_id: str) -> Result<(), StoreError> {
+    check_mutable(s)?
+    let (bi, ui) = upload_location(s, upload_id)?
+    remove_upload_at(mut s, bi, ui)
+    s.revision += 1u64
+    Result<(), StoreError>.Ok(())
+}
+
+pub fn lookup_multipart(s: StoreState, upload_id: str, bucket: str, key: str) -> Result<view UploadEntry, StoreError> from { s } {
+    validate_upload_id(upload_id)?
+    check_readable(s)?
+    let missing = fail_code("NoSuchUpload", "multipart upload not found")
+    let .Some((bi, ui)) = find_upload_loc(s, upload_id) else { return .Err(missing) }
+    let upload: view UploadEntry = s.buckets[bi].uploads[ui]
+    if upload.bucket != bucket || upload.key != key { return .Err(missing) }
+    .Ok(upload)
+}
+
+pub fn validate_multipart_upload(s: StoreState, upload_id: str, bucket: str, key: str) -> Result<(), StoreError> {
+    let _ = lookup_multipart(s, upload_id, bucket, key)?
+    .Ok(())
+}
+
+pub fn list_parts(s: StoreState, upload_id: str) -> Result<Vec<PartEntry>, StoreError> {
+    let (bi, ui) = upload_location(s, upload_id)?
+    let upload: view UploadEntry = s.buckets[bi].uploads[ui]
+    .Ok(project_parts(upload, 0, upload.parts.len()).parts)
+}
+
+pub fn list_parts_page(s: StoreState, upload_id: str, marker: u64, max_parts: u64) -> Result<ListPartsResult, StoreError> {
+    let (bi, ui) = upload_location(s, upload_id)?
+    .Ok(part_page(s.buckets[bi].uploads[ui], marker, max_parts))
+}
+
+pub fn part_page(upload: UploadEntry, marker: u64, max_parts: u64) -> ListPartsResult {
+    project_parts(upload, marker, if max_parts == 0 || max_parts > 1000 { 1000 } else { max_parts })
+}
+
+/// Sort positions, then materialize only the selected descriptors. Neither a
+/// filtered part nor its payload is copied into the response.
+priv fn project_parts(upload: UploadEntry, marker: u64, max: u64) -> ListPartsResult {
+    let order: Vec<u64> = []
+    for i in 0..upload.parts.len() {
+        if upload.parts[i].part_number > marker { order.push(i) }
+    }
+    order.sort_by(|a: u64, b: u64| -> std.Ordering { upload.parts[a].part_number.cmp(upload.parts[b].part_number) })
+    let parts: Vec<PartEntry> = []
+    for i in 0..std.num.min(max, order.len()) {
+        let p: view PartEntry = upload.parts[order[i]]
+        parts.push(PartEntry {
+            part_number: p.part_number, etag: p.etag.clone(), size: p.size,
+            last_modified: p.last_modified.clone(), data: [],
+        })
+    }
+    let truncated = order.len() > parts.len()
+    let next = if truncated { parts[parts.len() - 1].part_number } else { 0 }
+    ListPartsResult {
+        parts, max_parts: max, part_number_marker: marker,
+        next_part_number_marker: next, is_truncated: truncated,
+    }
+}
+
+/// Validated parts in request order. Each backend supplies its own reader;
+/// descriptor selection, integrity checks and completion rules stay identical.
+pub struct MultipartBody {
+    pub data: Vec<u8>,
+    pub etag: str,
+    pub checksum_algorithm: str,
+    pub checksum_value: str,
+}
+
+/// Resolve all requested descriptors before opening any files. A claimed
+/// length can influence only the bounded initial allocation, never validation.
+priv fn select_parts(upload: UploadEntry, parts: Vec<PartRef>) -> Result<(Vec<u64>, u64), StoreError> {
+    let by_number = Map.new<u64, u64>()
+    for i in 0..upload.parts.len() { by_number.insert(upload.parts[i].part_number, i) }
+    let selected = Vec.with_capacity<u64>(parts.len())
+    let capacity: u64 = 0
+    let limit: u64 = 32 * 1024 * 1024
+    for i in 0..parts.len() {
+        let requested: view PartRef = parts[i]
+        let index = by_number.get(requested.part_number) ?? return .Err(fail_code("InvalidPart", "invalid multipart part"))
+        let part: view PartEntry = upload.parts[index]
+        if requested.etag == "" || !etag_equal(requested.etag, part.etag) {
+            return .Err(fail_code("InvalidPart", "invalid multipart part"))
+        }
+        if i + 1 < parts.len() && part.size < 5_242_880 {
+            return .Err(fail_code("EntityTooSmall", "a non-final multipart part is smaller than the minimum allowed size"))
+        }
+        capacity += std.num.min<u64>(part.size, limit - capacity)
+        selected.push(index)
+    }
+    .Ok((move selected, capacity))
+}
+
+priv fn append_part(mut data: Vec<u8>, part: PartEntry, requested: PartRef, bytes: [u8]) -> Result<(), StoreError> {
+    if bytes.len() != part.size || etag_for(bytes) != part.etag {
+        return .Err(fail_code("InvalidPart", "stored multipart part does not match its descriptor"))
+    }
+    if requested.checksum_algorithm != "" || requested.checksum_value != "" {
+        if requested.checksum_value == "" { return .Err(fail_code("ChecksumError", "missing part checksum value")) }
+        let _ = resolve_put_checksum(false, requested.checksum_algorithm, requested.checksum_value, bytes)?
+    }
+    data.push_bytes(bytes)
+    .Ok(())
+}
+
+/// Read external parts only when the upload has no resident byte buffer.
+pub fn assemble_multipart(upload: UploadEntry, parts: Vec<PartRef>, claim_alg: str, claim_val: str, claim_type: str, read_part: PartEntry -> Result<Vec<u8>, StoreError>) -> Result<MultipartBody, StoreError> {
+    validate_part_numbers(parts)?
+    let (algorithm, value) = apply_checksum_claim(ChecksumClaim {
+        upload_alg: upload.checksum_algorithm.clone(), upload_val: upload.checksum_value.clone(),
+        claim_alg: claim_alg.clone(), claim_val: claim_val.clone(), claim_type: claim_type.clone(),
+    })?
+    let (selected, capacity) = select_parts(upload, parts)?
+    let data = Vec.with_capacity<u8>(capacity)
+    let etags = Vec.with_capacity<str>(selected.len())
+    for i in 0..selected.len() {
+        let part: view PartEntry = upload.parts[selected[i]]
+        if part.data.is_empty() {
+            let loaded = read_part(part)?
+            append_part(mut data, part, parts[i], loaded)?
+        } else {
+            append_part(mut data, part, parts[i], part.data)?
+        }
+        etags.push(part.etag.clone())
+    }
+    let (checksum_algorithm, checksum_value) = resolve_multipart_checksum(algorithm, value, data)?
+    Result.Ok(MultipartBody { data, etag: completion_etag(etags), checksum_algorithm, checksum_value })
+}
+
+pub fn complete_multipart(mut s: StoreState, upload_id: str, parts: Vec<PartRef>, claim_alg: str, claim_val: str, claim_type: str) -> Result<ObjectMeta, StoreError> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    check_mutable(s)?
+    let (bi, ui) = upload_location(s, upload_id)?
+    let upload: view UploadEntry = s.buckets[bi].uploads[ui]
+    let assembled = assemble_multipart(upload, parts, claim_alg, claim_val, claim_type) { part =>
+        if s.kind != "filesystem" { return Result<Vec<u8>, StoreError>.Ok([]) }
+        if part.size == 0 && s.part_owners.get_view(part_name(upload_id, part.part_number)) is .Some(proof) &&
+            descriptor_only(part.size, proof.owner, proof.digest) { return Result<Vec<u8>, StoreError>.Ok([]) }
+        read_part_body(s.dir, upload_id, part.part_number, part.size)
+    }?
+    let version_id: str = random_hex_32()
+    let now: str = now_rfc3339()
+    let meta: ObjectMeta = ObjectMeta {
+        bucket: upload.bucket.clone(),
+        key: upload.key.clone(),
+        version_id: version_id,
+        size: assembled.data.len(),
+        etag: assembled.etag,
+        content_type: upload.content_type.clone(),
+        last_modified: now,
+        metadata: clone_pairs(upload.metadata),
+        checksum_algorithm: assembled.checksum_algorithm,
+        checksum_value: assembled.checksum_value,
+    }
+    let existing_idx: Option<u64> = find_object(s.buckets[bi], upload.key)
+    let entry: ObjectEntry = ObjectEntry { data: move assembled.data, meta: clone_meta(meta) }
+    put_object_entry(mut s, bi, existing_idx, move entry)
+    remove_upload_at(mut s, bi, ui)
+    s.revision += 1u64
+    Result<ObjectMeta, StoreError>.Ok(meta)
+}

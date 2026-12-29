@@ -1,0 +1,105 @@
+/// Object quota accounting.
+namespace stow_blood;
+
+@derive(Copy)
+pub struct Usage { bytes: u64, objects: u64 }
+
+pub fn Usage.bytes(u: Usage) -> u64 { u.bytes }
+pub fn Usage.objects(u: Usage) -> u64 { u.objects }
+
+pub fn scan_object_usage(s: StoreState, bucket: str) -> Result<Usage, StoreError> {
+    validate_bucket_name(bucket)?
+    let bi: u64 = bucket_index_or_fail(s, bucket)?
+    let bytes: u64 = 0u64
+    let objects: u64 = s.buckets[bi].objects.len()
+    for i in 0..s.buckets[bi].objects.len() {
+        bytes += s.buckets[bi].objects[i].meta.size
+    }
+    Result<Usage, StoreError>.Ok(Usage { bytes, objects })
+}
+
+pub fn precheck_put(s: StoreState, bucket: str, key: str) -> Result<(), StoreError> {
+    validate_bucket_name(bucket)?
+    validate_key(key)?
+    let _ = bucket_index_or_fail(s, bucket)?
+    Result<(), StoreError>.Ok(())
+}
+
+/// Project the post-write footprint before mutating either backend. Staged
+/// parts consume bytes independently, while uploads sharing a missing target
+/// reserve a single object slot. See internal/runtime/state.go.
+pub struct QuotaUsage {
+    bytes: u64,
+    objects: u64,
+    pending: Set<str>,
+    replace_bucket: str,
+    replace_key: str,
+    replace_upload: str,
+    replace_part: u64,
+}
+
+pub fn new_quota_usage() -> QuotaUsage {
+    QuotaUsage {
+        bytes: 0, objects: 0, pending: Set.new(), replace_bucket: "", replace_key: "",
+        replace_upload: "", replace_part: 0,
+    }
+}
+
+/// None reserves a target on initiation without replacing any committed bytes.
+pub fn quota_target(bucket: str, key: str, incoming: Option<u64>) -> QuotaUsage {
+    let usage = new_quota_usage()
+    let _ = usage.pending.insert("${bucket}/${key}")
+    if incoming is .Some(size) {
+        usage.bytes = size
+        usage.replace_bucket = bucket.clone()
+        usage.replace_key = key.clone()
+    }
+    usage
+}
+
+pub fn quota_part(id: str, number: u64, size: u64) -> QuotaUsage {
+    let usage = new_quota_usage()
+    usage.bytes = size
+    usage.replace_upload = id.clone()
+    usage.replace_part = number
+    usage
+}
+
+priv fn quota_add_bytes(mut usage: QuotaUsage, size: u64) {
+    usage.bytes = if size > std.u64.MAX - usage.bytes { std.u64.MAX } else { usage.bytes + size }
+}
+
+/// Record upload targets before walking the committed files so each existing
+/// object consumes its reservation. Bucket names cannot contain a slash.
+pub fn quota_stage(mut usage: QuotaUsage, uploads: Vec<UploadEntry>) {
+    for upload in uploads {
+        let _ = usage.pending.insert("${upload.bucket}/${upload.key}")
+        for part in upload.parts {
+            if upload.upload_id == usage.replace_upload && part.part_number == usage.replace_part { continue }
+            quota_add_bytes(mut usage, part.size)
+        }
+    }
+}
+
+pub fn quota_committed(mut usage: QuotaUsage, bucket: str, key: str, size: u64) {
+    if !usage.pending.is_empty() { let _ = usage.pending.remove("${bucket}/${key}") }
+    usage.objects += 1
+    if usage.replace_bucket != bucket || usage.replace_key != key { quota_add_bytes(mut usage, size) }
+}
+
+pub fn quota_exceeds(usage: QuotaUsage, max_bytes: u64, max_objects: u64) -> bool {
+    (max_bytes > 0 && usage.bytes > max_bytes) ||
+        (max_objects > 0 && usage.objects + usage.pending.len() > max_objects)
+}
+
+pub fn native_over_quota(s: StoreState, move usage: QuotaUsage, max_bytes: u64, max_objects: u64) -> bool {
+    // Startup calls this directly, without the request-level quota check.
+    if max_bytes == 0 && max_objects == 0 { return false }
+    for bucket in s.buckets {
+        quota_stage(mut usage, bucket.uploads)
+        for object in bucket.objects {
+            quota_committed(mut usage, bucket.name, object.meta.key, object.meta.size)
+        }
+    }
+    quota_exceeds(usage, max_bytes, max_objects)
+}

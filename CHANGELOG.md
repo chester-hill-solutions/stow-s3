@@ -1,12 +1,20 @@
 # Changelog
 
-## Unreleased
+## 0.5.0-rc.5 — 2026-12-26
 
 - Add [offline migration](docs/guides/filesystem-store.md#move-a-044-store-to-blood)
   from a stopped 0.4.4 filesystem store. Blood refuses mixed layouts and
   protects its directories against an accidental start with 0.4.4.
 - Restore 0.4.4-compatible permissions for newly captured workspace checkpoints.
   See [RC4 checkpoint recovery](docs/workspace-contract.md#recover-an-rc4-checkpoint).
+- Compute single-part PUT checksums before taking the shared store lock.
+  Conditional writes and quota checks still run under the lock.
+- Report filesystem layout and recovery guidance through the Go embedding API
+  when the Blood backend refuses to open a store.
+
+See the [GitHub prerelease notes](docs/releases/v0.5.0-rc.5.md) for downloads,
+upgrade limits and [concurrent upload measurements](docs/benchmarks/2026-12-26-blood-put/README.md).
+Stable remains `0.4.4`.
 
 ## 0.5.0-rc.4 — 2026-12-26
 

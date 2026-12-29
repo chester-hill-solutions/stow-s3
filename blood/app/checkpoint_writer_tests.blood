@@ -48,7 +48,7 @@ test "failed checkpoint capture discards its own files and receipt" {
 }
 
 test "checkpoint publication and cleanup preserve a concurrent empty destination" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc, ExclusiveRename } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc, ExclusiveRename } {
         let temp = std.r#test.TempDir.with_prefix("stow-checkpoint-race-")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let registry = std.r#test.TempDir.path(temp)
@@ -98,16 +98,42 @@ test "checkpoint cannot confirm a stage exchanged between verification and renam
             std.os.rename(dest.path, std.path.join(registry, "moved"))?
             std.os.mkdir(dest.path, 0o700)?
             assert ws_write(std.path.join(dest.path, "keep"), b"replacement")
-            assert publish_directory(dest.parent, dest.stage, dest.name)
+            assert publish_new_entry(dest.parent, dest.stage, dest.parent, dest.name)
             let .Err(message) = wc_confirm_publication(dest) else { assert false; return }
             assert message == WC_PUBLICATION_UNKNOWN
+            assert wc_replay_request(registry, "workspace", WC_TEST_ID, "request", "options").is_err()
         }
         assert std.sys.Fs.read_text(std.path.join(path, "keep"))? == "replacement"
     }
 }
 
-test "checkpoint writes stay on their pinned parent after a nested symlink swap" {
+test "checkpoint retry confirms a visible receipt after failed parent sync" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-checkpoint-retry-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let registry = std.r#test.TempDir.path(temp)
+        let dest = wc_stage_checkpoint(registry, WC_TEST_ID)?
+        defer wc_finish(move dest)
+        let manifest = wc_test_manifest()
+        let receipt = WcReceipt { version: 1, checkpoint_id: WC_TEST_ID, workspace_id: "workspace", request_digest: "request", options_digest: "options" }
+        assert wc_write_checkpoint(dest, "files/sub/note", b"payload")
+        assert wc_write_checkpoint(dest, "receipt.json", std.bytes.of_str(std.json.encode(receipt)))
+        assert wc_write_checkpoint(dest, "manifest.json", std.bytes.of_str(wca_manifest_json(manifest)))
+        assert publish_new_entry(dest.parent, dest.stage, dest.parent, dest.name)
+        let bad = std.os.DirFd.from_raw(-1)
+        defer { let _ = std.os.DirFd.into_raw(move bad) }
+        let .Err(message) = wc_confirm_name(bad, dest.dir, registry, WC_TEST_ID) else { assert false; return }
+        assert message == WC_PUBLICATION_UNKNOWN
+        let .Err(code) = wc_replay_request(registry, "workspace", WC_TEST_ID, "request", "changed") else { assert false; return }
+        assert code == "request_conflict"
+        assert wc_replay_request(registry, "workspace", WC_TEST_ID, "request", "options").is_ok()
+        std.sys.Fs.remove("${wc_cp_dir(registry, WC_TEST_ID)}/files/sub/note")?
+        assert wc_replay_request(registry, "workspace", WC_TEST_ID, "request", "options").is_err()
+    }
+}
+
+test "checkpoint writes stay on their pinned parent after a nested symlink swap" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc, ExclusiveRename } {
         let temp = std.r#test.TempDir.with_prefix("stow-checkpoint-link-")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let registry = std.r#test.TempDir.path(temp)
@@ -152,5 +178,99 @@ test "checkpoint writes refuse existing leaves without changing their targets" {
         assert std.sys.Fs.stat(target)? == before
         assert std.sys.Fs.read_text(target)? == "outside target"
         assert std.sys.Fs.lstat(std.path.join(dest.path, "manifest.json"))?.kind is .Symlink
+    }
+}
+
+test "archive cancellation after staging the verified manifest prevents publication" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-checkpoint-final-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let registry = std.r#test.TempDir.path(temp)
+        let manifest = wc_test_manifest()
+        let mutation = ws_lock_registry_mutation(registry)
+        assert mutation >= 0
+        defer unlock_dir(mutation)
+        let capture = ws_lock_capture(registry, manifest.workspace_id)
+        assert capture >= 0
+        defer unlock_dir(capture)
+        let path = wc_cp_dir(registry, WC_TEST_ID)
+        {
+            let dest = wc_stage_checkpoint(registry, WC_TEST_ID)?
+            defer wc_finish(move dest)
+            assert wc_write_checkpoint(dest, "files/sub/note", b"payload")
+            let staged = std.path.join(dest.path, "manifest.json")
+            assert !std.sys.Fs.exists(staged)?
+            let result = wc_commit_checkpoint(dest, manifest, wca_manifest_json(manifest)) {
+                std.sys.Fs.exists(staged) ?? false
+            }
+            let .Err(message) = result else { assert false; return }
+            assert message == "cancelled"
+            assert std.sys.Fs.exists(staged)?
+            assert !std.sys.Fs.exists(path)?
+        }
+        assert std.sys.Fs.list(std.path.join(registry, "checkpoints"))?.is_empty()
+        let retry = wc_stage_checkpoint(registry, WC_TEST_ID)?
+        defer wc_finish(move retry)
+        assert wc_write_checkpoint(retry, "files/sub/note", b"payload")
+        let result = wc_commit_checkpoint(retry, manifest, wca_manifest_json(manifest)) { false }
+        assert result.is_ok()
+        assert std.sys.Fs.exists(path)?
+    }
+}
+
+test "expired capture deadline discards staged manifest and receipt" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Test, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-checkpoint-expired-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let registry = std.r#test.TempDir.path(temp)
+        {
+            let dest = wc_stage_checkpoint(registry, WC_TEST_ID)?
+            defer wc_finish(move dest)
+            assert wc_write_checkpoint(dest, "files/sub/note", b"payload")
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+            let result = wc_publish_capture(dest, wc_test_manifest(), "request", "options", 1)
+            let .Err(message) = result else { assert false; return }
+            assert message == "cancelled"
+            assert std.sys.Fs.exists(std.path.join(dest.path, "receipt.json"))?
+            assert std.sys.Fs.exists(std.path.join(dest.path, "manifest.json"))?
+            assert !std.sys.Fs.exists(wc_cp_dir(registry, WC_TEST_ID))?
+        }
+        assert std.sys.Fs.list(std.path.join(registry, "checkpoints"))?.is_empty()
+    }
+}
+
+test "checkpoint cleanup preserves an unowned colliding leaf" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-checkpoint-leaf-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.path(temp)
+        let dest = wc_stage_checkpoint(root, WC_TEST_ID)?
+        let path = "${dest.path}/files/note"
+        std.sys.write_text(path, "other") ?? { wc_finish(move dest); assert false; return }
+        assert !wc_write_checkpoint(dest, "files/note", b"payload")
+        wc_finish(move dest)
+        assert std.sys.Fs.read_text(path)? == "other"
+    }
+}
+
+test "checkpoint final callback cannot substitute a byte-identical payload" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-checkpoint-swap-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.path(temp)
+        let dest = wc_stage_checkpoint(root, WC_TEST_ID)?
+        let path = "${dest.path}/files/sub/note"
+        let manifest = wc_test_manifest()
+        assert wc_write_checkpoint(dest, "files/sub/note", b"payload")
+        let result = wc_publish_admitted(dest, manifest, wca_manifest_json(manifest)) {
+            std.sys.Fs.rename(path, "${root}/original") ?? return true
+            std.sys.write_text(path, "payload") ?? return true
+            false
+        }
+        wc_finish(move dest)
+        assert result.is_err()
+        assert !std.sys.Fs.exists(wc_cp_dir(root, WC_TEST_ID))?
+        assert std.sys.Fs.read_text(path)? == "payload"
+        assert std.sys.Fs.read_text("${root}/original")? == "payload"
     }
 }

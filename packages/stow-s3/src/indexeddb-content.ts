@@ -1,17 +1,48 @@
+import { PendingBudget } from "./pending-budget.js";
+import { byteView } from "./byte-view.js";
 import { bookkeepingSize, deleteHandlePins, deleteStagePins, putPins } from "./content-accounting.js";
 import { BrowserPersistenceError, validatePersistenceNamespace } from "./browser-types.js";
 import { MAX_CONTENT_RECORD_BYTES } from "./content-types.js";
 import { contentHash } from "./content-store.js";
 import type { ContentAdapter, ContentHead, ContentPage, ContentProtection, ContentPublication, ContentRecord, ContentUsage, IndexedDbContentOptions } from "./content-types.js";
-import { contentDatabase, contentTransaction, corrupt, decodeBytes, decodeRecord, decodeStrings, namespaceRange, requestValue, rows } from "./content-idb.js";
+import { contentDatabase, contentTransaction, corrupt, decodeBytes, decodeRecord, decodeStrings, isObject, namespaceRange, requestValue, rows } from "./content-idb.js";
 import { collectContent, decodeHead, decodeSize, decodeUsage, recordBytes, writeUsage } from "./content-gc.js";
-import { ownContentNamespace } from "./content-ownership.js";
+import { ContentWriters, ownContentNamespace } from "./content-ownership.js";
+import { withCleanup } from "./runtime-failure.js";
+
+interface ContentConnection {
+  database: IDBDatabase;
+  namespace: string;
+  release(): Promise<void>;
+}
+
+interface Opening {
+  kind: "opening";
+  completion: Promise<ContentConnection>;
+  cleanup?: { error: unknown };
+}
+
+type ContentLifecycle =
+  | { kind: "idle" }
+  | Opening
+  | { kind: "open"; resources: ContentConnection }
+  | { kind: "closing" | "closed" | "failed"; completion: Promise<void> };
+
+function openFailure(error: unknown) {
+  return isObject(error) && error.name === "SecurityError"
+    ? new BrowserPersistenceError("persistence_denied", "content storage access was denied")
+    : error;
+}
 
 export class IndexedDbContentAdapter implements ContentAdapter {
-  private database?: IDBDatabase;
-  private namespace?: string;
-  private release?: () => Promise<void>;
-  private closed = false;
+  private readonly pending = new PendingBudget();
+  private readonly writers = new ContentWriters();
+
+  acquireWriter(head: string) {
+    if (this.lifecycle.kind !== "open") throw new BrowserPersistenceError("closed", "content namespace is not owned");
+    return this.writers.acquire(head);
+  }
+  private lifecycle: ContentLifecycle = { kind: "idle" };
   private readonly quota: number;
 
   constructor(private readonly options: IndexedDbContentOptions = {}) {
@@ -21,22 +52,55 @@ export class IndexedDbContentAdapter implements ContentAdapter {
 
   async open(namespace: string): Promise<void> {
     validatePersistenceNamespace(namespace);
-    if (this.closed) throw new BrowserPersistenceError("closed", "content adapter closed");
-    if (this.release !== undefined) throw new BrowserPersistenceError("already_open", "content adapter already open");
+    if (this.lifecycle.kind === "opening" || this.lifecycle.kind === "open") throw new BrowserPersistenceError("already_open", "content adapter already open");
+    if (this.lifecycle.kind !== "idle") throw new BrowserPersistenceError("closed", "content adapter closed");
+    const completion: Promise<ContentConnection> = Promise.resolve().then(() => this.connect(namespace, opening));
+    const opening: Opening = { kind: "opening", completion };
+    this.lifecycle = opening;
+    try {
+      const resources = await completion;
+      if (this.lifecycle !== opening) throw new BrowserPersistenceError("closed", "content adapter closed");
+      this.lifecycle = { kind: "open", resources };
+    } catch (error) {
+      if (this.lifecycle === opening) this.lifecycle = { kind: "idle" };
+      throw openFailure(error);
+    }
+  }
+
+  private requireOpening(): void {
+    if (this.lifecycle.kind !== "opening") throw new BrowserPersistenceError("closed", "content adapter closed");
+  }
+
+  private async connect(namespace: string, opening: Opening): Promise<ContentConnection> {
     const factory = this.options.indexedDB ?? globalThis.indexedDB;
     if (factory === undefined) throw new BrowserPersistenceError("persistence_unsupported", "IndexedDB is unavailable");
     const name = this.options.databaseName ?? "chs-stow-content";
-    this.release = await ownContentNamespace(this.options.lockManager ?? globalThis.navigator?.locks, `stow-content:${name}:${namespace}`);
+    const release = await ownContentNamespace(this.options.lockManager ?? globalThis.navigator?.locks, `stow-content:${name}:${namespace}`, () => {
+      // A stolen Web Lock rejects its request while the callback still waits.
+      // Stop admission immediately. Explicit close still reports the rejection.
+      void this.close().catch(() => undefined);
+    });
+    let database: IDBDatabase | undefined;
     try {
-      this.database = await contentDatabase(factory, name);
-      this.namespace = namespace;
-      await this.run("readwrite", async (transaction, namespace) => {
+      this.requireOpening();
+      database = await contentDatabase(factory, name);
+      this.requireOpening();
+      await contentTransaction(database, "readwrite", async (transaction) => {
         const usage = decodeUsage(await requestValue<unknown>(transaction.objectStore("namespace").get(namespace)));
         await deleteHandlePins(transaction, namespace, usage);
         writeUsage(transaction, namespace, usage);
       });
+      this.requireOpening();
+      return { database, namespace, release };
     } catch (error) {
-      await this.close();
+      try { await disconnect(database, release); }
+      catch (cleanup) {
+        // A revoked grant during acquisition is itself the opening failure.
+        if (error instanceof BrowserPersistenceError && error.code === "closed") throw cleanup;
+        opening.cleanup = { error: cleanup };
+        throw withCleanup(openFailure(error), cleanup);
+      }
+      if (this.lifecycle.kind === "opening") this.lifecycle = { kind: "closed", completion: Promise.resolve() };
       throw error;
     }
   }
@@ -75,7 +139,15 @@ export class IndexedDbContentAdapter implements ContentAdapter {
   async stageChunk(stageId: string, hash: string, bytes: Uint8Array): Promise<void> {
     validateHash(hash);
     validateId(stageId);
-    const data = new Uint8Array(bytes);
+    this.resources();
+    const view = byteView(bytes);
+    const size = view.byteLength;
+    if (size > this.quota || !this.pending.reserve(size, 1, this.quota)) throw new BrowserPersistenceError("quota_exceeded", "pending chunk limit reached");
+    try { await this.storeChunk(stageId, hash, new Uint8Array(view)); }
+    finally { this.pending.release(size); }
+  }
+
+  private async storeChunk(stageId: string, hash: string, data: Uint8Array): Promise<void> {
     if (await contentHash(data) !== hash) throw corrupt("staged chunk hash differs");
     await this.run("readwrite", async (transaction, namespace) => {
       const chunks = transaction.objectStore("chunks");
@@ -125,6 +197,7 @@ export class IndexedDbContentAdapter implements ContentAdapter {
     if (!Number.isSafeInteger(settings.expectedGeneration) || settings.expectedGeneration < 0) throw new RangeError("invalid generation");
     return this.run("readwrite", async (transaction, namespace) => {
       const value: unknown = await requestValue(transaction.objectStore("heads").get([namespace, settings.head]));
+      this.writers.check(settings.head, settings.writer);
       const current = value === undefined ? 0 : decodeHead(value).generation;
       if (current !== settings.expectedGeneration) throw new BrowserPersistenceError("persistence_error", "content head generation conflict");
       const usage = decodeUsage(await requestValue<unknown>(transaction.objectStore("namespace").get(namespace)));
@@ -135,6 +208,9 @@ export class IndexedDbContentAdapter implements ContentAdapter {
         (value === undefined ? 0 : bookkeepingSize(settings.head, decodeHead(value)));
       await deleteStagePins(transaction, namespace, settings.stageId, usage);
       this.checkQuota(usage);
+      // The Web Lock covers the namespace, but a local head lease can change
+      // during the requests above. Abort the whole transaction on handoff.
+      this.writers.check(settings.head, settings.writer);
       transaction.objectStore("heads").put(head, [namespace, settings.head]);
       writeUsage(transaction, namespace, usage);
       return head;
@@ -176,25 +252,51 @@ export class IndexedDbContentAdapter implements ContentAdapter {
     return this.run("readonly", async (transaction, namespace) => decodeUsage(await requestValue<unknown>(transaction.objectStore("namespace").get(namespace))));
   }
 
-  async close(): Promise<void> {
-    this.closed = true;
-    this.database?.close();
-    this.database = undefined;
-    const release = this.release;
-    this.release = undefined;
-    await release?.();
+  close(): Promise<void> {
+    const previous = this.lifecycle;
+    if (previous.kind !== "idle" && previous.kind !== "opening" && previous.kind !== "open") return previous.completion;
+    const completion = Promise.resolve().then(async () => {
+      if (previous.kind === "idle") return;
+      let resources: ContentConnection;
+      try { resources = previous.kind === "open" ? previous.resources : await previous.completion; }
+      catch {
+        // The opener owns partial acquisition. Report its cleanup failure to joiners.
+        if (previous.kind === "opening" && previous.cleanup) throw previous.cleanup.error;
+        return;
+      }
+      await disconnect(resources.database, resources.release);
+    }).then(
+      () => { this.lifecycle = { kind: "closed", completion }; },
+      (error: unknown) => { this.lifecycle = { kind: "failed", completion }; throw error; },
+    );
+    this.lifecycle = { kind: "closing", completion };
+    return completion;
   }
 
   private run<T>(mode: IDBTransactionMode, operation: (transaction: IDBTransaction, namespace: string) => Promise<T>): Promise<T> {
-    if (this.closed) throw new BrowserPersistenceError("closed", "content adapter closed");
-    if (this.database === undefined || this.namespace === undefined) throw new BrowserPersistenceError("persistence_error", "content adapter not open");
-    const namespace = this.namespace;
-    return contentTransaction(this.database, mode, (transaction) => operation(transaction, namespace));
+    const { database, namespace } = this.resources();
+    return contentTransaction(database, mode, (transaction) => operation(transaction, namespace));
+  }
+
+  private resources() {
+    if (this.lifecycle.kind === "idle" || this.lifecycle.kind === "opening") throw new BrowserPersistenceError("persistence_error", "content adapter not open");
+    if (this.lifecycle.kind !== "open") throw new BrowserPersistenceError("closed", "content adapter closed");
+    return this.lifecycle.resources;
   }
 
   private checkQuota(usage: ContentUsage): void {
     if (usage.physicalBytes + (usage.bookkeepingBytes ?? 0) > this.quota) throw new BrowserPersistenceError("quota_exceeded", "namespace content quota exceeded");
   }
+}
+
+async function disconnect(database: IDBDatabase | undefined, release: ContentConnection["release"]): Promise<void> {
+  try { database?.close(); }
+  catch (error) {
+    try { await release(); }
+    catch (cleanup) { throw withCleanup(error, cleanup); }
+    throw error;
+  }
+  await release();
 }
 
 async function publishRecords(transaction: IDBTransaction, namespace: string, records: ContentRecord[], usage: ContentUsage): Promise<void> {

@@ -1,9 +1,8 @@
 import { randomBytes } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { cleanupFailure } from "./instance.js";
+import { createSessionDirectory } from "./session-directory.js";
 import { CreateBucketCommand, S3Client, } from "@aws-sdk/client-s3";
-import { startStowWithReady } from "./start.js";
+import { sendStartupBucket, startStowWithReady } from "./start.js";
 import { StowProtocolError } from "./ready.js";
 /**
  * Default session limits, from the measured memory profile in
@@ -39,13 +38,18 @@ function assertUsableLimits(options) {
  * backend and objects written through it persist in that directory.
  */
 export async function openStow(options = {}) {
-    assertUsableLimits(options);
-    if (options.signal?.aborted) {
+    const { signal, maxBytes, maxObjects, maxRequestBytes, maxConcurrentRequests, timeoutMs } = options;
+    assertUsableLimits({ maxBytes, maxObjects });
+    if (signal?.aborted) {
         throw new StowProtocolError("cancelled", "cancelled before the session started");
     }
-    const ownsDataDir = options.dataDir === undefined;
-    const dataDir = options.dataDir ?? (await mkdtemp(join(tmpdir(), "stow-session-")));
+    let dataDir = options.dataDir;
     const bucket = options.bucket ?? generatedBucketName();
+    let directory;
+    if (dataDir === undefined) {
+        directory = createSessionDirectory();
+        dataDir = directory.path;
+    }
     let startup;
     let client;
     try {
@@ -54,36 +58,35 @@ export async function openStow(options = {}) {
             // A session that created its own temporary directory is disposable and
             // memory-backed. A directory the caller named is the caller's storage, so
             // the session persists to it instead of holding the bytes in memory.
-            backend: options.dataDir === undefined ? "memory" : "filesystem",
+            backend: directory ? "memory" : "filesystem",
             dataDir,
-            maxRequestBytes: options.maxRequestBytes,
-            maxConcurrentRequests: options.maxConcurrentRequests,
-            maxBytes: options.maxBytes ?? DEFAULT_SESSION_MAX_BYTES,
-            maxObjects: options.maxObjects ?? DEFAULT_SESSION_MAX_OBJECTS,
+            maxRequestBytes,
+            maxConcurrentRequests,
+            maxBytes: maxBytes ?? DEFAULT_SESSION_MAX_BYTES,
+            maxObjects: maxObjects ?? DEFAULT_SESSION_MAX_OBJECTS,
             isolatedEnvironment: true,
             // If this process is killed rather than closed, the server must not
             // outlive it.
             parentPid: process.pid,
             buckets: [bucket],
-            // These two were declared on EphemeralStowOptions and never forwarded,
-            // so a caller's timeout was silently ignored in favour of a hardcoded ten
-            // seconds and an abort signal did nothing at all.
-            timeoutMs: options.timeoutMs,
-            signal: options.signal,
-        });
+            timeoutMs,
+            signal,
+        }, directory?.lifecycle);
         client = new S3Client(startup.instance.awsSdkV3Config());
         // startStow creates the bucket before the caller sees the session. Confirm it
         // through the client so a failure surfaces here rather than on the caller's
         // first operation.
-        await client.send(new CreateBucketCommand({ Bucket: bucket }));
+        await sendStartupBucket(client, new CreateBucketCommand({ Bucket: bucket }), startup.remainingStartupMs, "Timed out confirming the session bucket", startup.signal);
+        if (signal?.aborted)
+            throw new StowProtocolError("cancelled", "cancelled during session setup");
         return new Session(startup.instance, startup.ready, client, {
             bucket,
-            ownsDataDir,
+            directory,
             dataDir,
         });
     }
     catch (error) {
-        await disposeQuietly(startup?.instance, client, ownsDataDir, dataDir);
+        await dispose(startup?.instance, client, directory, [error]);
         throw error;
     }
 }
@@ -102,7 +105,7 @@ export async function withStow(use, options = {}) {
             await session.close();
         }
         catch (cleanupError) {
-            throw new AggregateError([callbackError, cleanupError], "the session callback and its cleanup both failed", { cause: cleanupError });
+            throw cleanupFailure(callbackError, cleanupError, "the session callback and its cleanup both failed");
         }
         throw callbackError;
     }
@@ -183,35 +186,7 @@ class Session {
             return this.closePromise;
         }
         this.state = "closed";
-        this.closePromise = (async () => {
-            // Every release runs even if an earlier one throws, and the failures are
-            // reported together afterwards. They used to be sequential with no
-            // isolation, so a throw from destroying the client abandoned the server and
-            // the directory: the caller got an exception, believed the session was
-            // closed, and left a process and a directory behind. Reporting only the
-            // first failure is the other half of that — a caller who breaks one step
-            // should not lose the information that another also broke.
-            const failures = [];
-            const release = async (step) => {
-                try {
-                    await step();
-                }
-                catch (error) {
-                    failures.push(error);
-                }
-            };
-            await release(() => this.s3.destroy());
-            await release(() => this.instance.stop());
-            if (this.context.ownsDataDir) {
-                await release(() => rm(this.context.dataDir, { recursive: true, force: true }));
-            }
-            if (failures.length === 1) {
-                throw failures[0];
-            }
-            if (failures.length > 1) {
-                throw new AggregateError(failures, "closing the stow session did not fully succeed");
-            }
-        })();
+        this.closePromise = Promise.resolve().then(() => dispose(this.instance, this.s3, this.context.directory));
         return this.closePromise;
     }
     assertOpen() {
@@ -220,26 +195,27 @@ class Session {
         }
     }
 }
-async function disposeQuietly(instance, client, ownsDataDir, dataDir) {
+async function dispose(instance, client, directory, failures = []) {
     try {
         await client?.destroy();
     }
-    catch {
-        // Cleanup during a failed start is best effort.
+    catch (error) {
+        failures.push(error);
     }
+    let stopped = false;
     try {
         await instance?.stop();
+        stopped = true;
     }
-    catch {
-        // Cleanup during a failed start is best effort.
+    catch (error) {
+        failures.push(error);
     }
-    if (ownsDataDir) {
-        try {
-            await rm(dataDir, { recursive: true, force: true });
-        }
-        catch {
-            // Cleanup during a failed start is best effort.
-        }
+    directory?.dispose(stopped, failures);
+    if (failures.length === 1)
+        throw failures[0];
+    if (failures.length > 1) {
+        const location = directory ? ` (${directory.path})` : "";
+        throw new AggregateError(failures, `stow session cleanup failed${location}`, { cause: failures[0] });
     }
 }
 //# sourceMappingURL=session.js.map

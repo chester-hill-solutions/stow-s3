@@ -1,9 +1,15 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { access } from "node:fs/promises";
+import { once } from "node:events";
+import { spawnReadyChild } from "./ready-fixture.ts";
+import { waitForReady } from "../dist/ready-reader.js";
+import { execFileSync, spawn } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { access, mkdtemp, rm } from "node:fs/promises";
 import { describe, it } from "node:test";
 import { ListBucketsCommand, PutObjectCommand } from "@aws-sdk/client-s3";
 import { openStow } from "../dist/session.js";
+import { StowProtocolError, withStow } from "../dist/index.js";
 import { stowBinaryAvailable } from "../dist/bin.js";
 
 // The release gate for session lifecycle: sessions must not leak processes or
@@ -30,7 +36,94 @@ async function assertRemoved(directories: string[]): Promise<void> {
   }
 }
 
+for (const mode of ["late", "queued before readiness", "queued before abort"]) {
+  it(`guards a readiness pipe error (${mode}) until close`, async () => {
+    const { child, pipe, close } = spawnReadyChild();
+    const controller = new AbortController();
+    try {
+      assert.ok(pipe);
+      const pending = waitForReady(child, 2000, controller.signal);
+      if (mode !== "late") pipe.destroy(new Error("queued pipe error"));
+      if (mode === "queued before abort") controller.abort();
+      else child.stdout.emit("data", Buffer.from("STOW_READY endpoint=http://localhost access_key=a secret_key=b mode=local\n"));
+      const guards = pipe.listenerCount("error");
+      if (!guards) pipe.once("error", () => {});
+      if (mode === "queued before abort") await assert.rejects(pending, { code: "cancelled" });
+      else await pending;
+      assert.equal(guards, 1);
+      assert.equal(pipe.listenerCount("data"), 0);
+      if (mode === "late") pipe.destroy(new Error("late pipe error"));
+    } finally {
+      await close();
+    }
+    assert.equal(pipe.listenerCount("error"), 0);
+  });
+}
+
+for (const before of [true, false]) {
+  it(`handles ENOENT when aborted ${before ? "before" : "after"} attaching the reader`, async t => {
+    const dir = await mkdtemp(join(tmpdir(), "stow-absent-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const controller = new AbortController();
+    const child = spawn(join(dir, "absent"));
+    if (before) controller.abort();
+    const pending = waitForReady(child, 10_000, controller.signal);
+    controller.abort();
+    const guarded = child.listenerCount("error");
+    // Catch the real next-tick error even when the reader drops its listener.
+    const failed = once(child, "error");
+    await assert.rejects(pending, { code: "cancelled" });
+    const [error] = await failed;
+    assert.equal(error.code, "ENOENT");
+    assert.ok(guarded > 0);
+    assert.equal(child.listenerCount("error"), 0);
+    assert.equal(child.listenerCount("exit"), 0);
+  });
+}
+
+it("honors the original signal when a named session is cancelled during acquisition", async t => {
+  const dataDir = await mkdtemp(join(tmpdir(), "stow-named-"));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const controller = new AbortController();
+  const options = { dataDir, bucket: "cancel-session", signal: controller.signal };
+  const pending = withStow(() => assert.fail("cancelled session reached the callback"), options);
+  options.signal = new AbortController().signal;
+  controller.abort();
+  await assert.rejects(pending, (error: unknown) =>
+    error instanceof StowProtocolError && error.code === "cancelled",
+  );
+  await access(dataDir);
+});
+
 describe("session lifecycle", session, () => {
+  it("captures named storage and limits synchronously and preserves them after a synchronous callback", async t => {
+    const dataDir = await mkdtemp(join(tmpdir(), "stow-named-"));
+    t.after(() => rm(dataDir, { recursive: true, force: true }));
+    const options = {
+      dataDir,
+      bucket: "original-session",
+      maxRequestBytes: 4096,
+      maxConcurrentRequests: 3,
+      signal: new AbortController().signal,
+    };
+    const pending = withStow((env) => {
+      assert.equal(env.bucket, "original-session");
+      assert.equal(env.handoff().STOW_BUCKET, "original-session");
+      const limits = env.capabilities();
+      assert.equal(limits.maxRequestBytes, 4096);
+      assert.equal(limits.maxConcurrentRequests, 3);
+      return env.dataDir;
+    }, options);
+    options.dataDir = join(dataDir, "other");
+    options.bucket = "replacement-session";
+    options.maxRequestBytes = 8192;
+    options.maxConcurrentRequests = 5;
+    options.signal = AbortSignal.abort();
+
+    assert.equal(await pending, dataDir);
+    await access(dataDir);
+  });
+
   it("leaks no processes or directories across 100 sequential sessions", { timeout: 300_000 }, async () => {
     const processesBefore = childProcessCount();
     const directories: string[] = [];

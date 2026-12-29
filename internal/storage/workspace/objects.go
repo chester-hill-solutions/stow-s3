@@ -6,11 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
@@ -265,104 +263,6 @@ func (s *Store) CopyObjectCond(ctx context.Context, req storage.CopyRequest) (*s
 	})
 }
 
-// ListObjectsV2 lists a bucket's objects: every file in its tree, plus the
-// escaped keys the manifest records.
-func (s *Store) ListObjectsV2(ctx context.Context, bucket string, opts storage.ListOptions) (*storage.ListResult, error) {
-	if err := s.checkOpen(); err != nil {
-		return nil, err
-	}
-	if !s.bucketExists(bucket) {
-		return nil, storage.ErrBucketNotFound
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-
-	s.mu.RLock()
-	err := s.checkFileSaveMarkerLocked()
-	var all []storage.ObjectMeta
-	if err == nil {
-		all, err = s.listAll(bucket)
-	}
-	s.mu.RUnlock()
-	if err != nil {
-		return nil, err
-	}
-	return paginateWorkspaceObjects(all, opts), nil
-}
-
-func (view quotaStoreView) ListObjectsV2(ctx context.Context, bucket string, opts storage.ListOptions) (*storage.ListResult, error) {
-	if err := view.Store.checkOpen(); err != nil {
-		return nil, err
-	}
-	if !view.Store.bucketExists(bucket) {
-		return nil, storage.ErrBucketNotFound
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	view.Store.mu.RLock()
-	all, err := view.Store.listAll(bucket)
-	view.Store.mu.RUnlock()
-	if err != nil {
-		return nil, err
-	}
-	return paginateWorkspaceObjects(all, opts), nil
-}
-
-func paginateWorkspaceObjects(all []storage.ObjectMeta, opts storage.ListOptions) *storage.ListResult {
-	filtered := make([]storage.ObjectMeta, 0, len(all))
-	for _, meta := range all {
-		if opts.Prefix == "" || strings.HasPrefix(meta.Key, opts.Prefix) {
-			filtered = append(filtered, meta)
-		}
-	}
-	sort.Slice(filtered, func(i, j int) bool { return filtered[i].Key < filtered[j].Key })
-	return storage.PaginateObjects(filtered, opts)
-}
-
-// listAll returns every object in a bucket, from the tree and from the manifest
-// for escaped keys.
-func (s *Store) listAll(bucket string) ([]storage.ObjectMeta, error) {
-	byKey := map[string]storage.ObjectMeta{}
-	root := s.bucketDir(bucket)
-	source, err := s.readRoot()
-	if err != nil {
-		return nil, err
-	}
-	defer source.Close()
-	start, err := filepath.Rel(s.root, root)
-	if err != nil {
-		return nil, err
-	}
-
-	collect := naturalObjectListing{store: s, bucket: bucket, start: start, source: source, byKey: byKey}
-	walkErr := fs.WalkDir(source.FS(), filepath.ToSlash(start), collect.visit)
-	if walkErr != nil {
-		return nil, fmt.Errorf("workspace store: list %s: %w", bucket, walkErr)
-	}
-	if err := source.Check(); err != nil {
-		return nil, err
-	}
-
-	escaped, err := s.escapedObjects(bucket, byKey)
-	if err != nil {
-		return nil, err
-	}
-	for key, meta := range escaped {
-		byKey[key] = meta
-	}
-
-	out := make([]storage.ObjectMeta, 0, len(byKey))
-	for _, meta := range byKey {
-		out = append(out, meta)
-	}
-	return out, nil
-}
-
-// Close flushes the manifest. It never removes anything: a workspace outlives
-// the process that opened it, and removal is an explicit destroy.
-
 func (s *Store) metaFromEntry(bucket, key string, entry ManifestEntry, info ...os.FileInfo) *storage.ObjectMeta {
 	meta := storage.ObjectMeta{
 		Bucket:            bucket,
@@ -390,52 +290,6 @@ func (s *Store) metaFromEntry(bucket, key string, entry ManifestEntry, info ...o
 	}
 	return &meta
 }
-
-// escapedObjects returns the objects the walk in listAll cannot see.
-//
-// Escaped keys live under the internal directory, which the walk skips. They come
-// from the object index instead, and an entry whose file is gone serves as absent
-// rather than as a phantom object. A symlinked one is absent for the same reason:
-// it would be listed and then sniffed, and the read behind the sniff is one this
-// package refuses everywhere else. It is a separate function because it is a
-// separate question — what the index says.
-func (s *Store) escapedObjects(bucket string, walked map[string]storage.ObjectMeta) (map[string]storage.ObjectMeta, error) {
-	found := map[string]storage.ObjectMeta{}
-	for key, entry := range s.objectIndex.Buckets[bucket] {
-		if entry.Form != FormEscaped {
-			continue
-		}
-		if _, alreadyWalked := walked[key]; alreadyWalked {
-			continue
-		}
-		path := EscapedPath(s.root, bucket, key)
-		info, err := os.Lstat(path)
-		if err != nil {
-			if absence(err) {
-				continue
-			}
-			return nil, uncertain(err)
-		}
-		if isLink(info) {
-			continue
-		}
-		file, err := s.openRead(path, info)
-		if err != nil {
-			if errors.Is(err, storage.ErrObjectNotFound) {
-				continue
-			}
-			return nil, err
-		}
-		file.Close()
-		found[key] = *s.metaFromEntry(bucket, key, entry)
-	}
-	return found, nil
-}
-
-// isLink reports whether a stat describes a symbolic link. A link is a pointer,
-// not content, and its target is not part of the workspace, so listAll must not
-// report one and the reads behind a listing must not follow it.
-func isLink(info os.FileInfo) bool { return info.Mode()&os.ModeSymlink != 0 }
 
 // detectContentType sniffs a file's type from its first bytes: a file the host
 // wrote has no declared content type, and the extension alone guesses wrong.

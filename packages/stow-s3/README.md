@@ -2,6 +2,11 @@
 
 TypeScript APIs for native S3 sessions, workspaces and embedded browser storage.
 
+**Version scope:** The queue limits, Worker diagnostics and session cleanup
+below describe the SDK built from this checkout. Earlier SDK builds,
+including the published 0.4.4 package, may behave differently. Installing
+the RC5 native server alone does not change the JavaScript client.
+
 ## Install
 
 Install the public npm package:
@@ -118,20 +123,23 @@ Run `make test-wasm` or `make test-node` to rebuild the packaged asset. Custom h
 
 ### Scoped sessions
 
-`withStow` starts a private memory-backed S3 server with a generated bucket and credentials.
-It uses a loopback endpoint and cleans up after success, failure or cancellation.
+By default, `withStow` starts a memory-backed loopback S3 server with a
+generated bucket and credentials. It runs cleanup even if the callback throws.
 
 ```ts
+import { GetObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
 import { withStow } from "@chester-hill-solutions/stow-s3";
 
-const summary = await withStow(async (session) => {
+const body = JSON.stringify({ ready: true });
+const json = await withStow(async (session) => {
   await session.s3.send(
     new PutObjectCommand({ Bucket: session.bucket, Key: "input.json", Body: body }),
   );
   const input = await session.s3.send(
     new GetObjectCommand({ Bucket: session.bucket, Key: "input.json" }),
   );
-  return summarize(await input.Body.transformToString());
+  if (!input.Body) throw new Error("Missing input body");
+  return input.Body.transformToString();
 });
 ```
 
@@ -155,12 +163,45 @@ See the [session measurements](../../docs/benchmarks/session-baseline.md) for th
   versioned readiness message. A limit of `0` means the server reported no limit.
 - `handoff()` returns a fresh five-key environment mapping for a child process. It
   never mutates the parent environment and includes nothing else.
-- `close()` is terminal and idempotent. A failed callback is rethrown even if
-  cleanup also fails, and cleanup removes only a directory the session created.
+- `openStow()` returns the session directly. Always `await session.close()`
+  in `finally`. Closing is terminal; repeated calls return the same promise.
+- `withStow()` closes after the callback settles. A callback failure is
+  rethrown if cleanup succeeds. If the callback succeeds but cleanup fails,
+  `withStow()` rejects with the cleanup error. If both fail, inspect
+  `AggregateError.errors` for the callback and cleanup failures, in that order.
+  The callback failure is also the aggregate's `cause`.
 
-`openStow` is the same thing without the callback, for manual lifetime control.
-`Stow.start()`, `Stow.connect()`, and `EmbeddedStow` are unchanged and remain the
-advanced process-owned and external-endpoint APIs.
+**Temporary storage in this checkout.** The SDK reads `dataDir` once.
+Supplying a directory gives the session no authority to remove it, even on
+failed startup. With no `dataDir`, the SDK creates an absolute temporary
+directory and holds open descriptors for it and its parent. Cleanup needs
+confirmed child shutdown or no child, unchanged directory identities and
+an empty directory. It uses a single nonrecursive removal. Keep your own
+files elsewhere.
+
+If the platform cannot open directories without following symlinks, an
+unnamed session fails to open. If pinning fails after creation, the
+directory changes, a file remains or shutdown is
+uncertain, inspect the error and any retained path. Verify ownership and
+that the server has stopped before manual cleanup. The identity check and
+removal are separate filesystem operations; use a trusted temporary parent
+where other processes cannot swap directories during cleanup.
+
+`timeoutMs` covers startup through bucket confirmation. An abort `signal`
+cancels startup, including the initial bucket request and its confirmation.
+It does not stop a running callback. For the
+lower-level `Stow.start()`, an already-aborted signal rejects with
+`cancelled` before checking the directory.
+
+The TypeScript `resetOwnedData` option, deprecated `cleanSlate` alias and
+direct `resetOwnedData()` helper in this checkout require an absent path.
+They refuse existing stores, empty directories and links without deleting
+anything. Choose a fresh path under a trusted parent. The check does not
+reserve the name.
+
+Older clients can recursively delete marked directories before the server
+starts, even while another process holds the store lock. Upgrading only the
+binary cannot protect those callers. Avoid reset flags with older clients.
 
 ### Ready-to-work agent workspaces
 
@@ -176,9 +217,11 @@ const task = await prepareWorkspace("task.json");
 const snapshot = await checkpointWorkspace({ id: String(task.workspace_id) });
 ```
 
-The wrapper also exports resume, same-machine handoff, diff, restore, portable
-checkpoint export, and import helpers. These calls return the CLI's JSON result
-and use the same validation and limits as the Go implementation. They require
+Import `listWorkspaces` from the `./workspace` subpath. The wrapper also exports
+resume, same-machine handoff, diff, restore, portable checkpoint export and
+import helpers. Workspace commands limit stdout, stderr and the handoff
+response document to 16 MiB each. An oversized response can arrive after the
+CLI has changed state. Check the registry before retrying. These calls require
 the package's platform binary or `STOW_BIN` when developing from a checkout.
 See [`docs/contracts/task-manifest.md`](../../docs/contracts/task-manifest.md) for the schema,
 archive rules, and the filesystem-isolation boundary. This is a persistent
@@ -208,9 +251,12 @@ const embedded = await openBrowserEmbeddedStow(wasmHost, {
   persistence,
   maxBytes: 10_000_000,
 });
-await embedded.createBucket("assets");
-await embedded.putObject("assets", "hello.txt", new TextEncoder().encode("hello"));
-await embedded.close();
+try {
+  await embedded.createBucket("assets"); // First use of a new namespace.
+  await embedded.putObject("assets", "hello.txt", new TextEncoder().encode("hello"));
+} finally {
+  await embedded.close();
+}
 ```
 
 `reset()` clears the persisted generation and live memory state while retaining
@@ -218,8 +264,31 @@ ownership. `close()` is terminal, idempotent, drains accepted operations, and
 retains data; it does not close the caller-supplied host. Unsupported formats,
 stale generations, denied ownership, quota overflow, and closed profiles use
 stable persistence error codes rather than falling back to memory-only state.
-The existing `EmbeddedStow` and `@chester-hill-solutions/stow-s3/node-wasm` contracts remain
-unchanged.
+
+### Pending browser writes in this checkout
+
+Budget for active and queued snapshots separately from stored data. A
+zero-byte write still occupies a slot. Each batch uses one slot per group
+of up to 256 entries, with a minimum of one. A repeated view counts each
+time it appears. The SDK checks the combined payload before copying it.
+Pass plain objects or objects with getters for the documented write fields.
+The SDK reads each field once per entry, including inherited fields. Keep
+input bytes stable until the call returns; getters should avoid changing
+other entries during capture.
+
+| API | Scope | Pending limit | Refusal code |
+| --- | --- | --- | --- |
+| `BrowserEmbeddedStow.putObject()` and `writeBatch()` | One open browser store | Runtime `maxBytes` (64 MiB default), 256 slots | `quota_exceeded` |
+| `IndexedDbPersistenceAdapter.commit()` | One adapter instance | 64 MiB, 256 slots | `quota_exceeded` |
+| `IndexedDbAdapter.put()` and `conditionalPut()` | One adapter instance | 64 MiB, 256 writes | `backpressure` |
+| `BrowserFileHistory.save()` and `saveReceipt()` | All histories on one browser store object | 64 MiB, 256 saves | `backpressure` |
+
+These checks apply independently. For example, increasing `maxBytes` does
+not enlarge the IndexedDB commit allowance. A batch of 257 deletes uses
+two slots even though it carries no object bytes. Wait for pending writes
+to settle before retrying a full queue. For `quota_exceeded`, also check
+the size of the operation and available storage. A single oversized batch
+will still fail on an empty queue. Splitting it loses atomicity.
 
 `BrowserFileHistory` layers retained file stages and explicit remote sync over
 this profile. Undo/redo and pending sync receipts survive reopen; remote writes
@@ -258,6 +327,22 @@ The package test suite includes lifecycle and shared-corpus coverage. Run `make 
 It supports shared chunks, atomic revisions, bounded range reads and conditional manifest sync.
 `/worker` exports `AsyncEmbeddedStow`.
 `/browser-wasm` provides `loadBrowserPersistentWasmHost` for durable host storage.
+The persistent worker requires Web Locks and admits one open adapter per IndexedDB
+database and namespace. Direct Node and browser WASM bridges require a host
+that enforces one writer per catalogue head across all bridges. Simultaneous
+writable handles to the same head are unsupported.
+
+Project commits share a 64 MiB, 256-slot allowance across stores using the
+same adapter object. Stream large inputs instead of queuing whole files.
+Worker calls copy the admitted view by default; direct asynchronous WASM
+calls borrow it until settlement. Leave borrowed bytes unchanged and attached.
+Worker failures carry at most 128 UTF-8 bytes of code and 4,096 of message.
+A reply that exceeds the delivery limit can fail with `payload_limit` after
+a write commits. Check the stored result before retrying.
+
+Simultaneous stream replacements reserve
+their full declared sizes against the handle's byte grant, even if stored
+usage will be unchanged.
 
 Use the [project guide](../../docs/guides/browser-project-storage.md) or [worker guide](../../docs/guides/browser-worker-runtime.md) to get started.
 

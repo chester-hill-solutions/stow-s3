@@ -1,9 +1,10 @@
 ---
 status: accepted
-decision_digest: b69df69577387f6f
+amended: 2026-12-28
+decision_digest: 768c5c1a456d6bb2
 ---
 
-# A reset deletes only a data directory stow created
+# Reset requires a fresh data directory
 
 This ADR records the ownership rule for the data-directory reset. It is
 recorded alongside [ADR 0005](0005-live-write-requires-explicit-consent.md)
@@ -46,86 +47,39 @@ named.
 
 ## Decision
 
-**Stow may delete a data directory only when it has evidence it created that
-directory, and never a path that is the developer's own.**
+The TypeScript `resetOwnedData` option, deprecated `cleanSlate` alias and
+direct `resetOwnedData()` helper in this checkout require an absent path.
+They refuse existing stores, empty directories and links without deleting
+anything. Choose a fresh path under a trusted parent. The check does not
+reserve the name.
 
-The filesystem store writes a `.stow-owner` marker into the data directory when
-it finishes initializing it, which is the point at which stow owns the
-directory's layout. The rule has two independent layers, and both must pass:
+Older clients can recursively delete marked directories before the server
+starts, even while another process holds the store lock. Upgrading only the
+binary cannot protect those callers. Avoid reset flags with older clients.
 
-1. **Ownership.** The directory must carry the marker, or must not exist at all.
-   A directory that does not exist is already in the requested state, so
-   resetting before the first run is not an error.
-2. **Protected paths.** Even with a marker, the resolved path must not be the
-   filesystem root, the user's home directory, the working directory, or an
-   ancestor of any of them.
-
-The second layer exists because the first is not sufficient on its own. A marker
-is a file: it can be copied, committed by accident, or left behind by a stow
-process that once used a path a developer has since adopted. The backstop costs
-nothing and still holds when the marker is not trustworthy.
-
-The protected-path check compares **resolved** paths and tests for
-*ancestor-or-self*, not for equality. This is what closes the obvious bypass:
-from `/home/dev/project`, the strings `..` and `../..` resolve to the home
-directory and the filesystem root, but neither is literally either path, so an
-equality check would wave both through. The check must not be so blunt that the
-documented `dataDir: ".stow"` default stops working, which is why it is
-ancestor-or-self rather than descendant.
-
-A refusal is an error, not a silent no-op, and it names the reason. A developer
-who expected a reset should not have to infer from a stale directory that
-nothing happened.
-
-The writer of the marker is Go (`internal/storage/fs/owner.go`) and the reader is
-TypeScript (`packages/stow/src/ownership.ts`). Two copies of a name that a
-delete decision depends on will drift, so `scripts/check-version.mjs` fails if
-they differ, in the same way it already holds the session `GOGC` and the platform
-package set in step.
-
-## Naming
-
-`cleanSlate` is retained as a deprecated alias for `resetOwnedData`. Both now
-carry identical checks, so keeping the old name is harmless and avoids breaking
-callers who want the behavior. The old name is the weaker of the two — it
-describes an effect rather than a permission — so the new name is the one the
-documentation and the types lead with.
-
-The alias was kept rather than removed outright because the plan's own
-compatibility rule is additive migration. That rule does not extend to
-*unsafely* deleting a home directory, which is the case where a deprecation
-period would be the wrong answer; the behavior change is intentional and is
-recorded in the changelog.
+A filesystem store can initialize a directory containing unrelated files.
+`.stow-owner` records initialization. It establishes neither ownership of
+individual files nor permission to remove the tree. Stopping a writer or
+acquiring a lock cannot establish that permission either.
 
 ## Consequences
 
-- A caller who points `resetOwnedData` at a directory stow has never used now
-  gets a `StowOwnershipError` explaining that stow did not create it. The
-  legitimate workflow, resetting a stale `.stow` left by a previous run, is
-  unaffected because the marker is present.
-- A data directory created before this change has no marker, so the first reset
-  after upgrading is refused. It is not deleted, so no data is lost; the
-  operator removes it once by hand and stow recreates it with a marker.
-- A marker write failure is logged, not fatal. Its absence only makes a later
-  reset refuse, which is the safe direction to fail in, and refusing to start a
-  server over a read-only data directory would be worse.
-- `resetOwnedData` and `StowOwnershipError` are exported, so a caller managing
-  its own data directories can check ownership without starting a server.
+- The SDK checks the resolved path against the home and working directories
+  and their ancestors. It uses `lstat` on the requested path so a dangling
+  link is an existing entry. Only a missing path passes. Other failures
+  raise `StowOwnershipError`.
+- To retain a store, open it without either flag. For a new test, allocate
+  a distinct path. Keep the old directory for independent recovery.
+- Session cleanup still requires proof of creation, identity and shutdown.
+  Managed reset remains restricted to synthetic tests.
 
 ## Considered Options
 
-- **Trust a name convention** such as the directory being called `.stow`.
-  Rejected. It is a naming coincidence, not evidence of ownership, and it is
-  trivial to satisfy by accident.
-- **Only refuse protected paths, no marker.** Rejected. It protects a developer's
-  home and working tree, which is the worst case, but not the ordinary case of a
-  wrong `dataDir` pointing at some other project directory.
-- **Only require the marker, no protected-path check.** Rejected for the reason in
-  the decision; a marker can be present where ownership is not implied.
-- **Deprecate the option for two releases before it starts checking.** Rejected.
-  The window in which it deletes a home directory is exactly the window in which
-  it matters. The check ships with the deprecation.
+Trusting directory names, initialization markers or a free lock each
+permits deletion of unrelated files. A directory-wide destructive operation
+would need a separate ownership and recovery protocol.
 
 ## Amendments
 
-None. Recorded at acceptance and not amended since.
+- 2026-12-28: Replaced marker-based recursive deletion with a fresh-path
+  check after reproducing data loss on active and stopped directories.

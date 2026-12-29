@@ -33,17 +33,11 @@ export interface StartOptions {
     region?: string;
     baseHost?: string;
     allowPublicAdmin?: boolean;
-    /**
-     * Delete the data directory before starting, and only if stow created it.
-     *
-     * This is no longer a raw recursive delete of whatever string was passed. A
-     * directory without a stow ownership marker, and any path that resolves to
-     * your home directory or an ancestor of the working directory, is refused.
-     */
+    /** Require a new data directory. Existing paths are refused and preserved. */
     resetOwnedData?: boolean;
     /**
      * @deprecated Alias for {@link StartOptions.resetOwnedData}, kept because it
-     * shipped in 0.2.x. Both now carry identical ownership checks.
+     * shipped in 0.2.x. The same new-directory requirement applies.
      */
     cleanSlate?: boolean;
     accessKey?: string;

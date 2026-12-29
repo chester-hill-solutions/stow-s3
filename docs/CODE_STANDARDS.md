@@ -66,6 +66,14 @@ Fixture and generated-output exclusions must be documented in the check configur
 CI uses full history (`fetch-depth: 0`) to compare against the parent or merge base.
 A shallow checkout fails the history check.
 
+`make check-file-size` includes Blood and TSX. Use the same base as the PR:
+`STOW_BASELINE_REF=$(git merge-base origin/main HEAD) make check-file-size`.
+New paths have a 500-line limit, counting the final split after a trailing newline.
+For inherited Blood files above that limit, each path's line count at the base
+is its ceiling. Shrinking a file lowers the ceiling on subsequent changes.
+`--baseline` can remove stale entries only. The gate excludes Blood's local
+compiler and build directories (`blood/.blood`, `blood/.stow`, `blood/target`).
+
 Coverage floors use the strictest platform measurement.
 Platform-specific tests can change aggregate coverage; check Linux CI results before updating the baseline, because local measurements alone can set an invalid floor.
 Coverage improvements require an explicit baseline update. Regressions fail.
@@ -182,3 +190,10 @@ Use the [writing rules in Contributing](../CONTRIBUTING.md#documentation-style).
 `make standards` is the local equivalent of the required CI quality job.
 The release workflow runs it after dependency installation.
 Quality failures must fail the job.
+
+The [CI workflow](../.github/workflows/ci.yml) runs shell steps through
+[Flypassed](https://flypassed.chsolutions.ca/) on GitHub-hosted Linux x64
+and macOS arm64 runners. The setup step verifies the platform archive
+against a pinned SHA-256. Windows uses PowerShell. To reproduce a shell
+step locally, run `flypassed exec -- bash --noprofile --norc -eo pipefail script.sh`
+with the same tools and environment. Only run trusted code locally.

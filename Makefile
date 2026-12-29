@@ -40,6 +40,7 @@ blood-app-smoke: blood-app-dev
 	./bin/stow-blood --help
 # Runs the Blood checks and tests, the storage contract, the S3 conformance
 # corpus and the black-box tests against the standalone Blood application.
+test-blood test-conformance test test-race: export STOW_CONTRACT_BINARY := $(CURDIR)/bin/stow-blood
 test-blood: blood-check blood-lint blood-test blood-build blood-app-dev blood-app-plain
 	$(PINNED_GO) test ./internal/storage/blood ./internal/storage ./internal/runtime ./internal/embedded ./internal/s3api ./pkg/stow -count=1
 	STOW_CONFORMANCE_BACKEND=blood-memory $(PINNED_GO) test ./conformance -count=1
@@ -48,7 +49,6 @@ test-blood: blood-check blood-lint blood-test blood-build blood-app-dev blood-ap
 	STOW_CONFORMANCE_EXTERNAL=blood $(PINNED_GO) test ./conformance -count=1
 	STOW_CONFORMANCE_EXTERNAL=blood STOW_BLOOD_APP=$(CURDIR)/bin/stow-blood-plain $(PINNED_GO) test ./conformance -count=1
 	STOW_BLOOD_APP=$(CURDIR)/bin/stow-blood $(PINNED_GO) test ./conformance/bloodapp -count=1
-	STOW_CONTRACT_BINARY=$(CURDIR)/bin/stow-blood $(PINNED_GO) test ./conformance -run TestWorkspaceContractHoldsInTheCLI -count=1
 
 # The Blood wasm runtime is the browser and Node embedded backend. Release z
 # optimization keeps the committed artifact small, and the build is deterministic
@@ -57,10 +57,10 @@ build-wasm:
 	mkdir -p bin
 	cd blood && $(BLOOD) build stow_wasm --target wasm32-unknown-unknown --emit cdylib --release --opt z -o ../bin/stow-runtime.wasm
 
-test: blood-build
+test: blood-build blood-app
 	$(PINNED_GO) test ./...
 
-test-race: blood-build
+test-race: blood-build blood-app
 	$(PINNED_GO) test -race ./...
 
 test-conformance: build blood-build

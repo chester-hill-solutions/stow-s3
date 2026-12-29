@@ -96,33 +96,21 @@ priv fn legacy_identity(root: std.os.DirFd, mut source: LegacySource) -> Result<
     .Ok(id)
 }
 
-// Only one record or part and its verification read are in memory at once.
-// The metadata snapshot refers to these already-durable, canonical bodies.
-priv fn migration_write(path: str, body: [u8]) -> Result<(), StoreError> needs { std.sys.Fs } {
-    let error = migration_error("failed to write or verify a body; check destination space and permissions")
-    std.sys.Fs.write_durable(path, body, .Stable) ?? return .Err(error)
-    let actual = std.sys.Fs.read_regular_bounded_nofollow(path, body.len()) ?? return .Err(error)
-    if !std.bytes.eq(body, actual.view_of()) { return .Err(error) }
-    .Ok(())
-}
-
-priv fn migrate_record(stage: str, bucket: BucketEntry, path: str, data: [u8]) -> Result<ObjectEntry, StoreError> needs { std.sys.Fs } {
+priv fn migrate_record(stage: str, mut bucket: BucketEntry, path: str, data: [u8]) -> Result<(), StoreError> needs { std.sys.Fs } {
     let error = migration_error("invalid or unsupported 0.4.4 object; verify the original with 0.4.4")
     if data.len() >= 12 && std.bytes.eq(data[0..8], b"STOWOBJ2") {
         let start = 12 + std.bytes.load_u32_le(data, 8).to_u64()
         if start > data.len() { return .Err(error) }
         let .Some(header) = legacy_header(data[12..start]) else { return .Err(error) }
-        return migrate_body(stage, bucket, path, move header, data[start..data.len()])
+        return migrate_body(stage, mut bucket, path, move header, data[start..data.len()])
     }
     let .Some(record) = legacy_json_object(data) else { return .Err(error) }
-    migrate_body(stage, bucket, path, move record.meta, record.data)
+    migrate_body(stage, mut bucket, path, move record.meta, record.data)
 }
 
-priv fn migrate_body(stage: str, bucket: BucketEntry, path: str, move meta: ObjectMeta, body: [u8]) -> Result<ObjectEntry, StoreError> needs { std.sys.Fs } {
+priv fn migrate_body(stage: str, mut bucket: BucketEntry, path: str, move meta: ObjectMeta, body: [u8]) -> Result<(), StoreError> needs { std.sys.Fs } {
     let checked = legacy_object_meta(move meta, bucket.name, path, body)?
-    if bucket.object_index.contains(checked.key) { return .Err(migration_error("duplicate 0.4.4 object key")) }
-    migration_write(body_path(stage, bucket.name, checked.key), body)?
-    .Ok(ObjectEntry { meta: move checked, data: [] })
+    add_migrated_object(stage, mut bucket, move checked, body)
 }
 
 priv fn migrate_objects(root: std.os.DirFd, mut source: LegacySource, stage: str, mut bucket: BucketEntry, prefix: str) -> Result<(), StoreError> needs { std.sys.Fs, std.os.Libc } {
@@ -143,9 +131,7 @@ priv fn migrate_objects(root: std.os.DirFd, mut source: LegacySource, stage: str
         }
         if !(item.kind is .File) { return .Err(migration_error("unexpected link or special file in 0.4.4 objects")) }
         let (data, _) = legacy_read(root, mut source, "${dir}/${name}", LEGACY_RECORD_LIMIT)?
-        let object = migrate_record(stage, bucket, path, data)?
-        bucket.object_index.insert(object.meta.key.clone(), bucket.objects.len())
-        bucket.objects.push(move object)
+        migrate_record(stage, mut bucket, path, data)?
     }
     .Ok(())
 }
@@ -184,7 +170,7 @@ priv fn legacy_part_number(name: str) -> Option<u64> {
     .Some(number)
 }
 
-priv fn migrate_upload(root: std.os.DirFd, mut source: LegacySource, stage: str, id: str) -> Result<UploadEntry, StoreError> needs { std.sys.Fs, std.os.Libc } {
+priv fn migrate_upload(root: std.os.DirFd, mut source: LegacySource, mut state: StoreState, id: str, parent: std.os.DirFd, mut created: Map<str, str>) -> Result<UploadEntry, StoreError> needs { std.sys.Fs, std.os.Libc } {
     validate_upload_id(id)?
     let dir = ".multipart/${id}"
     let entries = legacy_list(mut source, dir)?
@@ -204,16 +190,20 @@ priv fn migrate_upload(root: std.os.DirFd, mut source: LegacySource, stage: str,
         }
     } else if manifest.checksum_value != "" { return .Err(error) }
     let parts: Vec<PartEntry> = []
-    let part_dir = parts_dir(stage, id)
-    std.sys.Fs.create_dir_mode(part_dir, 448) ?? return .Err(migration_error("cannot create new parts directory"))
+    let part_dir = parts_dir(state.dir, id)
+    if entries.len() > 1 {
+        let dir = wc_stage_dir(parent, id, "parts/${id}", mut created) ?? return .Err(migration_error("cannot create new parts directory"))
+        std.os.DirFd.close_quiet(move dir)
+    }
     for item in entries {
         if item.name == "manifest.json" { continue }
         let .Some(number) = legacy_part_number(item.name) else { return .Err(error) }
         let (body, st) = legacy_read(root, mut source, "${dir}/${item.name}", LEGACY_RECORD_LIMIT)?
-        migration_write(part_path(stage, id, number), body)?
+        add_migrated_part(mut state, id, number, body)?
         parts.push(PartEntry { part_number: number, size: st.len, etag: etag_for(body),
             last_modified: std.time.format_rfc3339(st.modified), data: [] })
     }
+    if !parts.is_empty() { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(part_dir)) ?? return .Err(error) }
     parts.sort_by(|a: PartEntry, b: PartEntry| -> std.Ordering { a.part_number.cmp(b.part_number) })
     .Ok(UploadEntry {
         upload_id: id.clone(), bucket: move manifest.bucket, key: move manifest.key,
@@ -226,30 +216,31 @@ priv fn migration_count(n: u64, label: str) -> str {
     if n == 1 { "1 ${label}" } else { "${n} ${label}s" }
 }
 
-priv fn migrate_contents(root: std.os.DirFd, mut source: LegacySource, stage: str, id: str) -> Result<str, StoreError> needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } {
-    let state = new_state("filesystem", stage)
-    state.store_id = id.clone()
+priv fn migrate_contents(root: std.os.DirFd, mut source: LegacySource, dir: std.os.DirFd, mut state: StoreState, mut entries: Map<str, str>) -> Result<str, StoreError> needs { std.sys.Fs, std.os.Libc, std.sys.Clock, std.sys.Random } {
+    let stage = state.dir.clone()
     let error = migration_error("failed to prepare destination; check space and permissions")
-    std.sys.Fs.create_dir_mode(bodies_dir(stage), 448) ?? return .Err(error)
+    let bodies = wc_stage_dir(dir, "bodies", "bodies", mut entries) ?? return .Err(error)
+    defer std.os.DirFd.close_quiet(move bodies)
     migrate_buckets(root, mut source, mut state)?
+    bodies.sync() ?? return .Err(error)
     let uploads = legacy_list(mut source, ".multipart")?
     if uploads.len() > DEFAULT_MAX_MULTIPART_UPLOADS { return .Err(migration_error("finish or abort excess uploads with 0.4.4 first")) }
-    let parts = std.path.join(stage, "parts")
-    std.sys.Fs.create_dir_mode(parts, 448) ?? return .Err(error)
+    let parts = wc_stage_dir(dir, "parts", "parts", mut entries) ?? return .Err(error)
+    defer std.os.DirFd.close_quiet(move parts)
     for item in uploads {
         if !(item.kind is .Dir) { return .Err(migration_error("unexpected entry in 0.4.4 multipart directory")) }
-        let upload = migrate_upload(root, mut source, stage, item.name)?
+        let upload = migrate_upload(root, mut source, mut state, item.name, parts, mut entries)?
         let .Some(i) = find_bucket(state, upload.bucket) else { return .Err(migration_error("0.4.4 upload has no bucket")) }
         state.buckets[i].uploads.push(move upload)
     }
-    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parts)) ?? return .Err(error)
-    persist_state(mut state)?
+    parts.sync() ?? return .Err(error)
+    let contents = seal_migration(state, mut entries)?
     let verified = load_state("filesystem", stage)?
-    if state.persisted != verified.persisted || verified.upload_bucket.len() != uploads.len() { return .Err(error) }
-    let owner = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(stage, ".stow-owner"), 4096) ?? return .Err(error)
-    let marker = std.json.decode_bytes<LegacyOwner>(owner.view_of()) ?? return .Err(error)
-    if marker.version != 1 || marker.owner != "stow" { return .Err(error) }
-    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(stage)) ?? return .Err(error)
+    if contents != verified.persisted || verified.upload_bucket.len() != uploads.len() { return .Err(migration_changed()) }
+    .Ok(migration_summary(verified))
+}
+
+priv fn migration_summary(verified: StoreState) -> str {
     let objects: u64 = 0
     let composite: u64 = 0
     for bucket in verified.buckets {
@@ -260,13 +251,13 @@ priv fn migrate_contents(root: std.os.DirFd, mut source: LegacySource, stage: st
     }
     let buckets = migration_count(verified.buckets.len(), "bucket")
     let files = migration_count(objects, "object")
-    let pending = migration_count(uploads.len(), "open upload")
+    let pending = migration_count(verified.upload_bucket.len(), "open upload")
     let summary = "Migrated ${buckets}, ${files} and ${pending}. Keep the 0.4.4 backup.\n"
     if composite > 0 {
         let tags = migration_count(composite, "composite ETag")
         summary.push("Preserved ${tags}. Original part boundaries are unavailable; verify these objects against known-good data.\n")
     }
-    .Ok(summary)
+    summary
 }
 
 // The no-replace operation protects the destination name. Compare the entry
@@ -279,25 +270,20 @@ priv fn directory_matches(parent: std.os.DirFd, dir: std.os.DirFd, name: str, pa
     current.file_id() == .Some(id) && ws_dir_matches(dir, id)
 }
 
-// Plain rename can replace an empty directory that appeared during the copy.
-// Use the host's no-replace operation; unsupported filesystems must fail closed.
-pub shareable extern service ExclusiveRename {
-    @target(os: "linux") priv fn renameat2(dir: i32, old: std.ffi.CStr, parent: i32, new: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renameat2";
-    @target(os: "macos") priv fn renameatx(dir: i32, old: std.ffi.CStr, parent: i32, new: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renameatx_np";
+/// A refusal can be caused by something unrelated to a staging collision.
+/// Verify the complete inventory even on early exits and remove only members
+/// still bound to their original exclusive descriptors.
+priv fn migration_tree(dir: std.os.DirFd, path: str, entries: Map<str, str>) -> bool needs { std.sys.Fs, std.os.Libc } {
+    wc_check_tree(dir, path, "", entries, false) == .Some(entries.len())
 }
 
-priv fn publish_directory(parent: std.os.DirFd, stage: str, destination: str) -> bool needs { ExclusiveRename } {
-    let fd = parent.raw_fd()
-    provide { std.mem.Arena } {
-        let from = std.ffi.CStr.from_str(stage) ?? return false
-        let to = std.ffi.CStr.from_str(destination) ?? return false
-        if std.os.linux() {
-            let _ = ExclusiveRename.renameat2(fd, from, fd, to, std.os.RENAME_NOREPLACE) ?? return false
-        } else if std.os.macos() {
-            let _ = ExclusiveRename.renameatx(fd, from, fd, to, std.os.RENAME_EXCL) ?? return false
-        } else { return false }
+priv fn discard_migration(parent: std.os.DirFd, dir: std.os.DirFd, name: str, path: str, entries: Map<str, str>) needs { std.sys.Stdio, std.sys.Fs, std.os.Libc } {
+    if directory_matches(parent, dir, name, path) && migration_tree(dir, path, entries) {
+        let _ = wc_check_tree(dir, path, "", entries, true)
+        wc_remove_dir(parent, name, dir)
+        if store_entry_exists(path).ok() == .Some(false) { return }
     }
-    true
+    std.sys.Stdio.eprintln("stow-s3 migrate: preserve private staging directory ${name} for inspection")
 }
 
 priv fn migrate_store(source: str, destination: str) -> Result<str, StoreError> needs { ExclusiveRename, std.sys.Stdio, std.sys.Fs, std.os.Libc, std.sys.Random, std.sys.Clock } {
@@ -334,27 +320,32 @@ priv fn migrate_store(source: str, destination: str) -> Result<str, StoreError> 
     parent.mkdir_at_bytes(std.bytes.of_str(name), 448) ?? return .Err(error)
     let staged = parent.open_dir_at_nofollow(name) ?? return .Err(error)
     defer std.os.DirFd.close_quiet(move staged)
+    let entries = Map.new<str, str>()
     let published = false
     defer {
-        if !published && directory_matches(parent, staged, name, stage) {
-            parent.remove_tree_at_bytes(std.bytes.of_str(name)) ?? std.sys.Stdio.eprintln("stow-s3 migrate: private staging directory ${name} needs manual cleanup")
-        }
+        if !published { discard_migration(parent, staged, name, stage, entries) }
     }
-    let fd = lock_dir(stage)
-    if fd < 0 { return .Err(error) }
-    defer unlock_dir(fd)
-    let summary = migrate_contents(root, mut input, stage, id)?
+    let held = wc_create_leaf(staged, ".stow.lock", 0o600, b"") ?? return .Err(error)
+    defer { let _ = wc_close_leaf(move held) }
+    entries.insert(".stow.lock", body_stamp(held.stat))
+    std.sys.Fs.lock(held.fd, .ExclusiveNonBlocking) ?? return .Err(error)
+    let state = new_state("filesystem", stage)
+    state.store_id = id
+    let result = migrate_contents(root, mut input, staged, mut state, mut entries)
+    migration_inventory(state, mut entries)
+    let summary = result?
     let changed = migration_error("source changed during migration; stop all writers and start again from a clean copy")
     let now = std.sys.stat_meta(root.borrow().fstat() ?? return .Err(changed))
     if original != now || !legacy_unchanged(input) { return .Err(changed) }
     let destination_base = std.sys.Fs.stat(other) ?? return .Err(paths)
     if destination_base.file_id() != base_stat.file_id() { return .Err(paths) }
-    if !directory_matches(parent, staged, name, stage) || !publish_directory(parent, name, to) {
+    if !migration_tree(staged, stage, entries) { return .Err(migration_changed()) }
+    if !directory_matches(parent, staged, name, stage) || !publish_new_entry(parent, name, parent, to) {
         return .Err(migration_error("cannot publish destination exclusively; use a new sibling on a supported filesystem"))
     }
     published = true
     parent.sync() ?? return .Err(migration_error("destination published but parent sync failed; keep the backup and verify the destination"))
-    if !directory_matches(parent, staged, to, std.path.join(other, to)) {
+    if !directory_matches(parent, staged, to, std.path.join(other, to)) || !migration_tree(staged, destination, entries) {
         return .Err(migration_error("destination changed at publication; preserve both directories and recover from the original backup"))
     }
     .Ok(summary)

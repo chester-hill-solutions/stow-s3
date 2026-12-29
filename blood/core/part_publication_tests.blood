@@ -1,0 +1,313 @@
+namespace stow_blood;
+
+priv fn upload_fixture(move data: Vec<u8>) -> Result<(StoreState, str), StoreError> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let s = body_fixture()?
+    let upload = create_multipart(mut s, "bucket", "key", "", [], "", "")?
+    persist_state(mut s)?
+    let _ = upload_part(mut s, upload.upload_id, 1, move data)?
+    persist_state(mut s)?
+    .Ok((move s, move upload.upload_id))
+}
+
+test "retirement never sweeps a retired upload directory or a substituted part" {
+    for replace in [false, true] {
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            let (s, id) = upload_fixture(std.bytes.of_str("chunk"))?
+            let dir = parts_dir(s.dir, id)
+            let path = part_path(s.dir, id, 1)
+            let other = if replace { path.clone() } else { std.path.join(dir, "unrelated") }
+            if replace { std.sys.Fs.rename(path, "original")? }
+            std.sys.write_text(other, "chunk")?
+            let open = load_state("filesystem", "data")?
+            abort_multipart(mut open, id)?
+            assert persist_state(mut open).is_err()
+            assert std.sys.Fs.read_text(other)? == "chunk"
+            assert get_multipart(open, id)?.parts.len() == 1
+            std.sys.Fs.remove(other)?
+            if replace { std.sys.Fs.rename("original", path)? }
+            abort_multipart(mut open, id)?
+            persist_state(mut open)?
+            assert !store_entry_exists(dir)?
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+            std.sys.write_text(path, "other")?
+            assert load_state("filesystem", "data").is_err()
+            assert std.sys.Fs.read_text(path)? == "other"
+        }
+    }
+}
+
+test "empty parts have one owner and do not get rewritten on an unrelated commit" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let (s, id) = upload_fixture(std.bytes.of_str("first"))?
+        let path = part_path(s.dir, id, 1)
+        let before = snapshot_stamp(path)
+        let _ = upload_part(mut s, id, 1, [])?
+        persist_state(mut s)?
+        let after = snapshot_stamp(path)
+        assert after != "" && after != before && std.sys.Fs.lstat(path)?.len == 0
+        let active = load_state("filesystem", "data")?
+        let _ = put_object(mut active, "bucket", "other", std.bytes.of_str("value"), PutOptions.default())?
+        persist_state(mut active)?
+        assert snapshot_stamp(path) == after
+        abort_multipart(mut active, id)?
+        persist_state(mut active)?
+        assert !store_entry_exists(parts_dir(s.dir, id))?
+        check_body("first")?
+    }
+}
+
+priv fn complete_fixture() -> Result<(), StoreError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let s = load_state("filesystem", "data")?
+    let id = s.buckets[0].uploads[0].upload_id.clone()
+    let refs: Vec<PartRef> = [PartRef { part_number: 1, etag: etag_for(b"replacement") }]
+    let _ = complete_multipart(mut s, id, refs, "", "", "")?
+    persist_state(mut s)
+}
+
+priv fn consistent_completion() -> bool needs { std.sys.Fs, std.sys.Random } {
+    let .Ok(s) = load_state("filesystem", "data") else { return false }
+    let .Ok(obj) = get_object(s, "bucket", "key") else { return false }
+    if obj.meta.etag != etag_for(obj.data) { return false }
+    if s.upload_bucket.is_empty() {
+        let dirs = std.sys.Fs.list("data/parts") ?? return false
+        return std.bytes.eq(obj.data, "replacement") && dirs.is_empty()
+    }
+    if s.buckets[0].uploads.len() != 1 || !std.bytes.eq(obj.data, "first") { return false }
+    let id = s.buckets[0].uploads[0].upload_id.clone()
+    let .Ok(part) = read_part_body(s.dir, id, 1, 11) else { return false }
+    std.bytes.eq(part, "replacement")
+}
+
+priv layer CompletionTarget: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn setup() fails { std.sys.IoError } {
+        if retire_fixture(false).is_err() { fail std.sys.io(.Invalid, "upload") }
+    }
+    fn run() fails { std.sys.IoError } {
+        if complete_fixture().is_err() { fail std.sys.io(.Invalid, "complete") }
+    }
+    fn verify() -> bool { consistent_completion() && consistent_completion() }
+}
+
+test "multipart completion publishes the object and retires parts in one power-cut decision" {
+    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, CompletionTarget } {
+        std.sim.sim_fs_cut_sweep()?
+    }
+    assert sweep.baseline()
+    assert sweep.checks() > 2 * sweep.edges() && sweep.edges() > 8
+    if !sweep.passed() { dbg(sweep.first_bad()) }
+    assert sweep.passed()
+}
+
+priv fn retire_fixture(imported: bool) -> Result<(StoreState, str), StoreError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let (s, id) = upload_fixture(std.bytes.of_str("replacement"))?
+    for number in 2..=5 {
+        if imported {
+            add_migrated_part(mut s, id, number, b"unchecked")?
+            s.buckets[0].uploads[0].parts.push(PartEntry {
+                part_number: number, size: 9, etag: etag_for(b"unchecked"), last_modified: now_rfc3339(), data: [],
+            })
+        } else {
+            let _ = upload_part(mut s, id, number, std.bytes.of_str("unchecked"))?
+        }
+        persist_state(mut s)?
+    }
+    .Ok((load_state("filesystem", "data")?, move id))
+}
+
+test "large uploads remain abortable and completable after separate admissions or migration" {
+    for migrated in [false, true] {
+        for abort in [false, true] {
+            provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+                let (s, id) = retire_fixture(migrated)?
+                if abort {
+                    abort_multipart(mut s, id)?
+                    persist_state(mut s)?
+                } else { complete_fixture()? }
+                let reopened = load_state("filesystem", "data")?
+                assert reopened.upload_bucket.is_empty()
+                assert !store_entry_exists(parts_dir(s.dir, id))?
+                check_body(if abort { "first" } else { "replacement" })?
+            }
+        }
+    }
+}
+
+test "a full journal reserves one displacement slot and resumes an interrupted middle retirement" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let (s, id) = retire_fixture(false)?
+        abort_multipart(mut s, id)?
+        let plan = body_plan(s, .None)?
+        assert plan.retiring.len() == 5 && pending_bytes(plan) == .Some(11)
+        let publication = reserve_bodies(s.dir, mut plan)?
+        let document = snapshot_document(s, plan, move publication)?
+        std.sys.Fs.write_durable(state_path(s.dir), std.json.encode(document), .Stable)?
+        let installed = Set.new<str>()
+        assert retire_body(s.dir, plan.retiring[0], installed)
+        assert !store_entry_exists(held_path(s.dir))?
+        let path = canonical_path(s.dir, plan.retiring[1].name)
+        std.sys.Fs.rename(path, held_path(s.dir))?
+        std.sys.Fs.rename(held_path(s.dir), "original")?
+        std.sys.write_text(held_path(s.dir), "unchecked")?
+        assert load_state("filesystem", s.dir).is_err()
+        assert std.sys.Fs.read_text(held_path(s.dir))? == "unchecked"
+        assert store_entry_exists(intent_path(s.dir))?
+        std.sys.Fs.remove(held_path(s.dir))?
+        std.sys.Fs.rename("original", held_path(s.dir))?
+        check_body("first")?
+        assert !store_entry_exists(parts_dir(s.dir, id))?
+    }
+}
+
+// Recreate the v2 representation before opening through the public API.
+priv fn empty_descriptor(proof: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError, std.sys.IoError, std.json.Bad } {
+    let (s, id) = upload_fixture([])?
+    let doc = std.json.decode<PersistState>(s.persisted)?
+    doc.version = 2
+    doc.publication = ""
+    let row = doc.buckets[0].uploads[0].parts[0].clone()
+    if proof != "owner" { row.file_owner = "" }
+    if proof == "digest" { row.body_sha256 = row.staged_sha256.clone() }
+    row.staged_sha256 = ""
+    doc.buckets[0].uploads[0].parts[0] = move row
+    std.sys.Fs.remove(part_path(s.dir, id, 1))?
+    std.sys.Fs.remove(parts_dir(s.dir, id))?
+    std.sys.Fs.write_durable(state_path(s.dir), std.json.encode(doc), .Stable)?
+    id
+}
+
+test "fileless empty part completes or aborts across restart with or without owned siblings" {
+    for mixed in [false, true] {
+        for abort in [false, true] {
+            provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+                let id = empty_descriptor("")?
+                let api = Store.open_filesystem("data")?
+                if mixed { let _ = api.upload_part(id, 2, [7u8])? }
+                let reopened = Store.open_filesystem("data")?
+                assert !store_entry_exists(part_path("data", id, 1))?
+                if abort { reopened.abort_multipart_upload(id)? }
+                else {
+                    let refs: Vec<PartRef> = [PartRef { part_number: 1, etag: etag_for(b"") }]
+                    let _ = reopened.complete_multipart_upload(id, refs, "", "", "")?
+                }
+                assert !store_entry_exists(parts_dir("data", id))?
+                assert Store.open_filesystem("data")?.list_parts(id).is_err()
+                check_body(if abort { "first" } else { "" })?
+            }
+        }
+    }
+}
+
+test "fileless empty part never grants ownership to an unexpected path and replacement retries" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let id = empty_descriptor("")?
+        let api = Store.open_filesystem("data")?
+        let dir = parts_dir("data", id)
+        let path = part_path("data", id, 1)
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        std.sys.write_text(path, "")?
+        let refs: Vec<PartRef> = [PartRef { part_number: 1, etag: etag_for(b"") }]
+        assert api.complete_multipart_upload(id, refs, "", "", "").is_err()
+        assert api.abort_multipart_upload(id).is_err()
+        assert api.upload_part(id, 1, [7u8]).is_err()
+        assert std.sys.Fs.read_text(path)? == ""
+        std.sys.Fs.remove(path)?
+        assert api.abort_multipart_upload(id).is_err()
+        assert api.upload_part(id, 1, [7u8]).is_err()
+        std.sys.Fs.remove(dir)?
+        std.sys.Fs.symlink("missing", dir)?
+        assert api.upload_part(id, 1, []).is_err()
+        assert api.abort_multipart_upload(id).is_err()
+        assert std.sys.Fs.lstat(dir)?.kind is .Symlink
+        std.sys.Fs.remove(dir)?
+        let _ = api.upload_part(id, 1, [7u8])?
+        let reopened = Store.open_filesystem("data")?
+        assert std.bytes.eq(std.sys.Fs.read(path)?, [7u8])
+        reopened.abort_multipart_upload(id)?
+        assert !store_entry_exists(dir)?
+    }
+}
+
+test "fileless empty part replacement requires a genuine sibling in an existing folder" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let id = empty_descriptor("")?
+        let api = Store.open_filesystem("data")?
+        let _ = api.upload_part(id, 2, [7u8])?
+        let sibling = part_path("data", id, 2)
+        std.sys.Fs.rename(sibling, "saved")?
+        std.sys.Fs.write(sibling, [7u8])?
+        assert api.upload_part(id, 1, []).is_err()
+        assert !store_entry_exists(part_path("data", id, 1))?
+        std.sys.Fs.remove(sibling)?
+        std.sys.Fs.rename("saved", sibling)?
+        let _ = api.upload_part(id, 1, [])?
+        let reopened = Store.open_filesystem("data")?
+        let path = part_path("data", id, 1)
+        assert std.sys.Fs.lstat(path)?.len == 0
+        std.sys.Fs.rename(path, "empty")?
+        assert reopened.abort_multipart_upload(id).is_err()
+        assert reopened.upload_part(id, 1, [1u8]).is_err()
+        assert reopened.list_parts(id)?.len() == 2
+        std.sys.Fs.rename("empty", path)?
+        reopened.abort_multipart_upload(id)?
+        assert !store_entry_exists(parts_dir("data", id))?
+    }
+}
+
+test "a missing empty part with ownership or digest remains ineligible for retirement" {
+    for proof in ["owner", "digest"] {
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            let id = empty_descriptor(proof)?
+            let api = Store.open_filesystem("data")?
+            let refs: Vec<PartRef> = [PartRef { part_number: 1, etag: etag_for(b"") }]
+            assert api.complete_multipart_upload(id, refs, "", "", "").is_err()
+            assert api.abort_multipart_upload(id).is_err()
+            assert api.upload_part(id, 1, []).is_err()
+            assert api.list_parts(id)?.len() == 1
+            check_body("first")?
+        }
+    }
+}
+
+test "adding another part leaves historical and copied siblings unowned" {
+    for copied in [false, true] {
+        provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+            let (s, id) = upload_fixture([7u8])?
+            let path = part_path(s.dir, id, 1)
+            if copied {
+                std.sys.Fs.rename(path, "original")?
+                std.sys.Fs.write(path, [7u8])?
+            } else {
+                let doc = std.json.decode<PersistState>(s.persisted)?
+                doc.version = 2
+                doc.publication = ""
+                doc.buckets[0].uploads[0].parts[0].file_owner = ""
+                doc.buckets[0].uploads[0].parts[0].staged_sha256 = ""
+                std.sys.Fs.write_durable(state_path(s.dir), std.json.encode(doc), .Stable)?
+            }
+            let before = snapshot_stamp(path)
+            let api = Store.open_filesystem("data")?
+            let _ = api.upload_part(id, 2, [8u8])?
+            let reopened = Store.open_filesystem("data")?
+            assert reopened.list_parts(id)?.len() == 2
+            assert reopened.upload_part(id, 1, [9u8]).is_err()
+            assert reopened.abort_multipart_upload(id).is_err()
+            assert snapshot_stamp(path) == before && std.bytes.eq(std.sys.Fs.read(path)?, [7u8])
+            assert std.bytes.eq(std.sys.Fs.read(part_path(s.dir, id, 2))?, [8u8])
+        }
+    }
+}
+
+test "journal storage names retain their string encoding and reject noncanonical parts" {
+    let id = "0123456789abcdef0123456789abcdef"
+    for raw in ["${id}${id}", "${id}.1", "${id}.10000"] {
+        let wire = std.json.encode(raw)
+        let parsed = std.json.decode<StorageName>(wire)?
+        assert parsed.raw == raw && std.json.encode(parsed) == wire
+        if parsed.part is .Some((upload, n)) {
+            assert upload == id && canonical_path("store", parsed) == part_path("store", id, n)
+        } else { assert raw == "${id}${id}" }
+    }
+    for raw in ["", "${id}.0", "${id}.01", "${id}.10001", "${id}/1", "${id}.x", "${id}..", "0123456789abcdef0123456789abcdeé.1"] {
+        assert (try std.json.decode<StorageName>(std.json.encode(raw))).is_err()
+    }
+}

@@ -37,7 +37,10 @@ func TestPaginateMultipartUploadsMarkers(t *testing.T) {
 		{UploadID: "a", Key: "a.bin"},
 		{UploadID: "b", Key: "b.bin"},
 	}
-	result := storage.PaginateMultipartUploads(uploads, storage.MultipartListOptions{MaxUploads: 1})
+	result, err := storage.PaginateMultipartUploads(uploads, storage.MultipartListOptions{MaxUploads: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !result.IsTruncated {
 		t.Fatal("expected truncated result")
 	}

@@ -3,13 +3,14 @@ package storage
 import "errors"
 
 var (
-	ErrBucketNotFound    = errors.New("bucket not found")
-	ErrInvalidBucketName = errors.New("invalid bucket name")
-	ErrBucketExists      = errors.New("bucket already exists")
-	ErrObjectNotFound    = errors.New("object not found")
-	ErrInvalidKey        = errors.New("invalid object key")
-	ErrInvalidUpload     = errors.New("invalid multipart upload")
-	ErrInvalidPart       = errors.New("invalid multipart part")
+	ErrBucketNotFound      = errors.New("bucket not found")
+	ErrInvalidBucketName   = errors.New("invalid bucket name")
+	ErrBucketExists        = errors.New("bucket already exists")
+	ErrObjectNotFound      = errors.New("object not found")
+	ErrInvalidKey          = errors.New("invalid object key")
+	ErrInvalidUploadMarker = errors.New("upload marker is no longer available; restart the listing without markers")
+	ErrInvalidUpload       = errors.New("invalid multipart upload")
+	ErrInvalidPart         = errors.New("invalid multipart part")
 	// ErrObjectUncertain means the store could not determine whether the object
 	// is there. Reporting absence instead loses data: a create-only write over an
 	// unreadable object replaces bytes that are still there.
@@ -30,3 +31,14 @@ var (
 	ErrWorkspaceFileUnsupported = errors.New("workspace file observation unsupported")
 	ErrWorkspaceFileTooLarge    = errors.New("workspace file exceeds observation limit")
 )
+
+// IsOnly accepts a sentinel through ordinary wrappers. A join or a custom
+// Is match cannot establish absence: another failure may be present.
+func IsOnly(err, sentinel error) bool {
+	for ; err != nil; err = errors.Unwrap(err) {
+		if err == sentinel {
+			return true
+		}
+	}
+	return false
+}

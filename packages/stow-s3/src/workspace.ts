@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { createReadStream } from "node:fs";
 import { promisify } from "node:util";
 import { resolveStowBinary } from "./bin.js";
 
@@ -63,7 +63,6 @@ export interface WorkspaceAdoptOptions extends WorkspaceArchiveOptions {
   readonly root: string;
 }
 
-/** Run the native workspace command contract without invoking a shell. */
 export function decodeWorkspaceJSON(raw: string): WorkspaceJSON {
   const value: unknown = JSON.parse(raw);
   if (!isWorkspaceJSON(value)) {
@@ -72,15 +71,32 @@ export function decodeWorkspaceJSON(raw: string): WorkspaceJSON {
   return value;
 }
 
-export async function runWorkspaceCommand(
-  args: readonly string[],
-): Promise<WorkspaceJSON> {
-  const binary = resolveStowBinary();
-  const { stdout } = await execFileAsync(binary, ["workspace", ...args], {
+const maxWorkspaceBytes = 16 * 1024 * 1024;
+
+async function executeWorkspace(args: readonly string[], document?: string): Promise<WorkspaceJSON> {
+  const { stdout } = await execFileAsync(resolveStowBinary(), ["workspace", ...args], {
     encoding: "utf8",
-    maxBuffer: 16 * 1024 * 1024,
+    maxBuffer: maxWorkspaceBytes,
+    // execFile waits for exit even after overflow. A child can ignore SIGTERM.
+    killSignal: "SIGKILL",
   });
-  return decodeWorkspaceJSON(stdout);
+  if (document === undefined) return decodeWorkspaceJSON(stdout);
+
+  // handoff --output writes the response to disk. Bound the read itself even if
+  // the document grows after the child exits.
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of createReadStream(document, { end: maxWorkspaceBytes })) {
+    size += chunk.length;
+    if (size > maxWorkspaceBytes) throw new RangeError("workspace document exceeds limit");
+    chunks.push(chunk);
+  }
+  return decodeWorkspaceJSON(Buffer.concat(chunks).toString("utf8"));
+}
+
+/** Run the native workspace command contract without invoking a shell. */
+export function runWorkspaceCommand(args: readonly string[]): Promise<WorkspaceJSON> {
+  return executeWorkspace(args);
 }
 
 export function prepareWorkspace(manifestPath: string): Promise<WorkspaceJSON> {
@@ -165,20 +181,7 @@ export async function handoffWorkspace(
   appendFlag(args, "--checkpoint-id", options.checkpointId);
   appendFlag(args, "--archive", options.archive);
   appendFlag(args, "--output", options.output);
-  if (options.output === undefined) {
-    return runWorkspaceCommand(args);
-  }
-  // `handoff --output` is the whole point of a handoff: the document is the
-  // artifact the receiving machine gets, and the command writes it to the named
-  // path and prints nothing. There is no JSON on stdout to parse, so the document
-  // the caller asked for is the one on disk. Reading it back is what makes this
-  // wrapper return the same value whether or not a path was given.
-  const binary = resolveStowBinary();
-  await execFileAsync(binary, ["workspace", ...args], {
-    encoding: "utf8",
-    maxBuffer: 16 * 1024 * 1024,
-  });
-  return decodeWorkspaceJSON(await readFile(options.output, "utf8"));
+  return executeWorkspace(args, options.output);
 }
 
 /**

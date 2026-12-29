@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { ChildProcess } from "node:child_process";
+import { chmod, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,7 +13,8 @@ import {
   StowCredentialsError,
   verifyObjectReadable,
 } from "../dist/instance.js";
-import { startStow } from "../dist/start.js";
+import { openStow } from "../dist/session.js";
+import { startStow, stopChild } from "../dist/start.js";
 import { Stow, StowBinaryNotFoundError } from "../dist/index.js";
 
 interface FakeS3Server {
@@ -140,6 +142,47 @@ function restoreEnvironment(values: Record<string, string | undefined>): void {
 }
 
 describe("startup lifecycle", () => {
+  it("preserves startup and stop failures and retains storage until a real exit", async t => {
+    const base = await mkdtemp(join(tmpdir(), "stow-stop-failure-"));
+    const previous = { TMPDIR: process.env.TMPDIR, STOW_BIN: process.env.STOW_BIN };
+    const stopped: ChildProcess[] = [];
+    const primary = new Error("synthetic setup failure");
+    try {
+      process.env.TMPDIR = base;
+      const binary = join(base, "fake-stow");
+      await writeFile(binary, `#!/usr/bin/env node
+process.stdout.write("STOW_READY endpoint=http://127.0.0.1:1 access_key=test secret_key=test mode=local\\n");
+setInterval(() => {}, 1000);
+`, { mode: 0o700 });
+      process.env.STOW_BIN = binary;
+      t.mock.method(S3Client.prototype, "send", async () => { throw primary; });
+      t.mock.method(ChildProcess.prototype, "kill", function (this: ChildProcess) {
+        stopped.push(this);
+        return false;
+      });
+      await assert.rejects(openStow(), (error: unknown) => {
+        assert.ok(error instanceof AggregateError);
+        const [startup, retained] = error.errors;
+        assert.ok(startup instanceof AggregateError);
+        assert.equal(startup.errors[0], primary);
+        assert.match(startup.errors[1].message, /could not be stopped/);
+        assert.match(retained.message, /retained session directory/);
+        const [child] = stopped;
+        assert.ok(child);
+        const path = child.spawnargs[child.spawnargs.indexOf("--data-dir") + 1];
+        assert.ok(path && retained.message.includes(path));
+        return true;
+      });
+      assert.equal(stopped[0]?.exitCode, null);
+      assert.equal((await readdir(base)).filter(entry => entry.startsWith("stow-session-")).length, 1);
+    } finally {
+      t.mock.restoreAll();
+      restoreEnvironment(previous);
+      for (const child of stopped) await stopChild(child);
+      await rm(base, { recursive: true, force: true });
+    }
+  });
+
   it("reports a missing server binary instead of a bare ENOENT", async () => {
     const directory = await mkdtemp(join(tmpdir(), "stow-readiness-"));
     const previous = process.env.STOW_BIN;

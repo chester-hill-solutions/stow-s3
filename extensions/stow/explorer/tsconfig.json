@@ -1,0 +1,14 @@
+{
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "@chester-hill-solutions/*": ["../../../../chester-hill-solutions/packages/*/src/index.ts"],
+      "@chester-hill-solutions/encoding/codecs": [
+        "../../../../chester-hill-solutions/packages/encoding/src/codecs.ts",
+        "../../../../chester-hill-solutions/packages/encoding/src/encoding.ts"
+      ],
+      "@chester-hill-solutions/validation": ["../../../../chester-hill-solutions/packages/validation/src/unescape-js-string.ts"]
+    }
+  },
+  "include": ["*.tsx", "*.ts", "ui/*.tsx", "../host/*.tsx"]
+}

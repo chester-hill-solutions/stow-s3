@@ -1,7 +1,7 @@
 /// CORS and `/_stow/*` admin routes for the Blood S3 application.
 namespace stow_blood;
 
-pub const STOW_VERSION: str = "0.5.0-rc.4"
+pub const STOW_VERSION: str = "0.5.0-rc.5"
 
 pub struct StowAppConfig {
     pub cors_origins: Vec<str>,
@@ -157,26 +157,7 @@ pub fn preflight_response(config: StowAppConfig, origin: str) -> http.Response {
 }
 
 priv fn json_string(text: str) -> str {
-    let out: std.bytes.Bytes = std.bytes.Bytes.new()
-    out.push_byte(34u8)
-    for i in 0..text.len() {
-        let c: u8 = text.byte(i)
-        if c == 34u8 {
-            out.push_str("\\\"")
-        } else if c == 92u8 {
-            out.push_str("\\\\")
-        } else if c == 10u8 {
-            out.push_str("\\n")
-        } else if c == 13u8 {
-            out.push_str("\\r")
-        } else if c == 9u8 {
-            out.push_str("\\t")
-        } else {
-            out.push_byte(c)
-        }
-    }
-    out.push_byte(34u8)
-    std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move out))
+    std.json.encode(text)
 }
 
 priv fn json_response(status: u16, move body: str) -> http.Response {
@@ -197,14 +178,23 @@ priv fn admin_health(method: u32) -> http.Response {
 }
 
 pub fn handle_stow_admin(config: StowAppConfig, s: StoreState, snapshot: CacheSnapshot, method: u32, path: str, query: str) -> http.Response needs { std.sys.Clock } {
+    admin_reply(config, s, snapshot, method, path, query, snapshot.entries.len())
+}
+
+// Embedders supply the whole snapshot. Managed listeners select a page
+// under the cache lock and pass the unfiltered count from the same read.
+priv fn admin_reply(config: StowAppConfig, s: StoreState, snapshot: CacheSnapshot, method: u32, path: str, query: str, cached_count: u64) -> http.Response needs { std.sys.Clock } {
     if path == "/_stow/health" { return admin_health(method) }
+    if (path == "/_stow/status" || path == "/_stow/metrics") && check_readable(s).is_err() {
+        return text_error(503, "store recovery required\n")
+    }
     if path == "/_stow/status" {
         if method != METHOD_GET { return not_found_plain() }
         return admin_status(config, s)
     }
     if path == "/_stow/inspect" {
         if method != METHOD_GET { return not_found_plain() }
-        return admin_inspect(s, query, snapshot)
+        return admin_inspect(s, query, snapshot, cached_count)
     }
     if path == "/_stow/metrics" {
         if method != METHOD_GET { return not_found_plain() }
@@ -265,31 +255,12 @@ priv fn admin_status(config: StowAppConfig, s: StoreState) -> http.Response need
     json_response(200u16, out)
 }
 
-priv fn admin_inspect(s: StoreState, query: str, snapshot: CacheSnapshot) -> http.Response {
-    let limit_value: u64 = 500u64
-    if query_get(query, "limit") is .Some(raw) {
-        if raw != "" {
-            let parsed: i64 = try { std.num.parse_i64(raw)? }
-            catch { std.Malformed { .. } => -1i64, std.Overflow { .. } => -1i64 }
-            if parsed < 0i64 {
-                return text_error(400u16, "limit must be a non-negative integer\n")
-            }
-            if parsed > 10000i64 {
-                limit_value = 10000u64
-            } else {
-                limit_value = parsed.to_u64()
-            }
-        }
+/// The outbox is independently durable. Leave it available during recovery
+/// and distinguish an unavailable catalogue from an empty one.
+priv fn inspect_inventory(s: StoreState, filter: str) -> str {
+    let .Ok(buckets) = list_buckets(s) else {
+        return "{\"recovery_required\":true,\"buckets\":null,\"multipart_uploads\":null"
     }
-    let filter: str = ""
-    if query_get(query, "bucket") is .Some(bucket_name) {
-        filter = bucket_name.clone()
-    }
-    let prefix: str = ""
-    if query_get(query, "prefix") is .Some(prefix_value) {
-        prefix = prefix_value.clone()
-    }
-    let buckets: Vec<(str, str)> = list_buckets(s)
     let out: str = "{\"buckets\":["
     let first: bool = true
     let multipart_uploads: u64 = 0u64
@@ -313,23 +284,39 @@ priv fn admin_inspect(s: StoreState, query: str, snapshot: CacheSnapshot) -> htt
         out.push(json_string(b.1))
         out.push("}")
     }
-    out.push("],\"multipart_uploads\":${multipart_uploads},\"cache_hits\":${snapshot.hits},\"cache_misses\":${snapshot.misses},\"cache_evictions\":${snapshot.evictions},\"cached_keys\":[")
-    let first_key: bool = true
+    out.push("],\"multipart_uploads\":${multipart_uploads}")
+    out
+}
+
+priv struct InspectSelection {
+    bucket: str = "",
+    prefix: str = "",
+    limit: u64 = std.u64.MAX,
+}
+
+priv fn inspect_selection(query: str) -> Option<InspectSelection> {
+    let raw = query_str(query, "limit")
+    let parsed: i64 = if raw == "" { 500 } else { std.num.parse_i64(raw) ?? -1 }
+    if parsed < 0 { return .None }
+    .Some(InspectSelection {
+        bucket: query_str(query, "bucket"), prefix: query_str(query, "prefix"),
+        limit: std.num.min(parsed.to_u64(), 10000),
+    })
+}
+
+priv fn inspect_matches(sel: InspectSelection, bucket: str, key: str) -> bool {
+    (sel.bucket == "" || sel.bucket == bucket) && key.starts_with(sel.prefix)
+}
+
+priv fn admin_inspect(s: StoreState, query: str, snapshot: CacheSnapshot, cached_count: u64) -> http.Response {
+    let .Some(sel) = inspect_selection(query) else { return text_error(400, "limit must be a non-negative integer\n") }
+    let out = inspect_inventory(s, sel.bucket)
+    out.push(",\"cache_hits\":${snapshot.hits},\"cache_misses\":${snapshot.misses},\"cache_evictions\":${snapshot.evictions},\"cached_keys\":[")
     let emitted: u64 = 0u64
     for entry in snapshot.entries {
-        if filter != "" && entry.bucket != filter {
-            continue
-        }
-        if prefix != "" && !entry.key.starts_with(prefix) {
-            continue
-        }
-        if emitted >= limit_value {
-            continue
-        }
-        if !first_key {
-            out.push(",")
-        }
-        first_key = false
+        if emitted == sel.limit { break }
+        if !inspect_matches(sel, entry.bucket, entry.key) { continue }
+        if emitted > 0 { out.push(",") }
         emitted += 1u64
         out.push("{\"bucket\":")
         out.push(json_string(entry.bucket))
@@ -375,7 +362,7 @@ priv fn admin_inspect(s: StoreState, query: str, snapshot: CacheSnapshot) -> htt
             pending_json.push(item)
         }
     }
-    out.push("],\"cached_key_count\":${snapshot.entries.len()},\"outbox_pending\":${snapshot.outbox_pending},\"outbox_terminal\":${snapshot.outbox_terminal},\"outbox_entries\":[")
+    out.push("],\"cached_key_count\":${cached_count},\"outbox_pending\":${snapshot.outbox_pending},\"outbox_terminal\":${snapshot.outbox_terminal},\"outbox_entries\":[")
     out.push(pending_json)
     out.push("],\"outbox_prepared\":[")
     out.push(prepared_json)

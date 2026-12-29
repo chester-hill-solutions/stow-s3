@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -426,6 +427,16 @@ func TestBloodServeLocalWritesStayOffUpstream(t *testing.T) {
 	}
 }
 
+func bloodCheckListenAddress(t *testing.T, endpoint, want string) {
+	t.Helper()
+	u, err := url.Parse(endpoint)
+	bloodMust(t, err, "parse readiness endpoint")
+	bloodCheck(t, u.Scheme == "http" && u.Hostname() == want && u.Port() != "" && u.Port() != "0", "ready %q, want %s with a bound port", endpoint, want)
+	var status struct{ Listen string }
+	bloodMust(t, json.Unmarshal(bloodHTTPGet(t, endpoint+"/_stow/status"), &status), "read status at advertised endpoint")
+	bloodCheck(t, status.Listen == u.Host, "status at %s reported %s", endpoint, status.Listen)
+}
+
 func TestBloodServeReadinessLimits(t *testing.T) {
 	binary := os.Getenv("STOW_BLOOD_APP")
 	if binary == "" {
@@ -436,7 +447,17 @@ func TestBloodServeReadinessLimits(t *testing.T) {
 	defer read.Close()
 	defer write.Close()
 	args := []string{"--max-concurrent-requests=3", "--max-request-bytes=123"}
-	cmd := exec.Command(binary, append([]string{"serve", "--memory", "--port=0", "--ready-fd=3"}, args...)...)
+	host, want := "localhost", "127.0.0.1"
+	// Linux assigns the full loopback range; macOS typically assigns only .1.
+	if runtime.GOOS == "linux" {
+		host, want = "127.0.0.2", "127.0.0.2"
+	}
+	base := []string{"serve", "--memory", "--port=0", "--host", host}
+	legacy, child := startTestBlood(t, nil, base...)
+	bloodCheckListenAddress(t, legacy["endpoint"], want)
+	bloodSignalShutdown(t, child, syscall.SIGTERM)
+	base = append(base, "--ready-fd=3")
+	cmd := exec.Command(binary, append(base, args...)...)
 	cmd.ExtraFiles = []*os.File{write}
 	cmd.Env = envWithout("STOW_")
 	bloodMust(t, cmd.Start(), "start native server")
@@ -444,7 +465,8 @@ func TestBloodServeReadinessLimits(t *testing.T) {
 	bloodMust(t, write.Close(), "close parent writer")
 	bloodMust(t, read.SetReadDeadline(time.Now().Add(8*time.Second)), "readiness deadline")
 	var ready struct {
-		ProtocolVersion int `json:"protocolVersion"`
+		ProtocolVersion int    `json:"protocolVersion"`
+		Endpoint        string `json:"endpoint"`
 		Capabilities    struct {
 			Concurrent int `json:"maxConcurrentRequests"`
 			Request    int `json:"maxRequestBytes"`
@@ -452,6 +474,7 @@ func TestBloodServeReadinessLimits(t *testing.T) {
 		} `json:"capabilities"`
 	}
 	bloodMust(t, json.NewDecoder(read).Decode(&ready), "read native readiness")
+	bloodCheckListenAddress(t, ready.Endpoint, want)
 	caps := ready.Capabilities
 	bloodCheck(t, ready.ProtocolVersion == 1 && caps.Concurrent == 3 && caps.Request == 123 && caps.Uploads == 1024, "native readiness: %+v", ready)
 	bloodSignalShutdown(t, cmd, syscall.SIGTERM)

@@ -1,0 +1,167 @@
+/// Legacy argument normalization and value parsing shared by native commands.
+namespace stow_blood;
+
+/// Parse the non-negative Go duration syntax used by the legacy CLI, including
+/// compound and fractional units. Native cache settings also accept seconds
+/// without a suffix. Bound every intermediate before converting to nanoseconds.
+priv fn parse_duration_ns(value: str, fallback: i64, bare_seconds: bool = true) -> i64 {
+    let text = value.trim()
+    if text == "0" { return 0i64 }
+    let start: u64 = if text.starts_with("+") { 1 } else { 0 }
+    if start == text.len() { return fallback }
+    let i = start
+    let total: i64 = 0
+    while i < text.len() {
+        let whole = i
+        while i < text.len() && std.text.is_ascii_digit(text.byte(i)) { i += 1 }
+        let has_integer = i != whole
+        let integer = if has_integer { std.num.parse_i64(text[whole..i]) ?? return fallback } else { 0i64 }
+        let fraction = i
+        if i < text.len() && text.byte(i) == '.' {
+            i += 1
+            fraction = i
+            while i < text.len() && std.text.is_ascii_digit(text.byte(i)) { i += 1 }
+        }
+        let end = i
+        if !has_integer && end == fraction { return fallback }
+        while i < text.len() && !std.text.is_ascii_digit(text.byte(i)) && text.byte(i) != '.' { i += 1 }
+        let factor: i64 = match text[end..i] {
+            "ns" => 1,
+            "us" | "µs" | "μs" => 1_000,
+            "ms" => 1_000_000,
+            "s" => 1_000_000_000,
+            "m" => 60_000_000_000,
+            "h" => 3_600_000_000_000,
+            "" if bare_seconds && whole == start && end == text.len() => 1_000_000_000,
+            _ => return fallback,
+        }
+        if integer > (std.i64.MAX - total) / factor { return fallback }
+        total += integer * factor
+        // Fold right to truncate sub-nanosecond digits without a float or
+        // an unbounded decimal accumulator.
+        let sub: i64 = 0
+        let j = end
+        while j > fraction {
+            j -= 1
+            sub = ((text.byte(j).to_i64() - 48) * factor + sub) / 10
+        }
+        if sub > std.i64.MAX - total { return fallback }
+        total += sub
+    }
+    total
+}
+
+priv fn parse_i64_arg(value: str, fallback: i64) -> i64 {
+    try { std.num.parse_i64(value)? } catch { std.Malformed { .. } => fallback, std.Overflow { .. } => fallback }
+}
+
+priv fn parse_i32(value: str, fallback: i32) -> i32 {
+    let n = parse_i64_arg(value, std.i64.MIN)
+    if n >= -2147483648i64 && n <= 2147483647i64 { n.to_i32() } else { fallback }
+}
+
+priv fn cli_bool_value(raw: str) -> Option<bool> {
+    let value: str = std.text.lower(std.text.trim(raw))
+    if value == "true" || value == "1" || value == "t" || value == "yes" {
+        return Option.Some(true)
+    }
+    if value == "false" || value == "0" || value == "f" || value == "no" {
+        return Option.Some(false)
+    }
+    Option.None
+}
+
+priv fn cli_flag_is_bool(name: str) -> bool {
+    name == "help" || name == "version" || name == "memory" || name == "offline"
+        || name == "allow-insecure-upstream" || name == "upstream-watch"
+        || name == "upstream-watch-prefetch" || name == "allow-insecure-remote"
+        || name == "allow-live-writes" || name == "read-only" || name == "allow-public-admin"
+        || name == "json" || name == "create-bucket" || name == "browser"
+        || name == "workspace-files" || name == "workspace-edit" || name == "resources-only"
+        || name == "recover-file-saves" || name == "include-sensitive" || name == "portable"
+        || name == "resolve" || name == "include-adopted"
+}
+
+priv fn cli_flag_takes_value(arg: str) -> bool {
+    if !arg.starts_with("--") || arg.contains("=") { return false }
+    let name: str = arg[2u64..arg.len()].clone()
+    !cli_flag_is_bool(name)
+}
+
+pub fn normalize_cli_flags(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let previous_takes_value: bool = false
+    for arg in args {
+        let is_value_position: bool = previous_takes_value
+        previous_takes_value = false
+        if is_value_position {
+            out.push(arg.clone())
+            continue
+        }
+        if arg == "-h" || arg == "-help" {
+            out.push("--help")
+        } else if arg == "-v" || arg == "-version" {
+            out.push("--version")
+        } else if arg.len() > 1u64 && arg.starts_with("-") && !arg.starts_with("--") {
+            let c: u8 = arg.byte(1u64)
+            if (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) {
+                let normalized: str = "--${arg[1u64..arg.len()].clone()}"
+                previous_takes_value = cli_flag_takes_value(normalized)
+                out.push(normalized)
+            } else {
+                out.push(arg.clone())
+            }
+        } else {
+            previous_takes_value = cli_flag_takes_value(arg)
+            out.push(arg.clone())
+        }
+    }
+    out
+}
+
+priv struct CliFlag {
+    name: str,
+    value: str,
+    enabled: bool,
+}
+
+/// Consume exactly one option. Only the first '=' separates a flag from
+/// its value; a following word used as a value stays byte-for-byte intact.
+priv fn next_cli_flag(args: Vec<str>, mut i: u64) -> CliFlag fails { cli.Usage } {
+    let arg: str = args[i]
+    i += 1u64
+    if !arg.starts_with("--") { fail cli.refuse("unexpected argument: ${arg}") }
+    let eq = arg.find("=") ?? arg.len()
+    let name: str = arg[0u64..eq].clone()
+    let toggle = cli_flag_is_bool(name[2u64..name.len()])
+    let value: str = if eq < arg.len() {
+        arg[eq + 1u64..arg.len()].clone()
+    } else if toggle {
+        "true"
+    } else {
+        if i >= args.len() { fail cli.refuse("flag needs an argument: ${name}") }
+        i += 1u64
+        args[i - 1u64].clone()
+    }
+    let enabled = if toggle {
+        let .Some(on) = cli_bool_value(value) else { fail cli.refuse("invalid value for ${name}") }
+        on
+    } else { false }
+    CliFlag { name, value, enabled }
+}
+
+priv fn print_help() needs { std.sys.Stdio } {
+    print_out("usage: stow-s3 <command> [flags]\n\ncommands:\n  serve       start the S3-compatible server\n  doctor      report whether this machine can run a stow-s3 session\n  migrate     copy a stopped 0.4.4 filesystem store into a new directory\n  mcp         expose scoped storage tools over stdio and HTTP\n  prewarm     fetch exact keys into the read-through cache\n  workspace   manage workspaces, checkpoints, archives and handoffs\n  ui          browse workspaces or a local bucket in Stow Explorer\n  site        serve the built marketing site for local preview\n\n")
+    print_out("serve flags: [--port N] [--data-dir DIR] [--backend blood|filesystem|memory] [--memory]\n")
+    print_out("       [--access-key KEY] [--secret-key SECRET] [--region REGION] [--ready-fd N]\n")
+    print_out("       [--tls-cert FILE --tls-key FILE] [--admin-token TOKEN] [--cors-origin ORIGIN]...\n")
+    print_out("       [--mode local|run-through] [--offline] [--allow-insecure-upstream] [--cache-dir DIR]\n")
+    print_out("       [--host HOST] [--base-host HOST] [--allow-insecure-remote] [--parent-pid PID]\n")
+    print_out("       [--allow-live-writes] [--cache-max-bytes N] [--cache-max-objects N] [--cache-ttl DURATION]\n")
+    print_out("       [--upstream-watch] [--upstream-watch-interval DURATION] [--upstream-watch-trust DURATION]\n")
+    print_out("       [--upstream-watch-prefix PREFIX]... [--upstream-watch-prefetch]\n")
+    print_out("       [--read-only] [--allow-public-admin] [--max-bytes N] [--max-objects N]\n")
+    print_out("       [--max-request-bytes N] [--max-concurrent-requests N] [--http-shards N] [--help|-h] [--version|-v|-version]\n")
+    print_out("  Legacy single-dash spellings (-port, -id, -json, ...) are accepted and normalized.\n")
+    print_out("  S3-compatible storage server on 127.0.0.1 (default --port 9000, --data-dir .stow, --backend filesystem, --region us-east-1).\n")
+}

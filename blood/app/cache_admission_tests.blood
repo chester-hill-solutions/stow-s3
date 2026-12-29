@@ -1,0 +1,484 @@
+namespace stow_blood;
+
+test "cache admission refuses a missing first victim without growing or observing" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let rt = offline_fixture()?
+        rt.outbox_path = "/cache/outbox.json"
+        rt.max_objects = 1
+        let entry = rt.cache.get_object("bucket", "key")?
+        rt_observe_read(mut rt, "bucket", "new", "prior", false)?
+        let journal = std.sys.Fs.read(rt.outbox_path)?
+        let image = std.sys.Fs.read("/cache/state.json")?
+        std.sys.Fs.remove(body_path(rt.cache_dir, "bucket", "key"))?
+        for key in ["new", "other"] {
+            assert runthrough_cache_put(mut rt, "bucket", key, entry) is .Err(_)
+            assert std.bytes.eq(image, std.sys.Fs.read("/cache/state.json")?)
+            assert rt.entries.len() == 1 && rt.evictions == 0
+            assert rt.cache.head_object("bucket", key) is .Err(e) && e.code == "ObjectNotFound"
+            assert std.bytes.eq(journal, std.sys.Fs.read(rt.outbox_path)?)
+        }
+        assert rt_provenance_state(rt, "bucket", "new") == .Some(("prior", false, false))
+    }
+}
+
+test "cache admission later refusal preserves earlier victim and replaced version" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let rt = offline_fixture()?
+        rt.outbox_path = "/cache/outbox.json"
+        let entry = rt.cache.get_object("bucket", "key")?
+        runthrough_cache_put(mut rt, "other", "key", entry)?
+        runthrough_cache_put(mut rt, "bucket", "target", entry)?
+        let old = rt.cache.head_object("bucket", "target")?
+        let image = std.sys.Fs.read("/cache/state.json")?
+        let journal = std.sys.Fs.read(rt.outbox_path)?
+        rt.entries[1].accessed_ns = -1
+        rt.entries[0].accessed_ns = -2
+        rt.max_bytes = 18
+        entry.data = std.bytes.of_str("abcdefghijklmn")
+        entry.meta.size = 14
+        entry.meta.etag = "changed"
+        std.sys.Fs.remove(body_path(rt.cache_dir, "other", "key"))?
+        assert runthrough_cache_put(mut rt, "bucket", "target", entry, true) is .Err(_)
+        assert std.bytes.eq(image, std.sys.Fs.read("/cache/state.json")?)
+        assert rt.evictions == 0 && rt.entries.len() == 3
+        assert rt.cache.get_object("bucket", "target")?.meta.version_id == old.version_id
+        assert rt.cache.get_object("bucket", "key")?.data.len() == 6
+        assert std.bytes.eq(journal, std.sys.Fs.read(rt.outbox_path)?)
+    }
+}
+
+test "cache admission defers nested holds and preserves swap ties" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let rt = offline_fixture()?
+        let entry = rt.cache.get_object("bucket", "key")?
+        rt.outbox_path = "/cache/outbox.json"
+        rt.max_objects = 2
+        runthrough_hold_evictions(mut rt)
+        runthrough_hold_evictions(mut rt)
+        for key in ["b", "c", "d"] { runthrough_cache_put(mut rt, "bucket", key, entry)? }
+        runthrough_release_evictions(mut rt)?
+        assert rt.entries.len() == 4 && rt.evictions == 0
+        runthrough_release_evictions(mut rt)?
+        assert rt.entries.len() == 2 && rt.evictions == 2
+        assert rt.entries[0].key == "c" && rt.entries[1].key == "b"
+    }
+}
+
+test "cache admission refuses a short victim at the byte limit" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let rt = offline_fixture()?
+        rt.outbox_path = "/cache/outbox.json"
+        rt.max_bytes = 6
+        let entry = rt.cache.get_object("bucket", "key")?
+        let image = std.sys.Fs.read("/cache/state.json")?
+        let path = body_path(rt.cache_dir, "bucket", "key")
+        std.sys.Fs.write(path, std.bytes.of_str("x"))?
+        assert runthrough_cache_put(mut rt, "bucket", "new", entry) is .Err(_)
+        assert std.bytes.eq(image, std.sys.Fs.read("/cache/state.json")?)
+        assert rt.entries.len() == 1 && rt.evictions == 0
+        assert std.sys.Fs.read(path)?.len() == 1
+    }
+}
+
+test "cache admission self victim leaves a newer unrelated body alone" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let rt = offline_fixture()?
+        rt.outbox_path = "/cache/outbox.json"
+        rt.entries[0].accessed_ns = std.i64.MAX
+        rt.max_objects = 1
+        let entry = rt.cache.get_object("bucket", "key")?
+        std.sys.Fs.remove(body_path(rt.cache_dir, "bucket", "key"))?
+        runthrough_cache_put(mut rt, "bucket", "new", entry)?
+        assert rt.entries.len() == 1 && rt.entries[0].key == "key" && rt.evictions == 1
+        assert rt.cache.head_object("bucket", "new") is .Err(_)
+    }
+}
+
+test "cache admission memory and zero length preserve count ties" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let rt = RunthroughRuntime.disabled()
+        rt.outbox_path = "/cache/outbox.json"
+        std.sys.Fs.make_dir_all("/cache")?
+        rt.max_objects = 1
+        rt.max_bytes = 1
+        let entry = ObjectEntry { meta: empty_meta(), data: [] }
+        runthrough_cache_put(mut rt, "bucket", "a", entry)?
+        runthrough_cache_put(mut rt, "other", "a", entry)?
+        assert rt.entries.len() == 1 && rt.entries[0].bucket == "other" && rt.evictions == 1
+        assert rt.cache.get_object("other", "a")?.data.is_empty()
+    }
+}
+
+test "cache admission successful multi victim replacement persists and reopens" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let rt = offline_fixture()?
+        rt.outbox_path = "/cache/outbox.json"
+        let entry = rt.cache.get_object("bucket", "key")?
+        runthrough_cache_put(mut rt, "other", "key", entry)?
+        runthrough_cache_put(mut rt, "bucket", "target", entry)?
+        rt.entries[1].accessed_ns = -1
+        rt.max_bytes = 18
+        entry.data = std.bytes.of_str("abcdefghijklmn")
+        entry.meta.size = 14
+        entry.meta.etag = "changed"
+        runthrough_cache_put(mut rt, "bucket", "target", entry)?
+        assert rt.evictions == 2 && rt.entries.len() == 1
+        let reopened = Store.open_filesystem("/cache")?
+        assert std.bytes.eq(reopened.get_object("bucket", "target")?.data, entry.data)
+        assert reopened.head_object("bucket", "key") is .Err(_)
+        assert reopened.head_object("other", "key") is .Err(_)
+        assert rt_provenance_state(rt, "bucket", "target") == .Some(("changed", false, false))
+    }
+}
+
+test "cache admission refuses foreign bytes then admits after exact restoration" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let rt = offline_fixture()?
+        rt.outbox_path = "/cache/outbox.json"
+        rt.max_objects = 1
+        rt.max_bytes = 6
+        let entry = rt.cache.get_object("bucket", "key")?
+        let image = std.sys.Fs.read("/cache/state.json")?
+        let path = body_path(rt.cache_dir, "bucket", "key")
+        std.sys.Fs.rename(path, "/cache/saved")?
+        std.sys.Fs.write(path, entry.data)?
+        assert runthrough_cache_put(mut rt, "bucket", "next", entry) is .Err(_)
+        assert std.bytes.eq(image, std.sys.Fs.read("/cache/state.json")?)
+        assert std.bytes.eq(std.sys.Fs.read(path)?, entry.data)
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.rename("/cache/saved", path)?
+        runthrough_cache_put(mut rt, "bucket", "next", entry)?
+        assert rt.entries.len() == 1 && rt.entries[0].key == "next" && rt.evictions == 1
+    }
+}
+
+test "cache admission projects expiration before tied recency and skips shadowed versions" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let rt = offline_fixture()?
+        rt.outbox_path = "/cache/outbox.json"
+        let entry = rt.cache.get_object("bucket", "key")?
+        runthrough_cache_put(mut rt, "bucket", "second", entry)?
+        rt.ttl_ns = 10
+        rt.entries[1].expires_ns = 9
+        std.sys.Fs.remove(body_path(rt.cache_dir, "bucket", "second"))?
+        let _ = rt_eviction_plan(rt, .Some((2, 6)), 8)?
+        assert rt_eviction_plan(rt, .Some((2, 6)), 9) is .Err(e) && e.code == "InternalError"
+        let _ = rt_eviction_plan(rt, .Some((1, 6)), 9)?
+        rt.max_objects = 1
+        assert rt_eviction_plan(rt, .Some((2, 6)), 8) is .Err(_)
+        assert rt.evictions == 0 && rt.entries.len() == 2
+    }
+}
+
+test "cache admission journal failure still discards a zero byte fill after eviction" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let rt = offline_fixture()?
+        rt.outbox_path = "/cache/outbox.json"
+        rt.max_objects = 1
+        std.sys.Fs.make_dir_all(rt.outbox_path)?
+        let entry = ObjectEntry { meta: empty_meta(), data: [] }
+        entry.meta.etag = "empty"
+        assert runthrough_cache_put(mut rt, "bucket", "zero", entry) is .Err(e) && e.code == "InternalError"
+        assert rt.evictions == 1 && rt.entries.is_empty()
+        assert rt.cache.head_object("bucket", "zero") is .Err(_)
+        assert rt_provenance_state(rt, "bucket", "zero").is_none()
+    }
+}
+
+test "cache admission held refusal still occurs at outer release" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let rt = offline_fixture()?
+        rt.outbox_path = "/cache/outbox.json"
+        rt.max_objects = 1
+        let entry = rt.cache.get_object("bucket", "key")?
+        std.sys.Fs.remove(body_path(rt.cache_dir, "bucket", "key"))?
+        runthrough_hold_evictions(mut rt)
+        runthrough_hold_evictions(mut rt)
+        runthrough_cache_put(mut rt, "bucket", "new", entry)?
+        runthrough_release_evictions(mut rt)?
+        assert runthrough_release_evictions(mut rt) is .Err(_)
+        assert rt.evictions_held == 0 && rt.evictions == 0 && rt.entries.len() == 2
+        assert rt_provenance_state(rt, "bucket", "new").is_some()
+    }
+}
+
+priv fn admission_store() -> Result<(), StoreError> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let store = Store.open_filesystem("cache")?
+    store.create_bucket("bucket")?
+    store.create_bucket("other")?
+    let _ = store.put_object("bucket", "key", b"first", PutOptions.default())?
+    let _ = store.put_object("other", "key", b"second", PutOptions.default())?
+    let _ = store.put_object("bucket", "target", b"old", PutOptions.default())?
+    .Ok(())
+}
+
+priv fn admission_replace() -> Result<(), StoreError> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let rt = rt_new(Store.open_filesystem("cache")?)
+    rt.cache_dir = "cache"
+    rt.max_bytes = 14
+    runthrough_reconcile_cache(mut rt)?
+    let entry = rt.cache.get_object("bucket", "target")?
+    entry.data = std.bytes.of_str("replacement!!")
+    entry.meta.size = entry.data.len()
+    for i in 0..rt.entries.len() { rt.entries[i].accessed_ns = -1 }
+    rt_fill_cache(mut rt, "bucket", "target", entry)
+}
+
+priv fn admission_image() -> Result<bool, StoreError> needs { std.sys.Fs, std.sys.Random } {
+    let store = Store.open_filesystem("cache")?
+    let obj = store.get_object("bucket", "target")?
+    store.verify_object_body("bucket", "target")?
+    if std.bytes.eq(obj.data, "old") {
+        store.verify_object_body("bucket", "key")?
+        store.verify_object_body("other", "key")?
+        if std.bytes.eq(store.get_object("bucket", "key")?.data, "first") &&
+            std.bytes.eq(store.get_object("other", "key")?.data, "second") { return .Ok(false) }
+    }
+    if std.bytes.eq(obj.data, "replacement!!") &&
+        store.head_object("bucket", "key") is .Err(a) && a.code == "ObjectNotFound" &&
+        store.head_object("other", "key") is .Err(b) && b.code == "ObjectNotFound" &&
+        !store_entry_exists(body_path("cache", "bucket", "key"))? &&
+        !store_entry_exists(body_path("cache", "other", "key"))? { return .Ok(true) }
+    .Err(rt_unproved_body())
+}
+
+priv layer AdmissionCut: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn setup() fails { std.sys.IoError } {
+        if admission_store().is_err() { fail std.sys.io(.Invalid, "setup") }
+    }
+    fn run() fails { std.sys.IoError } {
+        if admission_replace().is_err() { fail std.sys.io(.Invalid, "admission") }
+    }
+    fn verify() -> bool {
+        let .Ok(first) = admission_image() else { return false }
+        admission_image().ok() == .Some(first) && admission_replace().is_ok() && admission_image().ok() == .Some(true)
+    }
+}
+
+test "atomic cache admission cuts cannot split a replacement from two victims" {
+    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, AdmissionCut } {
+        std.sim.sim_fs_cut_sweep()?
+    }
+    assert sweep.baseline() && sweep.checks() > 2 * sweep.edges() && sweep.edges() > 8
+    if !sweep.passed() { dbg(sweep.first_bad()) }
+    assert sweep.passed()
+}
+
+test "atomic cache admission write faults recover one complete image" {
+    for fault in 0..3 {
+        let refused: u64 = 0
+        let committed: u64 = 0
+        for op in 1..=96 {
+            provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+                admission_store()?
+                std.sim.Disk.faults(std.sim.SimFsFaults {
+                    space: if fault == 0 { op * 175 } else { 0 },
+                    eio_at: if fault == 1 { op } else { 0 },
+                    short_write_at: if fault == 2 { op } else { 0 },
+                    drop_dirty_on_sync_eio: true,
+                })
+                let written = admission_replace().is_ok()
+                std.sim.Disk.faults(std.sim.SimFsFaults { space: 0, eio_at: 0 })
+                let after = admission_image()?
+                if written {
+                    assert after
+                    committed += 1
+                } else { refused += 1 }
+                assert admission_image()? == after
+            }
+        }
+        assert refused > 0 && committed > 0
+    }
+}
+
+test "atomic cache admission rechecks a victim changed since planning and rolls back" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let rt = offline_fixture()?
+        rt.max_objects = 1
+        let plan = rt_eviction_plan(rt, .Some((1, 3)), 0)?
+        let image = std.sys.Fs.read("/cache/state.json")?
+        let path = body_path("/cache", "bucket", "key")
+        std.sys.Fs.rename(path, "/cache/saved")?
+        std.sys.Fs.write(path, b"abcdef")?
+        assert rt.cache.put_cache_object("bucket", "new", b"new", put_default(), plan.victims, false) is .Err(_)
+        assert std.bytes.eq(std.sys.Fs.read("/cache/state.json")?, image)
+        assert std.bytes.eq(std.sys.Fs.read(path)?, "abcdef")
+        assert rt.cache.head_object("bucket", "new") is .Err(e) && e.code == "ObjectNotFound"
+        assert rt.cache.head_object("bucket", "key")?.version_id == rt.entries[0].stored_version
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.rename("/cache/saved", path)?
+        let _ = rt.cache.put_cache_object("bucket", "new", b"new", put_default(), plan.victims, false)?
+        assert rt.cache.head_object("bucket", "key") is .Err(_)
+    }
+}
+
+test "atomic cache admission invalid plans fail before memory mutation" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let store = Store.open_memory()
+        store.create_bucket("bucket")?
+        let old = store.put_object("bucket", "old", b"old", put_default())?
+        let victim = ("bucket", "old", old.version_id.clone())
+        assert store.put_cache_object("bucket", "new", b"new", put_default(), [victim.clone(), victim.clone()], false) is .Err(_)
+        assert store.put_cache_object("bucket", "old", b"new", put_default(), [victim.clone()], false) is .Err(_)
+        assert store.put_cache_object("bucket", "new", b"new", put_default(), [("bucket", "old", "stale")], false) is .Err(_)
+        let opts = put_default()
+        opts.checksum_algorithm = "CRC32"
+        opts.checksum_value = "AAAAAA=="
+        assert store.put_cache_object("bucket", "new", b"new", opts, [victim], false) is .Err(e) && e.code == "ChecksumMismatch"
+        assert store.head_object("bucket", "new") is .Err(_)
+        assert std.bytes.eq(store.get_object("bucket", "old")?.data, "old")
+    }
+}
+
+test "atomic cache admission self eviction never adopts an unrelated destination" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let rt = offline_fixture()?
+        rt.max_objects = 1
+        rt.entries[0].accessed_ns = std.i64.MAX
+        let entry = rt.cache.get_object("bucket", "key")?
+        let path = body_path("/cache", "bucket", "new")
+        std.sys.Fs.write(path, b"unknown")?
+        let image = std.sys.Fs.read("/cache/state.json")?
+        assert rt_fill_cache(mut rt, "bucket", "new", entry) is .Err(_)
+        assert rt.evictions == 0 && rt.entries.len() == 1
+        assert std.bytes.eq(image, std.sys.Fs.read("/cache/state.json")?)
+        assert std.bytes.eq(std.sys.Fs.read(path)?, "unknown")
+    }
+}
+
+test "atomic cache admission self replacement retires exactly one predecessor" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let rt = offline_fixture()?
+        let entry = rt.cache.get_object("bucket", "key")?
+        rt_fill_cache(mut rt, "bucket", "keeper", entry)?
+        rt.entries[1].accessed_ns = std.i64.MAX
+        rt.max_bytes = 12
+        entry.data = std.bytes.of_str("seven!!")
+        entry.meta.size = 7
+        rt_fill_cache(mut rt, "bucket", "key", entry)?
+        assert rt.evictions == 1 && rt.entries.len() == 1 && rt.entries[0].key == "keeper"
+        let after = Store.open_filesystem("/cache")?
+        assert after.head_object("bucket", "key") is .Err(_)
+        assert !store_entry_exists(body_path("/cache", "bucket", "key"))?
+        assert std.bytes.eq(after.get_object("bucket", "keeper")?.data, "abcdef")
+    }
+}
+
+test "atomic cache admission refused snapshot leaves index and baseline intact" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let rt = offline_fixture()?
+        rt.max_objects = 1
+        rt.outbox_path = "/cache/outbox.json"
+        rt_observe_read(mut rt, "bucket", "new", "prior", false)?
+        let journal = std.sys.Fs.read(rt.outbox_path)?
+        let image = std.sys.Fs.read("/cache/state.json")?
+        let entry = rt.cache.get_object("bucket", "key")?
+        let path = "/cache/parts/.stow-publication"
+        std.sys.Fs.write(path, b"unknown")?
+        assert runthrough_cache_put(mut rt, "bucket", "new", entry) is .Err(_)
+        assert rt.evictions == 0 && rt.entries.len() == 1 && rt.entries[0].key == "key"
+        assert std.bytes.eq(std.sys.Fs.read(path)?, "unknown")
+        assert std.bytes.eq(image, std.sys.Fs.read("/cache/state.json")?)
+        assert std.bytes.eq(journal, std.sys.Fs.read(rt.outbox_path)?)
+        assert rt.cache.head_object("bucket", "new") is .Err(e) && e.code == "ObjectNotFound"
+        assert std.bytes.eq(rt.cache.get_object("bucket", "key")?.data, "abcdef")
+    }
+}
+
+test "prewarm refuses a substituted second victim without retiring the first" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let rt = offline_fixture()?
+        rt.max_objects = 1
+        rt.outbox_path = "/cache/outbox.json"
+        let entry = rt.cache.get_object("bucket", "key")?
+        runthrough_hold_evictions(mut rt)
+        runthrough_cache_put(mut rt, "bucket", "second", entry)?
+        runthrough_cache_put(mut rt, "bucket", "third", entry)?
+        rt.entries[0].accessed_ns = -2
+        rt.entries[1].accessed_ns = -1
+        let image = std.sys.Fs.read("/cache/state.json")?
+        let journal = std.sys.Fs.read(rt.outbox_path)?
+        let path = body_path("/cache", "bucket", "second")
+        std.sys.Fs.rename(path, "/cache/saved")?
+        std.sys.Fs.write(path, entry.data)?
+        assert runthrough_release_evictions(mut rt).is_err()
+        assert rt.evictions == 0 && rt.entries.len() == 3
+        assert std.bytes.eq(image, std.sys.Fs.read("/cache/state.json")?)
+        assert std.bytes.eq(journal, std.sys.Fs.read(rt.outbox_path)?)
+        assert std.bytes.eq(entry.data, std.sys.Fs.read(path)?)
+        assert std.bytes.eq(entry.data, rt.cache.get_object("bucket", "key")?.data)
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.rename("/cache/saved", path)?
+        rt_evict(mut rt)?
+        assert rt.evictions == 2 && rt.entries.len() == 1 && rt.entries[0].key == "third"
+    }
+}
+
+priv layer PrewarmSweepCut: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn setup() fails { std.sys.IoError } {
+        if admission_store().is_err() { fail std.sys.io(.Invalid, "setup") }
+    }
+    fn run() fails { std.sys.IoError } {
+        if reopen_limited_cache().is_err() { fail std.sys.io(.Invalid, "sweep") }
+    }
+    fn verify() -> bool {
+        let .Ok(store) = Store.open_filesystem("cache") else { return false }
+        let rows = store.list_objects("bucket", ListOptions.default())
+        let other = store.list_objects("other", ListOptions.default())
+        let .Ok(a) = rows else { return false }
+        let .Ok(b) = other else { return false }
+        let count = a.key_count + b.key_count
+        if count != 3 && count != 1 { return false }
+        for page in [a, b] {
+            for obj in page.objects {
+                if store.verify_object_body(obj.bucket, obj.key).is_err() { return false }
+            }
+        }
+        reopen_limited_cache().is_ok()
+    }
+}
+
+priv fn reopen_limited_cache() -> Result<(), StoreError> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let rt = rt_new(Store.open_filesystem("cache")?)
+    rt.cache_dir = "cache"
+    rt.max_objects = 1
+    runthrough_reconcile_cache(mut rt)?
+    if rt.entries.len() != 1 { return .Err(rt_unproved_body()) }
+    rt_verify_cached(rt, 0)
+}
+
+test "interrupted prewarm recovery publishes all evictions or none" {
+    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, PrewarmSweepCut } {
+        std.sim.sim_fs_cut_sweep()?
+    }
+    assert sweep.baseline() && sweep.checks() > 2 * sweep.edges() && sweep.edges() > 8
+    assert sweep.passed()
+}
+
+test "interrupted over-budget prewarm is reconciled before offline use" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let rt = rt_new(Store.open_filesystem("/cache")?)
+        rt.cache_dir = "/cache"
+        rt.outbox_path = "/cache/outbox.json"
+        rt.max_bytes = 4096
+        runthrough_hold_evictions(mut rt)
+        let entry = ObjectEntry { data: Vec.filled<u8>(2048, 65), meta: empty_meta() }
+        entry.meta.size = 2048
+        entry.meta.etag = "origin"
+        for key in ["a", "b", "c", "d", "e"] {
+            runthrough_cache_put(mut rt, "bucket", key, entry)?
+        }
+        assert rt.entries.len() == 5
+        let journal = std.sys.Fs.read(rt.outbox_path)?
+        let loaded = rt_new(Store.open_filesystem("/cache")?)
+        loaded.cache_dir = "/cache"
+        loaded.max_bytes = 4096
+        loaded.offline = true
+        runthrough_reconcile_cache(mut loaded)?
+        assert loaded.entries.len() == 2 && loaded.evictions == 3
+        for e in loaded.entries {
+            assert std.bytes.eq(entry.data, loaded.cache.get_object(e.bucket, e.key)?.data)
+        }
+        assert std.bytes.eq(journal, std.sys.Fs.read(rt.outbox_path)?)
+    }
+}

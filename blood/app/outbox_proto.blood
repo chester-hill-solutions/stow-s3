@@ -376,14 +376,24 @@ priv fn op_decode(data: [u8]) -> Option<OutboxJournal> {
     .Some(move journal)
 }
 
-priv fn op_read(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+priv fn op_read(path: str, fence: bool = true) -> Option<Vec<u8>> needs { std.sys.Fs } {
     let st = try { std.sys.Fs.lstat(path)? } catch {
         std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return .Some([]),
         std.sys.IoError { .. } => return .None,
     }
     if !(st.kind is .File) || st.len == 0 { return .None }
-    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, st.len) ?? return .None
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.sys.Fs.read_regular_bounded_fd(fd, st.len) ?? return .None
     if bytes.len() != st.len { return .None }
+    // Even identical bytes may name a new, volatile file. Fence the file we
+    // read and its directory under the Go lock before accepting any no-op.
+    // A compare before write_durable needs only exclusion and byte equality.
+    if fence {
+        if (std.sys.Fs.stat_fd(fd) ?? return .None) != st { return .None }
+        std.sys.Fs.sync(fd, .Stable) ?? return .None
+        if !sync_store_dir(std.path.parent(path) ?? return .None) { return .None }
+    }
     .Some(std.bytes.Bytes.into_vec(move bytes))
 }
 
@@ -404,6 +414,10 @@ priv fn op_restore(mut rt: RunthroughRuntime, move journal: OutboxJournal) {
 priv fn op_reload(mut rt: RunthroughRuntime) -> bool needs { std.sys.Fs } {
     if !rt.enabled { return true }
     let .Some(raw) = op_locked_read(rt.outbox_path) else { return false }
+    op_refresh(mut rt, move raw)
+}
+
+priv fn op_refresh(mut rt: RunthroughRuntime, move raw: Vec<u8>) -> bool {
     if std.bytes.eq(raw, rt.outbox_bytes) { return true }
     if raw.is_empty() { return false }
     let .Some(journal) = op_decode(raw) else { return false }
@@ -416,7 +430,7 @@ priv fn op_replace(rt: RunthroughRuntime, encoded: [u8]) -> bool needs { std.sys
     // Use the Go FileOutbox lock. Never overwrite an intervening update, a
     // missing journal previously seen on this handle, or an unreadable file.
     std.sys.Fs.with_lock("${rt.outbox_path}.lock", .Exclusive, || -> bool {
-        let .Some(raw) = op_read(rt.outbox_path) else { return false }
+        let .Some(raw) = op_read(rt.outbox_path, false) else { return false }
         if !std.bytes.eq(raw, rt.outbox_bytes) { return false }
         std.sys.Fs.write_durable(rt.outbox_path, encoded, .Stable) ?? return false
         true

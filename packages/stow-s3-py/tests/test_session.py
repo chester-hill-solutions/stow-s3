@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+import stow_s3
 from stow_s3 import (
     DEFAULT_SESSION_MAX_BYTES,
     DEFAULT_SESSION_MAX_OBJECTS,
@@ -237,11 +238,14 @@ def test_a_killed_client_leaves_no_orphan_server(pid_file: Path) -> None:
     handler runs. The server watches the parent, so it must exit on its own.
     """
     script = f"""
-import os, sys
-sys.path.insert(0, {str(Path(__file__).resolve().parents[1] / "src")!r})
+import sys
+from pathlib import Path
+sys.path.insert(0, {str(Path(stow_s3.__file__).resolve().parents[1])!r})
 from stow_s3 import open_session
 session = open_session()
-open({str(pid_file)!r}, "w").write(str(session._process.pid))
+pending = Path({str(pid_file.with_suffix(".pending"))!r})
+pending.write_text(str(session._process.pid))
+pending.replace({str(pid_file)!r})
 import time
 time.sleep(300)
 """

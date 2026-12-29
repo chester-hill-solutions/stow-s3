@@ -1,0 +1,109 @@
+/// Both front ends hold the registry and capture locks, validate scope and
+/// resolve previous receipts before entering this transaction.
+namespace stow_blood;
+
+priv struct CaptureOptions {
+    parent: str,
+    max_bytes: i64,
+    max_files: i64,
+    portable: bool,
+    include_sensitive: bool,
+    request_id: str,
+    request_digest: str,
+    options_digest: str,
+    deadline: u64,
+}
+
+priv enum CaptureFailure {
+    Root(str), Scan(str), Portable(str), Limit(str), Retention(str),
+    Cancelled, Reserve, Copy(str), Publish(str), Barrier(str),
+}
+
+priv fn wc_admit_files(files: Vec<WcFile>, prior_count: u64, mut bytes: u64, opts: CaptureOptions) -> Result<(), CaptureFailure> {
+    for f in files {
+        if f.size > std.u64.MAX - bytes { return .Err(.Limit("checkpoint bytes exceed supported limit")) }
+        bytes += f.size
+    }
+    if opts.max_files > 0 && prior_count + files.len() > opts.max_files.to_u64() {
+        return .Err(.Limit("checkpoint files exceed limit ${opts.max_files}"))
+    }
+    if opts.max_bytes > 0 && bytes > opts.max_bytes.to_u64() {
+        return .Err(.Limit("checkpoint bytes exceed limit ${opts.max_bytes}"))
+    }
+    .Ok(())
+}
+
+priv fn wc_capture(registry: str, id: str, record: str, opts: CaptureOptions) -> Result<WcManifest, CaptureFailure> needs { ExclusiveRename, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    if wc_deadline_expired(opts.deadline) { return .Err(.Cancelled) }
+    let working = ws_field(record, "root")
+    let bucket = ws_field(record, "bucket")
+    if ws_file_save_barrier_message(working, id, bucket) is .Some(reason) { return .Err(.Barrier(reason)) }
+    let dir = std.os.DirFd.open_dir_nofollow(working) ?? return .Err(.Root("invalid workspace root"))
+    defer std.os.DirFd.close_quiet(move dir)
+    if !ws_same_root(dir, working) { return .Err(.Root("workspace root changed")) }
+    let inputs = wc_inputs()
+    let (files, excluded) = match ws_scan(dir, opts.include_sensitive, mut inputs) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(.Scan(e)),
+    }
+    if wc_deadline_expired(opts.deadline) { return .Err(.Cancelled) }
+    let bytes: u64 = 0
+    wc_admit_files(files, 0, mut bytes, opts)?
+    let captured = if opts.portable {
+        match wp_capture(working, dir, bucket, ws_field(record, "working_directory"), opts.include_sensitive, mut inputs) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(.Portable(e)),
+        }
+    } else {
+        WpCapture {
+            primary_bucket: "", buckets: [], objects: [], payloads: [], payload_sources: [],
+            excluded: [], working_directory: "", provenance_json: "",
+        }
+    }
+    if opts.portable {
+        for item in captured.excluded { excluded.push(item.clone()) }
+        wc_admit_files(captured.payloads, files.len(), mut bytes, opts)?
+    }
+    if wc_retention_violation(registry, id, record, bytes) is .Some(message) { return .Err(.Retention(message)) }
+    if wc_measure(dir, mut inputs, mut files, mut captured, opts.deadline) is .Some(error) {
+        return .Err(match error {
+            .Cancelled => .Cancelled,
+            .Changed => .Copy("workspace_changed"),
+            .File(message) => .Scan(message),
+            .Portable(message) => .Portable(message),
+        })
+    }
+    let cp_id = if opts.request_id != "" { opts.request_id.clone() } else {
+        let hexid = random_hex_32()
+        "cp_${hexid[0..24]}"
+    }
+    let dest = wc_stage_checkpoint(registry, cp_id) ?? return .Err(.Reserve)
+    defer wc_finish(move dest)
+    if wc_copy_inputs(working, dir, dest, files, captured.payloads, captured.payload_sources, inputs, opts.deadline) is .Some(code) {
+        if code == "cancelled" { return .Err(.Cancelled) }
+        return .Err(.Copy(code))
+    }
+    let manifest = WcManifest {
+        version: if opts.portable { 2u64 } else { 1u64 }, id: cp_id, workspace_id: id.clone(), parent_id: opts.parent.clone(),
+        created: wc_now(), files, excluded, bytes,
+        primary_bucket: captured.primary_bucket, buckets: captured.buckets, objects: captured.objects,
+        payloads: captured.payloads, working_directory: captured.working_directory, provenance_json: captured.provenance_json,
+    }
+    if wc_publish_capture(dest, manifest, opts.request_digest, opts.options_digest, opts.deadline) is .Err(message) {
+        if message == "cancelled" { return .Err(.Cancelled) }
+        return .Err(.Publish(message))
+    }
+    .Ok(move manifest)
+}
+
+priv fn wc_publish_outcome(message: str) -> str {
+    if message == WC_PUBLICATION_UNKNOWN { "unknown" } else { "not_committed" }
+}
+
+priv fn wc_copy_message(code: str) -> str {
+    "stow: checkpoint ${code} (copy): could not copy the measured workspace inputs"
+}
+
+priv fn wc_barrier_message(reason: str) -> str {
+    "stow: checkpoint io_failure (capture): ${reason.replace("workspace: ", "")}"
+}

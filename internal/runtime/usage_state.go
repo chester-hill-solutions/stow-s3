@@ -30,6 +30,10 @@ func newUsageState(options Options) usageState {
 }
 
 func (s *usageState) recordMutation(err error) bool {
+	// A joined error may hide a completed publication.
+	if refusal, ok := err.(interface{ MutationNotDispatched() bool }); ok && refusal.MutationNotDispatched() {
+		return false
+	}
 	s.usageRevision++
 	if err != nil {
 		s.usageDirty = true
@@ -72,6 +76,9 @@ func (s *usageState) applyDelete(target string, size int64, exists bool) {
 }
 
 func (s *usageState) finishDelete(target string, size int64, exists bool, err error) {
+	if !exists && err == storage.ErrObjectNotFound {
+		return
+	}
 	if s.recordMutation(err) {
 		s.applyDelete(target, size, exists)
 	}

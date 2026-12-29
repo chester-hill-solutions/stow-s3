@@ -20,6 +20,11 @@ func (s *Server) dispatch(ctx context.Context, w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	if unsupportedMutationCondition(r, route.key, q) {
+		writeError(w, r, s3Error{Code: "NotImplemented", Message: "Conditional deletion and multipart completion are unsupported", Resource: resourcePath(route.bucket, route.key), StatusCode: http.StatusNotImplemented})
+		return
+	}
+
 	switch {
 	case route.bucket == "":
 		s.dispatchRoot(ctx, w, r)
@@ -28,6 +33,20 @@ func (s *Server) dispatch(ctx context.Context, w http.ResponseWriter, r *http.Re
 	default:
 		s.dispatchObject(ctx, w, r, route)
 	}
+}
+
+func unsupportedMutationCondition(r *http.Request, key string, q url.Values) bool {
+	deleting := r.Method == http.MethodDelete && key != "" && !q.Has("uploadId")
+	completing := r.Method == http.MethodPost && key != "" && q.Has("uploadId")
+	batch := r.Method == http.MethodPost && key == "" && q.Has("delete")
+	if deleting || completing || batch {
+		for _, name := range []string{"If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since", "X-Amz-If-Match-Size", "X-Amz-If-Match-Last-Modified-Time"} {
+			if len(r.Header.Values(name)) > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *Server) dispatchRoot(ctx context.Context, w http.ResponseWriter, r *http.Request) {

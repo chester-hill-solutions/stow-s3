@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { execFile } from "node:child_process";
-import { access, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -40,7 +40,7 @@ test("two SDK clients serialize workspace edits and recover a lost reply", async
   let lostReplyCount = 0;
   let armed = false;
   const clientA = await connectClient(server.endpoint, async (input, init) => {
-    const shouldLose = armed && isSaveForKey(init?.body, "lost-reply");
+    const shouldLose = armed && isRequest(init?.body, saveTool, "lost-reply");
     const response = await fetch(input, init);
     if (!shouldLose) return response;
     lostReplyCount++;
@@ -127,6 +127,71 @@ test("two SDK clients serialize workspace edits and recover a lost reply", async
   assert.equal(afterResolve.dev, beforeResolve.dev);
   assert.equal(afterResolve.ino, beforeResolve.ino);
   assert.equal(afterResolve.mtimeNs, beforeResolve.mtimeNs);
+});
+
+test("a settled editor reopens normally and resolves a lost checkpoint without capturing later edits", async t => {
+  const tmp = await mkdtemp(join(tmpdir(), "stow-capture-recovery-"));
+  const binary = await stowBinary(tmp);
+  let server, connection;
+  async function close() {
+    if (connection) await closeConnection(connection);
+    if (server) await stopServer(server, "SIGKILL");
+    connection = server = undefined;
+  }
+  t.after(async () => {
+    await close();
+    await rm(tmp, { recursive: true, force: true });
+  });
+  const fixture = await prepareWorkspace(tmp);
+  const args = { workspace_id: fixture.workspaceId, request_key: "lost-capture" };
+  const file = join(fixture.workspaceRoot, notePath);
+  let original;
+  let attempts = 0;
+  server = await startEditingServer(binary, fixture, false);
+  connection = await connectClient(server.endpoint, async (input, init) => {
+    const response = await fetch(input, init);
+    if (!isRequest(init?.body, checkpointTool, args.request_key)) return response;
+    attempts++;
+    original = workspaceRPCResult(await response.text());
+    throw new TypeError("simulated lost checkpoint response");
+  });
+  const saved = await callTool(connection.client, saveTool, {
+    request_key: "confirmed-save", path: notePath, text: "confirmed bytes", replace: true,
+  });
+  assert.equal(saved.outcome, "committed");
+  await assert.rejects(callTool(connection.client, checkpointTool, args));
+  assert.equal(attempts, 1);
+  assert.equal(original.outcome, "committed");
+  await close();
+
+  await writeFile(file, "later bytes");
+  server = await startEditingServer(binary, fixture, false);
+  connection = await connectClient(server.endpoint);
+  const result = await callTool(connection.client, "stow_checkpoint_resolve", args);
+  assert.equal(result.outcome, "committed");
+  assert.equal(result.capture.replayed, true);
+  assert.equal(result.capture.checkpoint.id, original.capture.checkpoint.id);
+  const missing = await callTool(connection.client, "stow_checkpoint_resolve", { ...args, request_key: "missing" });
+  assert.equal(missing.outcome, "not_found");
+  assert.deepEqual(await readdir(join(fixture.registry, "checkpoints")), [original.capture.checkpoint.id]);
+  assert.equal(await readFile(file, "utf8"), "later bytes");
+});
+
+test("an unverifiable journal blocks ordinary editing and preserves recovery evidence", async t => {
+  const tmp = await mkdtemp(join(tmpdir(), "stow-save-hold-"));
+  t.after(() => rm(tmp, { recursive: true, force: true }));
+  const fixture = await prepareWorkspace(tmp);
+  const journal = join(fixture.workspaceRoot, ".stow", "file-saves");
+  await mkdir(journal, { recursive: true });
+  const pending = join(journal, "pending.json");
+  await writeFile(pending, "{}");
+  const binary = await stowBinary(tmp);
+  await assert.rejects(async () => {
+    const server = await startEditingServer(binary, fixture, false);
+    await stopServer(server, "SIGKILL");
+  }, /pending or unverifiable file-save journal.*--recover-file-saves/);
+  assert.equal(await readFile(pending, "utf8"), "{}");
+  assert.equal(await readFile(join(fixture.workspaceRoot, notePath), "utf8"), "initial bytes");
 });
 
 async function prepareWorkspace(temporary) {
@@ -225,12 +290,12 @@ function parseToolPayload(response) {
   return JSON.parse(text);
 }
 
-function isSaveForKey(body, requestKey) {
+function isRequest(body, tool, requestKey) {
   if (typeof body !== "string") return false;
   try {
     const request = JSON.parse(body);
     const messages = Array.isArray(request) ? request : [request];
-    return messages.some(message => message.method === "tools/call" && message.params?.name === saveTool &&
+    return messages.some(message => message.method === "tools/call" && message.params?.name === tool &&
       message.params?.arguments?.request_key === requestKey);
   } catch {
     return false;

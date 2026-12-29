@@ -404,3 +404,75 @@ func TestBloodWorkspaceServeLargeDownload(t *testing.T) {
 	bloodMust(t, err, "read tail")
 	bloodCheck(t, string(tail) == "end", "wrong final bytes: %.16q", tail)
 }
+
+func TestBloodWorkspaceServeSelectedListing(t *testing.T) {
+	binary := os.Getenv("STOW_BLOOD_APP")
+	if binary == "" {
+		t.Skip("STOW_BLOOD_APP not set")
+	}
+	f := prepareBloodWorkspaceServe(t, binary)
+	ready, _ := startBloodWorkspaceServe(t, binary, f)
+	_, client := bloodWorkspaceClientFromReady(t, ready)
+	name := filepath.Join(f.root, "z", "host.txt")
+	bloodMust(t, os.Mkdir(filepath.Dir(name), 0700), "create subdirectory")
+	bloodMust(t, os.WriteFile(name, []byte("host"), 0000), "write non-readable object")
+	ctx := t.Context()
+	list := func(prefix, delimiter string, limit int32) (*s3.ListObjectsV2Output, error) {
+		return client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+			Bucket: &f.bucket, Prefix: &prefix, Delimiter: &delimiter, MaxKeys: &limit,
+		}, func(o *s3.Options) { o.RetryMaxAttempts = 1 })
+	}
+	// Only selected objects need metadata. The other names still participate
+	// in grouping, ordering and truncation even if their contents are private.
+	empty, err := list("absent/", "", 1)
+	bloodMust(t, err, "absent prefix")
+	bloodCheck(t, aws.ToInt32(empty.KeyCount) == 0 && !aws.ToBool(empty.IsTruncated), "empty page: %+v", empty)
+	first, err := list("", "", 1)
+	bloodMust(t, err, "first object")
+	bloodCheck(t, len(first.Contents) == 1 && aws.ToString(first.Contents[0].Key) == "seed.txt" && aws.ToBool(first.IsTruncated), "first page: %+v", first)
+	groups, err := list("z", "/", 1)
+	bloodMust(t, err, "grouped page")
+	bloodCheck(t, len(groups.Contents) == 0 && len(groups.CommonPrefixes) == 1 && aws.ToString(groups.CommonPrefixes[0].Prefix) == "z/", "grouped page: %+v", groups)
+	if _, readErr := os.ReadFile(name); errors.Is(readErr, os.ErrPermission) {
+		_, err = list("z/", "", 1)
+		bloodCheck(t, err != nil && bloodAPIErrorCode(t, err) == "InternalError", "unreadable selected object: %v", err)
+		_, err = client.PutObject(ctx, &s3.PutObjectInput{
+			Bucket: &f.bucket, Key: aws.String("z/host.txt"), IfNoneMatch: aws.String("*"), Body: strings.NewReader("lost"),
+		}, func(o *s3.Options) { o.RetryMaxAttempts = 1 })
+		bloodCheck(t, err != nil && bloodAPIErrorCode(t, err) == "InternalError", "indeterminate conditional write: %v", err)
+	}
+	bloodMust(t, os.Chmod(name, 0600), "make selected object readable")
+	raw, err := os.ReadFile(name)
+	bloodMust(t, err, "read protected file")
+	bloodCheck(t, string(raw) == "host", "conditional write replaced protected bytes: %q", raw)
+	before, err := list("z/", "", 1)
+	bloodMust(t, err, "read selected object")
+	st, err := os.Stat(name)
+	bloodMust(t, err, "stat selected object")
+	bloodMust(t, os.WriteFile(name, []byte("edit"), 0600), "same-size edit")
+	bloodMust(t, os.Chtimes(name, st.ModTime(), st.ModTime()), "restore modification time")
+	after, err := list("z/", "", 1)
+	bloodMust(t, err, "read updated object")
+	bloodCheck(t, len(before.Contents) == 1 && len(after.Contents) == 1 && aws.ToString(before.Contents[0].ETag) != aws.ToString(after.Contents[0].ETag), "stale host edit: %+v", after)
+}
+
+func TestBloodWorkspaceServeCopyRequiresBothGrants(t *testing.T) {
+	binary := os.Getenv("STOW_BLOOD_APP")
+	if binary == "" {
+		t.Skip("STOW_BLOOD_APP not set")
+	}
+	f := prepareBloodWorkspaceServe(t, binary)
+	rewriteBloodWorkspaceRecord(t, f.registry, f.workspace, func(record map[string]any) {
+		record["authority_mask"] = 2 // object.write only
+	})
+	ready, _ := startBloodWorkspaceServe(t, binary, f)
+	_, client := bloodWorkspaceClientFromReady(t, ready)
+	for _, bucket := range []string{f.bucket, "not-created"} {
+		_, err := client.CopyObject(t.Context(), &s3.CopyObjectInput{
+			Bucket: &f.bucket, Key: aws.String("copy"), CopySource: aws.String(bucket + "/seed.txt"),
+		})
+		bloodCheck(t, err != nil && bloodAPIErrorCode(t, err) == "AccessDenied", "copy from %s: %v", bucket, err)
+	}
+	_, err := os.Stat(filepath.Join(f.root, "copy"))
+	bloodCheck(t, errors.Is(err, os.ErrNotExist), "refused copy created destination: %v", err)
+}

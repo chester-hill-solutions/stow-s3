@@ -1,0 +1,236 @@
+/// Serve configuration. Explicit flags take precedence over environment defaults.
+namespace stow_blood;
+
+priv struct CliOptions {
+    port: u16 = 9000u16,
+    data_dir: str = ".stow",
+    backend: str = "filesystem",
+    access_key: str = "",
+    secret_key: str = "",
+    signing_region: str = "us-east-1",
+    admin_token: str = "",
+    cors_origins: Vec<str> = [],
+    read_only: bool = false,
+    max_bytes: i64 = 0i64,
+    max_objects: i64 = 0i64,
+    max_request_bytes: i64 = 8388608i64,
+    max_concurrent_requests: i64 = 16i64,
+    http_shards: i64 = 0i64,
+    mode: str,
+    cache: CacheOptions,
+    upstream_watch: bool,
+    upstream_watch_interval_ns: i64 = 30_000_000_000i64,
+    upstream_watch_trust_ns: i64 = 0i64,
+    upstream_watch_prefixes: Vec<str> = [],
+    upstream_watch_prefetch: bool,
+    allow_insecure_upstream: bool = false,
+    host: str = "127.0.0.1",
+    base_host: str = "",
+    allow_insecure_remote: bool = false,
+    allow_live_writes: bool,
+    access_key_set: bool = false,
+    secret_key_set: bool = false,
+    parent_pid: i32 = 0i32,
+    ready_fd: i32 = -1i32,
+    tls_cert: str = "",
+    tls_key: str = "",
+    help: bool = false,
+    version: bool = false,
+}
+
+priv fn random_credentials_key(byte_count: u64) -> str needs { std.sys.Random } {
+    let raw: Vec<u8> = std.sys.Random.bytes(byte_count) ?? Vec.new<u8>()
+    std.enc.hex_str(raw)
+}
+
+/// Shared environment defaults for serve and prewarm. A malformed offline
+/// setting must never silently enable access to a live provider.
+priv struct CacheOptions {
+    directory: str = "",
+    max_bytes: i64 = 0,
+    max_objects: i64 = 0,
+    ttl_ns: i64 = 0,
+    offline: bool = false,
+    revalidate: bool = true,
+    policy: str = "readThroughCache",
+}
+
+priv fn env_switch(name: str, fallback: bool = false) -> bool needs { std.sys.Env } fails { cli.Usage } {
+    match std.text.lower(std.text.trim(std.sys.Env.var(name).unwrap_or(""))) {
+        "" => fallback,
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => fail cli.refuse("invalid ${name}: expected a boolean"),
+    }
+}
+
+priv fn cache_limit_env(name: str) -> i64 needs { std.sys.Env } fails { cli.Usage } {
+    let raw = std.text.trim(std.sys.Env.var(name).unwrap_or(""))
+    if raw == "" { return 0 }
+    let n = if name == "STOW_CACHE_TTL" { parse_duration_ns(raw, -1, false) } else { parse_i64_arg(raw, -1) }
+    if n < 0 { fail cli.refuse("invalid ${name}: expected a non-negative limit") }
+    n
+}
+
+priv fn cache_from_env() -> CacheOptions needs { std.sys.Env } fails { cli.Usage } {
+    let policy = upstream_env_first(["STOW_POLICY"])
+    if policy != "" && policy != "readThroughCache" && policy != "mirrorWrites" {
+        fail cli.refuse("invalid STOW_POLICY: expected readThroughCache or mirrorWrites")
+    }
+    if upstream_virtual_hosted() is .None {
+        fail cli.refuse("invalid STOW_UPSTREAM_ADDRESSING: expected path or virtual-hosted")
+    }
+    let revalidate = std.text.lower(upstream_env_first(["STOW_CACHE"])) != "revalidate-never"
+    CacheOptions {
+        directory: upstream_env_first(["STOW_CACHE_DIR"]),
+        max_bytes: cache_limit_env("STOW_CACHE_MAX_BYTES")?,
+        max_objects: cache_limit_env("STOW_CACHE_MAX_OBJECTS")?,
+        ttl_ns: cache_limit_env("STOW_CACHE_TTL")?,
+        offline: env_switch("STOW_OFFLINE")?,
+        revalidate: env_switch("STOW_REVALIDATE", revalidate)?,
+        policy: if policy == "" { "readThroughCache" } else { policy },
+    }
+}
+
+priv fn effective_write_policy(cli: CliOptions) -> str {
+    if cli.mode != "run-through" { return "local-only" }
+    if cli.cache.policy == "mirrorWrites" {
+        return if cli.allow_live_writes { "mirrorWrites" } else { "mirrorWrites-disabled" }
+    }
+    if cli.allow_live_writes { "allowLiveWrites" } else { "local-only" }
+}
+
+priv fn cli_limit(flag: CliFlag, minimum: i64) -> i64 fails { cli.Usage } {
+    let value = parse_i64_arg(flag.value, -2)
+    if value >= minimum { return value }
+    if minimum == -1 { fail cli.refuse("${flag.name} must be -1 or non-negative") }
+    if minimum == 0 { fail cli.refuse("${flag.name} must not be negative") }
+    fail cli.refuse("${flag.name} must be positive")
+}
+
+priv fn configure_credentials(mut options: CliOptions) needs { std.sys.Env, std.sys.Random } {
+    if !options.access_key_set {
+        options.access_key = upstream_env_first(["STOW_LOCAL_ACCESS_KEY_ID"])
+        options.access_key_set = options.access_key != ""
+        if !options.access_key_set { options.access_key = random_credentials_key(10) }
+    }
+    if !options.secret_key_set {
+        options.secret_key = upstream_env_first(["STOW_LOCAL_SECRET_ACCESS_KEY"])
+        options.secret_key_set = options.secret_key != ""
+        if !options.secret_key_set { options.secret_key = random_credentials_key(20) }
+    }
+    if options.admin_token == "" { options.admin_token = upstream_env_first(["STOW_ADMIN_TOKEN"]) }
+}
+
+priv fn check_watch_options(options: CliOptions) fails { cli.Usage } {
+    if options.upstream_watch && options.mode != "run-through" { fail cli.refuse("--upstream-watch requires --mode run-through") }
+    if options.upstream_watch_interval_ns <= 0 { fail cli.refuse("--upstream-watch-interval must be a positive duration") }
+    if options.upstream_watch_trust_ns < 0 { fail cli.refuse("--upstream-watch-trust must be a non-negative duration") }
+    if options.upstream_watch_trust_ns > 0 && !options.upstream_watch { fail cli.refuse("--upstream-watch-trust requires --upstream-watch") }
+}
+
+priv fn serve_mode(value: str, fallback: str) -> str fails { cli.Usage } {
+    match std.text.lower(value.trim()) {
+        "run-through" | "runthrough" => "run-through",
+        "local" => "local",
+        "" | "auto" => fallback.clone(),
+        _ => fail cli.refuse("invalid --mode (want local or run-through)"),
+    }
+}
+
+priv fn apply_serve_flags(mut options: CliOptions, args: Vec<str>, env_mode: str) fails { cli.Usage } {
+    let i: u64 = if !args.is_empty() && args[0u64] == "serve" { 1u64 } else { 0u64 }
+    while i < args.len() {
+        let flag = next_cli_flag(args, mut i)?
+        let value: str = flag.value
+        match flag.name {
+            "--help" => options.help = flag.enabled,
+            "--version" => options.version = flag.enabled,
+            "--memory" => if flag.enabled { options.backend = "memory" },
+            "--backend" => options.backend = std.text.lower(value),
+            "--port" => {
+                let port = parse_i64_arg(value, -1i64)
+                if port < 0i64 || port > 65535i64 { fail cli.refuse("invalid --port") }
+                options.port = port.to_u16()
+            },
+            "--data-dir" => options.data_dir = value.clone(),
+            "--access-key" => { options.access_key = value.clone(); options.access_key_set = true },
+            "--secret-key" => { options.secret_key = value.clone(); options.secret_key_set = true },
+            "--region" => options.signing_region = value.clone(),
+            "--ready-fd" => {
+                options.ready_fd = parse_i32(value, -2i32)
+                if options.ready_fd < -1i32 { fail cli.refuse("invalid --ready-fd") }
+            },
+            "--parent-pid" => {
+                options.parent_pid = parse_i32(value, -1i32)
+                if options.parent_pid < 0i32 { fail cli.refuse("invalid --parent-pid") }
+            },
+            "--tls-cert" => options.tls_cert = value.clone(),
+            "--tls-key" => options.tls_key = value.clone(),
+            "--admin-token" => options.admin_token = value.clone(),
+            "--cors-origin" => {
+                if std.text.trim(value) == "" { fail cli.refuse("--cors-origin must not be empty") }
+                options.cors_origins.push(value.clone())
+            },
+            "--mode" => options.mode = serve_mode(value, env_mode)?,
+            "--offline" => options.cache.offline = flag.enabled,
+            "--allow-insecure-upstream" => options.allow_insecure_upstream = flag.enabled,
+            "--cache-dir" => options.cache.directory = value.clone(),
+            "--host" => options.host = std.text.trim(value),
+            "--base-host" => options.base_host = std.text.trim(value),
+            "--allow-insecure-remote" => options.allow_insecure_remote = flag.enabled,
+            "--allow-live-writes" => options.allow_live_writes = flag.enabled,
+            "--cache-max-bytes" => {
+                let n = cli_limit(flag, -1)?
+                if n >= 0 { options.cache.max_bytes = n }
+            },
+            "--cache-max-objects" => {
+                let n = cli_limit(flag, -1)?
+                if n >= 0 { options.cache.max_objects = n }
+            },
+            "--cache-ttl" => {
+                if value != "-1ns" && value != "-1" {
+                    options.cache.ttl_ns = parse_duration_ns(value, -1i64)
+                    if options.cache.ttl_ns < 0i64 { fail cli.refuse("invalid --cache-ttl duration") }
+                }
+            },
+            "--upstream-watch" => options.upstream_watch = flag.enabled,
+            "--upstream-watch-interval" => options.upstream_watch_interval_ns = parse_duration_ns(value, -1i64),
+            "--upstream-watch-trust" => options.upstream_watch_trust_ns = parse_duration_ns(value, -1i64),
+            "--upstream-watch-prefix" => options.upstream_watch_prefixes.push(value.clone()),
+            "--upstream-watch-prefetch" => options.upstream_watch_prefetch = flag.enabled,
+            "--read-only" => options.read_only = flag.enabled,
+            "--allow-public-admin" => {}, // Deprecated; never grants remote access.
+            "--max-bytes" => options.max_bytes = cli_limit(flag, 0)?,
+            "--max-objects" => options.max_objects = cli_limit(flag, 0)?,
+            "--max-request-bytes" => options.max_request_bytes = cli_limit(flag, 1)?,
+            "--max-concurrent-requests" => options.max_concurrent_requests = cli_limit(flag, 1)?,
+            "--http-shards" => options.http_shards = cli_limit(flag, 1)?,
+            _ => fail cli.refuse("flag provided but not defined: ${flag.name}"),
+        }
+    }
+}
+
+priv fn parse_serve_options(args: Vec<str>) -> CliOptions needs { std.sys.Env, std.sys.Random } fails { cli.Usage } {
+    let env_mode = serve_mode(upstream_env_first(["STOW_MODE"]), "local") ?? "local"
+    let options = CliOptions {
+        mode: env_mode.clone(),
+        cache: cache_from_env()?,
+        allow_live_writes: env_switch("STOW_ALLOW_LIVE_WRITES") ?? false,
+        upstream_watch: env_switch("STOW_UPSTREAM_WATCH") ?? false,
+        upstream_watch_prefetch: env_switch("STOW_UPSTREAM_WATCH_PREFETCH") ?? false,
+    }
+    let shards = parse_i64_arg(upstream_env_first(["STOW_HTTP_SHARDS"]), 0)
+    if shards > 0 { options.http_shards = shards }
+    let interval = parse_duration_ns(upstream_env_first(["STOW_UPSTREAM_WATCH_INTERVAL"]), 0)
+    if interval > 0 { options.upstream_watch_interval_ns = interval }
+    let trust = parse_duration_ns(upstream_env_first(["STOW_UPSTREAM_WATCH_TRUST"]), 0)
+    if trust >= 0 { options.upstream_watch_trust_ns = trust }
+    let prefix = upstream_env_first(["STOW_UPSTREAM_WATCH_PREFIX"])
+    if prefix != "" { options.upstream_watch_prefixes.push(prefix) }
+    apply_serve_flags(mut options, args, env_mode)?
+    check_watch_options(options)?
+    if options.read_only { options.allow_live_writes = false }
+    configure_credentials(mut options)
+    options
+}

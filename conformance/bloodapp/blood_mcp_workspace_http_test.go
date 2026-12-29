@@ -146,6 +146,7 @@ func checkBloodWorkspaceEditingHTTP(t *testing.T) {
 	if !tooLarge.IsError || !strings.Contains(toolResultText(tooLarge), "payload_too_large") {
 		t.Fatalf("http oversized save=%+v", tooLarge)
 	}
+	checkClosedSaveSchema(t, editSession, "http-edit", "hello")
 	saved := workspaceToolView(t, mustBloodTool(t, editSession.session, "stow_workspace_file_save", map[string]any{"path": "docs/note.txt", "text": "ok", "request_key": "http-edit", "observation_token": token}))
 	if saved["outcome"] != "committed" || saved["object"].(map[string]any)["size"].(float64) != 2 {
 		t.Fatalf("http saved=%+v", saved)

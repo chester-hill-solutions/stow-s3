@@ -1,58 +1,122 @@
 package workspace
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"path/filepath"
+	"sort"
+	"strings"
 
 	"github.com/chester-hill-solutions/stow-s3/internal/rooted"
 	"github.com/chester-hill-solutions/stow-s3/internal/storage"
 )
 
-type naturalObjectListing struct {
-	store         *Store
-	bucket, start string
-	source        *rooted.Root
-	byKey         map[string]storage.ObjectMeta
+func (s *Store) ListObjectsV2(ctx context.Context, bucket string, opts storage.ListOptions) (*storage.ListResult, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return nil, ErrClosed
+	}
+	if err := s.checkFileSaveMarkerLocked(); err != nil {
+		return nil, err
+	}
+	return s.listPageLocked(ctx, bucket, opts)
 }
 
-func (l *naturalObjectListing) visit(path string, entry fs.DirEntry, err error) error {
+func (s *Store) listPageLocked(ctx context.Context, bucket string, opts storage.ListOptions) (*storage.ListResult, error) {
+	all, err := s.listAll(ctx, bucket)
 	if err != nil {
-		// A directory that cannot be listed is not an empty directory.
+		return nil, err
+	}
+	filtered := make([]storage.ObjectMeta, 0, len(all))
+	for key, info := range all {
+		if strings.HasPrefix(key, opts.Prefix) {
+			entry, _ := s.objectIndex.entry(bucket, key)
+			filtered = append(filtered, *s.metaFromEntry(bucket, key, entry, info))
+		}
+	}
+	sort.Slice(filtered, func(i, j int) bool { return filtered[i].Key < filtered[j].Key })
+	return storage.PaginateObjects(filtered, opts), nil
+}
+
+type objectListing struct {
+	ctx    context.Context
+	start  string
+	source *rooted.Root
+	byKey  map[string]fs.FileInfo
+}
+
+// One locked inventory serves listing, quota reconciliation and empty-bucket
+// checks. The index identifies escaped names; only live files supply sizes.
+func (s *Store) listAll(ctx context.Context, bucket string) (map[string]fs.FileInfo, error) {
+	if err := s.checkOpen(); err != nil {
+		return nil, err
+	}
+	if !s.bucketExists(bucket) {
+		return nil, storage.ErrBucketNotFound
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	source, err := s.readRoot()
+	if err != nil {
+		return nil, err
+	}
+	defer source.Close()
+	start, err := filepath.Rel(s.root, s.bucketDir(bucket))
+	if err != nil {
+		return nil, err
+	}
+	list := objectListing{ctx: ctx, start: start, source: source, byKey: make(map[string]fs.FileInfo)}
+	if err := fs.WalkDir(source.FS(), filepath.ToSlash(start), list.visit); err != nil {
+		return nil, fmt.Errorf("workspace store: list %s: %w", bucket, err)
+	}
+	for key, entry := range s.objectIndex.Buckets[bucket] {
+		if entry.Form != FormEscaped {
+			continue
+		}
+		if err := list.add(key, EscapedPath(".", bucket, key)); err != nil {
+			return nil, err
+		}
+	}
+	if err := source.Check(); err != nil {
+		return nil, err
+	}
+	return list.byKey, nil
+}
+
+func (l *objectListing) visit(path string, entry fs.DirEntry, err error) error {
+	if err != nil {
 		if absence(err) {
 			return nil
 		}
 		return uncertain(err)
 	}
+	if err := l.ctx.Err(); err != nil {
+		return err
+	}
 	relative, err := filepath.Rel(l.start, path)
 	if err != nil {
-		return nil
-	}
-	relative = filepath.ToSlash(relative)
-	if IsInternal(relative) {
-		if entry.IsDir() {
-			return fs.SkipDir
-		}
-		return nil
-	}
-	if entry.IsDir() {
-		return nil
+		return err
 	}
 	key, ok := KeyFromNaturalPath(relative)
-	if !ok {
+	if !ok && entry.IsDir() {
+		return fs.SkipDir
+	}
+	if !ok || !entry.Type().IsRegular() {
 		return nil
 	}
-	info, err := entry.Info()
-	if err != nil {
-		return nil
-	}
-	if !info.Mode().IsRegular() {
-		return nil
+	return l.add(key, filepath.FromSlash(path))
+}
+
+func (l *objectListing) add(key, path string) error {
+	if err := l.ctx.Err(); err != nil {
+		return err
 	}
 	file, err := l.source.OpenRegularFile(path)
 	if err != nil {
-		// A file this host cannot open is not a file that is not there. Omitting it
-		// would make a workspace whose objects cannot be read look like one that is gone.
 		if errors.Is(err, rooted.ErrUnsupported) {
 			return err
 		}
@@ -61,10 +125,11 @@ func (l *naturalObjectListing) visit(path string, entry fs.DirEntry, err error) 
 		}
 		return uncertain(err)
 	}
+	info, err := file.Stat()
 	file.Close()
-	manifestEntry, _ := l.store.objectIndex.entry(l.bucket, key)
-	if meta := l.store.metaFromEntry(l.bucket, key, manifestEntry, info); meta != nil {
-		l.byKey[key] = *meta
+	if err != nil {
+		return uncertain(err)
 	}
+	l.byKey[key] = info
 	return nil
 }

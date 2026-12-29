@@ -1,0 +1,200 @@
+/// Editor ownership and short-lived, session-scoped comparison state.
+namespace stow_blood;
+
+priv struct WfsCurrent {
+    index: WsIndex,
+    parent: std.sys.Stat,
+    data: Vec<u8>,
+    digest: str,
+    absent: bool,
+    mode: u64,
+    dev: u64,
+    inode: u64,
+    modified_ns: i64,
+    generation: str,
+    binding: str,
+}
+
+// Host deletion can leave a natural index entry with no directory entry.
+// Allow recreation at the original spelling, never a second folded key.
+priv fn wfs_index_allows(index: WsIndex, bucket: str, path: str) -> bool {
+    let .Some(entries) = index.buckets.get_view(bucket) else { return true }
+    let folded = std.text.lower(path)
+    for key in entries.keys_view() {
+        if std.text.lower(key) != folded { continue }
+        let .Some(entry) = entries.get_view(key) else { return false }
+        if entry.form != "natural" || key != path || !wfs_valid_modified(entry.modified) { return false }
+    }
+    true
+}
+
+priv fn wfs_current(editor: WfsEditor, path: str, limit: u64) -> Result<WfsCurrent, str> needs { std.sys.Fs, std.os.Libc } {
+    let root = std.os.DirFd.open_dir_nofollow(editor.root) ?? return .Err("unavailable")
+    defer std.os.DirFd.close_quiet(move root)
+    if !wfs_same_root(root, editor.id) { return .Err("unavailable") }
+    let .Some(index) = ws_read_index(editor.root, true) else { return .Err("unavailable") }
+    let bucket = editor.id.bucket
+    if !wfs_index_allows(index, bucket, path) { return .Err("invalid") }
+    if ws_resolve_key(editor.root, bucket, bucket, index, path) != .Some(path.clone()) { return .Err("unavailable") }
+    let full = std.path.join(editor.root, path)
+    let parent = std.sys.Fs.lstat(ws_parent(full)) ?? return .Err("unavailable")
+    if !(parent.kind is .Dir) || parent.file_id().is_none() { return .Err("unavailable") }
+    let entry = wfs_entry(index, bucket, path)
+    let state = "${parent.dev}:${parent.inode}:${std.json.encode(entry)}"
+    let st = try { std.sys.Fs.lstat(full)? } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return .Ok(WfsCurrent {
+            index, parent, data: [], digest: "", absent: true, mode: 0, dev: 0, inode: 0, modified_ns: 0,
+            generation: "", binding: wp_sha256_str(state),
+        }),
+        std.sys.IoError { .. } => return .Err("unavailable"),
+    }
+    if !(st.kind is .File) || st.nlink != 1 || st.file_id().is_none() || (st.mode & 0o7000) != 0 { return .Err("unavailable") }
+    if st.len > limit { return .Err("payload_too_large") }
+    let .Some((data, actual)) = ws_read_at(root, path.split("/"), 0, limit) else { return .Err("unavailable") }
+    if actual.file_id() != st.file_id() || actual.modified.ns != st.modified.ns || actual.mode != st.mode || actual.nlink != 1 { return .Err("unavailable") }
+    let digest = sha256_hex(data.view_of())
+    state.push(":${st.dev}:${st.inode}:${st.modified.ns}:${st.mode}:${data.len()}:${digest}")
+    let generation = if entry is .Some(e) { e.version_id.clone() } else { "" }
+    .Ok(WfsCurrent {
+        index, parent, data, digest, absent: false, mode: st.mode.to_u64() & 511,
+        dev: st.dev, inode: st.inode, modified_ns: st.modified.ns, generation, binding: wp_sha256_str(state),
+    })
+}
+
+priv fn wfs_root_directory(root: str, path: str) -> bool needs { std.sys.Fs } {
+    if path == "." { return ws_directory_present(root) == .Some(true) }
+    if !mcpwcp_valid_path(path, false) || mcpwcp_excluded(path) { return false }
+    let dir = root.clone()
+    for part in path.split("/") {
+        let entries = std.sys.Fs.list(dir) ?? return false
+        let found = for entry in entries {
+            if entry.name == part {
+                if !(entry.kind is .Dir) { return false }
+                break true
+            }
+        } else { false }
+        if !found { return false }
+        dir = std.path.join(dir, part)
+    }
+    true
+}
+
+priv fn mcpwf_valid_roots(root: str, read_roots: Vec<str>, write_roots: Vec<str>) -> bool needs { std.sys.Fs } {
+    let reads = mcpwf_canonical_roots(read_roots)
+    let writes = if write_roots.is_empty() { Vec.new<str>() } else { mcpwf_canonical_roots(write_roots) }
+    if reads.len() > 16 || writes.len() > 16 { return false }
+    for path in reads {
+        if !wfs_root_directory(root, path) { return false }
+    }
+    for path in writes {
+        if !mcpwf_in_roots(path, reads) || !wfs_root_directory(root, path) { return false }
+    }
+    true
+}
+
+priv fn wfs_registration(registry: str, wid: str, root: str, bucket: str) -> Option<str> needs { std.sys.Fs } {
+    let record = ws_registered_record(registry, wid) ?? return .None
+    if ws_field(record, "dir") != root || ws_field(record, "bucket") != bucket ||
+        validate_bucket_name(bucket).is_err() || (ws_u64(record, "authority_mask") & 1) == 0 { return .None }
+    .Some(move record)
+}
+
+priv fn wfs_open(registry: str, wid: str, record: str, recover: bool) -> Option<WfsEditor> needs { std.sys.Fs, std.sys.Random, std.os.Libc, ExclusiveRename } {
+    let lock = ws_lock_capture(registry, wid)
+    if lock < 0 { return .None }
+    defer unlock_dir(lock)
+    let root = ws_field(record, "root")
+    let bucket = ws_field(record, "bucket")
+    if wfs_registration(registry, wid, root, bucket) != .Some(record.clone()) || ws_limits(record, recover).is_err() || ws_read_index(root, true).is_none() { return .None }
+    let writable = (ws_u64(record, "authority_mask") & 2) != 0
+    if recover && !writable { return .None }
+    let .Some(found) = wfs_present(root) else { return .None }
+    let session = random_hex_32()
+    if !wfsb_lower_hex(session, 32) { return .None }
+    if !found && !writable {
+        // Pin only the root. Read authority cannot initialize a journal.
+        let st = std.sys.Fs.lstat(root) ?? return .None
+        let id = WfsIdentity { integrity: "", version: 1, workspace_id: wid.clone(), bucket: bucket.clone(),
+            journal_id: "", root_device: st.dev, root_inode: st.inode }
+        return .Some(WfsEditor { root, id, session, writable })
+    }
+    if !found && (recover || !wfs_initialize(root, wid, bucket)) { return .None }
+    let .Some(j) = wfs_scan(root, wid, bucket, "") else { return .None }
+    if !recover && j.pending.is_some() { return .None }
+    .Some(WfsEditor { root, id: j.id.clone(), session, writable, recover })
+}
+
+@derive(std.Json)
+priv struct WfsObservation {
+    session: str,
+    token: str,
+    path: str,
+    binding: str,
+    expires_ns: u64,
+}
+
+priv fn wfs_observation(registry: str, token: str) -> Option<WfsObservation> needs { std.sys.Fs } {
+    if !wfsb_lower_hex(token, 32) { return .None }
+    let .Some(text) = wfs_small(mcpwf_obs_path(registry, token)) else { return .None }
+    let obs = std.json.decode<WfsObservation>(text) ?? return .None
+    if obs.token != token { return .None }
+    .Some(move obs)
+}
+
+priv fn wfs_prune(registry: str, session: str, now: u64) -> u64 needs { std.sys.Fs } {
+    let dir = std.path.join(registry, "mcp-observations")
+    let .Some(present) = ws_directory_present(dir) else { return MCPWF_MAX_LIVE_OBSERVATIONS }
+    if !present { return 0 }
+    let files = std.sys.Fs.list(dir) ?? return MCPWF_MAX_LIVE_OBSERVATIONS
+    let live: u64 = 0
+    for file in files {
+        if file.name.len() != 37 || !file.name.ends_with(".json") { continue }
+        let token = file.name[0..32].clone()
+        let .Some(obs) = wfs_observation(registry, token) else { continue }
+        if obs.session != session { continue }
+        if obs.expires_ns <= now {
+            std.sys.Fs.remove(mcpwf_obs_path(registry, token)) ?? ()
+        } else { live += 1 }
+    }
+    live
+}
+
+priv fn wfs_close(registry: str, owner: Option<WfsEditor>) needs { std.sys.Fs } {
+    if owner is .Some(editor) { let _ = wfs_prune(registry, editor.session, std.u64.MAX) }
+}
+
+priv fn wfs_read_for_save(registry: str, editor: WfsEditor, path: str, maximum: i64, deadline: u64, id_raw: str) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let current = match wfs_current(editor, path, maximum.to_u64()) { .Ok(v) => v, .Err(code) => return mcpwf_error(code) }
+    if current.data.len() > (MCP_MAX_RESPONSE_BYTES / 4) * 3 { return mcpwf_error("response_too_large") }
+    let now = std.time.wall_ns().to_u64()
+    if wfs_prune(registry, editor.session, now) >= MCPWF_MAX_LIVE_OBSERVATIONS { return mcpwf_error("unavailable") }
+    let token = random_hex_32()
+    let expires = now + MCPWF_OBSERVATION_TTL_NS
+    let out = "{\"version\":1,\"outcome\":\"observed\",\"available\":true,\"path\":${json_string(path)},\"absent\":${current.absent},\"mode\":${current.mode}"
+    let encoded = std.enc.base64_str(current.data.view_of(), std.enc.Base64.Standard)
+    out.push(",\"data_base64\":${json_string(encoded)}")
+    if !current.absent {
+        out.push(",\"sha256\":\"${current.digest}\",\"modified\":${json_string(rfc3339_from_ns(current.modified_ns))}")
+        if current.generation != "" { out.push(",\"generation\":${json_string(current.generation)}") }
+    }
+    out.push(",\"observation_token\":\"${token}\",\"expires_at\":${json_string(rfc3339_from_ns(expires.to_i64()))}")
+    if mcp_bounded_tool(id_raw, "${out}}", .Success).is_none() { return mcpwf_error("response_too_large") }
+    if current.data.len() < MCPWF_OBSERVATION_TEXT_LIMIT && std.bytes.is_valid_utf8(current.data.view_of()) {
+        let text = std.json.encode(std.text.from_utf8_lossy(current.data.view_of()))
+        let text_field = ",\"text\":${text}"
+        if mcp_bounded_tool(id_raw, "${out}${text_field}}", .Success).is_some() { out.push(text_field) }
+    }
+    out.push("}")
+    if std.sys.Clock.now() >= deadline { return mcpwf_error("cancelled") }
+    let obs = WfsObservation { session: editor.session.clone(), token: token.clone(), path: path.clone(), binding: current.binding.clone(), expires_ns: expires }
+    let dir = std.os.DirFd.open_dir_nofollow(registry) ?? return mcpwf_error("unavailable")
+    defer std.os.DirFd.close_quiet(move dir)
+    if !wfsb_lower_hex(token, 32) || !wc_write_at(dir, ["mcp-observations", "${token}.json"], 0, 0o600, std.bytes.of_str(std.json.encode(obs))) {
+        return mcpwf_error("unavailable")
+    }
+    if std.sys.Clock.now() >= deadline {
+        std.sys.Fs.remove(mcpwf_obs_path(registry, token)) ?? ()
+        return mcpwf_error("cancelled")
+    }
+    out
+}

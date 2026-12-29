@@ -1,7 +1,7 @@
 import type { ChildProcess } from "node:child_process";
 import type { Readable } from "node:stream";
 
-import { takeCompleteRecords } from "./ready-framing.js";
+import { createReadyFramer } from "./ready-framing.js";
 import { parseReadyMessage, READY_PROTOCOL_VERSION, type StowReady, StowProtocolError } from "./ready.js";
 import { DEFAULT_REGION } from "./instance.js";
 import type { StowMode } from "./types.js";
@@ -49,10 +49,6 @@ export function parseReadyLine(line: string): ReadyLine | null {
  */
 
 const MAX_DIAGNOSTIC_BYTES = 64 * 1024;
-// A readiness record is a single JSON object. Anything larger than this without
-// a newline is a protocol violation, and is reported as one rather than being
-// silently truncated into invalid JSON.
-const MAX_READY_RECORD_BYTES = 256 * 1024;
 // How long to let a child report its own exit after the readiness pipe closes.
 // The pipe closing is a consequence of the exit, not an independent fault, and
 // the exit message names the cause.
@@ -61,6 +57,15 @@ const READY_END_GRACE_MS = 50;
 // Descriptor the server writes the versioned readiness object to. Index 3 is the
 // first entry after stdin, stdout, and stderr.
 export const READY_FD = 3;
+
+// A pipe error can arrive after the readiness result, including during shutdown.
+// Keep the error guard independent of the reader's buffers and child reference.
+function guardUntilClosed(pipe: Readable): void {
+  // destroy(error) can set closed before Node delivers the queued error.
+  const ignore = () => {};
+  pipe.on("error", ignore);
+  pipe.once("close", () => pipe.off("error", ignore));
+}
 
 function toReadyLine(message: StowReady): ReadyLine {
   return {
@@ -118,7 +123,7 @@ export async function waitForReady(
   return new Promise((resolve, reject) => {
     let stdoutBuffer = "";
     let stderrBuffer = "";
-    let readyBuffer = "";
+    const frameReady = createReadyFramer();
     let settled = false;
 
     const timer = setTimeout(() => {
@@ -135,10 +140,7 @@ export async function waitForReady(
     }, timeoutMs);
 
     const onError = (error: Error) => {
-      if (settled) {
-        cleanup();
-        return;
-      }
+      if (settled) return;
       settled = true;
       cleanup();
       reject(error);
@@ -153,12 +155,6 @@ export async function waitForReady(
       cleanup();
       reject(new StowProtocolError("cancelled", "cancelled while waiting for the server to become ready"));
     };
-
-    if (signal?.aborted) {
-      onAbort();
-      return;
-    }
-    signal?.addEventListener("abort", onAbort, { once: true });
 
     const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
       if (settled) {
@@ -183,45 +179,21 @@ export async function waitForReady(
       reject(error);
     };
 
-    // A JSON ready record is one line. A chunk boundary can fall anywhere, so
-    // only a newline-terminated record may be parsed. Parsing the trailing
-    // partial element is how a split record used to reach the JSON parser, and
-    // a syntax error there rejected nothing.
     const onReadyData = (chunk: Buffer) => {
-      if (settled) {
+      if (settled) return;
+      let message: StowReady;
+      try {
+        const record = frameReady(chunk);
+        if (record === undefined) return;
+        message = parseReadyMessage(record);
+      } catch (error) {
+        // Stream callback exceptions must reject the pending startup.
+        fail(error instanceof Error ? error : new Error(String(error)));
         return;
       }
-      readyBuffer += chunk.toString("utf8");
-      const framed = takeCompleteRecords(readyBuffer);
-      readyBuffer = framed.rest;
-      if (readyBuffer.length > MAX_READY_RECORD_BYTES) {
-        fail(
-          new StowProtocolError(
-            "protocol_mismatch",
-            `readiness record exceeded ${MAX_READY_RECORD_BYTES} bytes without a newline`,
-          ),
-        );
-        return;
-      }
-      for (const record of framed.records) {
-        if (record.trim().length === 0) {
-          continue;
-        }
-        let message: StowReady;
-        try {
-          message = parseReadyMessage(record);
-        } catch (error) {
-          // Reached from a stream callback, so a throw here would escape as an
-          // uncaught exception and leave the promise pending forever, because
-          // the timeout was already cleared.
-          fail(error instanceof Error ? error : new Error(String(error)));
-          return;
-        }
-        settled = true;
-        cleanup(false);
-        resolve({ line: toReadyLine(message), message });
-        return;
-      }
+      settled = true;
+      cleanup();
+      resolve({ line: toReadyLine(message), message });
     };
 
     // A readiness pipe that closes before a record arrives is a failure, not a
@@ -269,7 +241,7 @@ export async function waitForReady(
           return;
         }
         settled = true;
-        cleanup(false);
+        cleanup();
         resolve({ line: legacy, message: legacyMessage(legacy) });
         return;
       }
@@ -282,29 +254,32 @@ export async function waitForReady(
       stderrBuffer = (stderrBuffer + chunk.toString("utf8")).slice(-MAX_DIAGNOSTIC_BYTES);
     };
 
-    const cleanup = (removeOutput = true) => {
+    const cleanup = () => {
       clearTimeout(timer);
       if (endGraceTimer !== undefined) {
         clearTimeout(endGraceTimer);
       }
       signal?.removeEventListener("abort", onAbort);
-      if (removeOutput) {
-        child.stdout?.off("data", onStdout);
-        child.stderr?.off("data", onStderr);
-        readyStream?.off("data", onReadyData);
-        readyStream?.off("end", onReadyEnd);
-        readyStream?.off("error", onReadyError);
-      }
-      child.off("error", onError);
+      // Removing data listeners leaves the pipes flowing without retaining the reader.
+      child.stdout?.off("data", onStdout);
+      child.stderr?.off("data", onStderr);
+      readyStream?.off("data", onReadyData);
+      readyStream?.off("end", onReadyEnd);
+      readyStream?.off("error", onReadyError);
+      // A failed spawn has no PID; Node still emits its error on the next tick.
+      if (child.pid !== undefined) child.off("error", onError);
       child.off("exit", onExit);
     };
 
     child.stdout?.on("data", onStdout);
     child.stderr?.on("data", onStderr);
+    if (readyStream) guardUntilClosed(readyStream);
     readyStream?.on("data", onReadyData);
     readyStream?.on("end", onReadyEnd);
     readyStream?.on("error", onReadyError);
-    child.on("error", onError);
+    child.once("error", onError);
     child.on("exit", onExit);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) onAbort();
   });
 }

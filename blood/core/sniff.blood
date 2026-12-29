@@ -5,43 +5,21 @@ priv fn sniff_is_ws(b: u8) -> bool {
     b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8 || b == 32u8
 }
 
-priv fn sniff_exact(data: [u8], sig: [u8]) -> bool {
-    if data.len() < sig.len() { return false }
-    for i in 0..sig.len() {
-        if data[i] != sig[i] { return false }
-    }
-    true
-}
+priv const SNIFF_HTML_SIGNATURES: [str; 17] = [
+    "<!DOCTYPE HTML", "<HTML", "<HEAD", "<SCRIPT", "<IFRAME", "<H1", "<DIV",
+    "<FONT", "<TABLE", "<A", "<STYLE", "<TITLE", "<B", "<BODY", "<BR", "<P", "<!--",
+]
 
-priv fn sniff_masked(data: [u8], mask: [u8], pat: [u8]) -> bool {
-    if data.len() < pat.len() { return false }
-    for i in 0..pat.len() {
-        if (data[i] & mask[i]) != pat[i] { return false }
-    }
-    true
-}
-
-priv fn sniff_html_sig(data: [u8], first_non_ws: u64, sig: [u8]) -> bool {
-    if data.len() < first_non_ws + sig.len() + 1u64 { return false }
-    for i in 0..sig.len() {
-        let pattern: u8 = sig[i]
-        let db: u8 = data[first_non_ws + i]
-        if pattern >= 65u8 && pattern <= 90u8 {
-            db = db & 0xdfu8
+priv fn sniff_html(data: [u8]) -> bool {
+    if !data.starts_with(b"<") { return false }
+    for sig in SNIFF_HTML_SIGNATURES {
+        let end = sig.len()
+        if end >= data.len() { continue }
+        if (data[end] == ' ' || data[end] == '>') && std.bytes.eq_ignore_ascii_case(data, 0, end, sig) {
+            return true
         }
-        if pattern != db { return false }
     }
-    let next: u8 = data[first_non_ws + sig.len()]
-    next == 32u8 || next == 62u8
-}
-
-priv fn sniff_xml(data: [u8], first_non_ws: u64) -> bool {
-    if data.len() < first_non_ws + 5u64 { return false }
-    let p: [u8; 5] = [60u8, 63u8, 120u8, 109u8, 108u8]
-    for i in 0..5u64 {
-        if data[first_non_ws + i] != p[i] { return false }
-    }
-    true
+    false
 }
 
 priv fn sniff_mp4(data: [u8]) -> bool {
@@ -60,8 +38,8 @@ priv fn sniff_mp4(data: [u8]) -> bool {
     false
 }
 
-priv fn sniff_text(data: [u8], first_non_ws: u64) -> bool {
-    for i in first_non_ws..data.len() {
+priv fn sniff_text(data: [u8]) -> bool {
+    for i in 0..data.len() {
         let b: u8 = data[i]
         if b <= 8u8 || b == 11u8 || (b >= 14u8 && b <= 26u8) || (b >= 28u8 && b <= 31u8) {
             return false
@@ -78,58 +56,51 @@ pub fn detect_content_type(raw: [u8]) -> str {
     while first_non_ws < data.len() && sniff_is_ws(data[first_non_ws]) {
         first_non_ws += 1u64
     }
-    // Signatures are checked inline in the WHATWG order used by Go.
-    if sniff_html_sig(data, first_non_ws, [60u8, 33u8, 68u8, 79u8, 67u8, 84u8, 89u8, 80u8, 69u8, 32u8, 72u8, 84u8, 77u8, 76u8]) { return "text/html; charset=utf-8" }
-    if sniff_html_sig(data, first_non_ws, [60u8, 72u8, 84u8, 77u8, 76u8]) { return "text/html; charset=utf-8" }
-    if sniff_html_sig(data, first_non_ws, [60u8, 72u8, 69u8, 65u8, 68u8]) { return "text/html; charset=utf-8" }
-    if sniff_html_sig(data, first_non_ws, [60u8, 83u8, 67u8, 82u8, 73u8, 80u8, 84u8]) { return "text/html; charset=utf-8" }
-    if sniff_html_sig(data, first_non_ws, [60u8, 73u8, 70u8, 82u8, 65u8, 77u8, 69u8]) { return "text/html; charset=utf-8" }
-    if sniff_html_sig(data, first_non_ws, [60u8, 72u8, 49u8]) { return "text/html; charset=utf-8" }
-    if sniff_html_sig(data, first_non_ws, [60u8, 68u8, 73u8, 86u8]) { return "text/html; charset=utf-8" }
-    if sniff_html_sig(data, first_non_ws, [60u8, 70u8, 79u8, 78u8, 84u8]) { return "text/html; charset=utf-8" }
-    if sniff_html_sig(data, first_non_ws, [60u8, 84u8, 65u8, 66u8, 76u8, 69u8]) { return "text/html; charset=utf-8" }
-    if sniff_html_sig(data, first_non_ws, [60u8, 65u8]) { return "text/html; charset=utf-8" }
-    if sniff_html_sig(data, first_non_ws, [60u8, 83u8, 84u8, 89u8, 76u8, 69u8]) { return "text/html; charset=utf-8" }
-    if sniff_html_sig(data, first_non_ws, [60u8, 84u8, 73u8, 84u8, 76u8, 69u8]) { return "text/html; charset=utf-8" }
-    if sniff_html_sig(data, first_non_ws, [60u8, 66u8]) { return "text/html; charset=utf-8" }
-    if sniff_html_sig(data, first_non_ws, [60u8, 66u8, 79u8, 68u8, 89u8]) { return "text/html; charset=utf-8" }
-    if sniff_html_sig(data, first_non_ws, [60u8, 66u8, 82u8]) { return "text/html; charset=utf-8" }
-    if sniff_html_sig(data, first_non_ws, [60u8, 80u8]) { return "text/html; charset=utf-8" }
-    if sniff_html_sig(data, first_non_ws, [60u8, 33u8, 45u8, 45u8]) { return "text/html; charset=utf-8" }
-    if sniff_xml(data, first_non_ws) { return "text/xml; charset=utf-8" }
-    if sniff_exact(data, [37u8, 80u8, 68u8, 70u8, 45u8]) { return "application/pdf" }
-    if sniff_exact(data, [37u8, 33u8, 80u8, 83u8, 45u8, 65u8, 100u8, 111u8, 98u8, 101u8, 45u8]) { return "application/postscript" }
-    if data.len() >= 4u64 && data[0] == 0xfeu8 && data[1] == 0xffu8 { return "text/plain; charset=utf-16be" }
-    if data.len() >= 4u64 && data[0] == 0xffu8 && data[1] == 0xfeu8 { return "text/plain; charset=utf-16le" }
-    if data.len() >= 4u64 && data[0] == 0xefu8 && data[1] == 0xbbu8 && data[2] == 0xbfu8 { return "text/plain; charset=utf-8" }
-    if sniff_exact(data, [0u8, 0u8, 1u8, 0u8]) { return "image/x-icon" }
-    if sniff_exact(data, [0u8, 0u8, 2u8, 0u8]) { return "image/x-icon" }
-    if sniff_exact(data, [66u8, 77u8]) { return "image/bmp" }
-    if sniff_exact(data, [71u8, 73u8, 70u8, 56u8, 55u8, 97u8]) { return "image/gif" }
-    if sniff_exact(data, [71u8, 73u8, 70u8, 56u8, 57u8, 97u8]) { return "image/gif" }
-    if sniff_masked(data, [0xffu8, 0xffu8, 0xffu8, 0xffu8, 0u8, 0u8, 0u8, 0u8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8], [82u8, 73u8, 70u8, 70u8, 0u8, 0u8, 0u8, 0u8, 87u8, 69u8, 66u8, 80u8, 86u8, 80u8]) { return "image/webp" }
-    if sniff_exact(data, [0x89u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]) { return "image/png" }
-    if sniff_exact(data, [0xffu8, 0xd8u8, 0xffu8]) { return "image/jpeg" }
-    if sniff_masked(data, [0xffu8, 0xffu8, 0xffu8, 0xffu8, 0u8, 0u8, 0u8, 0u8, 0xffu8, 0xffu8, 0xffu8, 0xffu8], [70u8, 79u8, 82u8, 77u8, 0u8, 0u8, 0u8, 0u8, 65u8, 73u8, 70u8, 70u8]) { return "audio/aiff" }
-    if data.len() >= 3u64 && data[0] == 73u8 && data[1] == 68u8 && data[2] == 51u8 { return "audio/mpeg" }
-    if data.len() >= 5u64 && data[0] == 79u8 && data[1] == 103u8 && data[2] == 103u8 && data[3] == 83u8 && data[4] == 0u8 { return "application/ogg" }
-    if data.len() >= 8u64 && data[0] == 77u8 && data[1] == 84u8 && data[2] == 104u8 && data[3] == 100u8 && data[4] == 0u8 && data[5] == 0u8 && data[6] == 0u8 && data[7] == 6u8 { return "audio/midi" }
-    if sniff_masked(data, [0xffu8, 0xffu8, 0xffu8, 0xffu8, 0u8, 0u8, 0u8, 0u8, 0xffu8, 0xffu8, 0xffu8, 0xffu8], [82u8, 73u8, 70u8, 70u8, 0u8, 0u8, 0u8, 0u8, 65u8, 86u8, 73u8, 32u8]) { return "video/avi" }
-    if sniff_masked(data, [0xffu8, 0xffu8, 0xffu8, 0xffu8, 0u8, 0u8, 0u8, 0u8, 0xffu8, 0xffu8, 0xffu8, 0xffu8], [82u8, 73u8, 70u8, 70u8, 0u8, 0u8, 0u8, 0u8, 87u8, 65u8, 86u8, 69u8]) { return "audio/wave" }
+    // Only HTML and XML skip leading whitespace.
+    let trimmed: [u8] = data[first_non_ws..data.len()]
+    if sniff_html(trimmed) { return "text/html; charset=utf-8" }
+    if trimmed.starts_with(b"<?xml") { return "text/xml; charset=utf-8" }
+    if data.starts_with(b"%PDF-") { return "application/pdf" }
+    if data.starts_with(b"%!PS-Adobe-") { return "application/postscript" }
+    if data.len() >= 4u64 {
+        if data.starts_with(b"\xfe\xff") { return "text/plain; charset=utf-16be" }
+        if data.starts_with(b"\xff\xfe") { return "text/plain; charset=utf-16le" }
+        if data.starts_with(b"\xef\xbb\xbf") { return "text/plain; charset=utf-8" }
+    }
+    if data.starts_with(b"\x00\x00\x01\x00") || data.starts_with(b"\x00\x00\x02\x00") { return "image/x-icon" }
+    if data.starts_with(b"BM") { return "image/bmp" }
+    if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") { return "image/gif" }
+
+    // RIFF and FORM store a four-byte size before the format identifier.
+    if data.len() >= 12u64 {
+        let format: [u8] = data[8..data.len()]
+        if data.starts_with(b"RIFF") {
+            if format.starts_with(b"WEBPVP") { return "image/webp" }
+            if format.starts_with(b"AVI ") { return "video/avi" }
+            if format.starts_with(b"WAVE") { return "audio/wave" }
+        }
+        if data.starts_with(b"FORM") && format.starts_with(b"AIFF") { return "audio/aiff" }
+    }
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") { return "image/png" }
+    if data.starts_with(b"\xff\xd8\xff") { return "image/jpeg" }
+    if data.starts_with(b"ID3") { return "audio/mpeg" }
+    if data.starts_with(b"OggS\x00") { return "application/ogg" }
+    if data.starts_with(b"MThd\x00\x00\x00\x06") { return "audio/midi" }
     if sniff_mp4(data) { return "video/mp4" }
-    if sniff_exact(data, [26u8, 69u8, 223u8, 163u8]) { return "video/webm" }
+    if data.starts_with(b"\x1aE\xdf\xa3") { return "video/webm" }
     if sniff_eot_font(data) { return "application/vnd.ms-fontobject" }
-    if sniff_exact(data, [0u8, 1u8, 0u8, 0u8]) { return "font/ttf" }
-    if sniff_exact(data, [79u8, 84u8, 84u8, 79u8]) { return "font/otf" }
-    if sniff_exact(data, [116u8, 116u8, 99u8, 102u8]) { return "font/collection" }
-    if sniff_exact(data, [119u8, 79u8, 70u8, 70u8]) { return "font/woff" }
-    if sniff_exact(data, [119u8, 79u8, 70u8, 50u8]) { return "font/woff2" }
-    if sniff_exact(data, [31u8, 139u8, 8u8]) { return "application/x-gzip" }
-    if sniff_exact(data, [80u8, 75u8, 3u8, 4u8]) { return "application/zip" }
-    if sniff_exact(data, [82u8, 97u8, 114u8, 33u8, 26u8, 7u8, 0u8]) { return "application/x-rar-compressed" }
-    if sniff_exact(data, [82u8, 97u8, 114u8, 33u8, 26u8, 7u8, 1u8, 0u8]) { return "application/x-rar-compressed" }
-    if sniff_exact(data, [0u8, 97u8, 115u8, 109u8]) { return "application/wasm" }
-    if sniff_text(data, first_non_ws) { return "text/plain; charset=utf-8" }
+    if data.starts_with(b"\x00\x01\x00\x00") { return "font/ttf" }
+    if data.starts_with(b"OTTO") { return "font/otf" }
+    if data.starts_with(b"ttcf") { return "font/collection" }
+    if data.starts_with(b"wOFF") { return "font/woff" }
+    if data.starts_with(b"wOF2") { return "font/woff2" }
+    if data.starts_with(b"\x1f\x8b\x08") { return "application/x-gzip" }
+    if data.starts_with(b"PK\x03\x04") { return "application/zip" }
+    if data.starts_with(b"Rar!\x1a\x07\x00") || data.starts_with(b"Rar!\x1a\x07\x01\x00") {
+        return "application/x-rar-compressed"
+    }
+    if data.starts_with(b"\x00asm") { return "application/wasm" }
+    if sniff_text(trimmed) { return "text/plain; charset=utf-8" }
     "application/octet-stream"
 }
 

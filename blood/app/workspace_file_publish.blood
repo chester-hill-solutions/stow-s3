@@ -1,0 +1,207 @@
+/// Publication under the workspace session and capture locks.
+namespace stow_blood;
+
+priv struct WfsEditor {
+    root: str,
+    id: WfsIdentity,
+    session: str,
+    writable: bool,
+    recover: bool = false,
+}
+
+priv fn wfs_same_root(dir: std.os.DirFd, id: WfsIdentity) -> bool needs { std.os.Libc } {
+    let raw = dir.borrow().fstat() ?? return false
+    let st = std.sys.stat_meta(raw)
+    st.dev == id.root_device && st.inode == id.root_inode
+}
+
+/// The final cancellation hook can change either side of a replacement.
+/// Resolve through pinned parents and treat only ENOENT at the leaf as absent.
+priv fn wfs_target(dir: std.os.DirFd, parts: Vec<str>, i: u64) -> Option<(std.sys.FileId, str)> needs { std.os.Libc } {
+    if i + 1 < parts.len() {
+        let child = dir.open_dir_at_nofollow(parts[i]) ?? return .None
+        defer std.os.DirFd.close_quiet(move child)
+        return wfs_target(child, parts, i + 1)
+    }
+    let parent = std.sys.stat_meta(dir.borrow().fstat() ?? return .None).file_id() ?? return .None
+    let raw = try { dir.fstatat(parts[i], std.os.AT_SYMLINK_NOFOLLOW)? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.ENOENT { return .Some((parent, "")) }
+            return .None
+        },
+    }
+    let stamp = body_stamp(std.sys.stat_meta(raw))
+    if stamp == "" { return .None }
+    .Some((parent, stamp))
+}
+
+priv fn wfs_stage(editor: WfsEditor, rel: str, data: [u8], mode: u32, exclusive: bool, cancelled: () -> bool) -> Result<(), str> needs { std.os.Libc, std.sys.Random, ExclusiveRename } {
+    let root = std.os.DirFd.open_dir_nofollow(editor.root) ?? return .Err("unknown")
+    defer std.os.DirFd.close_quiet(move root)
+    if !wfs_same_root(root, editor.id) { return .Err("unknown") }
+    let stage = root.open_dir_at_nofollow(".stow") ?? return .Err("unknown")
+    defer std.os.DirFd.close_quiet(move stage)
+    let parts = rel.split("/")
+    let target = wfs_target(root, parts, 0) ?? return .Err("unknown")
+    let nonce = random_hex_32()
+    if nonce.len() != 32 { return .Err("unknown") }
+    let temp = ".save-${nonce}"
+    let leaf = wc_create_leaf(stage, temp, mode, data) ?? return .Err("unknown")
+    let .Some(expected) = leaf.stat.file_id() else {
+        let _ = wc_close_leaf(move leaf)
+        return .Err("unknown")
+    }
+    let changed = std.cell.Cell.new<bool>(false)
+    let result = ws_install(stage, temp, expected, root, parts, 0, exclusive || target.1 == "") {
+        if cancelled() { return true }
+        let same = match wfs_target(root, parts, 0) { .Some(now) => now == target, .None => false }
+        changed.set(!same || !wc_matches_leaf(stage, temp, leaf))
+        changed.get()
+    }
+    if result is .Err(code) {
+        if code != "published" {
+            wc_discard_leaf(stage, temp, move leaf)
+            if code == "cancelled" && !changed.get() { return .Err("cancelled") }
+            return .Err("unknown")
+        }
+    }
+    // Never reclaim the old name after rename, even if a fence failed.
+    let closed = wc_close_leaf(move leaf)
+    if !closed || result.is_err() { return .Err("unknown") }
+    .Ok(())
+}
+
+priv fn wfs_write(editor: WfsEditor, rel: str, data: [u8], mode: u32, exclusive: bool = false) -> bool needs { std.os.Libc, std.sys.Random, ExclusiveRename } {
+    let result = wfs_stage(editor, rel, data, mode, exclusive) { false }
+    result.is_ok()
+}
+
+priv fn wfs_initialize(root: str, wid: str, bucket: str) -> bool needs { std.sys.Fs, std.sys.Random, std.os.Libc, ExclusiveRename } {
+    let st = std.sys.Fs.lstat(root) ?? return false
+    let id = WfsIdentity { integrity: "", version: 1, workspace_id: wid.clone(), bucket: bucket.clone(),
+        journal_id: random_hex_32(), root_device: st.dev, root_inode: st.inode }
+    if !wfsb_lower_hex(id.journal_id, 32) { return false }
+    id.integrity = wfs_digest("identity", std.json.encode(id))
+    let dir = std.os.DirFd.open_dir_nofollow(root) ?? return false
+    defer std.os.DirFd.close_quiet(move dir)
+    if !wfs_same_root(dir, id) { return false }
+    let meta = dir.open_dir_at_nofollow(".stow") ?? return false
+    defer std.os.DirFd.close_quiet(move meta)
+    let name = ".journal-${id.journal_id}"
+    meta.mkdir_at_bytes(std.bytes.of_str(name), 0o700) ?? return false
+    let stage = meta.open_dir_at_nofollow(name) ?? return false
+    defer std.os.DirFd.close_quiet(move stage)
+    let path = std.path.join(std.path.join(root, ".stow"), name)
+    let leaf = wc_create_leaf(stage, "identity.json", 0o600, std.bytes.of_str(std.json.encode(id))) ?? {
+        wc_remove_dir(meta, name, stage)
+        return false
+    }
+    if !directory_matches(meta, stage, name, path) || !wc_exact_count(path, 1) ||
+        !wc_matches_leaf(stage, "identity.json", leaf) || !publish_new_entry(meta, name, meta, "file-saves") {
+        wc_discard_leaf(stage, "identity.json", move leaf)
+        wc_remove_dir(meta, name, stage)
+        return false
+    }
+    let closed = wc_close_leaf(move leaf)
+    meta.sync() ?? return false
+    closed && directory_matches(meta, stage, "file-saves", wfs_marker(root))
+}
+
+priv fn wfs_pending(editor: WfsEditor, r: WfsRecord, exclusive: bool, cancelled: () -> bool) -> Result<(), str> needs { std.sys.Random, std.os.Libc, ExclusiveRename } {
+    if !wfs_record_ok(r, editor.id) { return .Err("unknown") }
+    let doc = wfs_encode(r.clone())
+    if doc.len() > WFS_RECORD_LIMIT { return .Err("unknown") }
+    wfs_stage(editor, ".stow/file-saves/pending.json", std.bytes.of_str(doc), 0o600, exclusive, cancelled)
+}
+
+priv fn wfs_update_pending(editor: WfsEditor, r: WfsRecord) -> bool needs { std.sys.Random, std.os.Libc, ExclusiveRename } {
+    let result = wfs_pending(editor, r, false) { false }
+    result.is_ok()
+}
+
+priv fn wfs_plan(id: WfsIdentity, path: str, key: str, basis: str, data: [u8], current: WfsCurrent) -> Option<WfsRecord> needs { std.sys.Random } {
+    let pre = wfs_entry(current.index, id.bucket, path)
+    let entry = WsIndexEntry {
+        form: "natural", size: data.len(), etag: etag_for(data), version_id: random_hex_32(),
+        content_type: detect_content_type(data), metadata: .None, checksum_algorithm: "", checksum_value: "",
+        multipart: .None, digest: "", content_etag: "", modified: WFS_ZERO,
+    }
+    if pre is .Some(old) {
+        if old.form != "natural" { return .None }
+        if !current.absent {
+            entry.content_type = old.content_type.clone()
+            entry.metadata = old.metadata.clone()
+            entry.checksum_algorithm = old.checksum_algorithm.clone()
+            if old.checksum_algorithm != "" {
+                let .Ok(value) = compute_checksum(old.checksum_algorithm, data) else { return .None }
+                entry.checksum_value = value
+            }
+        }
+    }
+    let digest = sha256_hex(data)
+    .Some(WfsRecord {
+        integrity: "", version: 1, workspace_id: id.workspace_id.clone(), bucket: id.bucket.clone(), journal_id: id.journal_id.clone(),
+        request_key: key.clone(), path: path.clone(), meaning: wfs_meaning(id, path, key, basis, digest, data.len()), phase: "prepared",
+        basis_token_digest: basis.clone(), replace: if basis == "" { .Some(true) } else { .None },
+        pre_file_absent: current.absent, pre_entry_indexed: pre.is_some(), pre_entry: pre, planned_entry: entry,
+        payload_digest: digest, payload_size: data.len(), mode: if current.absent { 0o644 } else { current.mode },
+        published: .None, meta: .None,
+    })
+}
+
+priv fn wfs_quota(root: str, limits: WsLimits, index: WsIndex, bucket: str, path: str, size: u64) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let .Some(uploads) = ws_s3_load_uploads(root) else { return false }
+    if uploads.len() > limits.multipart { return false }
+    let usage = quota_target(bucket, path, .Some(size))
+    quota_stage(mut usage, uploads)
+    ws_count_objects(root, bucket, index, mut usage) && !quota_exceeds(usage, limits.bytes, limits.objects)
+}
+
+// Only the live writer may advance or retire its pending record.
+priv fn wfs_poll_pending(path: str, cancelled: () -> bool) -> Option<bool> needs { std.sys.Fs } {
+    let owner = snapshot_stamp(path)
+    if owner == "" { return .None }
+    let stopped = cancelled()
+    if snapshot_stamp(path) != owner { return .None }
+    .Some(stopped)
+}
+
+priv fn wfs_publish(editor: WfsEditor, journal: WfsJournal, move r: WfsRecord, current: WfsCurrent, data: [u8], cancelled: () -> bool) -> str needs { std.sys.Fs, std.sys.Random, std.os.Libc, ExclusiveRename } {
+    if !editor.writable { return mcpwf_error("unavailable") }
+    let .Some(reserve) = wfs_reservation(r.clone()) else { return mcpwf_error("retention_full") }
+    if journal.count >= WFS_COUNT || reserve > WFS_BYTES - journal.bytes { return mcpwf_error("retention_full") }
+    if cancelled() { return mcpwf_error("cancelled") }
+    if wfs_pending(editor, r, true, cancelled) is .Err(code) {
+        if code == "cancelled" { return mcpwf_error("cancelled") }
+        return wfs_unknown("unknown")
+    }
+    let pending = "${wfs_marker(editor.root)}/pending.json"
+    let prepared = wfs_poll_pending(pending, cancelled) ?? return wfs_unknown("unknown")
+    if prepared { return wfs_finish(editor, move r, false) }
+    r.phase = "publishing"
+    if !wfs_update_pending(editor, r) { return wfs_unknown("unknown") }
+    let .Ok(before) = wfs_current(editor, r.path, current.data.len()) else { return wfs_unknown("unknown") }
+    if before.binding != current.binding { return wfs_unknown("unknown") }
+    let owner = snapshot_stamp(pending)
+    if owner == "" { return wfs_unknown("unknown") }
+    let result = wfs_stage(editor, r.path, data, r.mode.to_u32(), current.absent) {
+        cancelled() || snapshot_stamp(pending) != owner
+    }
+    if result is .Err(code) {
+        if code != "cancelled" || snapshot_stamp(pending) != owner { return wfs_unknown("unknown") }
+        // Only the live writer knows rename was never called. Restore prepared
+        // before sealing the abort so a retained pending record still matches.
+        r.phase = "prepared"
+        if !wfs_update_pending(editor, r) { return wfs_unknown("unknown") }
+        return wfs_finish(editor, move r, false)
+    }
+    // After rename, preserve proof even when the deadline has elapsed.
+    let .Some(proof) = wfs_prove(editor, r) else { return wfs_unknown("unknown") }
+    r.phase = "published"
+    r.planned_entry.modified = wfs_seconds(proof.modified_ns)
+    r.published = .Some(move proof)
+    if !wfs_update_pending(editor, r) { return wfs_unknown("unknown") }
+    let published = wfs_poll_pending(pending, cancelled) ?? return wfs_unknown("unknown")
+    if published { return wfs_unknown("cancelled") }
+    wfs_finish(editor, move r, false)
+}

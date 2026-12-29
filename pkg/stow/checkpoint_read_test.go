@@ -383,11 +383,15 @@ func TestCheckpointHashStopsAtManifestSizePlusOne(t *testing.T) {
 }
 
 func TestCheckpointHashCancellationDiscardsCapturedWindow(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	reader := &cancelAfterRead{reader: bytes.NewReader(bytes.Repeat([]byte("x"), 200_000)), cancel: cancel, cancelAfter: 2}
-	data, _, _, err := hashCheckpointPayload(ctx, reader, 65_536, 32, 200_000)
-	if !errors.Is(err, context.Canceled) || data != nil {
-		t.Fatalf("cancelled payload returned %d bytes and error %v", len(data), err)
+	const size = 200_000
+	for _, call := range []int{2, 5} { // Second block and final EOF probe.
+		ctx, cancel := context.WithCancel(t.Context())
+		reader := &cancelAfterRead{reader: bytes.NewReader(bytes.Repeat([]byte("x"), size)), cancel: cancel, cancelAfter: call}
+		data, digest, n, err := hashCheckpointPayload(ctx, reader, 65_536, 32, size)
+		cancel()
+		if !errors.Is(err, context.Canceled) || data != nil || digest != "" || n != 0 {
+			t.Fatalf("cancel at read %d returned %d bytes, size %d and error %v", call, len(data), n, err)
+		}
 	}
 }
 
@@ -400,9 +404,7 @@ type cancelAfterRead struct {
 
 func (r *cancelAfterRead) Read(buffer []byte) (int, error) {
 	count, err := r.reader.Read(buffer)
-	if count > 0 {
-		r.reads++
-	}
+	r.reads++
 	if r.reads == r.cancelAfter {
 		r.cancel()
 	}

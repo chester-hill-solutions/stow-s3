@@ -1,0 +1,168 @@
+/// Multipart paths participate in the same commit and recovery as objects.
+/// An upload ID alone never authorizes deleting a file or a directory.
+namespace stow_blood;
+
+/// A repaired part can have a new modification time. Only its previously
+/// recorded file identity, length and full digest permit that specific repair.
+/// A different inode with identical data remains ineligible for retirement.
+priv fn confirm_retirement(path: str, mut file: RetiringBody) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) ?? return false
+    let owner = body_stamp(st)
+    if owner == "" || file.owner == "" || st.len != file.size { return false }
+    if file.owner == owner { return true }
+    let id = body_identity(st)
+    if file.name.part.is_none() || !file.owner.starts_with("${id}:${st.len}:") ||
+        !matches_body(path, file.size, file.digest) || snapshot_stamp(path) != owner { return false }
+    file.owner = move owner
+    true
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct PartFolder {
+    upload: str,
+    identity: str,
+    retiring: bool,
+}
+
+priv fn part_name(id: str, number: u64) -> str { "${id}.${number}" }
+
+/// The journal keeps its original string encoding. Decode the path once,
+/// before any recovery work, and carry the part identity with the raw key.
+priv struct StorageName {
+    raw: str,
+    part: Option<(str, u64)> = .None,
+}
+
+priv fn storage_name(move raw: str) -> Option<StorageName> {
+    if valid_body_name(raw) { return .Some(StorageName { raw }) }
+    if raw.len() < 34 || raw.len() > 38 || !raw.is_char_boundary(32) || raw.byte(32) != 46 { return .None }
+    let id = raw[0..32].clone()
+    if validate_upload_id(id).is_err() { return .None }
+    let number = std.num.parse_u64(raw[33..raw.len()]) ?? return .None
+    if number == 0 || number > 10000 || raw != part_name(id, number) { return .None }
+    .Some(StorageName { raw, part: .Some((id, number)) })
+}
+
+impl std.Json for StorageName {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x.raw) }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let raw: str = std.Json.from_json_at(bytes, mut at, depth)?
+        if storage_name(move raw) is .Some(name) { return name }
+        let offset = start
+        fail std.json.Bad { at: start, field: .None, expected: "storage name", found: std.json.lex(bytes, mut offset) }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "storage name", found: .End }
+    }
+}
+
+priv fn canonical_path(dir: str, name: StorageName) -> str {
+    if name.part is .Some((id, number)) { return part_path(dir, id, number) }
+    std.path.join(bodies_dir(dir), name.raw)
+}
+
+/// Historical empty parts can represent the entire payload in metadata.
+priv fn descriptor_only(size: u64, owner: str, digest: str) -> bool {
+    size == 0 && owner == "" && digest == ""
+}
+
+priv fn remember_part(mut s: StoreState, bi: u64, ui: u64, pi: u64) {
+    if s.kind != "filesystem" { return }
+    let upload: view UploadEntry = s.buckets[bi].uploads[ui]
+    let part: view PartEntry = upload.parts[pi]
+    let name = part_name(upload.upload_id, part.part_number)
+    let .Some(proof) = std.SecureMap.remove(mut s.part_owners, name) else { return }
+    s.retiring.push(RetiringBody { name: StorageName { raw: name, part: .Some((upload.upload_id.clone(), part.part_number)) }, owner: proof.owner, digest: proof.digest, size: part.size })
+}
+
+/// The absence of an owner entry identifies a new empty part as well as a
+/// replacement with empty data. An empty *owner* denotes a legacy descriptor.
+priv fn incoming_part(s: StoreState, name: str, part: PartEntry) -> bool {
+    !part.data.is_empty() || (part.size == 0 && !s.part_owners.contains(name))
+}
+
+/// A replacement cannot adopt a directory merely because its name matches
+/// the upload. Retiring bodies undergo their own ownership checks.
+priv fn owned_part_folder(s: StoreState, id: str, retired: Set<str>) -> bool needs { std.sys.Fs } {
+    let .Some((bi, ui)) = find_upload_loc(s, id) else { return false }
+    for part in s.buckets[bi].uploads[ui].parts {
+        let name = part_name(id, part.part_number)
+        if retired.contains(name) { return true }
+        let .Some(proof) = s.part_owners.get_view(name) else { continue }
+        if proof.owner != "" && snapshot_stamp(part_path(s.dir, id, part.part_number)) == proof.owner { return true }
+    }
+    false
+}
+
+priv fn folder_plan(s: StoreState, plan: BodyPlan, descriptors: Set<str>) -> Result<Vec<PartFolder>, StoreError> needs { std.sys.Fs } {
+    let folders: Vec<PartFolder> = []
+    let uploads = Set.new<str>()
+    let retired = Set.new<str>()
+    for file in plan.incoming {
+        if file.name.part is .Some((id, _)) { let _ = uploads.insert(id.clone()) }
+    }
+    for file in plan.retiring {
+        if file.name.part is .Some((id, _)) {
+            let _ = uploads.insert(id.clone())
+            let _ = retired.insert(file.name.raw.clone())
+        }
+    }
+    for id in s.retired_uploads {
+        if uploads.contains(id) { continue }
+        if store_entry_exists(parts_dir(s.dir, id))? { return .Err(publication_error()) }
+    }
+    for id in uploads.items_view() {
+        let dir = parts_dir(s.dir, id)
+        let removing = s.retired_uploads.contains(id)
+        let identity = dir_identity(dir)
+        if identity == "" && (removing || store_entry_exists(dir)?) { return .Err(publication_error()) }
+        if !removing && identity != "" && descriptors.contains(id) && !owned_part_folder(s, id, retired) { return .Err(publication_error()) }
+        if removing {
+            // No unknown entries may disappear behind a retired upload ID.
+            let list = std.sys.Fs.list_lossless(dir) ?? return .Err(publication_error())
+            if !list.invalid.is_empty() { return .Err(publication_error()) }
+            for file in list.entries {
+                if !(file.kind is .File) || !file.name.ends_with(".bin") { return .Err(publication_error()) }
+                let n = file.name[0..file.name.len() - 4]
+                if !retired.contains("${id}.${n}") { return .Err(publication_error()) }
+            }
+        }
+        folders.push(PartFolder { upload: id.clone(), identity, retiring: removing })
+    }
+    .Ok(move folders)
+}
+
+priv fn folder_matches(dir: str, folder: PartFolder) -> bool needs { std.sys.Fs } {
+    let path = parts_dir(dir, folder.upload)
+    if !(store_entry_exists(path).ok() ?? return false) { return folder.retiring || folder.identity == "" }
+    let identity = dir_identity(path)
+    identity != "" && (folder.identity == identity || (folder.identity == "" && !folder.retiring))
+}
+
+priv fn prepare_folders(dir: str, plan: BodyPlan) -> bool needs { std.sys.Fs } {
+    for folder in plan.folders {
+        if !folder_matches(dir, folder) { return false }
+        if folder.identity == "" {
+            if ensure_store_directory(parts_dir(dir, folder.upload), std.path.join(dir, "parts")).is_err() { return false }
+        }
+    }
+    true
+}
+
+priv fn finish_folders(dir: str, plan: BodyPlan) -> bool needs { std.sys.Fs } {
+    for folder in plan.folders {
+        if !folder_matches(dir, folder) { return false }
+        let path = parts_dir(dir, folder.upload)
+        if !(store_entry_exists(path).ok() ?? return false) { continue }
+        if !sync_store_dir(path) { return false }
+        // remove refuses nonempty directories. A late unrelated file keeps
+        // the directory and the journal pending for manual reconciliation.
+        if folder.retiring { std.sys.Fs.remove(path) ?? return false }
+    }
+    plan.folders.is_empty() || sync_store_dir(std.path.join(dir, "parts"))
+}

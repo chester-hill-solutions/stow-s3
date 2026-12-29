@@ -37,8 +37,10 @@ test("the go list covers every Go source root in the repository", () => {
 
 // The size list also covers TypeScript and Python, and the client packages are
 // where a generated-looking file tends to be large.
-test("the size list covers the client packages", () => {
+test("the size list covers the native app and client packages", () => {
   for (const root of [
+    "blood",
+    "extensions/stow",
     "wasm",
     "scripts",
     "packages/stow-s3/src",

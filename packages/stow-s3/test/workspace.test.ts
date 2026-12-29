@@ -41,7 +41,7 @@ describe("workspace CLI adapter", () => {
     const handoffPath = join(directory, "handoff.json");
     const manifestPath = join(directory, "task.json");
     const prior = process.env.STOW_BIN;
-    process.env.STOW_BIN = join(process.cwd(), "../../bin/stow-s3");
+    process.env.STOW_BIN = prior ?? join(process.cwd(), "../../bin/stow-s3");
     try {
       const inputPath = join(directory, "seed.txt");
       await writeFile(inputPath, "seed");

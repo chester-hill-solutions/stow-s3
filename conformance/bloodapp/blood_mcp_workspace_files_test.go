@@ -41,6 +41,19 @@ func bloodMCPExpireObservation(t *testing.T, registry, token string) {
 	}
 }
 
+// A rejected save must leave both the target and the next save's request key untouched.
+func checkClosedSaveSchema(t *testing.T, session *bloodMCPSession, key, original string) {
+	t.Helper()
+	for _, field := range []string{"if_match", "bucket"} {
+		result := bloodMCPRawCall(t, session, "stow_workspace_file_save", map[string]any{
+			"path": "docs/note.txt", "text": "bad", "replace": true, "request_key": key, field: "wrong",
+		})
+		bloodCheck(t, result.IsError && strings.Contains(toolResultText(result), "invalid"), "accepted %s: %s", field, toolResultText(result))
+	}
+	view := bloodMCPCallTool(t, session, "stow_workspace_file_read_for_save", map[string]any{"path": "docs/note.txt"})
+	bloodCheck(t, view["text"] == original, "rejected save changed target: %+v", view)
+}
+
 func TestBloodMCPWorkspaceFileObservationLifecycle(t *testing.T) {
 	fixture := startBloodWorkspaceMCPFixture(t, "--workspace-files", "--workspace-edit", "--read-root", "docs", "--write-root", "docs", "--coordination", "host_quiesced")
 	defer fixture.process.close(t)
@@ -59,6 +72,7 @@ func TestBloodMCPWorkspaceFileObservationLifecycle(t *testing.T) {
 	observed := bloodMCPCallTool(t, process, "stow_workspace_file_read_for_save", map[string]any{"path": "docs/note.txt"})
 	token, _ := observed["observation_token"].(string)
 	bloodCheck(t, observed["text"] == "before" && token != "" && observed["expires_at"] != nil && observed["modified"] != nil, "observation=%+v", observed)
+	checkClosedSaveSchema(t, process, "lifecycle-save", "before")
 	save := bloodMCPCallTool(t, process, "stow_workspace_file_save", map[string]any{"path": "docs/note.txt", "text": "after", "request_key": "lifecycle-save", "observation_token": token})
 	bloodCheck(t, save["outcome"] == "committed", "save=%+v", save)
 	conflict := bloodMCPRawCall(t, process, "stow_workspace_file_save", map[string]any{"path": "docs/note.txt", "text": "stale", "request_key": "lifecycle-second", "observation_token": token})

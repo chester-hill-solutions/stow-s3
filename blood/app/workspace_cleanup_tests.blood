@@ -1,0 +1,106 @@
+namespace stow_blood;
+
+priv fn ws_cleanup_fixture(registry: str, root: str, id: str) -> str needs { std.sys.Fs } {
+    let created = "2026-01-01T00:00:00Z"
+    assert ws_write_stow_identity(root, id, "workspace", created, 0, true)
+    ws_record_json_full(id, root, root, "workspace", registry, created, created, 0, 100, 10, 0, 0, true, 1279)
+}
+
+test "workspace cleanup preflights checkpoint registrations before destroy and prune" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-cleanup-checkpoint-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = std.r#test.TempDir.path(temp)
+        let registry = "${base}/registry"
+        let root = "${base}/owner"
+        let record = ws_cleanup_fixture(registry, root, "workspace")
+        assert ws_register_new(registry, "workspace", record, 0, std.sys.Fs.lstat(root)?).is_ok()
+        {
+            let dest = wc_stage_checkpoint(registry, WC_TEST_ID)?
+            defer wc_finish(move dest)
+            assert wc_write_checkpoint(dest, "files/sub/note", b"payload")
+            assert wc_publish_capture(dest, wc_test_manifest(), "", "").is_ok()
+        }
+        let checkpoint = wc_cp_dir(registry, WC_TEST_ID)
+        let child = "${checkpoint}/child"
+        let nested = ws_cleanup_fixture(registry, child, "child")
+        let .Err(refusal) = ws_register_new(registry, "child", nested, 0, std.sys.Fs.lstat(child)?) else { assert false; return }
+        assert refusal.contains("reserved")
+        // Simulate a registration published by an earlier release.
+        std.sys.write_text(ws_record_path(registry, "child"), nested)?
+        std.sys.write_text("${child}/keep", "child data")?
+        let .Some(owner) = ws_candidate(registry, "workspace", 0) else { assert false; return }
+        let .Err(destroy) = ws_remove_registered_workspace(registry, owner, .Destroy) else { assert false; return }
+        assert destroy.contains("overlapping")
+        assert ws_registered_record(registry, "workspace").is_some()
+        std.os.rename(root, "${base}/moved")?
+        let .Some(gone) = ws_candidate(registry, "workspace", 0) else { assert false; return }
+        let .Err(prune) = ws_remove_registered_workspace(registry, gone, .Prune) else { assert false; return }
+        assert prune.contains("overlapping")
+        assert std.sys.Fs.read_text("${child}/keep")? == "child data"
+        assert std.sys.Fs.read_text(ws_record_path(registry, "workspace"))? == record
+        std.sys.Fs.remove(ws_record_path(registry, "child"))?
+        // Deregistering the child does not transfer ownership of its bytes.
+        std.os.rename(child, "${base}/rescued")?
+        assert ws_remove_registered_workspace(registry, gone, .Prune).is_ok()
+        assert !std.sys.Fs.exists(checkpoint)?
+    }
+}
+
+test "workspace cleanup preserves a registration that took the last slot during prepare" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.os.Libc } {
+        let temp = std.r#test.TempDir.with_prefix("stow-cleanup-prepare-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = std.r#test.TempDir.path(temp)
+        let registry = "${base}/registry"
+        let root = "${base}/provisional"
+        let child = "${root}/child"
+        let record = ws_cleanup_fixture(registry, root, "parent")
+        let initial = std.sys.Fs.lstat(root)?
+        let nested = ws_cleanup_fixture(registry, child, "child")
+        assert ws_register_new(registry, "child", nested, 1, std.sys.Fs.lstat(child)?).is_ok()
+        let .Err(refusal) = ws_register_new(registry, "parent", record, 1, initial) else { assert false; return }
+        assert refusal.contains("bound")
+        // The same interleaving must be refused even without a capacity limit.
+        let .Err(overlap) = ws_register_new(registry, "parent", record, 0, initial) else { assert false; return }
+        assert overlap.contains("overlapping")
+        assert !std.sys.Fs.exists(ws_record_path(registry, "parent"))?
+        ws_cleanup_prepare(registry, root, initial)
+        assert ws_registered_record(registry, "child") == .Some(nested)
+        std.sys.Fs.remove(ws_record_path(registry, "child"))?
+        ws_cleanup_prepare(registry, root, initial)
+        assert !std.sys.Fs.exists(root)?
+    }
+}
+
+test "workspace cleanup refuses a reused retirement directory and unverified manifest" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-cleanup-reuse-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let registry = std.r#test.TempDir.path(temp)
+        let root = "${registry}/ordinary.json"
+        let record = ws_cleanup_fixture(registry, root, "workspace")
+        assert ws_register_new(registry, "workspace", record, 0, std.sys.Fs.lstat(root)?).is_ok()
+        {
+            let dest = wc_stage_checkpoint(registry, WC_TEST_ID)?
+            defer wc_finish(move dest)
+            assert wc_write_checkpoint(dest, "files/sub/note", b"payload")
+            assert wc_publish_capture(dest, wc_test_manifest(), "", "").is_ok()
+        }
+        let path = wc_cp_dir(registry, WC_TEST_ID)
+        let retired = wc_cp_dir(registry, ws_retired_name("workspace", WC_TEST_ID, std.sys.Fs.lstat(path)?))
+        let .Some(owner) = ws_candidate(registry, "workspace", 0) else { assert false; return }
+        std.sys.Fs.make_dir_all(retired)?
+        assert ws_remove_registered_workspace(registry, owner, .Destroy).is_err()
+        assert ws_registration_identity(owner.record) == owner.root
+        assert std.sys.Fs.read_text("${path}/files/sub/note")? == "payload"
+        std.os.rename(retired, "${registry}/other")?
+        let .Ok(ids) = ws_registry_ids(registry) else { assert false; return }
+        assert ids.len() == 1 && ids[0] == "workspace"
+        std.os.rename(path, retired)?
+        std.sys.Fs.remove("${retired}/manifest.json")?
+        assert ws_remove_registered_workspace(registry, owner, .Destroy).is_err()
+        assert std.sys.Fs.read_text("${retired}/files/sub/note")? == "payload"
+        assert std.sys.Fs.read_text(ws_record_path(registry, "workspace"))? == record
+    }
+}

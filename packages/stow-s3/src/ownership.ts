@@ -1,22 +1,20 @@
-import { rm, stat } from "node:fs/promises";
+import { lstat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, resolve, sep } from "node:path";
+import { resolve, sep } from "node:path";
 
 /**
  * The file a stow server writes into a data directory it has initialized.
  *
- * Duplicated in internal/storage/fs/owner.go, which is the writer. If the two
- * drift, every reset would silently refuse, so scripts/check-version.mjs fails
- * when they do.
+ * Retained for older callers. Initialization does not prove exclusive ownership.
  */
 export const STOW_OWNER_MARKER = ".stow-owner";
 
-/** A directory stow did not create is never deleted on a caller's behalf. */
+/** The requested reset could not prove the path was unused. */
 export class StowOwnershipError extends Error {
   readonly code = "ownership";
 
   constructor(readonly dataDir: string, reason: string) {
-    super(`refusing to delete ${dataDir}: ${reason}`);
+    super(`refusing to reset ${dataDir}: ${reason}`);
     this.name = "StowOwnershipError";
   }
 }
@@ -38,13 +36,8 @@ function isAncestorOrSelf(candidate: string, protectedDir: string): boolean {
 }
 
 /**
- * Reject paths whose deletion would destroy a developer's own work even if a
- * marker somehow existed there.
- *
- * The ownership marker is the primary defense and this is the backstop: it costs
- * nothing, and it is the layer that still holds when a marker has been copied,
- * a gitignore has hidden the real contents, or a caller has guessed a path
- * another stow process once used.
+ * Check the resolved path spelling against home and the working directory.
+ * This check cannot detect aliases or determine who is using the directory.
  */
 function assertNotProtectedPath(dataDir: string): void {
   const target = resolve(dataDir);
@@ -52,48 +45,28 @@ function assertNotProtectedPath(dataDir: string): void {
   if (isAncestorOrSelf(target, home)) {
     throw new StowOwnershipError(
       dataDir,
-      "it is your home directory or an ancestor of it. Pass a subdirectory stow created.",
+      "it is your home directory or an ancestor of it. Choose a fresh data directory.",
     );
   }
   if (isAncestorOrSelf(target, process.cwd())) {
     throw new StowOwnershipError(
       dataDir,
-      "it is the current working directory or an ancestor of it. Pass a subdirectory stow created.",
+      "it is the current working directory or an ancestor of it. Choose a fresh data directory.",
     );
-  }
-}
-
-async function exists(path: string): Promise<boolean> {
-  try {
-    await stat(path);
-    return true;
-  } catch {
-    return false;
   }
 }
 
 /**
- * Delete a stow data directory that stow created, and nothing else.
- *
- * A directory that does not exist is already in the requested state, so that is
- * not an error. A directory that exists without the ownership marker is
- * refused: there is no evidence stow put it there, and a recursive delete is
- * not a recoverable mistake.
+ * Require an absent data directory without deleting any files.
+ * Existing stores, empty directories and links all require a new path.
  */
 export async function resetOwnedData(dataDir: string): Promise<void> {
   assertNotProtectedPath(dataDir);
-
-  const target = resolve(dataDir);
-  if (!(await exists(target))) {
-    return;
+  try {
+    await lstat(dataDir);
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return;
+    throw new StowOwnershipError(dataDir, "could not verify that the path is absent");
   }
-  if (!(await exists(join(target, STOW_OWNER_MARKER)))) {
-    throw new StowOwnershipError(
-      dataDir,
-      `it has no ${STOW_OWNER_MARKER} marker, so stow did not create it. ` +
-        "Delete it yourself if that is what you want.",
-    );
-  }
-
-  await rm(target, { recursive: true, force: true });
+  throw new StowOwnershipError(dataDir, "the path already exists. Choose a fresh data directory.");
 }

@@ -98,7 +98,6 @@ jobs:
             runner: macos-15
             platform_tag: macosx_15_0_x86_64
             blood_target: x86_64-apple-darwin
-            blood_version: "0.0.23"
           - os: darwin
             arch: arm64
             runner: macos-15
@@ -109,9 +108,6 @@ jobs:
 
       - name: Set up Blood
         uses: ./.github/actions/setup-blood
-        with:
-          # Only Intel macOS needs the stat ABI fix in anomalyco/blood#4582.
-          version: ${{ matrix.blood_version || '0.0.22' }}
 
       - name: Build
         env:

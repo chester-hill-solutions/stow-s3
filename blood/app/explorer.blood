@@ -1,0 +1,173 @@
+/// Local, read-only Explorer. The browser supplies resource identifiers, never
+/// filesystem paths, tool names, or arbitrary JSON-RPC requests.
+namespace stow_blood;
+
+priv const EXPLORER_USAGE: str = "usage: stow-s3 ui [--port N] [--registry-dir DIR | --object-dir DIR --bucket NAME]\nOpen the printed private link in a local browser. Stop with Ctrl+C.\n"
+
+priv fn explorer_history(registry: str, wid: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    let dir = std.path.join(registry, "checkpoints")
+    let entries = std.sys.Fs.list(dir) ?? {
+        if std.sys.Fs.exists(dir) ?? true { return .None }
+        return .Some("{\"items\":[],\"partial\":false}")
+    }
+    let items: Vec<str> = []
+    let partial = false
+    let scanned: u64 = 0
+    for entry in entries {
+        if !wca_valid_id(entry.name) { continue }
+        if scanned >= 1000 { partial = true; break }
+        scanned += 1
+        let .Ok(manifest) = wc_load_manifest(registry, entry.name) else { partial = true; continue }
+        if manifest.workspace_id != wid { continue }
+        let created = json_string(manifest.created)
+        let id = json_string(manifest.id)
+        let parent = json_string(manifest.parent_id)
+        items.push("{\"id\":${id},\"parent_id\":${parent},\"created\":${created},\"files\":${manifest.files.len()},\"objects\":${manifest.objects.len()},\"bytes\":${manifest.bytes}}")
+    }
+    .Some("{\"items\":[${std.text.join(items, ",")}],\"partial\":${json_bool(partial)}}")
+}
+
+priv fn explorer_read_message(uri: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/read\",\"params\":{\"uri\":${json_string(uri)}}}"
+}
+
+priv fn explorer_bucket(config: McpObjectConfig, op: str, args: std.json.Cursor) -> Option<str> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if op == "catalog" { return .Some("{\"bucket\":${json_string(config.bucket)},\"results\":[]}") }
+    let message = if op == "objects" {
+        let prefix = json_string(mcp_arg_str(args, "prefix"))
+        let cursor = json_string(mcp_arg_str(args, "cursor"))
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"stow_browser\",\"arguments\":{\"prefix\":${prefix},\"cursor\":${cursor}}}}"
+    } else {
+        let uri = mcp_arg_str(args, "uri")
+        if op != "read" || !uri.starts_with("stow://objects/") { return .None }
+        explorer_read_message(uri)
+    }
+    let observations = mcp_observations_empty()
+    mcp_http_object_exchange(config, mut observations, std.bytes.of_str(message))
+}
+
+priv fn explorer_query(registry: str, bucket: Option<McpObjectConfig>, body: [u8]) -> Option<str> needs { ExclusiveRename, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
+    let args = std.json.Cursor.new(body)
+    let op = mcp_arg_str(args, "op")
+    if bucket is .Some(config) { return explorer_bucket(config, op, args) }
+    if op == "catalog" { return .Some(ws_list_json(registry, "")) }
+    let wid = mcp_arg_str(args, "workspace")
+    if !wca_valid_workspace_id(wid) { return .None }
+    let reader = ws_lock_reader_shared(registry, wid)
+    if reader < 0 { return .None }
+    defer unlock_dir(reader)
+    let .Some(record) = ws_read_text(ws_record_path(registry, wid)) else { return .None }
+    if ws_field(record, "id") != wid { return .None }
+    if op == "history" { return explorer_history(registry, wid) }
+    if op == "diff" {
+        return mcpwc_tool_call(registry, wid, 0, 0, 65536, 0, "stow_checkpoint_diff", args)
+    }
+    if op != "read" { return .None }
+    let uri = mcp_arg_str(args, "uri")
+    if !uri.starts_with("stow://workspaces/${wid}/") { return .None }
+    let cp = mcp_arg_str(args, "checkpoint")
+    if cp != "" && !wca_valid_id(cp) { return .None }
+    let lock = if cp == "" { -1i32 } else { ws_lock_checkpoint_shared(registry, cp) }
+    if cp != "" && lock < 0 { return .None }
+    defer unlock_dir(lock)
+    let saved = if cp == "" { mcpwcp_inactive() } else {
+        let .Ok(cfg) = mcpwcp_prepare(registry, wid, cp, []) else { return .None }
+        cfg
+    }
+    let message = explorer_read_message(uri)
+    let profile = McpWorkspaceProfileConfig {
+        edit: false, files: true, browser: false, resources_only: true, export_root: "", adopt_root: "",
+        max_bytes: 0, max_files: 0, max_file_bytes: 65536, timeout_ns: 10_000_000_000,
+        read_roots: [], write_roots: [], cp: saved.clone(), owner: .None,
+    }
+    let delivery: Option<McpSavedDelivery> = .None
+    let response = mcpw_handle_body(registry, wid, profile, std.bytes.of_str(message), false, mut delivery)
+    if mcp_reader_late(saved, delivery) is .Some(error) { return .Some(error) }
+    response
+}
+
+priv fn explorer_response(req: http.Request, host: str, token: str, registry: str, bucket: Option<McpObjectConfig>) -> http.Response needs { ExclusiveRename, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
+    if (http.Request.header(req, "Host") ?? "") != host { return http.Response.status(403) }
+    let path = std.text.from_utf8_lossy(http.Request.path(req))
+    if path == "/" && req.head.method is .Get {
+        let .Some(html) = browser_unpack(EXPLORER_HTML_GZ_B64) else { return http.Response.status(500) }
+        return http.Response.text(200, html).with_content_type("text/html; charset=utf-8")
+            .with_header("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; connect-src 'self'; img-src data:; style-src 'unsafe-inline'; script-src 'sha256-${EXPLORER_SCRIPT_SHA}'")
+    }
+    if path != "/read" || !(req.head.method is .Post) { return http.Response.status(404) }
+    if (http.Request.header(req, "Origin") ?? "") != "http://${host}" || !mcp_http_authorized(req, token) {
+        return http.Response.status(403)
+    }
+    let .Some(result) = explorer_query(registry, bucket, http.Request.body_bytes(req)) else { return http.Response.status(404) }
+    json_response(200, move result)
+}
+
+priv layer ExplorerHttp(host: str, token: str, registry: str, bucket: Option<McpObjectConfig>): http.App needs { ExclusiveRename, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/", 1)?
+        b.add(http.Method.Post, "/read", 2)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        explorer_response(req, host, token, registry, bucket)
+            .with_header("Cache-Control", "no-store")
+            .with_header("X-Content-Type-Options", "nosniff")
+            .with_header("Referrer-Policy", "no-referrer")
+    }
+}
+
+priv fn explorer_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let .Some(info) = site_stat(path) else { return false }
+    info.kind is std.sys.FileKind.Dir
+}
+
+priv fn run_explorer(args: Vec<str>) -> u8 needs { ExclusiveRename, std.tasks.Tasks, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.os.Libc } {
+    let i: u64 = 1
+    let options = Map.new<str, str>()
+    while i < args.len() {
+        let key = args[i]
+        if key == "--help" { print_out(EXPLORER_USAGE); return 0 }
+        if (key != "--registry-dir" && key != "--object-dir" && key != "--bucket" && key != "--port")
+            || options.contains(key) || i + 1 >= args.len() || args[i + 1] == "" || args[i + 1].starts_with("--") {
+            std.sys.Stdio.eprintln(EXPLORER_USAGE)
+            return 1
+        }
+        options.insert(key.clone(), args[i + 1].clone())
+        i += 2
+    }
+    let port = std.num.parse_u64(options.get("--port") ?? "7420") ?? 65536u64
+    let dir = options.get("--object-dir") ?? ""
+    let name = options.get("--bucket") ?? ""
+    if port > 65535 || (dir == "") != (name == "") || (dir != "" && (options.contains("--registry-dir") || validate_bucket_name(name).is_err() || !explorer_is_dir(dir))) {
+        std.sys.Stdio.eprintln(EXPLORER_USAGE)
+        return 1
+    }
+    let registry = ws_registry_dir(options.get("--registry-dir") ?? "", "")
+    if options.contains("--registry-dir") && !explorer_is_dir(registry) {
+        std.sys.Stdio.eprintln("ui: registry directory unavailable")
+        return 1
+    }
+    let lock = if dir == "" { -1i32 } else { lock_dir(dir) }
+    if dir != "" && lock < 0 { std.sys.Stdio.eprintln("ui: object store is busy"); return 1 }
+    defer unlock_dir(lock)
+    let bucket: Option<McpObjectConfig> = if dir == "" { .None } else {
+        let .Ok(store) = Store.open_filesystem(dir) else { std.sys.Stdio.eprintln("ui: object store unavailable"); return 1 }
+        if store.head_bucket(name).is_err() { std.sys.Stdio.eprintln("ui: bucket unavailable"); return 1 }
+        .Some(McpObjectConfig { dir, bucket: name, max_bytes: 0, max_objects: 0, max_object_bytes: 65536, max_observations: 0, create_bucket: false, read_only: true, browser: true })
+    }
+    let token = random_credentials_key(32)
+    if token.len() != 64 { std.sys.Stdio.eprintln("ui: could not create access token"); return 1 }
+    let addr: u32 = 2130706433
+    let listener = http.listen_on(addr, port.to_u16()) ?? { std.sys.Stdio.eprintln("ui: cannot listen on 127.0.0.1:${port}"); return 1 }
+    defer std.sys.Net.close_quiet(move listener)
+    let actual = std.sys.Net.local_port(listener) ?? return 1
+    let host = "127.0.0.1:${actual}"
+    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) ?? return 1
+    defer std.sys.SignalWatcher.close(move watcher) ?? ()
+    let settings = http.ServeOptions { addr, config: http.Config { max_body: 16384 }, max_conns: 0, tick_ms: .None, drain_ms: 5000 }
+    print_out("Stow Explorer · private link: http://${host}/#token=${token}\n")
+    provide { ExplorerHttp(host, token, registry, bucket) } {
+        http.serve_on_signals(listener, watcher, settings, |_ms: u64| -> http.TickAction { .Continue }) ?? { std.sys.Stdio.eprintln("ui: server error"); return 1 }
+    }
+    0
+}

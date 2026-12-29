@@ -54,6 +54,13 @@ and caller identity; a fixed bucket selector is not a general resource ACL syste
 The MCP SDK negotiates the JSON-RPC protocol.
 This adapter does not add a WASM protocol or a separate object model.
 
+With `--browser`, the server also offers `stow_browser` and
+`stow_object_mentions`. Their output schemas describe successful pages. On a
+refusal, check `isError` and read the JSON error from the text content. The
+server omits `structuredContent` for these refusals so schema-validating clients
+can read the error. Guarded save and resolution tools keep their structured
+results, including the outcome on failure.
+
 ## Read, save and resolution
 
 The object profile exposes read-for-save, keyed save, save resolution, observation

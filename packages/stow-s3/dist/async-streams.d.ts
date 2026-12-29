@@ -15,11 +15,19 @@ export interface AsyncOperationInvoker {
 }
 export declare class EmbeddedStreamOperations {
     private readonly invoke;
-    constructor(invoke: AsyncOperationInvoker);
+    private readonly handle;
+    private readonly cancellableAcquisitions;
+    private releases;
+    private recovering;
+    constructor(invoke: AsyncOperationInvoker, handle: number, cancellableAcquisitions?: boolean);
+    retire(): void;
+    private recover;
+    private acquire;
     put(bucket: string, key: string, source: Uint8Array | AsyncIterable<Uint8Array>, options: EmbeddedStreamPutOptions): Promise<EmbeddedObject>;
     openRead(bucket: string, key: string, options?: {
         signal?: AbortSignal;
     }): Promise<EmbeddedObjectStream>;
+    private abortWriter;
     private cleanup;
 }
 //# sourceMappingURL=async-streams.d.ts.map

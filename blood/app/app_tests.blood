@@ -16,25 +16,23 @@ priv fn put_default() -> PutOptions {
     }
 }
 
-priv fn test_request(method: u32, bucket: str, key: str) -> S3Request {
+priv fn test_request(op: S3Op, bucket: str, key: str) -> S3Request {
     S3Request {
         delete_keys: [],
-        method,
-        path: "/${bucket.clone()}/${key.clone()}",
+        route: S3Route { op },
         query: "",
         bucket: bucket.clone(),
         key: key.clone(),
-        content_type: "",
-        copy_source: "",
+        content_type: DEFAULT_CONTENT_TYPE.clone(),
+        source: S3Copy {},
         conditions: CopyOptions.default(),
         checksum_algorithm: "",
         checksum_value: "",
         checksum_type: "",
         range_header: "",
         metadata: Vec.new<MetaPair>(),
-        metadata_directive: "",
         content_md5: "",
-        body: Vec.new<u8>(),
+        body: PutPayload.new([]),
     }
 }
 
@@ -86,6 +84,29 @@ test "cache invalidation cancels only the matching in-flight prefetch" {
     }
 }
 
+test "serve flags inherit environment limits and read-only overrides live writes" {
+    provide { std.sys.Env.Test, std.sys.Random.Fixed } {
+        std.sys.Env.TestControl.set("STOW_MODE", " runthrough ")
+        std.sys.Env.TestControl.set("STOW_ALLOW_LIVE_WRITES", "yes")
+        std.sys.Env.TestControl.set("STOW_CACHE_MAX_BYTES", "33")
+        std.sys.Env.TestControl.set("STOW_CACHE_MAX_OBJECTS", "4")
+        std.sys.Env.TestControl.set("STOW_CACHE_TTL", "2s")
+        let options = parse_serve_options([
+            "serve", "--port=0", "--mode=local", "--mode=auto", "--upstream-watch",
+            "--cache-max-bytes=-1", "--cache-max-objects=0", "--cache-ttl=-1ns",
+            "--read-only", "--allow-live-writes", "--access-key=fixture", "--secret-key=fixture",
+        ])?
+        assert options.mode == "run-through" && options.upstream_watch
+        assert !options.allow_live_writes && options.read_only
+        assert options.cache.max_bytes == 33 && options.cache.max_objects == 0
+        assert options.cache.ttl_ns == 2_000_000_000
+        assert options.port == 0 && options.host == "127.0.0.1"
+        assert options.max_request_bytes == 8_388_608 && options.max_concurrent_requests == 16
+        assert options.upstream_watch_interval_ns == 30_000_000_000
+        assert options.signing_region == "us-east-1" && options.ready_fd == -1
+    }
+}
+
 test "CLI durations share positive, fractional and overflow rules" {
     assert parse_duration_ns("1h30m.25s", -1) == 5_400_250_000_000i64
     assert parse_duration_ns("1.25ms500us", -1) == 1_750_000i64
@@ -116,41 +137,161 @@ test "s3 helpers" {
 }
 
 test "s3 app handles the object lifecycle" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+    provide { CallerOwnedReplies, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
         let s = Store.shared(Store.open_memory())
         let config = StowAppConfig.default()
-        let create: S3Request = test_request(METHOD_PUT, "app-bucket", "")
-        assert dispatch_local(s, config, move create, "").status == 200u16
+        let create: S3Request = test_request(.CreateBucket, "app-bucket", "")
+        assert dispatch_local(s, config, move create).status == 200u16
 
-        let put: S3Request = test_request(METHOD_PUT, "app-bucket", "hello.txt")
-        put.body.push_bytes(std.bytes.of_str("hello"))
+        let put: S3Request = test_request(.PutObject, "app-bucket", "hello.txt")
+        put.body = PutPayload.new(std.bytes.of_str("hello"))
         put.content_type = "text/plain"
-        assert dispatch_local(s, config, move put, "").status == 200u16
+        assert dispatch_local(s, config, move put).status == 200u16
 
-        let get: S3Request = test_request(METHOD_GET, "app-bucket", "hello.txt")
-        let got: http.Response = dispatch_local(s, config, move get, "")
+        let get: S3Request = test_request(.GetObject, "app-bucket", "hello.txt")
+        let got: http.Response = dispatch_local(s, config, move get)
         assert got.status == 200u16
         assert response_text(got) == "hello"
 
-        let head: S3Request = test_request(METHOD_HEAD, "app-bucket", "hello.txt")
-        let headed: http.Response = dispatch_local(s, config, move head, "")
+        let head: S3Request = test_request(.HeadObject, "app-bucket", "hello.txt")
+        let headed: http.Response = dispatch_local(s, config, move head)
         assert headed.status == 200u16
         assert http.Body.len(headed.body) == 5u64
 
-        let list: S3Request = test_request(METHOD_GET, "app-bucket", "")
+        let list: S3Request = test_request(.ListObjects, "app-bucket", "")
         list.query = "list-type=2"
-        let listed: http.Response = dispatch_local(s, config, move list, "")
+        let listed: http.Response = dispatch_local(s, config, move list)
         assert listed.status == 200u16
         assert response_text(listed).contains("<Key>hello.txt</Key>")
 
-        let del: S3Request = test_request(METHOD_DELETE, "app-bucket", "hello.txt")
-        assert dispatch_local(s, config, move del, "").status == 204u16
+        let del: S3Request = test_request(.DeleteObject, "app-bucket", "hello.txt")
+        assert dispatch_local(s, config, move del).status == 204u16
 
-        let missing: S3Request = test_request(METHOD_GET, "app-bucket", "hello.txt")
-        assert dispatch_local(s, config, move missing, "").status == 404u16
+        let missing: S3Request = test_request(.GetObject, "app-bucket", "hello.txt")
+        assert dispatch_local(s, config, move missing).status == 404u16
         std.sync.Shared.release_mutex(move s)
     }
 }
+
+/// Sign locally, then parse wire bytes so repeated fields survive decoding.
+priv fn signed_s3(method: http.Method, query: Vec<(str, str)>, body: str, claims: Vec<(str, str)>) -> Result<S3Request, http.Response> needs { std.sys.Clock } {
+    let cfg = UpstreamConfig.disabled()
+    cfg.endpoint = "https://localhost"
+    cfg.access_key = "test"
+    cfg.secret_key = "test-secret"
+    let creds = Credentials { access_key: cfg.access_key.clone(), secret_key: cfg.secret_key.clone(), signing_region: cfg.signing_region.clone() }
+    let spec = sign_upstream_request_extra(cfg, method, "bucket", "key", query, std.bytes.of_str(body), claims)
+    let target = spec.url[cfg.endpoint.len()..spec.url.len()]
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("${http.method_name(method)} ${target} HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${body.len()}\r\n")
+    for pair in spec.headers {
+        // SigV4 joins repeated values with commas; Authorization has its own grammar.
+        if pair.0.starts_with("x-amz-checksum-") {
+            for value in pair.1.split(",") { rx.push_str("${pair.0}: ${value}\r\n") }
+        } else {
+            rx.push_str("${pair.0}: ${pair.1}\r\n")
+        }
+    }
+    rx.push_str("\r\n")
+    rx.push_str(body)
+    let scan: u64 = 0
+    let req = match http.next_request(rx.view_of(), mut scan, 65536) {
+        .Whole { req: wire } => http.Request.from_wire(wire, move rx),
+        _ => return .Err(http.Response.empty(500)),
+    }
+    decode_s3(req, creds, .PathOnly, "", "/bucket/key")
+}
+
+priv fn checksum_exchange(state: std.sync.Shared<std.sync.Mutex<StoreState>>, method: http.Method, query: Vec<(str, str)>, body: str, claims: Vec<(str, str)>) -> http.Response needs { DownloadWindow, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    match signed_s3(method, query, body, claims) {
+        .Err(resp) => resp,
+        .Ok(info) => dispatch_local(state, StowAppConfig.default(), move info),
+    }
+}
+
+test "signed S3 checksum conflicts preserve the object and allow multipart retry" {
+    provide { CallerOwnedReplies, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let s = Store.shared(Store.open_memory())
+        assert dispatch_local(s, StowAppConfig.default(), test_request(.CreateBucket, "bucket", "")).status == 200
+        assert checksum_exchange(s, .Put, [], "before", []).status == 200
+        let alg = ("x-amz-checksum-algorithm", "CRC32")
+        let full = ("x-amz-checksum-type", "FULL_OBJECT")
+        // The upstream signer omits empty query values.
+        let started = checksum_exchange(s, .Post, [("uploads", "1")], "", [alg.clone()])
+        assert started.status == 200
+        let fields = response_text(started).split("<UploadId>")
+        assert fields.len() == 2
+        let id = fields[1].split("</UploadId>")[0].clone()
+        let finish: Vec<(str, str)> = [("uploadId", id.clone())]
+        let part: Vec<(str, str)> = [("partNumber", "1"), ("uploadId", id)]
+        assert checksum_exchange(s, .Put, part, "hello", []).status == 200
+        let crc = ("x-amz-checksum-crc32", "NhCmhg==")
+        let sha = ("x-amz-checksum-sha256", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+        let etag = etag_for(b"hello")
+        let xml = "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>${etag}</ETag></Part></CompleteMultipartUpload>"
+        let bad = checksum_exchange(s, .Post, finish, xml, [alg.clone(), full.clone(), ("x-amz-checksum-crc32", "AAAAAA==")])
+        assert bad.status == 400 && response_text(bad).contains("<Code>BadDigest</Code>")
+        assert checksum_exchange(s, .Post, finish, xml, [alg.clone(), full.clone(), sha.clone()]).status == 400
+        assert checksum_exchange(s, .Post, finish, xml, [crc.clone(), sha.clone()]).status == 400
+        assert checksum_exchange(s, .Put, part, "hello", [crc.clone(), sha]).status == 400
+        assert response_text(checksum_exchange(s, .Get, [], "", [])) == "before"
+        for claim in [
+            "<ChecksumCRC32>AAAAAA==</ChecksumCRC32>",
+            "<ChecksumCRC32/>",
+            "<ChecksumBogus>NhCmhg==</ChecksumBogus>",
+            "<ChecksumCRC32>NhCmhg==</ChecksumCRC32><ChecksumCRC32>NhCmhg==</ChecksumCRC32>",
+        ] {
+            let invalid = xml.replace("</Part>", "${claim}</Part>")
+            assert checksum_exchange(s, .Post, finish, invalid, []).status == 400
+        }
+        assert response_text(checksum_exchange(s, .Get, [], "", [])) == "before"
+        let checked = xml.replace("</Part>", "<ChecksumCRC32>NhCmhg==</ChecksumCRC32></Part>")
+        assert checksum_exchange(s, .Post, finish, checked, [alg, full, crc]).status == 200
+        assert response_text(checksum_exchange(s, .Get, [], "", [])) == "hello"
+        std.sync.Shared.release_mutex(move s)
+    }
+}
+
+test "signed S3 checksum duplicate and empty fields fail before mutation" {
+    provide { CallerOwnedReplies, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let s = Store.shared(Store.open_memory())
+        assert dispatch_local(s, StowAppConfig.default(), test_request(.CreateBucket, "bucket", "")).status == 200
+        let alg = ("x-amz-checksum-algorithm", "CRC32")
+        let sdk = ("x-amz-sdk-checksum-algorithm", "SHA256")
+        let crc = ("x-amz-checksum-crc32", "NhCmhg==")
+        assert checksum_exchange(s, .Put, [], "hello", [alg.clone(), sdk, crc.clone()]).status == 400
+        for value in ["NhCmhg==,NhCmhg==", "NhCmhg==,", ",NhCmhg=="] {
+            assert checksum_exchange(s, .Put, [], "hello", [("x-amz-checksum-crc32", value.clone())]).status == 400
+        }
+        assert checksum_exchange(s, .Get, [], "", []).status == 404
+        let uploads: Vec<(str, str)> = [("uploads", "1")]
+        assert checksum_exchange(s, .Post, uploads, "", [("x-amz-checksum-algorithm", "CRC32,CRC32")]).status == 400
+        assert checksum_exchange(s, .Post, uploads, "", [alg, ("x-amz-checksum-type", "FULL_OBJECT,")]).status == 400
+        assert checksum_exchange(s, .Put, [], "hello", [crc]).status == 200
+        std.sync.Shared.release_mutex(move s)
+    }
+}
+
+test "signed S3 refuses inapplicable checksum claims before reserving an upload or copying" {
+    provide { CallerOwnedReplies, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let s = Store.shared(Store.open_memory())
+        assert dispatch_local(s, StowAppConfig.default(), test_request(.CreateBucket, "bucket", "")).status == 200
+        let uploads: Vec<(str, str)> = [("uploads", "1")]
+        let crc = ("x-amz-checksum-crc32", "NhCmhg==")
+        let alg = ("x-amz-checksum-algorithm", "CRC32")
+        assert checksum_exchange(s, .Post, uploads, "", [alg.clone(), ("x-amz-checksum-type", "COMPOSITE")]).status == 501
+        assert checksum_exchange(s, .Post, uploads, "", [crc.clone()]).status == 400
+        assert checksum_exchange(s, .Post, uploads, "", [("x-amz-sdk-checksum-algorithm", "BOGUS")]).status == 400
+        assert s.with_mutex(|mut state: StoreState| -> u64 { state.upload_bucket.len() }) == 0
+        let copy = ("x-amz-copy-source", "/bucket/source")
+        assert checksum_exchange(s, .Put, [], "", [copy.clone(), crc]).status == 501
+        assert checksum_exchange(s, .Put, [], "", [copy, alg]).status == 501
+        assert checksum_exchange(s, .Put, [], "hello", [("x-amz-checksum-mode", "ENABLED")]).status == 400
+        assert checksum_exchange(s, .Get, [], "", []).status == 404
+        std.sync.Shared.release_mutex(move s)
+    }
+}
+
 test "cors origin policy and preflight" {
     assert origin_allowed(Vec.new<str>(), "http://localhost:5173")
     assert origin_allowed(Vec.new<str>(), "https://127.0.0.1:8080")
@@ -204,41 +345,52 @@ test "admin routes report local state" {
         assert missing.status == 400u16
         let unknown: http.Response = handle_stow_admin(config, s, CacheSnapshot.empty(), METHOD_GET, "/_stow/nope", "")
         assert unknown.status == 404u16
+        // Inspect must still expose the recovery outbox without exposing
+        // a speculative local inventory.
+        s.reopen_required = true
+        let blocked = handle_stow_admin(config, s, CacheSnapshot.empty(), METHOD_GET, "/_stow/inspect", "")
+        let body = response_text(blocked)
+        assert blocked.status == 200 && body.contains("\"recovery_required\":true")
+        assert body.contains("\"buckets\":null") && body.contains("\"multipart_uploads\":null")
+        assert body.contains("\"outbox_prepared\":[]") && !body.contains("admin-bucket")
+        for route in ["/_stow/status", "/_stow/metrics"] {
+            assert handle_stow_admin(config, s, CacheSnapshot.empty(), METHOD_GET, route, "").status == 503
+        }
     }
 }
 
 test "PUT preserves quota, digest, bucket and precondition error order" {
-    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+    provide { CallerOwnedReplies, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
         let s = Store.shared(Store.open_memory())
         let config = StowAppConfig.default()
         config.max_bytes = 5
-        let create = test_request(METHOD_PUT, "app-bucket", "")
-        assert dispatch_local(s, config, move create, "").status == 200
+        let create = test_request(.CreateBucket, "app-bucket", "")
+        assert dispatch_local(s, config, move create).status == 200
 
         // A quota rejection takes precedence even when both digests are bad.
-        let put = test_request(METHOD_PUT, "app-bucket", "hello")
-        put.body = std.bytes.of_str("hello!")
+        let put = test_request(.PutObject, "app-bucket", "hello")
+        put.body = PutPayload.new(std.bytes.of_str("hello!"))
         put.content_md5 = "invalid!"
         put.checksum_algorithm = "CRC32"
         put.checksum_value = "AAAAAA=="
-        assert dispatch_local(s, config, put.clone(), "").status == 507
-        put.body = std.bytes.of_str("hello")
-        assert response_text(dispatch_local(s, config, put.clone(), "")).contains("<Code>InvalidArgument</Code>")
+        assert dispatch_local(s, config, put.clone()).status == 507
+        put.body = PutPayload.new(std.bytes.of_str("hello"))
+        assert response_text(dispatch_local(s, config, put.clone())).contains("<Code>InvalidArgument</Code>")
         put.bucket = "missing"
         put.content_md5 = "AAAAAAAAAAAAAAAAAAAAAA=="
-        assert response_text(dispatch_local(s, config, put.clone(), "")).contains("<Code>BadDigest</Code>")
+        assert response_text(dispatch_local(s, config, put.clone())).contains("<Code>BadDigest</Code>")
         put.content_md5 = "XUFAKrxLKna5cZ2REBfFkg=="
-        assert response_text(dispatch_local(s, config, put.clone(), "")).contains("<Code>NoSuchBucket</Code>")
+        assert response_text(dispatch_local(s, config, put.clone())).contains("<Code>NoSuchBucket</Code>")
 
         put.bucket = "app-bucket"
         put.conditions.source_if_match = "*"
-        assert response_text(dispatch_local(s, config, put.clone(), "")).contains("<Code>BadDigest</Code>")
+        assert response_text(dispatch_local(s, config, put.clone())).contains("<Code>BadDigest</Code>")
         put.checksum_value = "NhCmhg=="
-        assert dispatch_local(s, config, put.clone(), "").status == 412
+        assert dispatch_local(s, config, put.clone()).status == 412
         put.conditions.source_if_match = ""
         put.conditions.source_if_none_match = "*"
-        assert dispatch_local(s, config, put.clone(), "").status == 200
-        assert dispatch_local(s, config, move put, "").status == 412
+        assert dispatch_local(s, config, put.clone()).status == 200
+        assert dispatch_local(s, config, move put).status == 412
         std.sync.Shared.release_mutex(move s)
     }
 }
@@ -321,4 +473,24 @@ test "S3 routing decodes the bucket and key once after choosing the addressing s
     assert s3_target("/bucket/bad%ZZ", .None).is_err()
     assert s3_target("/bucket/a%20b%2520%2Fc", .None) is .Ok(("bucket", "a b%20/c"))
     assert s3_target("/a%20b%2520%2Fc", .Some("bucket")) is .Ok(("bucket", "a b%20/c"))
+}
+
+test "only body-consuming S3 operations keep a signed request payload" {
+    provide { std.sys.Clock.Fixed } {
+        let content = "test content"
+        let upload: Vec<(str, str)> = [("uploadId", "test")]
+        let part: Vec<(str, str)> = [("partNumber", "1"), ("uploadId", "test")]
+        let cases: Vec<(http.Method, Vec<(str, str)>, bool)> = [
+            (http.Method.Get, [], false), (.Head, [], false), (.Delete, [], false),
+            (.Put, [], true), (.Put, part, true), (.Post, upload, true),
+            (.Post, [("uploads", "1")], false),
+        ]
+        for (method, query, consumes) in cases {
+            let info = signed_s3(method, query, content, [])?
+            if consumes { assert info.body.view_of() == std.bytes.of_str(content).view_of() }
+            else { assert info.body.len() == 0 }
+        }
+        let copy = signed_s3(.Put, [], content, [("x-amz-copy-source", "/bucket/source")])?
+        assert copy.route.op is .CopyObject && copy.body.len() == 0
+    }
 }

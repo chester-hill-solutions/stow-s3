@@ -297,7 +297,7 @@ func TestBloodCacheUpstreamRedirects(t *testing.T) {
 }
 
 func TestBloodCacheLiveWritesReuseRecordedUpstreamProvenance(t *testing.T) {
-	upstreamURL, upstreamCreds := startTestUpstream(t)
+	upstreamURL, upstreamCreds := startDeleteOrigin(t)
 	up := s3TestClient(upstreamURL, upstreamCreds.AccessKeyID, upstreamCreds.SecretAccessKey)
 	ctx := context.Background()
 	bloodClientCreateBucket(t, ctx, up, "bucket")
@@ -438,7 +438,7 @@ func TestBloodCacheInvalidationFailure(t *testing.T) {
 	ctx := t.Context()
 	for _, method := range []string{http.MethodDelete, http.MethodGet} {
 		t.Run(method, func(t *testing.T) {
-			endpoint, creds := startTestUpstream(t)
+			endpoint, creds := startDeleteOrigin(t)
 			up := s3TestClient(endpoint, creds.AccessKeyID, creds.SecretAccessKey)
 			bloodClientCreateBucket(t, ctx, up, "bucket")
 			bloodClientPut(t, ctx, up, "key", "original")

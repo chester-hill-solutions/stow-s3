@@ -1,0 +1,264 @@
+/// Exercise the recovery entry point with actual on-disk upload records at
+/// each side of object publication and directory retirement.
+namespace stow_blood;
+
+priv const WS_TEST_UPLOAD: str = "0123456789abcdef0123456789abcdef"
+
+priv fn ws_completion_fixture(root: str) -> Option<WsCompletion> needs { std.sys.Fs, std.sys.Clock } {
+    let started = "2026-01-01T00:00:00Z"
+    if !ws_write_stow_identity(root, WFS_TEST_ID, "workspace", started, 0, true) { return .None }
+    let upload = UploadEntry {
+        upload_id: WS_TEST_UPLOAD, bucket: "workspace", key: "note", initiated: started,
+        content_type: "text/plain", metadata: [], checksum_algorithm: "", checksum_value: "", parts: [],
+    }
+    if !ws_s3_create_owner(root, upload) { return .None }
+    let part = ws_s3_part_path(root, WS_TEST_UPLOAD, 1)
+    let _ = ws_s3_write_part(part, 1, b"data") ?? return .None
+    let loaded = ws_s3_load_owner(root, WS_TEST_UPLOAD) ?? return .None
+    ws_retirement(root, WFS_TEST_ID, loaded)
+}
+
+priv fn ws_test_result(root: str, index: WsIndex) -> Option<WsCompletedObject> needs { std.sys.Fs } {
+    let meta = ObjectMeta {
+        bucket: "workspace", key: "note", version_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        size: 4, etag: composite_etag([etag_for(b"data")]), content_type: "text/plain", last_modified: "",
+        metadata: [MetaPair { key: "origin", value: "part" }], checksum_algorithm: "", checksum_value: "",
+    }
+    let previous = ws_previous_file(std.path.join(root, "note")) ?? return .None
+    .Some(WsCompletedObject {
+        previous_entry: ws_entry_digest(index, meta), previous_file: previous, meta,
+        relative: "note", identity: "", digest: sha256_hex(b"data"), content_etag: etag_for(b"data"),
+    })
+}
+
+priv fn ws_test_reopen(root: str) -> bool needs { std.sys.Fs, std.os.Libc, ExclusiveRename } {
+    let index = ws_read_index(root, true) ?? return false
+    ws_reconcile_completion(root, WFS_TEST_ID, "workspace", mut index)
+}
+
+test "workspace completion before rename preserves the old bytes, index and retryable upload" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.os.Libc, ExclusiveRename } {
+        for bytes in ["", "da", "data"] {
+            let temp = std.r#test.TempDir.with_prefix("stow-early-")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let root = std.r#test.TempDir.path(temp)
+            let .Some(plan) = ws_completion_fixture(root) else { assert false; return }
+            let .Some(index) = ws_read_index(root, true) else { assert false; return }
+            let note = std.path.join(root, "note")
+            std.sys.write_text(note, "data")?
+            let original = snapshot_stamp(note)
+            let .Some(result) = ws_test_result(root, index) else { assert false; return }
+            let stage = ws_result_stage(root, result.meta)
+            std.sys.write_text(stage, bytes)?
+            result.identity = body_identity(std.sys.Fs.lstat(stage)?)
+            plan.object = .Some(move result)
+            assert ws_record_completion(root, mut plan)
+            let saved = "${stage}-saved"
+            std.sys.Fs.rename(stage, saved)?
+            std.sys.write_text(stage, bytes)?
+            assert !ws_test_reopen(root)
+            assert std.sys.Fs.read_text(stage)? == bytes
+            std.sys.Fs.remove(stage)?
+            std.sys.Fs.rename(saved, stage)?
+            assert ws_test_reopen(root) && ws_test_reopen(root)
+            assert snapshot_stamp(note) == original
+            assert !std.sys.Fs.exists(stage)? && !std.sys.Fs.exists(ws_completion_path(root))?
+            assert ws_members_match(ws_s3_part_dir(root, WS_TEST_UPLOAD), plan, false)
+            let .Some(after) = ws_read_index(root, true) else { assert false; return }
+            assert std.json.encode(after) == std.json.encode(index)
+        }
+    }
+}
+
+test "workspace completion repairs only the exact published file and refuses changed retirement evidence" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-complete-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.path(temp)
+        let .Some(plan) = ws_completion_fixture(root) else { assert false; return }
+        let .Some(index) = ws_read_index(root, true) else { assert false; return }
+        let .Some(result) = ws_test_result(root, index) else { assert false; return }
+        let version = result.meta.version_id.clone()
+        assert ws_stage_result(root, mut plan, move result, b"data")
+        let .Some(reason) = ws_file_save_barrier_message(root, WFS_TEST_ID, "workspace") else { assert false; return }
+        assert reason == "workspace: incomplete multipart publication"
+        assert wc_barrier_message(reason) == "stow: checkpoint io_failure (capture): incomplete multipart publication"
+        let marker = ws_completion_path(root)
+        let original = std.sys.Fs.read_text(marker)?
+        std.sys.write_text(marker, original.replace("text/plain", "text/other"))?
+        assert !ws_test_reopen(root)
+        std.sys.write_text(marker, original)?
+        let note = std.path.join(root, "note")
+        let part = ws_s3_part_path(root, WS_TEST_UPLOAD, 1)
+        for target in [note.clone(), part.clone()] {
+            let saved = std.path.join(root, ".stow/original")
+            std.sys.Fs.rename(target, saved)?
+            std.sys.Fs.write(target, std.sys.Fs.read(saved)?)?
+            let unknown = snapshot_stamp(target)
+            assert !ws_test_reopen(root) && !ws_test_reopen(root)
+            assert snapshot_stamp(target) == unknown && std.sys.Fs.read_text(marker)? == original
+            std.sys.Fs.remove(target)?
+            std.sys.Fs.rename(saved, target)?
+        }
+        assert ws_test_reopen(root) && ws_test_reopen(root)
+        let .Some(after) = ws_read_index(root, true) else { assert false; return }
+        let .Some(entry) = wfs_entry(after, "workspace", "note") else { assert false; return }
+        assert entry.version_id == version && entry.multipart == .Some(true) && entry.content_etag == etag_for(b"data")
+        assert std.sys.Fs.read_text(note)? == "data"
+        assert !std.sys.Fs.exists(part)? && !std.sys.Fs.exists(marker)?
+    }
+}
+
+test "a workspace abort retains its slot before rename and only clears recorded files after rename" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.os.Libc, ExclusiveRename } {
+        for moved in [false, true] {
+            let temp = std.r#test.TempDir.with_prefix("stow-abort-")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let root = std.r#test.TempDir.path(temp)
+            let .Some(plan) = ws_completion_fixture(root) else { assert false; return }
+            let active = ws_s3_part_dir(root, WS_TEST_UPLOAD)
+            let retired = std.path.join(root, ".stow/finished-${WS_TEST_UPLOAD}")
+            assert ws_record_completion(root, mut plan)
+            if moved {
+                std.sys.Fs.rename(active, retired)?
+                std.sys.Fs.remove(ws_part_member(retired, 0))?
+                let other = std.path.join(retired, "unknown")
+                std.sys.write_text(other, "keep")?
+                assert !ws_test_reopen(root)
+                assert std.sys.Fs.read_text(other)? == "keep" && std.sys.Fs.exists(ws_part_member(retired, 1))?
+                std.sys.Fs.remove(other)?
+            }
+            assert ws_test_reopen(root) && ws_test_reopen(root)
+            assert !std.sys.Fs.exists(retired)? && !std.sys.Fs.exists(ws_completion_path(root))?
+            assert ws_s3_load_owner(root, WS_TEST_UPLOAD).is_some() != moved
+        }
+    }
+}
+
+test "workspace completion never releases the upload on an uncertain object or index fence" {
+    let rejected: u64 = 0
+    let confirmed: u64 = 0
+    for op in 1..=48 {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "data"
+            let .Some(plan) = ws_completion_fixture(root) else { assert false; return }
+            let .Some(index) = ws_read_index(root, true) else { assert false; return }
+            let .Some(result) = ws_test_result(root, index) else { assert false; return }
+            std.sys.Fs.write_durable("data/note", b"data", .Stable)?
+            result.identity = body_identity(std.sys.Fs.lstat("data/note")?)
+            plan.object = .Some(move result)
+            assert ws_record_completion(root, mut plan)
+            let .Some(object) = plan.object else { assert false; return }
+            std.sim.Disk.faults(std.sim.SimFsFaults { space: 0, eio_at: op, drop_dirty_on_sync_eio: true })
+            let accepted = ws_confirm_result(root, mut index, object)
+            std.sim.Disk.faults(std.sim.SimFsFaults { space: 0, eio_at: 0 })
+            if accepted { confirmed += 1 } else { rejected += 1 }
+            assert ws_members_match(ws_s3_part_dir(root, WS_TEST_UPLOAD), plan, false)
+            assert std.sys.Fs.exists(ws_completion_path(root))?
+            let .Some(after) = ws_read_index(root, true) else { assert false; return }
+            if accepted { assert ws_entry_digest(after, object.meta) != object.previous_entry }
+            assert ws_confirm_result(root, mut after, object)
+        }
+    }
+    assert rejected > 0 && confirmed > 0
+}
+
+test "workspace file install refuses a substituted stage and preserves both names" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.os.Libc, ExclusiveRename } {
+        for exclusive in [false, true] {
+            let temp = std.r#test.TempDir.with_prefix("stow-stage-check-")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let root = std.r#test.TempDir.path(temp)
+            let dir = std.os.DirFd.open_dir_nofollow(root)?
+            defer std.os.DirFd.close_quiet(move dir)
+            let stage = std.path.join(root, "stage")
+            let owned = std.path.join(root, "owned")
+            let target = std.path.join(root, "target")
+            std.sys.write_text(stage, "same")?
+            if !exclusive { std.sys.write_text(target, "previous")? }
+            let .Some(id) = std.sys.Fs.lstat(stage)?.file_id() else { assert false; return }
+            let result = ws_install(dir, "stage", id, dir, ["target"], 0, exclusive) {
+                std.sys.Fs.rename(stage, owned) ?? return true
+                std.sys.write_text(stage, "same") ?? return true
+                false
+            }
+            assert result is .Err("unknown")
+            assert std.sys.Fs.lstat(owned)?.file_id() == .Some(id)
+            assert std.sys.Fs.read_text(stage)? == "same"
+            if exclusive { assert !std.sys.Fs.exists(target)? }
+            else { assert std.sys.Fs.read_text(target)? == "previous" }
+        }
+    }
+}
+
+test "an uncertain marker removal cannot replay a prior operation after the next mutation" {
+    let accepted: u64 = 0
+    let blocked: u64 = 0
+    for op in 1..=96 {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let root = "data"
+            let .Some(plan) = ws_completion_fixture(root) else { assert false; return }
+            assert ws_record_completion(root, mut plan)
+            let original = std.sys.Fs.read(ws_completion_path(root))?
+            std.sim.Disk.faults(std.sim.SimFsFaults { space: 0, eio_at: op, drop_dirty_on_sync_eio: true })
+            let cleared = ws_clear_completion(root, plan)
+            std.sim.Disk.faults(std.sim.SimFsFaults { space: 0, eio_at: 0 })
+            if ws_file_save_barrier_message(root, WFS_TEST_ID, "workspace").is_some() {
+                assert !cleared
+                blocked += 1
+                continue
+            }
+            accepted += 1
+            std.sim.Disk.crash(0)
+            let after = std.sys.Fs.read(ws_completion_path(root)) ?? []
+            assert after != original
+        }
+    }
+    assert accepted > 0 && blocked > 0
+}
+
+test "workspace acknowledged upload and part replacement survive a power cut" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let root = "data"
+        let .Some(plan) = ws_completion_fixture(root) else { assert false; return }
+        let part = ws_s3_part_path(root, WS_TEST_UPLOAD, 1)
+        std.sim.Disk.crash(0)
+        assert ws_members_match(ws_s3_part_dir(root, WS_TEST_UPLOAD), plan, false)
+        let .Some(before) = ws_s3_read_part(part, 1, true) else { assert false; return }
+        assert std.bytes.eq(before.data, "data")
+        let .Some(etag) = ws_s3_write_part(part, 1, b"longer") else { assert false; return }
+        std.sim.Disk.crash(0)
+        let .Some(after) = ws_s3_load_owner(root, WS_TEST_UPLOAD) else { assert false; return }
+        assert after.parts.len() == 1 && after.parts[0].etag == etag
+        let .Some(actual) = ws_s3_read_part(part, 1, true) else { assert false; return }
+        assert std.bytes.eq(actual.data, "longer")
+    }
+}
+
+test "a durable settlement cannot replay an abort against subsequent data" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Fixed, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-settled-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.path(temp)
+        let .Some(plan) = ws_completion_fixture(root) else { assert false; return }
+        let barrier = std.path.join(root, ".stow/finished-${WS_TEST_UPLOAD}")
+        std.sys.write_text(barrier, "foreign")?
+        assert ws_record_completion(root, mut plan)
+        assert !ws_displace_upload(root, plan)
+        assert !ws_finish_retirement(root, plan)
+        assert std.sys.Fs.read_text(barrier)? == "foreign"
+        assert ws_test_reopen(root)
+        assert ws_members_match(ws_s3_part_dir(root, WS_TEST_UPLOAD), plan, false)
+        let settled = WsCompletion {
+            workspace: WFS_TEST_ID, root: plan.root.clone(), upload: WS_TEST_UPLOAD,
+            directory: plan.directory.clone(), files: [], object: .None, settled: .Some(true),
+        }
+        assert ws_write_completion(ws_completion_path(root), mut settled)
+        let path = ws_s3_part_path(root, WS_TEST_UPLOAD, 1)
+        assert ws_s3_write_part(path, 1, b"next").is_some()
+        assert ws_test_reopen(root) && ws_test_reopen(root)
+        let .Some(part) = ws_s3_read_part(path, 1, true) else { assert false; return }
+        assert std.bytes.eq(part.data, "next")
+        assert std.sys.Fs.read_text(barrier)? == "foreign"
+    }
+}

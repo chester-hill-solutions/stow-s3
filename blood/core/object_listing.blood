@@ -1,0 +1,120 @@
+/// Local and merged object pagination.
+namespace stow_blood;
+
+pub struct ListOptions {
+    pub prefix: str,
+    pub delimiter: str,
+    pub continuation_token: str,
+    pub max_keys: u64,
+    pub start_after: str,
+}
+
+pub struct ListResult {
+    pub objects: Vec<ObjectMeta>,
+    pub common_prefixes: Vec<str>,
+    pub is_truncated: bool,
+    pub continuation_token: str,
+    pub next_continuation_token: str,
+    pub key_count: u64,
+}
+
+/// First delimiter group beneath a matching prefix, or an empty string for a key.
+pub fn common_prefix_for(key: str, prefix: str, delimiter: str) -> str {
+    if delimiter == "" {
+        return ""
+    }
+    if !key.starts_with(prefix) {
+        return ""
+    }
+    let rest: str = key[prefix.len()..key.len()]
+    let idx: u64 = try { rest.find(delimiter)? } catch { std.NotFound {} => return "" }
+    let out: str = prefix.clone()
+    out.push(rest[0..idx + delimiter.len()])
+    out
+}
+
+/// Keep at most two pages of keys and positions. A body or metadata copy is
+/// made only for a selected object, never for a collapsed group or a loser.
+priv struct PageKey {
+    value: str,
+    index: u64,
+    group: bool,
+}
+
+priv struct ObjectWindow {
+    limit: u64,
+    after: str,
+    keys: Vec<PageKey>,
+}
+
+priv fn object_window(opts: ListOptions) -> ObjectWindow {
+    ObjectWindow {
+        limit: if opts.max_keys == 0 || opts.max_keys > 1000 { 1000 } else { opts.max_keys },
+        after: if opts.continuation_token != "" { opts.continuation_token.clone() } else { opts.start_after.clone() },
+        keys: [],
+    }
+}
+
+/// Retain one distinct successor. Once discarded, an entry can never move
+/// into the smallest page as more distinct names arrive.
+priv fn ObjectWindow.compact(mut window: ObjectWindow) {
+    window.keys.sort_by(|a: PageKey, b: PageKey| -> std.Ordering { a.value.cmp(b.value) })
+    let write: u64 = 0
+    for read in 0..window.keys.len() {
+        if write > 0 && window.keys[read].value == window.keys[write - 1].value { continue }
+        if write != read { window.keys.swap(write, read) }
+        write += 1
+        if write > window.limit { break }
+    }
+    window.keys.truncate(write)
+}
+
+priv fn window_offer(mut window: ObjectWindow, opts: ListOptions, key: str, index: u64) {
+    if !key.starts_with(opts.prefix) || key <= window.after { return }
+    let prefix = common_prefix_for(key, opts.prefix, opts.delimiter)
+    let group = prefix != ""
+    if group && prefix <= window.after { return }
+    let value = if group { move prefix } else { key.clone() }
+    window.keys.push(PageKey { value, index, group })
+    if window.keys.len() == 2 * (window.limit + 1) { window.compact() }
+}
+
+priv fn window_page(move window: ObjectWindow, opts: ListOptions, more: bool, select: (u64) -> ObjectMeta fails E) -> ListResult fails E {
+    window.compact()
+    let count = std.num.min(window.keys.len(), window.limit)
+    let truncated = window.keys.len() > count || (more && count == window.limit)
+    let page = ListResult {
+        objects: [], common_prefixes: [], is_truncated: truncated, key_count: count,
+        continuation_token: opts.continuation_token.clone(),
+        next_continuation_token: if truncated { window.keys[count - 1].value.clone() } else { "" },
+    }
+    for i in 0..count {
+        let row = window.keys[i]
+        if row.group { page.common_prefixes.push(row.value.clone()) }
+        else { page.objects.push(select(row.index)?) }
+    }
+    page
+}
+
+pub fn list_objects(s: StoreState, bucket: str, opts: ListOptions) -> Result<ListResult, StoreError> {
+    validate_bucket_name(bucket)?
+    let bi = bucket_index_or_fail(s, bucket)?
+    let entries: view Vec<ObjectEntry> = s.buckets[bi].objects
+    let window = object_window(opts)
+    for i in 0..entries.len() { window_offer(mut window, opts, entries[i].meta.key, i) }
+    .Ok(window_page(move window, opts, false) { i => clone_meta(entries[i].meta) })
+}
+
+pub fn paginate_objects(items: Vec<ObjectMeta>, opts: ListOptions, more: bool = false) -> ListResult {
+    let window = object_window(opts)
+    for i in 0..items.len() { window_offer(mut window, opts, items[i].key, i) }
+    window_page(move window, opts, more) { i => clone_meta(items[i]) }
+}
+
+/// Project the same bounded window from a host inventory. Read attributes
+/// only for selected objects; a failed read invalidates the entire page.
+pub fn list_object_names(keys: [str], opts: ListOptions, select: (str) -> ObjectMeta fails E) -> ListResult fails E {
+    let window = object_window(opts)
+    for i in 0..keys.len() { window_offer(mut window, opts, keys[i], i) }
+    window_page(move window, opts, false, |i: u64| -> ObjectMeta { select(keys[i])? })?
+}

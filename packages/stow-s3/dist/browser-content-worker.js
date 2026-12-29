@@ -1,3 +1,5 @@
+import { enableWorkerReads } from "./wasm-wire.js";
+import { observeClose } from "./close-consumption.js";
 import { ContentObjectHost } from "./content-object-host.js";
 import { ContentStore } from "./content-store.js";
 import { EmbeddedStowError } from "./embedded.js";
@@ -9,8 +11,9 @@ import { isContentMaintenance, maintainWorkerContent } from "./worker-content-ma
 const sessions = new Map();
 const loading = loadBrowserWasmBridge();
 void loading.catch(() => undefined);
+enableWorkerReads(callBinary);
 serveEmbeddedWorker(globalThis, Promise.resolve({ callBinary }));
-async function callBinary(metadata, data) {
+async function callBinary(metadata, data, options) {
     const bridge = await loading;
     const request = JSON.parse(metadata);
     if (!isRecord(request))
@@ -20,16 +23,17 @@ async function callBinary(metadata, data) {
     if (isContentMaintenance(request.op))
         return maintainWorkerContent(sessions, request);
     if (request.op === "close" && typeof request.handle === "number") {
-        try {
-            return await bridge.callBinaryAsync(metadata, data);
-        }
-        finally {
-            const session = sessions.get(request.handle);
-            sessions.delete(request.handle);
-            await session?.adapter.close();
-        }
+        const handle = request.handle;
+        return observeClose(handle, bridge.callBinaryAsync(metadata, data), async (id) => {
+            const session = sessions.get(id);
+            if (!session)
+                return;
+            sessions.delete(id);
+            await session.adapter.close();
+        }, "forward");
     }
-    return bridge.callBinaryAsync(metadata, data);
+    const dispatch = bridge.callBinaryAsync;
+    return dispatch(metadata, data, options);
 }
 async function openPersistent(bridge, request) {
     const options = isRecord(request.options) ? request.options : {};

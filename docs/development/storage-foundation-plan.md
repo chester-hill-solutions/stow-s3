@@ -1,11 +1,19 @@
 # Consolidated working-storage plan
 
-**Sole canonical scope, status, ordering and dispatch queue — reconciled 2026-11-20**
-against published v0.4.4, accepted ADRs/contracts and dated qualification
-records. W01–W28 and the legacy S0–S4 mappings remain stable.
+**Sole canonical scope, status, ordering and dispatch queue — updated 2026-12-28.**
+W01–W28 and the legacy S0–S4 mappings remain stable.
 The [planning index](planning-index.md) records document dispositions, not another backlog.
 Older plans retain design rationale, anchors and dated receipts; their checklists,
 assignments and “next” instructions no longer schedule work.
+
+**Current priority: hold stable promotion.** [Blood RC5](../releases/v0.5.0-rc.5.md)
+is a GitHub-only prerelease. It has known write-outcome, capacity and recovery
+failures. The [private integration](#integrated-checks-on-2026-12-28) and
+[subsequent source changes](#changes-after-y8) fix specific cases. Multipart
+listing can still skip uploads after a marker is removed.
+Follow the [Blood release sequence](#blood-release-sequence) and its
+[acceptance checks](blood-release-acceptance.md). Keep the standalone application,
+server, CLI and MCP in Blood. Preserve the public Go embedding API.
 
 **Release baseline:** [v0.4.4](../releases/v0.4.4.md) is the current native and Go
 release. It fixes IndexedDB pagination and byte identity and applies S3 source
@@ -28,11 +36,10 @@ modes and is not supplied this guarantee retroactively. See W04 and the
 
 ## 1. Plan validation summary
 
-**Verdict: Adjust.** Existing storage, conditional-write and caller integration
-work provides the foundation; it must not be reimplemented because older plans
-still use future tense. Remaining work qualifies the implemented editing/access/transfer paths and extends
-retention, encrypted persistence, notifications and portable recovery where still absent. Release,
-cross-host evidence and adoption are separate gates.
+**Verdict: Adjust.** Repair the seven confirmed RC5 failure groups before a stable release.
+Use the existing storage, conditional-write and caller integration paths.
+Measure each performance change against a correct implementation of the same operation.
+Keep release, cross-host evidence and adoption as separate decisions.
 
 Stow owns portable working storage for agents, tools, applications and tests:
 preparation, files/objects, capture, inspection, transfer, storage notifications and
@@ -41,19 +48,22 @@ and reactions. Cache is one deployment profile. ADRs [0014](../adr/0014-storage-
 [0015](../adr/0015-durable-workspace-notifications.md) and
 [0016](../adr/0016-scoped-access-encrypted-cache.md) govern that boundary.
 
-The user delegated routine technical choices. Resolve API names, bounds, codecs,
-fixtures and adapter design through implementation evidence. Escalate only an
-unresolved consequential product, custody or compatibility choice. No user answer
-is needed to execute this planning order. This reconciliation changes documentation,
-not runtime behavior. It records the already published release; it publishes nothing.
+The engineering manager owns routine technical choices, integration and verification.
+Escalate changes to compatibility, custody, supported profiles or release commitments.
+This plan grants no merge, deployment, provider-write or publication authority.
 
 ## 2. What the plan already covers well
 
 ### Reconciled baseline: preserve, do not rebuild
 
+Retain the offline migration reader, checkpoint writer, concurrent PUT preparation
+and local bucket authority under `mirrorWrites`. Keep the
+[RC5 migration and rollback restrictions](../releases/v0.5.0-rc.5.md#moving-a-044-store).
+Prior release checks remain evidence for their original builds and scenarios.
+
 | Capability | Implemented / qualified baseline | Remaining qualification or extension |
 | --- | --- | --- |
-| Storage and workspace | Shared directory/S3 runtime, bounded transport, conditional writes, portable-v2 capture/diff/archive/restore, Git provenance and recipient-local reconstruction. [Baseline](../history/implementation/implementation-2026-09-29.md). | Named workload/provider and physical second-host evidence; no enhanced deltas or self-contained Git bases. CRC64NVME multipart remains unsupported. |
+| Storage and workspace | Shared directory/S3 runtime, bounded transport, conditional writes, portable-v2 capture/diff/archive/restore, Git provenance and recipient-local reconstruction. [Baseline](../history/implementation/implementation-2026-09-29.md). | Named workload/provider and physical second-host evidence; no enhanced deltas or self-contained Git bases. Direct stores support full-object CRC64NVME multipart completion. Composite checksums and run-through completion claims remain unsupported. |
 | Guarded saves | Native object managed saves and bounded request receipts; workspace file observation/save/resolve, recovery ownership and capture/cleanup barriers. [Object evidence](../history/implementation/implementation-2026-09-30.md), [workspace contract](../contracts/workspace-editing-contract.md), [CLI/MCP/SDK qualification](../reviews/2026-11-12-workspace-editing-mcp.md). | Additional wrapper/store coordination, protected-policy profiles, two real consumers and receipt lifecycle beyond current bounds. W02/W26. |
 | Retention and capacity | Registry caps/deletion, persisted dependency holds, native filesystem object holds and admission bookkeeping are landed. | Registry expiry races, physical disk-full/headroom, protected and broader adapter accounting. W03. |
 | Resource policy | Core selectors/intersection, per-decision Source, object/multipart/copy/list/batch, capture and run-through/background gates exist. The native CLI direct-capture Source now has named revision/expiry/unknown-policy qualification and an explicit unsupported-mode guard. | Runtime-host cheap/nonblocking Source/freshness bindings, policy-aware receipts and protected-profile evidence remain separate W04/W05/W18 work. No multi-tenant or OS-isolation certification. |
@@ -91,6 +101,8 @@ their original dates and limits; release CI does not relabel them new field stud
 
 | Finding | Reconciled disposition | Work owner |
 | --- | --- | --- |
+| A passing request can hide a wrong outcome | Check the returned result against readable bytes, generations, receipts, usage, leases and disk contents after restart. Use the [seven regression groups](blood-release-acceptance.md#release-blockers). | W02–W04, W06, W20, W25–W26 |
+| Experimental gains include changes to guarantees | Separate correctness, one-change measurements and release qualification. All 69 RC5 experiments remain unapproved. | W16/W20 |
 | Future tense schedules landed work | Resource-policy and upload-restart implementations already exist. W23–W26 native APIs shipped in v0.4.0. Replace duplicate implementation with named remaining qualification. | W04/W06/W19/W20/W23–W26 |
 | Compatibility text conflicts with current symbol | ADR 0010 still directs removal in its original decision/consequences, while its later enforcement amendment records `environment.promote` as ungated and current code exports `EnvironmentPromote`. **Open documentation conflict:** reconcile those specific ADR consequences before any promotion/API change. The compatibility default for current work is to preserve the symbol and explicit ungated status; no incidental breaking removal or claim of enforced promotion. | W01/W04/W20 |
 | Runtime gates mistaken for a protected host | Per-call Source and background checks exist, but trusted identity, host freshness bounds and endpoint/direct-filesystem access still require profile qualification. Ordinary unscoped APIs preserve compatibility. | W04/W05/W18 |
@@ -110,6 +122,8 @@ shared editing, presence, harness observation and controls; no RT work is schedu
 
 | Concern | Reuse boundary |
 | --- | --- |
+| Blood publication and embedding | [Filesystem publication](../../blood/core/filesystem.blood), [C ABI](../../blood/cabi/abi.blood), [Go adapter](../../internal/storage/blood/blood.go) and [native black-box tests](../../conformance/bloodapp/). Go supplies compatibility fixtures and embedding support. |
+| Blood workspace and host lifetimes | [File-save barrier](../../blood/app/workspace_file_save_barrier.blood), [checkpoint resources](../../blood/app/mcp_workspace_checkpoint_resources.blood), [host storage](../../blood/wasm/host_store.blood) and [bridge](../../packages/stow-s3/src/wasm-bridge.ts). |
 | Identity, grants, write conditions | [policy reach tests](../../internal/runtime/policy_reach_test.go), [per-call Source tests](../../internal/runtime/policy_source_test.go), [outbox funnel](../../internal/runthrough/outbox_adapter.go), [authority](../../internal/authority/authority.go), [runtime operations](../../internal/runtime/objects.go), [public options](../../pkg/stow/types.go), [custom-store declaration](../../pkg/stow/store.go), [workspace writes](../../internal/storage/workspace/objects.go). |
 | Capture, lifecycle and receipts | [capture request/resolve](../../pkg/stow/checkpoint_request.go), [registry admission](../../internal/storage/workspace/admission.go), [registry policy/deletion](../../pkg/stow/registry_policy.go), existing capture/cleanup locks and atomic publication. |
 | Portable data and Git | [archive](../../pkg/stow/checkpoint_archive.go), [handoff](../../pkg/stow/handoff.go), existing checkpoint import/restore/diff and Git provenance paths. Do not copy raw .stow or create another registry. |
@@ -127,6 +141,11 @@ also include [S3 compatibility](../contracts/compat-contract.md),
 retain rationale/examples, not independent work orders or stronger implemented claims.
 
 ## 5. API impact and validation notes
+
+Keep ABI 1, legacy entry points and the five-operation [persistence adapter](../contracts/persistence-adapter.md).
+Negotiate optional native reply retrieval. Test old and new callers before using it.
+Resolve [format, cursor, shared-writer and transport decisions](blood-release-acceptance.md#compatibility-decisions)
+before changing observable behavior. Retain verified GET when HEAD cannot prove chunk identity.
 
 The W04 CLI correction rejects `--policy` combined with `--request-key` or
 `--resolve`, where the flag was previously ignored. It adds no public Go policy
@@ -286,7 +305,7 @@ Status is profile-specific: **complete/released** closes only the named contract
 **partial** carries explicit remaining acceptance, **planned** is absent extension,
 and **conditional/deferred** has no implementation dispatch until its stated gate.
 Dependencies mean qualified profiles, not universal capability. Stable W IDs are the
-only backlog; the milestone below decomposes those IDs without a second queue.
+only backlog; the milestones below decompose those IDs without a second queue.
 
 | ID | Slice and completion evidence | Depends on | Legacy trace |
 | --- | --- | --- | --- |
@@ -305,11 +324,11 @@ only backlog; the milestone below decomposes those IDs without a second queue.
 | W13 | Qualify confirmed takeover/fencing and uncertain-effect reconciliation for portable external operations. Prove current source release/shared ownership, source restart, two recipients and stale backups; absence of evidence leaves sends paused. No forced failover. | W04, W12 | S1-9 |
 | W14 | Add recipient-encrypted handoff using the verified archive/envelope and protected staging. Prove wrong recipient, namespace/scope binding, destination authorization and inactive effects. Data-only export can precede portable operation sections. | W05, W07; W12 for recovery sections | S1-8, S1-9 |
 | W15 | Add opt-in separately held recovery-key backup support. Prove fresh-host recovery with original provider absent, rotated/wrong/missing keys, protected staging, current grants and no revived sends. Host retains custody/scheduling. | W14 | S1-8, S1-9 |
-| W16 | **Maintenance / measured extensions.** Preserve dated [comparison evidence](../benchmarks/2026-10-19-marketing-comparison) and browser workload receipts; measure changed capture/transfer/list/index/range/concurrency profiles. Sized `PutObjectStream` and S3 COPY REPLACE staging are implemented; unsized readers may buffer. Verified parent-checkpoint payload linking is implemented, not universal deduplication. The [scale proposal](../design/plan-storage-scale-and-transfer.md) is a frozen design reference: further streaming, a general persistent ordered index or broader COW/dedup needs a named measured bottleneck, bounds and regression acceptance. | Existing baseline; repeat for each changed profile | S0-3–S0-6, S1-5 |
+| W16 | **Partial.** [Transport and SDK limits](#changes-after-y8) are in source. Capacity remains unqualified. Preserve the [private results](#integrated-checks-on-2026-12-28), dated [comparisons](../benchmarks/2026-10-19-marketing-comparison) and browser receipts. Measure changed capture, transfer, list, index, range and concurrency profiles separately. Sized `PutObjectStream` and S3 COPY REPLACE staging are implemented; unsized readers may buffer. Parent checkpoints can link verified payloads. The [scale proposal](../design/plan-storage-scale-and-transfer.md) is a frozen design reference: further streaming, a general persistent ordered index or broader COW/dedup needs a named measured bottleneck, bounds and regression acceptance. | Existing baseline; repeat for each changed profile | S0-3–S0-6, S1-5 |
 | W17 | Run an early Workers shared-core/execution/persistence spike with synthetic data. Select a minimal adapter topology and supported operations; reject unsupported native assumptions before building a deployment promise. | W01; existing WASM/browser mechanisms | S4-4 |
 | W18 | Qualify protected native, Railway and Workers profiles separately. Prove warm denial, outage/freshness, key/policy expiry/rotation, restart/redeploy, persistence and resource bounds. Initial edge profile is read-only; write propagation needs separate qualified behavior. | W04, W07, W16; W17 for Workers; W08/W11 only if advertised | S4-4 |
 | W19 | **Partial; published-binary direct Luna profile qualified, 2026-11-14.** [Receipt and method](../history/implementation/2026-11-14-interrupted-cross-host.md) prove a model-written progress save, an actual midturn interruption with post-interrupt status, confirmed owner/bridge shutdown, explicit save-receipt recovery, checkpoint export and sender deletion, then fresh-context continuation on a separate native Linux cloud host. Both macOS ARM64 and Linux amd64 use verified public v0.4.1 binaries; no local QEMU substitute. This direct `gpt-6-luna`/medium official-SDK profile does not qualify Aboiteau, other callers, OS isolation or protected tenancy. Earlier OpenCode/Free Router outcomes remain unchanged. | Existing baseline; explicit model/host profile | S3-1–S3-3, S4-1 |
-| W20 | **Native and Go v0.4.4 published.** The [release notes](../releases/v0.4.4.md) document the adapter fixes. The [release record](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4) provides four native archives and checksums. npm serves **0.4.4** with [anonymous verification](npm-publishing.md#published-044) of all five packages. Python is source-only. Automated npm and PyPI publication remain disabled. Fresh AWS, R2 and custom provider qualification and registry trust are separate work. Preserve legacy-format diagnostics, reproducible artifacts and scoped provider exceptions. | Applicable feature evidence, W16, required Linux/provider checks | S2-1–S2-5 |
+| W20 | **Stable: v0.4.4. Blood: [promotion on hold](#blood-release-sequence) after RC5.** The [release notes](../releases/v0.4.4.md) document the adapter fixes. The [release record](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4) provides four native archives and checksums. npm serves **0.4.4** with [anonymous verification](npm-publishing.md#published-044) of all five packages. Python is source-only. Automated npm and PyPI publication remain disabled. Fresh AWS, R2 and custom provider qualification and registry trust are separate work. Preserve legacy-format diagnostics, reproducible artifacts and scoped provider exceptions. | Applicable feature evidence, W16, required Linux/provider checks | S2-1–S2-5 |
 | W21 | **Application consumer pilot remaining; direct caller acceptance qualified.** The [interrupted direct Luna host](../history/implementation/2026-11-14-interrupted-cross-host.md) closes the bounded alternate caller profile, not Aboiteau application adoption. Reuse Aboiteau B2 native-amd64 and C2 R2 receipts; its current Dockerfile/source patch and smoke digest do not select the current published native artifact (v0.4.4). Next qualify an explicit public-artifact pin in the actual consumer/controller before claiming its newer-version acceptance. Preserve failed QEMU runs. cococlips/pg_backup remain source-fit S3 transfer candidates after demonstrated access/ownership. No new Stow runner/client SDK. | W06; supported artifact/profile | S4-1 |
 | W22 | Run independent repeat-use study and decide deepen/narrow/rework. Two teams each complete at least three genuine save/reopen/review events over two weeks and retain use; measure setup/recovery effort, correctness and costs against actual alternatives. Research/outreach requires its own actual evidence/authorization. | Usable supported workflow; W19/W21 evidence | S4-2, S4-3 |
 | W23 | **Released v0.4.0 native profile.** Opt-in live workspace overview, bounded complete direct-child observations, regular-file resources, shared read leases and exclusive registered-removal guard. [Contract](../contracts/workspace-resources-contract.md) and [dated qualification](../reviews/2026-11-11-workspace-resources.md). Maintain platform regressions; host/second-host/protected claims remain separate. | Existing workspace/MCP baseline; W04 for protected claims | Workspace access extension, 2026-11-11 |
@@ -319,14 +338,197 @@ only backlog; the milestone below decomposes those IDs without a second queue.
 | W27 | **Conditional:** a named shell-only consumer and repeat-use evidence must justify filesystem attachment. Compare local directories, checkpoint materialization, existing S3 adapters and an MCP-backed mount first. If justified, qualify one OS/read-only Stow checkpoint profile, lifecycle/cache/range/name behavior and real CLI tools. No arbitrary MCP or writable POSIX compatibility claim. | W25; W16/W22 evidence; consumer gate | Workspace access extension, 2026-11-11 |
 | W28 | **Conditional:** a named caller must need executable discovery beyond ordinary README/scripts. Evaluate a small versioned descriptor and one caller-owned adapter, bound to verified saved bytes. Prove no execution from read/list/import and caller-owned runtime, sandbox and effects. No Stow runner or plugin registry. | W25; named caller gate; independent of W27 | Workspace access extension, 2026-11-11 |
 
+### Blood release sequence
+
+**W20 is on hold for stable Blood distribution.** Start safety work on the reviewed
+integration base. Record its commit and the diff from published RC5. Reproduce each
+failure on the affected revision before changing its owner.
+
+The first review should answer three questions: Can a write report the wrong result?
+Can concurrent callers exceed a limit? Can recovery lose an acknowledged write or
+delete a replacement? Give those cases first access to integration and review.
+All seven groups below block promotion, including the listing failures.
+
+| Step | Accountable owner and work | Exit condition |
+| --- | --- | --- |
+| 1. Establish the baseline | Release engineering pins binaries, source, contracts and fixtures. Each team contributes its smallest failing case and a passing control. | A reviewer can reproduce each failure and distinguish RC5, the Go API and Explorer. Record [source-only findings](blood-release-acceptance.md#findings-to-reproduce) separately. |
+| 2. Repair correctness in parallel | The teams below work independently. Resolve each compatibility decision before its affected change. | All [release blockers](blood-release-acceptance.md#release-blockers) pass on the integrated build, including fault injection, concurrent writers and reopen. A failed integrity check stops promotion. |
+| 3. Reduce measured work | W16 owners can start isolated comparisons as soon as their own functional checks pass. Release engineering owns the single Railway measurement schedule. | Keep only [independently verified changes](blood-release-acceptance.md#performance-experiments). Defer changes requiring a new format, scheduler or API decision. |
+| 4. Qualify one candidate | W20 freezes the integrated revision. An independent reviewer repeats the [qualification and rollback checks](blood-release-acceptance.md#candidate-qualification). | Deliver a revision-bound decision with failures, exclusions, supported profiles and recovery evidence. A change after freeze requires rerunning affected checks on the new revision. |
+| 5. Decide distribution | The maintainer reviews the evidence and any provider exceptions. | Separate explicit decisions govern a GitHub prerelease, stable promotion, package publication and site changes. Keep `v0.4.4` stable in the meantime. |
+
+#### Integrated checks on 2026-12-28
+
+The private Y8 build starts from `5b3556b9` (RC5 plus Explorer). This table
+records the results and open work **at Y8**. Keep its source, distribution,
+failures and Railway results distinct from later changes and published builds.
+
+| Work | Verified in the private build | Still open |
+| --- | --- | --- |
+| W02/W03 · writes and recovery | Tested short-reply handling in Go, publication rollback, durable retirement, interrupted staging and receipt reservations. On Linux, 32 of 512 competing writes committed across 32 forced restarts. All 16 interrupted stages were reclaimed. | Preserve files whose ownership cannot be proved. Verify conversion on stopped copies before changing migration or downgrade guarantees. |
+| W04/W16 · cache and listings | All 96 watched listing walks matched: 48 with overlapping scopes and 48 single-scope controls. The outbox preserves observed absence through cache eviction and restart, so a later upstream creation can stop propagation of a local write. | [Two watcher checks still fail](blood-release-acceptance.md#watched-listings): prefetch can restore a deleted key’s bytes, and a missing upstream timestamp can break SDK listings. Qualify both fixes before promotion. Budget for the watcher index and journal outside cache quotas. Keep committed local results and surface conflicts before retry. |
+| W02/W16 · native cache and routing | [Prewarm and foreground reads](../guides/run-through.md#when-eviction-fails) can leave the cache over budget after eviction fails. Reopen can refuse the store. | Check retained bodies and journal state separately. Online LIST can silently omit keys. A mirrored PUT can succeed locally with a terminal upstream refusal. |
+| W02/W20 · client safety | Direct stores verified full-object CRC64NVME completion and retry. Mixed AWS CLI transfers can fail after writes commit. | [Check mutation outcomes](blood-release-acceptance.md#client-and-mutation-checks). Destination conditions can be ignored on delete and completion. SDK reset can remove unrelated or active data. |
+| W06/W20 · multipart | All 24 live-marker traversals matched. With the marker upload removed, **all 24 continuations were wrong**. Of these, 23 skipped uploads and 11 repeated them (152 omissions and 31 repetitions across the walks). | A lexical upload ID cannot recover the missing initiation position. Decide between retained ordering evidence with a defined lifetime and an explicit restart response. Repeat the same walks before promotion. |
+| W16 · allocation | In both stores, a 1 KiB range of a 16 MiB object allocated under 31 KiB per operation at the median. All 72 oversized Worker reads avoided body reads and copies. See [allocation results](blood-release-acceptance.md#private-allocation-results-december-28). | Full GET still allocates about five times the body size; PUT about three. Bound transport queues separately from handler admission. |
+| W16 · capacity | Traced [13 ownership boundaries](blood-release-acceptance.md#allocation-and-ownership). In 16 trials, 16 overwrites held 64 KiB of payload per trial while usage showed one 4 KiB object. The eight host-backed trials also verified 16 adapter stages each. All 256 slots were reclaimed. | Define aggregate staging and queue limits, including whether to wait or refuse excess work. Bound concurrency in callers now. |
+| W16 · queued writes | [Two queue checks](blood-release-acceptance.md#queue-checks-before-integration) exposed stale raw upload snapshots and premature editor acknowledgements. A separate SDK build released only the retired token’s snapshots and passed 413 client tests. | Keep terminal calls ordered. The first editor proposal interrupted text composition. A correction passed 18 Chrome cases. Decide how to handle provisional text and stalled storage. Qualify any patch against its own artifacts. |
+| W20 · build and compatibility | Two different macOS builds each passed 15 gates. The first race run on the reviewed build failed a checkpoint open. The isolated unchanged suite then passed all 25 package groups. Linux passed 216 Blood tests, 265 application cases and the ABI and embedding checks. | Keep the original failure. The cause of that refusal and the precise cause of the macOS build difference remain unknown. Repeat qualification on the exact proposed release artifacts. |
+| W23–W26 · editing and reads | Exercised cancellation, save replay, journal limits, timed release of both checkpoint leases and verification of the manifest and the entire selected file on checkpoint range reads. | Keep started filesystem operations and transport buffers in the failure model. Repeat live-host checks only with separate authorization. |
+
+#### Changes after Y8
+
+These are **unreleased source changes**. The selected Blood builds passed
+241 native tests on each of Linux amd64 and macOS arm64. The signed
+application suite passed 274 cases on Linux and 273 on macOS, where the
+filesystem refused the invalid-filename fixture. Both platforms passed
+the ABI and public embedding checks. All four five-minute reader expiry
+cases passed separately on macOS. Retain the original failures and repeat
+the [acceptance checks](blood-release-acceptance.md#checking-the-changes-after-y8)
+on any proposed release.
+
+| Owner | What changed | Remaining limit |
+| --- | --- | --- |
+| HTTP · W16/W20 | A request occupies a slot through worker completion and response drain. The [download allowance](../running-and-probing.md) covers overlapping replies across shards and TLS pipelines. Readiness reports the assigned port and a usable IPv4 endpoint. | A large read can use the allowance exclusively. Recheck write completion on every HTTP or TLS update. Protocol copies, metadata and total process memory remain separate. |
+| Clients · W16 | [Browser writes](../../packages/stow-s3/README.md#pending-browser-writes-in-this-checkout) and [direct host calls](../guides/browser-worker-runtime.md) reserve bytes and slots before copying. Staging counts replacement bytes even at zero net growth. Project reads retain their selected revision. | Observe the per-owner limits and exclusive writer contract. Releasing a single retired upload’s queued snapshots and changing editor input pacing remain separate proposals. |
+| Sessions · W02/W20 | Ordinary TypeScript and Python sessions remove only their own empty directory after confirmed shutdown and identity checks. TypeScript refuses pre-cancelled startup before reset. | Use a trusted temporary parent. Explicit reset and older SDKs can still remove unrelated data. The private managed-store format and reset protocol require a separate decision. |
+| Watcher · W04/W16 | Foreground reads invalidate matching prefetches. Unknown LIST dates are omitted. Reopen validates the complete index and preserves newer rows and omissions when pruning overlapping scopes. | A failed read can cost a speculative fill. The [index recovery rules](../guides/run-through.md#index-recovery) can require the prior prefixes. Index and journal growth remain independent of cache quotas. |
+| Cache · W02/W16 | [Inspection](../guides/run-through.md#inspect-cached-keys) selects a bounded page before probing bodies. Offline prewarm checks the same proof. A failed journal refresh identifies the last confirmed entries. | A probe checks current identity, length and limited readability. Foreground admission now commits the new version and its victims together. Interrupted prewarm or a failed final sweep can still leave an over-budget store. |
+| SDK · W03/W16/W20 | Readiness framing enforces the 256 KiB boundary across UTF-8 chunks and complete records in TypeScript and Python. WASM returns staging charges only on confirmed retirement while uncertain host work stays charged. The plain executable uses the stateless `NoUpstream` provider. | A restored charge reflects confirmed cleanup only. Plain builds still have no TLS or outbound HTTP. Workspace controls and legacy readiness compatibility remain required. |
+
+The three approved isolated changes were integrated on 2026-12-28. The final
+macOS builds are `c052d367…` (full) and `2c5d20d5…` (plain); the rebuilt WASM
+matches the baseline `2616ee3c…`. On the full build, the offline SDK
+qualification passed 543 Node tests, three IndexedDB tests, 50 local browser
+cases, 121 Python tests, generated/WASM regeneration, typechecking, ESLint,
+packing, strict consumer compilation, exports and the wheel. Blood 0.0.22
+passed check, lint and 243 tests (211 executed, 32 cached). The plain isolation
+control passed. All 18 WASM runtime tests passed after moving shared setup to
+`wasm/runtime-harness.mjs` to keep both files within the 500-line limit.
+
+The final full macOS build passed all 11 focused controls and 273 signed
+application tests under the Go race detector. The filesystem rejected
+non-UTF-8 filenames, so the migration test could not create its fixture
+and skipped. The suite excluded the two idle-reader tests; the separate
+five-minute expiry results above apply to the preceding build.
+
+On the preceding macOS build (`m6`), Go 1.25.6 passed vet and the coverage
+gate (15,787 of 19,815 statements, 79.67%). The ordinary and race runs each
+reported 1,571 top-level passes across 25 packages and 386 skip records.
+Both parent-exit tests passed separately under the race detector with the
+executable configured. Protocol checks covered 22 MCP profiles, 19 tools
+across 30 calls, inspection, 858 CLI records, restarts and both host surfaces.
+Y8 and the successor served byte-identical browser HTML for the same workspace.
+Preparing separate workspaces changed the random ID in the overview URI.
+
+**Earlier findings and decisions (before the P0 repairs below):**
+
+1. **Writes and recovery.** Require an explicit ownership and conversion
+   policy for reset and copied stores. Decide how to refuse unsupported
+   destination conditions before DELETE or multipart completion. Until then
+   [check both the stored bytes and pending operations](blood-release-acceptance.md#client-and-mutation-checks)
+   before retrying. In 16 fresh interrupted replacements, two new versions
+   became visible without an acknowledgement. Every recovered target matched
+   a complete version; both reopens preserved the sentinel and no scratch remained.
+2. **Listing and routing.** All 24 fresh live-marker walks matched. All 24
+   failed after aborting the marker: 138 omissions and 31 repetitions across
+   the walks. Choose retained ordering evidence or an explicit restart
+   response. Also decide how to report incomplete online LIST, a terminal
+   upstream `403` after a local commit and configured but disabled upstream
+   access in read-only mode. Keep read-only isolation in place.
+3. **Compatibility and distribution.** AWS CLI 2.27.1 reported a mixed
+   transfer timeout on both macOS executables even though all four objects
+   survived reopen. Closing after an empty Expect PUT lost the next reply
+   in a split TLS pipeline. Keep that workaround out. Resolve the remaining
+   [compatibility decisions](blood-release-acceptance.md#compatibility-decisions)
+   and [release checks](blood-release-acceptance.md#candidate-qualification).
+
+W01–W28 remains the sole queue. Preserve public Go embedding compatibility.
+Focus further allocation work on Blood and its clients. The checks above
+establish correctness for specific inputs. Y8 failed the sustained filesystem
+quarantine targets; no later build has a capacity result.
+
+#### Review repairs on feature/blood
+
+The branch uses Blood 0.0.26 and six verified packages. Earlier results
+above refer to their original compilers and artifacts. The plain entry
+point shares the application package and supplies its own offline client.
+The loopback isolation test observed zero outbound requests and confirmed
+TLS refusal, offline reads and a pending mirror retry after restart.
+
+- Foreground cache admission checks each victim before committing one
+  snapshot. The 18 admission tests cover power cuts, write faults, stale
+  identities, tie ordering and nested prewarm holds.
+- Object mutations report refusal, confirmation or recovery under the store
+  lock. Recovery keeps the prepared journal entry. Storage names decode once
+  and keep the original string representation in the publication record.
+- CLI and MCP share checkpoint admission, measurement, staging, publication
+  and request summaries. Both report incomplete multipart publication
+  separately from unresolved file saves. Cleanup preserves the same cause.
+- Worker admission rechecks cancellation and closure after reading options.
+  Materialized project reads pin their revisions. IndexedDB reports both
+  opening and cleanup failures. The WASM bridge negotiates writer receipts
+  and calls the Blood predicate again at host publication. Older modules
+  retain their compatibility path.
+
+**P0 decisions for this checkout.** Restart multipart listing on an
+unprovable key/ID pair. Refuse guarded deletes and completion, existing-path
+SDK reset and implicit adoption. A failed live LIST returns 502; failed
+mirror delivery after commit returns a local commit warning. Prewarm
+release and reopen publish a single eviction plan. Only AWS CLI 2.27.1
+receives a reconnect hint after an empty Expect PUT. Repeat the
+[acceptance checks](blood-release-acceptance.md#client-and-mutation-checks)
+on a future candidate. Managed reset remains synthetic-only. Provider and
+sustainable-rate gates remain open. Published versions and RC5 are unchanged.
+
+#### Parallel assignments
+
+The engineering manager assigns one owner per shared file. Start with the first
+change in each row concurrently. Each arrow separates independently reviewable changes.
+Pair each fix with its regression test. Keep the failing baseline result in the review.
+
+| Team and scope | First change → dependent work | Integration boundary |
+| --- | --- | --- |
+| Storage · W03/W16 | [Publication faults](blood-release-acceptance.md#storage-and-recovery) → owned retirement → interrupted stage recovery → bounded staging | Own `core/filesystem.blood` and coordinate `core/store.blood` with Multipart. |
+| Go embedding · W02/W03 | [Short native replies](blood-release-acceptance.md#go-embedding) → negotiated retrieval → quota reconciliation | Agree on ambiguous outcomes with Storage. Test the public API and the C boundary separately. |
+| Workspace · W03/W04/W20 | [Registry race and Git refusal](blood-release-acceptance.md#workspace-admission-and-editing) → final admission across publishers → transfer checks | Own `workspace_backend.blood` and `workspace_checkpoints.blood`. Preserve nonblocking lock order for existing lock holders. |
+| Editor and MCP · W02/W23–W26 | [Save replay and recovery](blood-release-acceptance.md#workspace-admission-and-editing) and [expiry](blood-release-acceptance.md#checkpoint-readers) → cross-interface lifecycle tests | Run journal and reader tests in parallel. Serialize changes to `mcp_workspace.blood` and coordinate checkpoint publication with Workspace. |
+| Cache · W04/W16 | [Overlapping watch scopes](blood-release-acceptance.md#watched-listings) → cache read selection → coordinated fills | Own `runthrough.blood`. Share local response selection with HTTP. Keep mirror ordering independent. |
+| Multipart · W06/W16 | [Marker fixtures](blood-release-acceptance.md#multipart-listing) → projection → approved continuation behavior → bounded assembly | Test all engines first. Land changes to `store.blood` with Storage; hand XML changes to HTTP. |
+| WASM · W03/W16/W20 | [Open and close](blood-release-acceptance.md#wasm-and-workers) → reset and stream cleanup → shared-writer enforcement | Own the runtime and host bridge. Agree on transfer ownership with Clients before changing Worker behavior. |
+| HTTP and TLS · W16/W20 | [Shutdown and protocol controls](blood-release-acceptance.md#transport-and-upstream) → isolated read and write changes → upstream review | Own `main.blood` and `s3.blood`. Keep dependency work separate from Stow changes. |
+| Clients · W16/W19/W20 | [Package and consumer checks](blood-release-acceptance.md#findings-to-reproduce) → SDK and browser regressions → verified project sync | Own Node, Python and browser callers. Coordinate checksum headers with Storage and HTTP. Review Explorer separately. |
+| Release engineering · W16/W20 | [Quality gates](blood-release-acceptance.md#structural-review) → integrated conformance → paired measurements → rehearsal | Own test infrastructure and evidence. Keep builds, analysis and unrelated reviews moving while a measurement runs. |
+
+**Integration order for shared code:**
+
+1. Storage establishes publication and ownership in `store.blood` before Multipart
+   changes part mutation or assembly. Multipart can test marker rules independently.
+2. Workspace lands registry admission before changing checkpoint import and restore.
+   Editor lands save recovery before integrating reader expiry in `mcp_workspace.blood`.
+   Then exercise save, capture, expiry, prune and destroy together.
+3. HTTP integrates shutdown before scheduling changes. It owns response selection
+   in `s3.blood` before Cache reuses it or Multipart changes response markers.
+   WASM lands the host and runtime lifetime changes together before Clients enable
+   new stream behavior. Require the writer contract before allowing shared writes.
+4. Release engineering retests each shared path after integration. If a change breaks
+   an invariant, isolate it, preserve the failing input and rerun its dependents.
+   Leave the affected release gate open. Independent fixes can continue.
+
+**W16 measurement order:** start with bounded reads, shutdown, digest reuse and
+redundant scans. Then compare the repaired checkpoint, native reply, WASM, multipart
+and workspace paths. Reserve changes to lock scope, publication format, scheduling
+and checksum semantics for [design review](blood-release-acceptance.md#changes-requiring-a-design-review).
+Defer any optional experiment that would delay a correct release candidate.
+
 ### Next milestone: supported continuation
 
 **Outcome:** qualify a supported native storage continuation workflow using the
 published surface. W06.A is implemented and W04.A is qualified for the native
 direct CLI profile below. W06.B/C now supply bounded failure and Railway cost
 evidence. The [published-binary direct Luna profile](../history/implementation/2026-11-14-interrupted-cross-host.md) now qualifies
-interruption and cross-host adoption. The next open slice is W21 application
-consumer qualification with an explicit published artifact; resource-only
+interruption and cross-host adoption. W21 is the next **adoption** task.
+Use an explicitly pinned, supported artifact independently of Blood promotion. Resource-only
 second-host saved views and stronger protected hosts remain profile-specific. Success adds precise access,
 transfer and consumer evidence without adding execution, a filesystem mount or
 new UI. The W06 implementation does not imply consumer or second-host runs.
@@ -387,7 +589,7 @@ new UI. The W06 implementation does not imply consumer or second-host runs.
    **Next:** reuse Aboiteau's B2 native-amd64 and C2 R2 receipts, then select and
    verify the published artifact in its actual controller/image. Intake found a
    source-plus-patch build and a different hardcoded smoke digest, so those prior
-   receipts cannot certify the current published native release (v0.4.3) without
+   receipts cannot certify the current stable native release (v0.4.4) without
    an explicit new pin. Qualify
    only missing version/caller scenarios, using synthetic state and caller-owned
    interruption/cleanup. Do not repeat the failed local QEMU attempts as a stand-in
@@ -399,8 +601,8 @@ new UI. The W06 implementation does not imply consumer or second-host runs.
    Outreach requires explicit authorization; no outreach is scheduled by this edit.
    The result determines deepen/narrow/rework and whether W27/W28 deserve a proposal.
 
-**Ownership and verification:** parent owns contracts, profile/compatibility choices,
-acceptance and integrated status. Future bounded implementation/test tasks go to
+**Ownership and verification:** the engineering manager owns the integrated result.
+The maintainer decides product scope and compatibility changes. Future bounded implementation/test tasks go to
 `gpt-6-luna` at `medium` effort, one owning subsystem/file set per task, with a separate review
 of behavior and claims. W06.A/B share fixtures and serialize edits; W04 can proceed
 independently. Before dispatch, each task names exact owned files, test commands,
@@ -417,8 +619,9 @@ failing reproducer. Run `go test ./conformance -run TestResume -count=1` and
 `go test ./conformance/... -count=1` and affected races. W04.A maintenance owns the native
 CLI source/mode regression tests and existing constructor; it must not build a
 second policy engine. Run focused CLI tests with `Policy|CapturePrincipal|Checkpoint`
-and affected races across `./cmd/stow-s3 ./internal/runtime ./internal/runthrough
-./pkg/stow`, explicitly including `Policy|Capture|Checkpoint|Source|Revocation`.
+and affected races across `./conformance/bloodapp`, `./internal/runtime`,
+`./internal/runthrough` and `./pkg/stow`. Point the CLI tests at the candidate Blood executable.
+Include `Policy|Capture|Checkpoint|Source|Revocation`.
 Core `TestEveryOperationReachesThePolicy`, per-decision Source and outbox-revocation
 cases remain shared gates, with full CI at the committed revision. A new embedded
 host Source/freshness wrapper or policy-aware receipt API needs its own supported
@@ -517,6 +720,8 @@ own repo; optional public Stow integration does not make Stow its execution owne
 
 1. Work from W IDs above. Update status here with exact changed API/profile, revision,
    platform and evidence. Do not maintain progress checklists in retired proposal bodies.
+   For Blood, attach the failing case, passing control, final test and rollback result.
+   Name the reviewer, any unresolved risk and the next dependent change.
 2. W01 is complete: use the amended ADR 0010 and shared admission contract for
    W02/W04. The plan authorizes no silent breaking removal or unenforced permission;
    retain per-profile qualification and explicitly track the legacy lifecycle gaps.

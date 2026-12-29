@@ -1,4 +1,4 @@
-import { type S3ClientConfig } from "@aws-sdk/client-s3";
+import { CreateBucketCommand, type S3Client, type S3ClientConfig } from "@aws-sdk/client-s3";
 import type { AwsSdkV3ConfigOptions, ConnectOptions, StowConnection, StowInstance, StowMode } from "./types.js";
 export declare const DEFAULT_REGION = "us-east-1";
 export declare class StowCredentialsError extends Error {
@@ -14,6 +14,8 @@ export interface StowInstanceOptions {
     dataDir: string;
     stopProcess: () => Promise<void>;
 }
+export declare function cleanupFailure(cause: unknown, cleanup: unknown, message: string): AggregateError;
+export declare function createBucket(config: S3ClientConfig, name: string, send?: (client: S3Client, command: CreateBucketCommand) => Promise<void>): Promise<void>;
 export declare function createStowInstance(options: StowInstanceOptions): StowInstance;
 export declare function createStowConnection(options: ConnectOptions): StowConnection;
 export declare function verifyObjectReadable(instance: StowInstance, bucket: string, key: string): Promise<string>;

@@ -360,10 +360,10 @@ are direct children of configured directories, and imported team values cannot
 change registry scope. Treat these directories as caller-owned; adapter scope
 checks do not isolate the host OS against another process changing paths.
 
-Tool output includes structured data and matching text, bounded pages and typed
-failure information. Stdio stdout contains protocol only. The workflow guide is
-available at `stow://guides/checkpoints/v1`. The official Go MCP SDK is pinned at
-1.8.0, using Go 1.25.6. Closing the connection does not destroy storage.
+Save and checkpoint tools return structured data and matching JSON text, including
+typed failures. Stdio stdout contains protocol only. The workflow guide is
+available at `stow://guides/checkpoints/v1`. The standalone MCP server runs in
+Blood. Closing the connection preserves stored data.
 
 To ensure a save between turns, the host must require a confirmed save before admitting another prompt.
 An agent choosing when to call a save tool cannot guarantee this boundary.

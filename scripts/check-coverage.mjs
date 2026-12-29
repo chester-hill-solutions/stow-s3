@@ -191,13 +191,20 @@ function reportThin(measured, baseline) {
 
 // measure runs the suite and reads the profile.
 function measure(toolchain) {
-  execFileSync(toolchain.command, ["test", "./...", "-coverpkg=./...", "-coverprofile", profilePath], {
+  execFileSync(toolchain.command, coverageTestArgs(profilePath), {
     cwd: repoRoot,
     env: toolchain.env,
     stdio: "inherit",
   });
   const owners = existsSync(baselinePath) ? JSON.parse(readFileSync(baselinePath, "utf8")).packageOwners ?? {} : {};
   return coverageFromProfile(readFileSync(profilePath, "utf8"), owners);
+}
+
+// An unchanged package can replay a cached -coverpkg=./... profile containing
+// obsolete source ranges from other packages. Rerun tests for every sample,
+// including each --baseline sample, while keeping Go's build cache.
+export function coverageTestArgs(profile) {
+  return ["test", "./...", "-count=1", "-coverpkg=./...", "-coverprofile", profile];
 }
 
 // lowestPerPackage reduces several samples to the floor to record: the aggregate

@@ -6,7 +6,12 @@
   "scripts": {
     "build": "node build.mjs",
     "check": "tsc --noEmit",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs explorer/test.mjs",
+    "uat": "node explorer/test.mjs --uat",
+    "build:explorer": "node build.mjs --explorer",
+    "build:host": "node build.mjs --host",
+    "test:host": "node build.mjs --host && node --test host/test.mjs",
+    "check:explorer": "tsc -p explorer/tsconfig.json && node build.mjs --explorer --check"
   },
   "dependencies": {
     "@base-ui/react": "1.6.0",

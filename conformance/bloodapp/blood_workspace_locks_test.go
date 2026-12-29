@@ -268,6 +268,34 @@ func TestBloodWorkspaceSessionLockBlocksDestroyButNotCheckpoint(t *testing.T) {
 	}
 }
 
+func TestBloodWorkspaceCheckpointToolContention(t *testing.T) {
+	registry, wid := prepareBloodWorkspaceFiles(t, map[string]string{"note.txt": "hello"})
+	id := bloodCheckpointID(t, registry, wid)
+	p := connectBloodWorkspaceMCP(t, registry, wid, "--workspace-files", "--checkpoint-id", id)
+	defer p.close(t)
+	args := map[string]any{"workspace_id": wid, "request_key": "contended"}
+	uri := "stow://workspaces/" + wid + "/checkpoints/" + id + "/ranges/v1/bm90ZS50eHQ/0/5"
+	readSaved := func() {
+		t.Helper()
+		got := bloodCheckpointRead(t, p, uri)
+		bloodCheck(t, strings.Contains(got, `"text":"hello"`), "lost saved view: %s", got)
+	}
+	checkBusy := func(lock *workspace.CaptureLock, err error) {
+		t.Helper()
+		bloodMust(t, err, "hold gate")
+		defer lock.Release()
+		r := bloodMCPRawCall(t, p, "stow_checkpoint_create", args)
+		bloodCheck(t, r.IsError && strings.Contains(toolResultText(r), "unavailable"), "contention: %v", r)
+		readSaved()
+	}
+	checkBusy(workspace.AcquireMutation(registry))
+	checkBusy(workspace.AcquireCapture(registry, wid))
+	created := bloodMCPCreateCheckpoint(t, p, wid, "contended")
+	bloodMCPResolveCheckpoint(t, p, wid, "contended", created)
+	readSaved()
+	bloodRunWorkspaceFailContains(t, "in use", "workspace", "destroy", "--id", wid, "--registry-dir", registry)
+}
+
 func TestBloodWorkspaceReaderAndCheckpointLocksBlockDestroy(t *testing.T) {
 	registry, wid := prepareBloodWorkspaceFiles(t, map[string]string{"note.txt": "hello"})
 	reader, err := workspace.AcquireReadAttachment(registry, wid)

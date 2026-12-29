@@ -13,6 +13,7 @@ Supporting logs, probes and source snapshots are available through the
 
 | Date | Report |
 | --- | --- |
+| 2026-12-26 | [Stow user journeys](2026-12-26-user-journeys.md) — agent setup, save recovery, checkpoint review and handoff across Stow surfaces, with a prioritized acceptance backlog |
 | 2026-11-12 | [Aboiteau cached-image consumer retry](2026-11-12-aboiteau-consumer-retry.md) — retry failed before the lifecycle stream after a main-container OOM event; retry and prior containers were later confirmed removed |
 | 2026-11-12 | [Aboiteau cached-image consumer recheck](2026-11-12-aboiteau-consumer-recheck.md) — 21 checks passed, but the QEMU smoke failed during final observation and container cleanup remains unconfirmed |
 | 2026-11-12 | [Direct Luna checkpoint continuation](2026-11-12-checkpoint-luna-continuation.md) — fresh same-host model read saved state and inputs through resource-only MCP after sender removal; broader W25 gates remain open |

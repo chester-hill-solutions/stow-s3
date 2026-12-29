@@ -13,6 +13,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/chester-hill-solutions/stow-s3/internal/storage/workspace"
 	"github.com/chester-hill-solutions/stow-s3/pkg/stow"
 )
 
@@ -64,6 +65,42 @@ func TestWorkspaceFacadeSharesRuntimeAndRefreshesHostWrites(t *testing.T) {
 		t.Fatalf("unauthenticated status %d", response.StatusCode)
 	}
 	checkClosedWorkspaceFacade(t, ws, put)
+}
+
+func TestWorkspaceQuotaTracksEscapedHostEdits(t *testing.T) {
+	opts := stow.WorkspaceOptions{Dir: filepath.Join(t.TempDir(), "workspace"), RegistryDir: t.TempDir(), MaxBytes: 8}
+	ws, err := stow.OpenWorkspace(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.Close()
+	put := func(key string) error {
+		_, err := ws.PutObject(t.Context(), ws.Bucket(), key, []byte("x"), stow.PutOptions{})
+		return err
+	}
+	const key = "prefix//item"
+	if err := put(key); err != nil {
+		t.Fatal(err)
+	}
+	path := workspace.EscapedPath(ws.Dir(), ws.Bucket(), key)
+	if err := os.WriteFile(path, []byte("12345678"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := put("other"); !errors.Is(err, stow.ErrQuotaExceeded) {
+		t.Fatalf("another byte admitted after host filled the workspace: %v", err)
+	}
+	if got := ws.Usage(); got.Bytes != 8 || got.Objects != 1 {
+		t.Fatalf("after refusal: %+v", got)
+	}
+	if err := os.Truncate(path, 7); err != nil {
+		t.Fatal(err)
+	}
+	if err := put("other"); err != nil {
+		t.Fatal(err)
+	}
+	if got := ws.Usage(); got.Bytes != 8 || got.Objects != 2 {
+		t.Fatalf("after retry: %+v", got)
+	}
 }
 
 func TestWorkspaceFacadeConcurrentLifecycle(t *testing.T) {

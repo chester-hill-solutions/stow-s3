@@ -34,6 +34,46 @@ test("dedicated worker loads real WASM and carries binary objects without detach
   expect(result).toEqual({ preservedLength: 1_000_000, transferredLength: 0, first: 128, last: 255, range: [255], emptyLength: 0 });
 });
 
+test("persistent worker releases declined open receipts before a peer reopens", async ({ page }) => {
+  await page.goto("/");
+  const codes = await page.evaluate(async () => {
+    const { loadBrowserPersistentWasmHost } = await import("/runtime/browser-wasm-host.js");
+    const { WorkerEmbeddedHost } = await import("/runtime/worker-host.js");
+    const { AsyncEmbeddedStow } = await import("/runtime/async-embedded.js");
+    const options = { namespace: crypto.randomUUID(), databaseName: "stow-worker-receipts" };
+    const peer = loadBrowserPersistentWasmHost();
+    const codes = [];
+    try {
+      for (const cancel of [false, true]) {
+        const worker = new Worker("/runtime/browser-content-worker.js", { type: "module" });
+        const abort = new AbortController();
+        const rollback = new Promise((resolve) => worker.addEventListener("message", ({ data }) => {
+          if (data.type === "stow-result" && !data.requiresAck) resolve("unacknowledged");
+          if (data.type === "stow-result" && cancel) abort.abort();
+          if (data.type === "stow-error") resolve(data.code);
+        }));
+        const host = new WorkerEmbeddedHost(worker, cancel ? {} : { maxResponseBytes: 1 });
+        try {
+          const opened = cancel
+            ? host.callBinary(JSON.stringify({ version: 2, op: "openHost", options }), undefined, { signal: abort.signal })
+            : AsyncEmbeddedStow.openPersistent(host, options);
+          codes.push(await opened.then(() => "unexpected success", (error) => error.code));
+          codes.push(await rollback);
+          const runtime = await AsyncEmbeddedStow.openPersistent(peer, options);
+          await runtime.close();
+        } finally {
+          host.close();
+          worker.terminate();
+        }
+      }
+      return codes;
+    } finally {
+      peer.close();
+    }
+  });
+  expect(codes).toEqual(["payload_limit", "payload_limit", "cancelled", "cancelled"]);
+});
+
 test("persistent worker streams above transport limits, pins reads, and reopens without replay", async ({ page }) => {
   await page.goto("/");
   const result = await page.evaluate(async () => {
@@ -210,4 +250,76 @@ test("browser WASM starts with streamed and fallback responses and keeps read ch
     });
     expect(result).toEqual({ size: 2_000_000, first: 1, last: 8 });
   }
+});
+
+async function withWriterTabs(page, run) {
+  const peer = await page.context().newPage();
+  const namespace = crypto.randomUUID();
+  for (const tab of [page, peer]) {
+    await tab.goto("/");
+    await tab.evaluate(async (namespace) => {
+      const { loadBrowserPersistentWasmHost } = await import("/runtime/browser-wasm-host.js");
+      const { AsyncEmbeddedStow } = await import("/runtime/async-embedded.js");
+      window.writer = loadBrowserPersistentWasmHost();
+      window.openWriter = async () => {
+        try {
+          window.store = await AsyncEmbeddedStow.openPersistent(window.writer, { namespace, maxBytes: 10 });
+          return window.store.usage();
+        } catch (error) { return error.code; }
+      };
+    }, namespace);
+  }
+  try {
+    expect(await page.evaluate(() => window.openWriter())).toEqual({ bytes: 0, objects: 0 });
+    await page.evaluate(async () => {
+      await window.store.createBucket("assets");
+      await window.store.putObject("assets", "a", new Uint8Array(7));
+    });
+    await run(peer);
+  } finally {
+    for (const tab of [page, peer]) await tab.evaluate(() => window.writer.close());
+    await peer.close();
+  }
+}
+
+test("refused close keeps persistent Worker ownership across tabs until accepted close", async ({ page }) => {
+  await withWriterTabs(page, async (peer) => {
+    expect(await page.evaluate(async () => {
+      const rejected = await window.writer.callBinary(JSON.stringify({ version: 3, op: "close", handle: window.store.handle }));
+      return JSON.parse(rejected.metadata).ok;
+    })).toBe(false);
+    expect(await peer.evaluate(() => window.openWriter())).toBe("already_open");
+    expect(await page.evaluate(() => window.store.usage())).toEqual({ bytes: 7, objects: 1 });
+    await page.evaluate(() => window.store.close());
+    expect(await peer.evaluate(() => window.openWriter())).toEqual({ bytes: 7, objects: 1 });
+    await peer.evaluate(() => window.store.close());
+  });
+});
+
+test("paused replacement excludes a second tab and preserves quota on reopen", async ({ page }) => {
+  await withWriterTabs(page, async (peer) => {
+    await page.exposeFunction("tryPeer", () => peer.evaluate(() => window.openWriter()));
+    expect(await page.evaluate(async () => {
+      let result;
+      async function* replacement() {
+        yield Uint8Array.of(1);
+        result = await window.tryPeer();
+        yield new Uint8Array(6).fill(2);
+      }
+      await window.store.putObjectStream("assets", "a", replacement(), { size: 7 });
+      await window.store.close();
+      return result;
+    })).toBe("already_open");
+    expect(await peer.evaluate(() => window.openWriter())).toEqual({ bytes: 7, objects: 1 });
+    expect(await peer.evaluate(async () => {
+      const store = window.store;
+      let code;
+      try { await store.putObject("assets", "b", new Uint8Array(7)); } catch (error) { code = error.code; }
+      const data = Array.from((await store.getObject("assets", "a")).data);
+      const keys = (await store.listObjects("assets")).objects.map((object) => object.key);
+      const usage = await store.usage();
+      await store.close();
+      return { code, data, keys, usage };
+    })).toEqual({ code: "quota_exceeded", data: [1, 2, 2, 2, 2, 2, 2], keys: ["a"], usage: { bytes: 7, objects: 1 } });
+  });
 });

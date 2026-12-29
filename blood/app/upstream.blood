@@ -101,201 +101,7 @@ pub fn upstream_redact_endpoint(raw: str) -> str {
     url.host
 }
 
-priv fn aws_uri_encode(text: str, encode_slash: bool) -> str {
-    let out: str = ""
-    for i in 0..text.len() {
-        let c: u8 = text.byte(i)
-        let unreserved: bool = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 95u8 || c == 46u8 || c == 126u8
-        if unreserved || (!encode_slash && c == 47u8) {
-            out.push_byte(c & 127u8)
-        } else {
-            let hex_digits: str = "0123456789ABCDEF"
-            out.push("%")
-            out.push_byte(hex_digits.byte(((c >> 4) & 15u8).to_u64()) & 127u8)
-            out.push_byte(hex_digits.byte((c & 15u8).to_u64()) & 127u8)
-        }
-    }
-    out
-}
-
-priv fn upstream_endpoint_parts(endpoint: str) -> (str, str, str) {
-    let raw: str = std.text.trim(endpoint)
-    let scheme: str = "https"
-    let rest: str = raw.clone()
-    if raw.starts_with("http://") {
-        scheme = "http"
-        rest = raw[7u64..raw.len()].clone()
-    } else if raw.starts_with("https://") {
-        scheme = "https"
-        rest = raw[8u64..raw.len()].clone()
-    }
-    let slash: u64 = try { rest.find("/")? } catch { std.NotFound {} => rest.len() }
-    let authority: str = rest[0u64..slash]
-    let path: str = ""
-    if slash < rest.len() {
-        path = rest[slash..rest.len()].clone()
-    }
-    while path.len > 0u64 && path.byte(path.len - 1u64) == 47u8 {
-        path = path[0u64..path.len - 1u64].clone()
-    }
-    (scheme.clone(), authority.clone(), path.clone())
-}
-
-priv fn upstream_host_authority(authority: str) -> str {
-    let at: u64 = try { authority.find("@")? } catch { std.NotFound {} => authority.len() }
-    if at < authority.len() {
-        return authority[at + 1u64..authority.len()].clone()
-    }
-    authority.clone()
-}
-
-priv fn upstream_host_is_ip(host: str) -> bool {
-    if host.starts_with("[") { return true }
-    for i in 0..host.len() {
-        let c: u8 = host.byte(i)
-        if !(c >= 48u8 && c <= 57u8) && c != 46u8 {
-            return false
-        }
-    }
-    host.len > 0u64
-}
-
-priv fn hmac_sha256(key: [u8], data: [u8]) -> [u8; 32] {
-    let mac: std.crypto.HmacSha256 = std.crypto.HmacSha256.new(key)
-    mac.update(data)
-    mac.finish()
-}
-
-priv fn signing_key(secret: str, date: str, reg: str, service: str) -> [u8; 32] {
-    let prefix: str = "AWS4${secret}"
-    let k_date: [u8; 32] = hmac_sha256(std.bytes.of_str(prefix), std.bytes.of_str(date))
-    let k_region: [u8; 32] = hmac_sha256(k_date, std.bytes.of_str(reg))
-    let k_service: [u8; 32] = hmac_sha256(k_region, std.bytes.of_str(service))
-    hmac_sha256(k_service, std.bytes.of_str("aws4_request"))
-}
-
-priv fn sorted_query(pairs: Vec<(str, str)>) -> Vec<(str, str)> {
-    let out: Vec<(str, str)> = Vec.new<(str, str)>()
-    for pair in pairs {
-        if pair.1 != "" {
-            out.push((pair.0.clone(), pair.1.clone()))
-        }
-    }
-    out.sort_by(|a: (str, str), b: (str, str)| -> std.Ordering { a.0.cmp(b.0) })
-    out
-}
-
-priv fn canonical_query_string(pairs: Vec<(str, str)>) -> str {
-    let out: str = ""
-    let sorted: Vec<(str, str)> = sorted_query(pairs)
-    for i in 0..sorted.len() {
-        if i > 0u64 { out.push("&") }
-        out.push(aws_uri_encode(sorted[i].0, true))
-        out.push("=")
-        out.push(aws_uri_encode(sorted[i].1, true))
-    }
-    out
-}
-
-priv fn query_suffix(pairs: Vec<(str, str)>) -> str {
-    let query: str = canonical_query_string(pairs)
-    if query == "" { "" } else { "?${query}" }
-}
-
-priv fn sha256_hex(data: [u8]) -> str {
-    let digest: [u8; 32] = std.crypto.sha256(data)
-    std.enc.hex_str(digest)
-}
-
-pub struct UpstreamRequestSpec {
-    pub url: str,
-    pub method: http.Method,
-    pub headers: Vec<(str, str)>,
-    pub body: Vec<u8>,
-    pub body_sha256: str,
-}
-
-priv fn build_upstream_url(config: UpstreamConfig, bucket: str, key: str, query_pairs: Vec<(str, str)>) -> (str, str, str) {
-    let (scheme, authority, base_path) = upstream_endpoint_parts(config.endpoint)
-    let host_auth: str = upstream_host_authority(authority)
-    let port_colon: u64 = try { host_auth.find(":")? } catch { std.NotFound {} => host_auth.len() }
-    let bare_host: str = host_auth[0u64..port_colon]
-    let use_virtual: bool = config.virtual_hosted && !upstream_host_is_ip(bare_host)
-    let canonical_uri: str = if use_virtual {
-        let encoded_key: str = aws_uri_encode(key, false)
-        "${base_path}/${encoded_key}"
-    } else {
-        let encoded_bucket: str = aws_uri_encode(bucket, true)
-        let encoded_key: str = aws_uri_encode(key, false)
-        "${base_path}/${encoded_bucket}/${encoded_key}"
-    }
-    let host_header: str = if use_virtual { "${bucket.clone()}.${host_auth}" } else { host_auth.clone() }
-    let url_authority: str = if use_virtual { host_header.clone() } else { authority.clone() }
-    let url: str = "${scheme}://${url_authority}${canonical_uri}${query_suffix(query_pairs)}"
-    (url, canonical_uri, host_header)
-}
-
-pub fn sign_upstream_request(config: UpstreamConfig, method: http.Method, bucket: str, key: str, query_pairs: Vec<(str, str)>, move body: Vec<u8>) -> UpstreamRequestSpec needs { std.sys.Clock } {
-    sign_upstream_request_extra(config, method, bucket, key, query_pairs, move body, Vec.new<(str, str)>())
-}
-
-pub fn sign_upstream_request_extra(config: UpstreamConfig, method: http.Method, bucket: str, key: str, query_pairs: Vec<(str, str)>, move body: Vec<u8>, extra: Vec<(str, str)>) -> UpstreamRequestSpec needs { std.sys.Clock } {
-    let (url, canonical_uri, host_header) = build_upstream_url(config, bucket, key, query_pairs)
-    let method_text: str = http.method_name(method)
-    let canonical_query: str = canonical_query_string(query_pairs)
-    let now_secs: i64 = std.time.wall_ns() / 1_000_000_000i64
-    let amz_date: str = std.time.format_civil(std.time.utc(std.time.Timestamp { ns: now_secs * 1_000_000_000i64 }), "%Y%m%dT%H%M%SZ")
-    let date_stamp: str = amz_date[0u64..8u64]
-    let payload_hash: str = sha256_hex(body)
-    let headers: Vec<(str, str)> = Vec.new<(str, str)>()
-    headers.push(("host", host_header.clone()))
-    headers.push(("x-amz-content-sha256", payload_hash.clone()))
-    headers.push(("x-amz-date", amz_date.clone()))
-    if config.session_token != "" {
-        headers.push(("x-amz-security-token", config.session_token.clone()))
-    }
-    for pair in extra {
-        if pair.0 != "" && pair.1 != "" {
-            let lower_name: str = std.text.ascii_lower_str(pair.0)
-            if lower_name != "host" && lower_name != "authorization" && lower_name != "x-amz-date" && lower_name != "x-amz-content-sha256" && lower_name != "x-amz-security-token" {
-                headers.push((lower_name, pair.1.clone()))
-            }
-        }
-    }
-    headers.sort_by(|a: (str, str), b: (str, str)| -> std.Ordering { a.0.cmp(b.0) })
-    let canonical_headers: str = ""
-    let signed_headers: str = ""
-    for i in 0..headers.len() {
-        canonical_headers.push("${headers[i].0}:${headers[i].1}
-")
-        if i > 0u64 { signed_headers.push(";") }
-        signed_headers.push(headers[i].0)
-    }
-    let canonical_request: str = "${method_text}
-${canonical_uri}
-${canonical_query}
-${canonical_headers}
-${signed_headers}
-${payload_hash}"
-    let scope: str = "${date_stamp}/${config.signing_region}/s3/aws4_request"
-    let string_to_sign: str = "AWS4-HMAC-SHA256
-${amz_date}
-${scope}
-${sha256_hex(std.bytes.of_str(canonical_request))}"
-    let key_bytes: [u8; 32] = signing_key(config.secret_key, date_stamp, config.signing_region, "s3")
-    let signature: [u8; 32] = hmac_sha256(key_bytes, std.bytes.of_str(string_to_sign))
-    let authorization: str = "AWS4-HMAC-SHA256 Credential=${config.access_key}/${scope}, SignedHeaders=${signed_headers}, Signature=${std.enc.hex_str(signature)}"
-    let out_headers: Vec<(str, str)> = Vec.new<(str, str)>()
-    for i in 0..headers.len() {
-        if headers[i].0 != "host" {
-            out_headers.push((headers[i].0.clone(), headers[i].1.clone()))
-        }
-    }
-    out_headers.push(("Authorization", authorization))
-    UpstreamRequestSpec { url, method, headers: out_headers, body, body_sha256: payload_hash }
-}
-
-priv fn upstream_execute(spec: UpstreamRequestSpec) -> Result<http.ClientResponse, StoreError> needs { http.Client } {
+priv fn upstream_execute(move spec: UpstreamRequestSpec) -> Result<http.ClientResponse, StoreError> needs { http.Client } {
     let req: http.ClientRequest = http.ClientRequest.new(spec.method, spec.url)
     for i in 0..spec.headers.len() {
         let h = spec.headers[i]
@@ -306,7 +112,7 @@ priv fn upstream_execute(spec: UpstreamRequestSpec) -> Result<http.ClientRespons
         catch { _ => return Result<http.ClientResponse, StoreError>.Err(StoreError { code: "UpstreamError", message: "invalid upstream request header" }) }
     }
     if spec.body.len() > 0u64 {
-        req = req.with_bytes_body(spec.body.clone())
+        req = req.with_bytes_body(move spec.body)
     }
     // The generic redirect policy also follows method-changing and cross-origin
     // redirects. Signed requests must retain every header and the original origin.
@@ -416,30 +222,27 @@ priv fn upstream_meta_from_headers(bucket: str, key: str, headers: http.ClientHe
     }
 }
 
+// A partial or empty success cannot stand in for a complete S3 read.
+priv fn upstream_read(move spec: UpstreamRequestSpec) -> Result<http.ClientResponse, StoreError> needs { http.Client } {
+    let resp = upstream_execute(move spec)?
+    if resp.status != 200 { return .Err(upstream_error_status(resp.status)) }
+    if !resp.headers.get_all("content-range").is_empty() {
+        return .Err(StoreError { code: "UpstreamError", message: "unexpected range on complete upstream read" })
+    }
+    .Ok(move resp)
+}
+
 pub fn upstream_head(config: UpstreamConfig, bucket: str, key: str) -> Result<ObjectMeta, StoreError> needs { http.Client, std.sys.Clock } {
     let spec: UpstreamRequestSpec = sign_upstream_request(config, http.Method.Head, bucket, key, Vec.new<(str, str)>(), Vec.new<u8>())
-    let resp: http.ClientResponse = match upstream_execute(spec) {
-        .Ok(value) => value,
-        .Err(e) => return Result<ObjectMeta, StoreError>.Err(e),
-    }
-    if resp.status != 200u16 {
-        return Result<ObjectMeta, StoreError>.Err(upstream_error_status(resp.status))
-    }
+    let resp = upstream_read(move spec)?
     Result<ObjectMeta, StoreError>.Ok(upstream_meta_from_headers(bucket, key, resp.headers, -1i64))
 }
 
 pub fn upstream_get(config: UpstreamConfig, bucket: str, key: str) -> Result<ObjectEntry, StoreError> needs { http.Client, std.sys.Clock } {
     let spec: UpstreamRequestSpec = sign_upstream_request(config, http.Method.Get, bucket, key, Vec.new<(str, str)>(), Vec.new<u8>())
-    let resp: http.ClientResponse = match upstream_execute(spec) {
-        .Ok(value) => value,
-        .Err(e) => return Result<ObjectEntry, StoreError>.Err(e),
-    }
-    if resp.status != 200u16 {
-        return Result<ObjectEntry, StoreError>.Err(upstream_error_status(resp.status))
-    }
-    let body: Vec<u8> = resp.body.clone()
-    let meta: ObjectMeta = upstream_meta_from_headers(bucket, key, resp.headers, body.len().to_i64())
-    Result<ObjectEntry, StoreError>.Ok(ObjectEntry { data: body, meta })
+    let resp = upstream_read(move spec)?
+    let meta: ObjectMeta = upstream_meta_from_headers(bucket, key, resp.headers, resp.body.len().to_i64())
+    Result<ObjectEntry, StoreError>.Ok(ObjectEntry { data: move resp.body, meta })
 }
 
 priv fn upstream_put(config: UpstreamConfig, move object: ObjectEntry, if_match: str, if_none_match: str) -> Result<str, StoreError> needs { http.Client, std.sys.Clock } {
@@ -455,11 +258,8 @@ priv fn upstream_put(config: UpstreamConfig, move object: ObjectEntry, if_match:
     if if_match != "" { extra.push(("if-match", if_match.clone())) }
     if if_none_match != "" { extra.push(("if-none-match", if_none_match.clone())) }
     let spec = sign_upstream_request_extra(config, http.Method.Put, meta.bucket, meta.key, [], move data, extra)
-    let resp: http.ClientResponse = match upstream_execute(spec) {
-        .Ok(value) => value,
-        .Err(e) => return Result<str, StoreError>.Err(e),
-    }
-    if resp.status >= 200u16 && resp.status < 300u16 {
+    let resp = upstream_execute(move spec)?
+    if resp.is_ok() {
         return Result<str, StoreError>.Ok(normalize_etag(header_text(resp.headers, "etag")))
     }
     Result<str, StoreError>.Err(upstream_error_status(resp.status))
@@ -469,38 +269,11 @@ pub fn upstream_delete(config: UpstreamConfig, bucket: str, key: str, if_match: 
     let extra: Vec<(str, str)> = Vec.new<(str, str)>()
     if if_match != "" { extra.push(("if-match", if_match.clone())) }
     let spec: UpstreamRequestSpec = sign_upstream_request_extra(config, http.Method.Delete, bucket, key, Vec.new<(str, str)>(), Vec.new<u8>(), extra)
-    let resp: http.ClientResponse = match upstream_execute(spec) {
-        .Ok(value) => value,
-        .Err(e) => return Result<(), StoreError>.Err(e),
-    }
-    if resp.status == 404u16 {
-        return Result<(), StoreError>.Ok(())
-    }
-    if resp.status >= 200u16 && resp.status < 300u16 {
+    let resp = upstream_execute(move spec)?
+    if resp.status == 404u16 || resp.is_ok() {
         return Result<(), StoreError>.Ok(())
     }
     Result<(), StoreError>.Err(upstream_error_status(resp.status))
-}
-
-priv fn xml_between(text: str, tag: str, start: u64) -> Option<(u64, u64, u64)> {
-    let open_tag: str = "<${tag}>"
-    let close_tag: str = "</${tag}>"
-    let tail: str = text[start..text.len()]
-    let open_at: u64 = try { tail.find(open_tag)? } catch { std.NotFound {} => return Option<(u64, u64, u64)>.None }
-    let content_start: u64 = start + open_at + open_tag.len
-    let rest: str = text[content_start..text.len()]
-    let close_at: u64 = try { rest.find(close_tag)? } catch { std.NotFound {} => return Option<(u64, u64, u64)>.None }
-    let content_end: u64 = content_start + close_at
-    Option<(u64, u64, u64)>.Some((content_start, content_end, content_end + close_tag.len))
-}
-
-priv fn xml_value(text: str, tag: str) -> str {
-    match xml_between(text, tag, 0u64) {
-        .Some(found) => {
-            xml_unescape(text[found.0..found.1]) ?? ""
-        },
-        .None => "",
-    }
 }
 
 pub struct UpstreamListOptions {
@@ -520,60 +293,75 @@ pub fn upstream_list(config: UpstreamConfig, bucket: str, opts: UpstreamListOpti
     if opts.max_keys > 0u64 { pairs.push(("max-keys", "${opts.max_keys}")) }
     if opts.start_after != "" { pairs.push(("start-after", opts.start_after.clone())) }
     let spec: UpstreamRequestSpec = sign_upstream_request(config, http.Method.Get, bucket, "", pairs, Vec.new<u8>())
-    let resp: http.ClientResponse = match upstream_execute(spec) {
-        .Ok(value) => value,
-        .Err(e) => return Result<ListResult, StoreError>.Err(e),
+    let resp = upstream_read(move spec)?
+    let .Some(page) = upstream_list_xml(resp.body.view_of(), bucket, opts) else {
+        return .Err(StoreError { code: "UpstreamError", message: "incomplete or invalid upstream listing" })
     }
-    if resp.status != 200u16 {
-        return Result<ListResult, StoreError>.Err(upstream_error_status(resp.status))
-    }
-    let xml: str = std.text.from_utf8_lossy(resp.body)
-    let objects: Vec<ObjectMeta> = Vec.new<ObjectMeta>()
-    let prefixes: Vec<str> = Vec.new<str>()
-    let cursor: u64 = 0u64
-    loop {
-        match xml_between(xml, "Contents", cursor) {
-            .None => break,
-            .Some(span) => {
-                let block: str = xml[span.0..span.1]
-                let key_value: str = xml_value(block, "Key")
-                let size_text: str = xml_value(block, "Size")
-                let etag: str = normalize_etag(xml_value(block, "ETag"))
-                let last_modified: str = xml_value(block, "LastModified")
-                let size: u64 = 0u64
-                if size_text != "" {
-                    size = try { std.num.parse_u64(std.text.trim(size_text))? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
-                }
-                objects.push(ObjectMeta {
-                    bucket: bucket.clone(), key: key_value, version_id: "", size, etag,
-                    content_type: "", last_modified, metadata: Vec.new<MetaPair>(),
-                    checksum_algorithm: "", checksum_value: "",
-                })
-                cursor = span.2
-            },
+    .Ok(move page)
+}
+
+/// Read a complete S3 response, using the mutation parser's XML name,
+/// attribute, scalar and entity rules. Never turn a partial record into EOF.
+priv fn upstream_list_xml(body: [u8], bucket: str, opts: UpstreamListOptions) -> Option<ListResult> {
+    let text = std.text.from_utf8_slice(body) ?? return .None
+    for c in text.chars() { if !xml_scalar(c.to_u64()) { return .None } }
+    let doc = UpstreamPage { current: empty_meta() }
+    let stack: Vec<str> = []
+    let at: u64 = 0
+    let closed = false
+    let value = ""
+    while at < text.len() {
+        let tag = text.find_from("<", at) ?? text.len()
+        let raw = text[at..tag]
+        if raw.contains("]]>") { return .None }
+        let decoded = xml_unescape(raw) ?? return .None
+        // A container can contain whitespace between records, never a
+        // partial record disguised as text immediately before its end tag.
+        if stack.len() <= 2 && upstream_list_container(stack) && decoded.trim() != "" { return .None }
+        value.push(decoded)
+        if tag == text.len() { break }
+        let tail: view str = text[tag..text.len()]
+        if tail.starts_with("<?") {
+            let end = text.find_from("?>", tag + 2) ?? return .None
+            at = end + 2
+            continue
         }
-    }
-    cursor = 0u64
-    loop {
-        match xml_between(xml, "CommonPrefixes", cursor) {
-            .None => break,
-            .Some(span) => {
-                let block: str = xml[span.0..span.1]
-                let prefix_value: str = xml_value(block, "Prefix")
-                if prefix_value != "" { prefixes.push(prefix_value) }
-                cursor = span.2
-            },
+        if tail.starts_with("<!--") {
+            let end = text.find_from("--", tag + 4) ?? return .None
+            if end + 2 >= text.len() || text.byte(end + 2) != '>' { return .None }
+            at = end + 3
+            continue
         }
+        let end = text.find_from(">", tag + 1) ?? return .None
+        let node = text[tag + 1..end]
+        if node.contains("<") { return .None }
+        at = end + 1
+        if node.starts_with("/") {
+            if stack.is_empty() || stack[stack.len() - 1] != std.text.trim_end(node[1..node.len()]) { return .None }
+        } else {
+            if closed || stack.len() >= 8 { return .None }
+            let empty = node.ends_with("/")
+            let n = if empty { node.len() - 1 } else { node.len() }
+            let name = xml_open_name(std.text.trim_end(node[0..n])) ?? return .None
+            if stack.is_empty() && xml_local(name) != "ListBucketResult" { return .None }
+            if !upstream_list_container(stack) || value.trim() != "" { return .None }
+            stack.push(name)
+            value.clear()
+            if !empty { continue }
+        }
+        if !upstream_list_field(mut doc, stack, value, bucket, opts) { return .None }
+        let _ = stack.pop() ?? return .None
+        value.clear()
+        closed = stack.is_empty()
     }
-    let truncated: bool = std.text.lower(xml_value(xml, "IsTruncated")) == "true"
-    let next_token: str = xml_value(xml, "NextContinuationToken")
-    let key_count: u64 = objects.len() + prefixes.len()
-    Result<ListResult, StoreError>.Ok(ListResult {
-        objects,
-        common_prefixes: prefixes,
+    if !closed { return .None }
+    let .Some(truncated) = doc.truncated else { return .None }
+    let count = doc.objects.len() + doc.prefixes.len()
+    if doc.expected is .Some(expected) && expected != count { return .None }
+    if truncated && (doc.token == "" || count == 0) { return .None }
+    .Some(ListResult {
+        objects: move doc.objects, common_prefixes: move doc.prefixes, key_count: count,
+        continuation_token: opts.continuation_token.clone(), next_continuation_token: move doc.token,
         is_truncated: truncated,
-        continuation_token: opts.continuation_token.clone(),
-        next_continuation_token: next_token,
-        key_count,
     })
 }

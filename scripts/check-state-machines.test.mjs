@@ -71,6 +71,12 @@ test("invalid baseline schema and duplicate identities fail", () => {
 });
 
 function repository(t, historical = JSON.stringify(baseline("old"))) {
+  // The fixture has its own two commits. A CI merge base belongs to the outer checkout.
+  const inherited = process.env.STOW_BASELINE_REF;
+  if (inherited !== undefined) {
+    delete process.env.STOW_BASELINE_REF;
+    t.after(() => { process.env.STOW_BASELINE_REF = inherited; });
+  }
   const directory = mkdtempSync(join(tmpdir(), "stow-state-machines-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   mkdirSync(join(directory, "scripts/baselines"), { recursive: true });

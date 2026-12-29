@@ -11,6 +11,7 @@ export declare class BrowserFileHistory {
     save(key: string, data: Uint8Array, options?: FileSaveOptions): Promise<FileReadResult>;
     saveReceipt(key: string, data: Uint8Array, options?: FileSaveOptions): Promise<FileSaveReceipt>;
     private append;
+    private appendCaptured;
     status(key: string): Promise<FileHistoryStatus>;
     /** Holds the source history stable while copying one retained revision at a time. */
     exportRetained(key: string, visit: (version: FileVersion, bytes: Uint8Array, history: FileHistoryExport) => Promise<void>): Promise<FileHistoryExport>;

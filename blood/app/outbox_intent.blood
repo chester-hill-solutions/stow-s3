@@ -1,0 +1,267 @@
+/// Durable upstream baselines, write intentions and local publication recovery.
+namespace stow_blood;
+
+@derive(std.Json)
+pub struct OutboxEntry {
+    pub id: str,
+    pub operation: str,
+    pub bucket: str,
+    pub key: str,
+    @std.Json(default: true) pub source_bucket: str,
+    @std.Json(default: true) pub source_key: str,
+    @std.Json(default: true) pub version: str,
+    @std.Json(default: true) pub previous_version: str,
+    @std.Json(default: true) pub upstream_version: str,
+    @std.Json(default: true) pub upstream_absent: bool,
+    @std.Json(default: true) pub prepared: bool,
+    @std.Json(default: true) pub created_at: str,
+    @std.Json(default: true) pub attempts: u64,
+    @std.Json(default: true) pub next_attempt: str,
+    @std.Json(default: true) pub terminal: bool,
+    @std.Json(default: true) pub last_error: str,
+    @std.Json(default: true) pub claim_owner: str,
+    @std.Json(default: true) pub claim_until: str,
+    @std.Json(default: true) pub claim_token: u64,
+    @std.Json(default: true) pub attempted: bool,
+    @std.Json(default: true) pub prepared_owner: str,
+    @std.Json(default: true) pub prepared_until: str,
+    @std.Json(default: true) pub prepared_token: u64,
+}
+
+priv fn rt_parse_seq(id: str) -> u64 {
+    if !id.starts_with("outbox-") { return 0u64 }
+    let tail: str = id[7u64..id.len()]
+    try { std.num.parse_u64(tail)? } catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+}
+
+@derive(Copy)
+priv enum UpstreamWrite { Local, Refuse, Propagate }
+
+/// Apply scope and consent before probing provenance or queuing an intent.
+/// A local write made offline must not escape on a subsequent online reopen.
+priv fn upstream_write(rt: RunthroughRuntime, bucket: str) -> UpstreamWrite {
+    if rt.offline || !rt_bucket_allowed(rt, bucket) { return .Local }
+    if rt.allow_live_writes { return .Propagate }
+    if rt.policy == "mirrorWrites" { return .Refuse }
+    .Local
+}
+
+priv fn rt_provenance_identity(bucket: str, key: str) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    buf.push_str(bucket)
+    buf.push_byte(0u8)
+    buf.push_str(key)
+    std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move buf))
+}
+
+priv fn rt_provenance_state(rt: RunthroughRuntime, bucket: str, key: str) -> Option<(str, bool, bool)> {
+    let identity: str = rt_provenance_identity(bucket, key)
+    for p in rt.provenance {
+        if p.0 == identity { return Option<(str, bool, bool)>.Some((p.1.clone(), p.2, p.3)) }
+    }
+    Option<(str, bool, bool)>.None
+}
+
+priv fn rt_provenance_save(mut rt: RunthroughRuntime, bucket: str, key: str, etag: str, absent: bool, unknown: bool) -> () {
+    let identity: str = rt_provenance_identity(bucket, key)
+    for i in 0..rt.provenance.len() {
+        if rt.provenance[i].0 == identity {
+            rt.provenance[i] = (identity.clone(), etag.clone(), absent, unknown)
+            return
+        }
+    }
+    rt.provenance.push((identity, etag.clone(), absent, unknown))
+}
+
+priv fn rt_record_upstream_state(mut rt: RunthroughRuntime, bucket: str, key: str) -> (str, bool, bool) needs { http.Client, std.sys.Clock } {
+    if rt_provenance_state(rt, bucket, key) is .Some(value) { return value }
+    rt_refresh_upstream_state(mut rt, bucket, key)
+}
+
+priv fn rt_refresh_upstream_state(mut rt: RunthroughRuntime, bucket: str, key: str) -> (str, bool, bool) needs { http.Client, std.sys.Clock } {
+    let observed: (str, bool, bool) = match upstream_head(rt.upstream, bucket, key) {
+        .Ok(meta) => (meta.etag.clone(), false, meta.etag == ""),
+        .Err(e) => ("", e.code == "ObjectNotFound", e.code != "ObjectNotFound"),
+    }
+    rt_provenance_save(mut rt, bucket, key, observed.0, observed.1, observed.2)
+    observed
+}
+
+priv fn rt_observe_read(mut rt: RunthroughRuntime, bucket: str, key: str, etag: str, absent: bool, preserve_existing: bool = false) -> Result<(), StoreError> needs { std.sys.Fs } {
+    if !op_reload(mut rt) { return .Err(journal_error()) }
+    // Prefetch and fallback may initialize but never advance a baseline.
+    let unknown = !absent && etag == ""
+    if rt_provenance_state(rt, bucket, key) is .Some(previous) {
+        if preserve_existing || previous == (etag.clone(), absent, unknown) { return .Ok(()) }
+    }
+    rt_provenance_save(mut rt, bucket, key, etag, absent, unknown)
+    if !outbox_persist(mut rt) { return .Err(journal_error()) }
+    .Ok(())
+}
+
+priv fn outbox_find(rt: RunthroughRuntime, id: str) -> Option<u64> {
+    for i in 0..rt.outbox.len() {
+        if rt.outbox[i].id == id { return Option<u64>.Some(i) }
+    }
+    Option<u64>.None
+}
+
+priv fn rt_owner_alive(owner: str) -> bool needs { std.sys.Process } {
+    let parts: Vec<str> = owner.split("-")
+    if parts.len() < 2u64 { return false }
+    let pid = std.num.parse_u64(parts[1]) ?? return false
+    if pid == 0 || pid > std.i32.MAX.to_u64() { return false }
+    try { std.sys.Process.kill(pid, 0)?; true } catch { std.os.Errno { .. } => false }
+}
+
+/// This runtime serializes sends and recovery under its mutex. A claim left
+/// behind by our own failed acknowledgement is safe to reconcile immediately.
+/// Another handle's claim stays fenced while its lease or process is live.
+priv fn rt_lease_held(rt: RunthroughRuntime, owner: str, until: str, now: i64) -> bool needs { std.sys.Process } {
+    owner != "" && owner != rt.outbox_owner && (rt_parse_timestamp_ns(until).unwrap_or(0) > now || rt_owner_alive(owner))
+}
+
+priv fn rt_local_version(state: std.sync.Shared<std.sync.Mutex<StoreState>>, bucket: str, key: str) -> Result<str, StoreError> {
+    state.with_mutex(|mut local: StoreState| -> Result<str, StoreError> {
+        match head_object(local, bucket, key) {
+            .Ok(meta) => .Ok(if meta.version_id != "" { meta.version_id } else { meta.etag }),
+            .Err(e) => if e.code == "ObjectNotFound" { .Ok("") } else { .Err(e) },
+        }
+    })
+}
+
+priv fn rt_commit_entry(mut e: OutboxEntry, version: str) {
+    e.version = if e.operation == "delete" { e.previous_version.clone() } else { version.clone() }
+    e.prepared = false
+    e.prepared_owner = ""
+    e.prepared_until = ""
+    e.prepared_token = 0
+}
+
+priv fn runthrough_recover_prepared(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mutex<StoreState>>) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let pending = for e in rt.outbox { if e.prepared { break true } } else { false }
+    if !pending { return true }
+    if !state.with_mutex(|mut local: StoreState| -> bool { local.kind == "filesystem" }) { return true }
+    let now_ns = std.time.wall_ns()
+    let changed = false
+    let i: u64 = 0
+    while i < rt.outbox.len() {
+        if !rt.outbox[i].prepared || rt_lease_held(rt, rt.outbox[i].prepared_owner, rt.outbox[i].prepared_until, now_ns) { i += 1; continue }
+        let e = rt.outbox[i].clone()
+        let .Ok(version) = rt_local_version(state, e.bucket, e.key) else { i += 1; continue }
+        if e.operation == "delete" {
+            if e.previous_version == "" { rt.outbox[i].previous_version = e.version.clone() }
+            if version != "" && version != rt.outbox[i].previous_version { i += 1; continue }
+        } else if e.operation != "put" && e.operation != "copy" && e.operation != "multipart_complete" {
+            i += 1
+            continue
+        }
+        let committed = if e.operation == "delete" { version == "" } else { version != "" && version != e.previous_version }
+        if committed {
+            rt_commit_entry(mut rt.outbox[i], version)
+            i += 1
+        } else {
+            let _ = rt.outbox.remove(i) ?? return false
+        }
+        changed = true
+    }
+    !changed || outbox_persist(mut rt)
+}
+
+priv fn rt_owner() -> str needs { std.sys.Process, std.sys.Random } {
+    let suffix = std.sys.Random.bytes(8) ?? Vec.new<u8>()
+    "stow-${std.sys.Process.pid()}-${std.enc.hex_str(suffix)}"
+}
+
+priv fn rt_lease(now: i64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: now + 30_000_000_000 })
+}
+
+priv fn journal_error() -> StoreError {
+    StoreError { code: "InternalError", message: "could not durably record the upstream write" }
+}
+
+/// Recovery binds a prepared intent to the next local version. A legacy
+/// unversioned send also reads whatever bytes are current on retry.
+priv fn rt_admit_targets(rt: RunthroughRuntime, bucket: str, targets: Vec<str>, local_only: bool) -> Result<(), StoreError> {
+    for e in rt.outbox {
+        if e.bucket != bucket { continue }
+        let unbound = local_only && !e.terminal && e.version == "" && e.operation != "delete"
+        if (e.prepared || unbound) && targets.contains(e.key) {
+            return .Err(StoreError { code: "OperationAborted", message: "a previous write is still unresolved for this key" })
+        }
+    }
+    .Ok(())
+}
+
+/// Prepare the whole batch before changing the local store. The runtime mutex
+/// serializes publication and retry; the store mutex is never held over HTTP.
+priv fn rt_prepare(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mutex<StoreState>>, operation: str, bucket: str, targets: Vec<str>, source: S3Copy) -> Result<Vec<str>, StoreError> needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    if !op_reload(mut rt) { return .Err(journal_error()) }
+    rt_admit_targets(rt, bucket, targets, false)?
+    let keys: Set<str> = Set.new()
+    let prior: Vec<(str, str)> = []
+    for key in targets {
+        if !keys.insert(key.clone()) { continue }
+        prior.push((key.clone(), rt_local_version(state, bucket, key)?))
+    }
+    if keys.len() > std.u64.MAX - rt.outbox_seq || keys.len() > std.u64.MAX - rt.outbox_next_token {
+        return .Err(journal_error())
+    }
+    let ids: Vec<str> = []
+    for target in prior {
+        let key = target.0
+        let baseline = rt_record_upstream_state(mut rt, bucket, key)
+        rt.outbox_seq += 1
+        rt.outbox_next_token += 1
+        let id = "outbox-${rt.outbox_seq}"
+        let now = std.time.wall_ns()
+        rt.outbox.push(OutboxEntry {
+            id: id.clone(), operation: operation.clone(), bucket: bucket.clone(), key: key.clone(),
+            source_bucket: source.bucket.clone(), source_key: source.key.clone(), version: "", previous_version: target.1.clone(),
+            upstream_version: if baseline.2 { "" } else { baseline.0.clone() }, upstream_absent: !baseline.2 && baseline.1,
+            prepared: true, created_at: std.time.format_rfc3339(std.time.Timestamp { ns: now }),
+            attempts: 0, next_attempt: "", terminal: false, last_error: "", claim_owner: "", claim_until: "",
+            claim_token: 0, attempted: false, prepared_owner: rt.outbox_owner.clone(), prepared_until: rt_lease(now), prepared_token: rt.outbox_next_token,
+        })
+        ids.push(id)
+    }
+    if !outbox_persist(mut rt) { return .Err(journal_error()) }
+    .Ok(move ids)
+}
+
+priv fn rt_finish(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mutex<StoreState>>, ids: Vec<str>, publication: ObjectPublication) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client } {
+    // Recovery resolves the existing intent against the snapshot it opens.
+    if publication is .RecoveryRequired { return true }
+    let committed = publication is .Confirmed
+    for id in ids {
+        let .Some(i) = outbox_find(rt, id) else { return false }
+        if !committed {
+            let _ = rt.outbox.remove(i) ?? return false
+            continue
+        }
+        let .Ok(version) = rt_local_version(state, rt.outbox[i].bucket, rt.outbox[i].key) else { return false }
+        if (version == "") != (rt.outbox[i].operation == "delete") { return false }
+        rt_commit_entry(mut rt.outbox[i], version)
+    }
+    if !outbox_persist(mut rt) { return false }
+    let ok = true
+    if committed {
+        for id in ids {
+            if !rt_process(mut rt, state, id, false) { ok = false }
+        }
+    }
+    ok
+}
+
+@derive(Copy)
+priv enum DiscardResult { Missing, Removed, Claimed, Failed }
+
+priv fn runthrough_discard_outbox(mut rt: RunthroughRuntime, id: str) -> DiscardResult needs { std.sys.Fs } {
+    if !op_reload(mut rt) { return .Failed }
+    let .Some(i) = outbox_find(rt, id) else { return .Missing }
+    if rt.outbox[i].prepared { return .Missing }
+    if rt.outbox[i].claim_owner != "" { return .Claimed }
+    let _ = rt.outbox.remove(i) ?? return .Missing
+    if outbox_persist(mut rt) { .Removed } else { .Failed }
+}

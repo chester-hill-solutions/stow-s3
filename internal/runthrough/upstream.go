@@ -187,6 +187,9 @@ func (c *S3Client) ListObjectsV2(ctx context.Context, bucket string, opts storag
 		return nil, mapUpstreamError(err)
 	}
 
+	if out.IsTruncated == nil || (out.KeyCount != nil && int(*out.KeyCount) != len(out.Contents)+len(out.CommonPrefixes)) {
+		return nil, errors.New("incomplete upstream listing")
+	}
 	result := &storage.ListResult{
 		IsTruncated:           aws.ToBool(out.IsTruncated),
 		ContinuationToken:     aws.ToString(out.ContinuationToken),

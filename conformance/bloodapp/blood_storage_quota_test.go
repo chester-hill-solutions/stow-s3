@@ -280,7 +280,8 @@ func TestBloodServeNativeMultipartRetirement(t *testing.T) {
 
 func bloodCheckRetiredOwnership(t *testing.T, binary, dir, retired string, args []string) {
 	t.Helper()
-	// Model a crash after state.json committed the abort, before unlinking.
+	// A new directory with a retired ID is unrelated. The actual crash
+	// between commit and unlink is covered by the SimDisk cut sweep.
 	unknown := filepath.Join(dir, "parts", strings.Repeat("a", 32))
 	for _, path := range []string{retired, unknown} {
 		bloodMust(t, os.MkdirAll(path, 0o700), "create staging directory")
@@ -293,9 +294,12 @@ func bloodCheckRetiredOwnership(t *testing.T, binary, dir, retired string, args 
 		bloodCheck(t, string(data) == "keep", "changed staged bytes for %s", path)
 	}
 	bloodMust(t, os.RemoveAll(unknown), "remove test fixture with unknown owner")
+	bloodRefuseServe(t, binary, "multipart", args...)
+	data, err := os.ReadFile(filepath.Join(retired, "1.bin"))
+	bloodMust(t, err, "preserve recreated part")
+	bloodCheck(t, string(data) == "keep", "swept a recreated upload")
+	bloodMust(t, os.RemoveAll(retired), "remove unrelated test fixture")
 	_, cmd := startTestBlood(t, nil, args...)
-	_, err := os.Stat(retired)
-	bloodCheck(t, os.IsNotExist(err), "failed to resume staged cleanup: %v", err)
 	bloodSignalShutdown(t, cmd, syscall.SIGTERM)
 }
 
@@ -377,11 +381,18 @@ func bloodCheckPartRecoveryGuards(t *testing.T, dir, file, staged string) {
 	before, err := os.ReadFile(file)
 	bloodMust(t, err, "read uncommitted destination")
 	bloodCheck(t, string(before) == "older", "recovery published under invalid ownership: %q", before)
+	bloodMust(t, os.Rename(staged, staged+".original"), "save owner of interrupted stage")
 	bloodMust(t, os.WriteFile(staged, []byte("wrong"), 0600), "corrupt stage")
 	bloodRefuseServe(t, binary, "multipart", args...)
 	bloodMust(t, os.Remove(staged), "remove corrupt stage")
 	bloodRefuseServe(t, binary, "multipart", args...)
-	bloodMust(t, os.WriteFile(staged, []byte("first"), 0600), "repair stage")
+	bloodMust(t, os.Rename(staged+".original", staged), "repair stage")
+	// A valid stage is still no authority to overwrite an unknown predecessor.
+	bloodRefuseServe(t, binary, "multipart", args...)
+	after, err := os.ReadFile(file)
+	bloodMust(t, err, "preserve ambiguous predecessor")
+	bloodCheck(t, string(after) == "older", "clobbered unowned part: %q", after)
+	bloodMust(t, os.Remove(file), "operator removes injected predecessor")
 }
 
 func bloodBlockSnapshot(t *testing.T, dir string) func() {

@@ -37,10 +37,11 @@ native binaries from GitHub. Python remains source-only. PyPI and automated
 registry publication are disabled.
 
 <!-- repo-only:start -->
-**Upgrading a filesystem store?** Keep 0.4.4 and Blood data in separate
-directories. Use [RC4](docs/releases/v0.5.0-rc.4.md) only with fresh,
-disposable data. The [migration and rollback guide](docs/guides/filesystem-store.md#move-a-044-store-to-blood)
-covers the new `migrate` command in source builds.
+**Testing an upgrade from 0.4.4?** [RC5](docs/releases/v0.5.0-rc.5.md)
+adds `stow-s3 migrate` for standalone local filesystem stores. Stop 0.4.4,
+keep an untouched backup and [convert a separate copy](docs/guides/filesystem-store.md#move-a-044-store-to-blood)
+into a new directory. Never roll back in place. Use [RC4](docs/releases/v0.5.0-rc.4.md)
+only with fresh, disposable data.
 <!-- repo-only:end -->
 
 The TypeScript package includes its native binary for Linux and macOS on x64 and ARM64.
@@ -88,6 +89,17 @@ Node.js 20 or newer is required. Python uses a source checkout.
   [Project storage](docs/guides/browser-project-storage.md) shares content between multi-file revisions.
   [Workers](docs/guides/browser-worker-runtime.md) support binary transport and bounded streams.
   Your application supplies the sync transport.
+
+<!-- repo-only:start -->
+**[Stow Explorer](extensions/stow/README.md#stow-explorer)** is available from
+this checkout. Run `make build`, then `./bin/stow-s3 ui` and open the private
+link printed in the terminal. Browse working files, inspect saved checkpoints,
+compare changes, or select one native object bucket. Explorer runs locally
+and is read-only. To share individual folders, use the separate
+[self-hosted Explorer](docs/guides/self-hosted-explorer.md). An administrator
+can send one-time invitations, assign reader or editor roles and revoke
+access. Keep the local registry link private.
+<!-- repo-only:end -->
 
 The [MCP bucket browser](extensions/stow/README.md) adds read-only previews and object references.
 
@@ -148,9 +160,11 @@ Stow implements the common S3 operations needed by application and test workload
 - multipart uploads;
 - presigned requests.
 
-CRC64NVME applies to single objects. Multipart initiation with that algorithm is
-refused. The [S3 compatibility contract](docs/contracts/compat-contract.md) records the
-full detail.
+Direct memory, filesystem and workspace stores support CRC64NVME on single
+objects and full-object multipart completion. Declare the algorithm at
+initiation. A bad completion checksum leaves the upload available for retry.
+Composite checksums and run-through completion checksum claims are unsupported.
+See the [S3 compatibility contract](docs/contracts/compat-contract.md).
 
 Stow implements a subset of Amazon S3. Versioning, ACLs, bucket policies, lifecycle rules, replication, notifications, tagging, object lock, S3 Select, and KMS-backed encryption are not implemented.
 
@@ -201,7 +215,9 @@ stow-s3 workspace prepare --manifest task.json
 }
 ```
 
-Run the agent in `root`. Pause writers before capturing a checkpoint.
+Run the agent in the returned `working_directory` (`root` for this example).
+For nested projects and custom registries, [reuse the preparation result](docs/guides/agent-hosts.md#workspace-mode)
+across CLI, MCP and Explorer. Pause writers before capturing a checkpoint.
 Checkpoints are immutable and content-addressed.
 Use `--team platform` on later commands to select the same registry partition:
 
@@ -311,9 +327,9 @@ an altered document and its replacement digest can still agree.
 See [the task manifest and workspace lifecycle guide](docs/contracts/task-manifest.md)
 for the schema, archive safety rules, and limitations. A workspace is filesystem
 isolation for task editing, not an OS sandbox; direct filesystem writes by the
-agent are not hard-limited by Stow's object API quotas. Task manifests can stage
-explicit refs from local Git repositories; dirty files, older history,
-submodules, and Git LFS payloads are not included.
+agent are not hard-limited by Stow's object API quotas. For a Git project,
+[stage tracked files as inputs](docs/contracts/task-manifest.md#from-a-github-url).
+The 0.4.4 CLI supports `repositories`; the Blood CLI requires file inputs.
 
 ### Finding a workspace again
 
@@ -423,7 +439,8 @@ pip install -e "packages/stow-s3-py[boto3]"
 ## Quick start: a scoped session
 
 A session starts a private server on an ephemeral port and waits for readiness.
-Closing the session stops the server and removes its data directory.
+Closing the session asks the server to stop. Use the default temporary
+directory for disposable data. Keep files you need elsewhere.
 
 TypeScript:
 
@@ -483,8 +500,12 @@ This keeps `boto3` optional.
 - Readiness reports the server's capabilities and limits.
 - Default limits are 16 MiB, 1,000 objects and 8 MiB per request body.
   The server enforces them on each request.
-- Session servers use a tighter garbage collector target. Set `GOGC` to override it.
-  Independently started servers use their normal collector settings.
+- In the clients in this checkout, cleanup preserves caller-supplied
+  directories. For a temporary session, cleanup requires confirmed shutdown,
+  the original parent and directory, and an empty directory. TypeScript
+  reports a cleanup error; Python warns with the retained path. Verify
+  ownership and child exit before manual cleanup. Use a trusted temporary
+  parent: the identity check and removal are separate operations.
 
 ## Diagnostics: stow doctor
 
@@ -560,8 +581,10 @@ builds it from Blood only and writes `bin/stow-s3` (also kept as
 Blood's `pkg/http` and the Blood object store, and all three local backend names
 (`filesystem`, `memory` and `blood`) are served by Blood. The `blood/` workspace
 splits storage (`stow_core`), the HTTP app (`stow_app`), the C ABI library
-(`stow_cabi`) and a TLS-less entry (`stow_plain`); `make blood-app-plain` builds
-`bin/stow-blood-plain` without the TLS stack. The Blood app supports `serve` and
+(`stow_cabi`) and a TLS-less app entry (`stow_plain.main`); `make blood-app-plain` builds
+`bin/stow-blood-plain` for local HTTP and offline cache reads. That build
+has no TLS or outbound HTTP client. Use `bin/stow-s3` for online run-through,
+prewarm or upstream writes. The full Blood app supports `serve` and
 `doctor`, `--port`, `--data-dir`, `--backend`, `--memory`, `--access-key`,
 `--secret-key`, `--region`, `--ready-fd`, `--tls-cert`, `--tls-key`,
 `--admin-token`, `--cors-origin`, `prewarm`, `--mode run-through` read-through
@@ -638,10 +661,8 @@ try {
 creates the requested buckets, and returns an AWS SDK configuration.
 Source builds can select their native binary with `STOW_BIN`.
 
-`Stow.start()` is the long-lived form: the server keeps running until you stop
-it, and it uses the server's default collector settings. For a scoped,
-throwaway bucket that cleans up after itself, use
-[`withStow`](#quick-start-a-scoped-session) instead.
+`Stow.start()` keeps the server running until you stop it. For a scoped,
+throwaway bucket, use [`withStow`](#quick-start-a-scoped-session).
 
 Use `Stow.connect()` when an S3 endpoint is already running:
 
@@ -767,16 +788,15 @@ writes. See [offline configuration](docs/guides/run-through.md#working-with-the-
 
 ## Resetting a data directory
 
-`Stow.start({ resetOwnedData: true })` deletes the data directory before starting.
-It deletes only a directory stow created, identified by a `.stow-owner` marker
-the server writes on startup. A directory without that marker is refused, as are
-the filesystem root, your home directory, the working directory, and any ancestor
-of them — so `dataDir: ".."` cannot reach your home. A directory that does not
-exist is not an error, so resetting before a first run is fine.
+The TypeScript `resetOwnedData` option, deprecated `cleanSlate` alias and
+direct `resetOwnedData()` helper in this checkout require an absent path.
+They refuse existing stores, empty directories and links without deleting
+anything. Choose a fresh path under a trusted parent. The check does not
+reserve the name.
 
-`cleanSlate` is a deprecated alias with identical checks. A data directory
-created before this check existed has no marker, so its first reset is refused;
-nothing is deleted.
+Older clients can recursively delete marked directories before the server
+starts, even while another process holds the store lock. Upgrading only the
+binary cannot protect those callers. Avoid reset flags with older clients.
 
 <!-- repo-only:start -->
 See [ADR 0006](docs/adr/0006-owned-data-directory-reset.md).

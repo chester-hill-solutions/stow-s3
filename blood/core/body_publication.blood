@@ -1,0 +1,244 @@
+/// One bounded publication may be in flight in an exclusively locked store.
+/// Old readers already reject a regular file in parts/. Install the intent
+/// there before writing payload bytes; remove it last, after all fences.
+namespace stow_blood;
+
+priv const INTENT: str = ".stow-publication"
+priv const MAX_INTENT_BYTES: u64 = 8 * 1024 * 1024
+priv const MAX_BODY_RECORDS: u64 = 10_002
+priv const MAX_PENDING_BYTES: u64 = 16 * 1024 * 1024 * 1024
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RetiringBody {
+    digest: str = "",
+    name: StorageName,
+    owner: str,
+    size: u64,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct IncomingBody {
+    name: StorageName,
+    identity: str,
+    slot: u64 = 0,
+    digest: str,
+    size: u64,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct BodyPlan {
+    store_id: str,
+    record_slot: u64 = 0,
+    record_id: str = "",
+    before: str,
+    workspace: str,
+    bodies: str,
+    parts: str,
+    folders: Vec<PartFolder>,
+    retiring: Vec<RetiringBody>,
+    incoming: Vec<IncomingBody>,
+}
+
+priv fn intent_path(dir: str) -> str {
+    std.path.join(std.path.join(dir, "parts"), INTENT)
+}
+
+priv fn stage_dir(dir: str) -> str { std.path.join(dir, ".stow-stages") }
+
+priv fn stage_path(dir: str, file: IncomingBody) -> str {
+    std.path.join(stage_dir(dir), "${file.name.raw}.next-${file.digest}-${file.slot}")
+}
+
+priv fn held_path(dir: str) -> str { std.path.join(stage_dir(dir), "retiring") }
+
+priv fn publication_error() -> StoreError {
+    fail_code("IoError", "cannot prove ownership or publish the stored body; preserve the store for recovery")
+}
+
+pub fn body_identity(st: std.sys.Stat) -> str {
+    if st.file_id().is_none() { return "" }
+    "${st.dev}:${st.inode_hi}:${st.inode}"
+}
+
+pub fn body_stamp(st: std.sys.Stat) -> str { stamp_with_links(st, 1) }
+
+priv fn stamp_with_links(st: std.sys.Stat, links: u64) -> str {
+    let id = body_identity(st)
+    if id == "" || !(st.kind is .File) || st.nlink != links { return "" }
+    "${id}:${st.len}:${st.modified.ns}"
+}
+
+pub fn snapshot_stamp(path: str) -> str needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) ?? return ""
+    body_stamp(st)
+}
+
+pub fn dir_identity(path: str) -> str needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) ?? return ""
+    if !(st.kind is .Dir) { return "" }
+    body_identity(st)
+}
+
+priv fn snapshot_digest(text: str) -> str { std.enc.hex_str(std.crypto.sha256(text)) }
+
+priv fn remember_object(mut s: StoreState, bi: u64, oi: u64) {
+    if s.kind != "filesystem" || !s.buckets[bi].objects[oi].data.is_empty() { return }
+    let size = s.buckets[bi].objects[oi].meta.size
+    let key = s.buckets[bi].objects[oi].meta.key.clone()
+    let previous = std.SecureMap.remove(mut s.buckets[bi].owners, key) ?? BodyProof {}
+    let owner = move previous.owner
+    if size == 0 && owner == "" { return }
+    s.retiring.push(RetiringBody { name: StorageName { raw: body_name(s.buckets[bi].name, key) }, owner, size })
+}
+
+priv fn valid_body_name(name: str) -> bool {
+    if name.len() != 64 { return false }
+    let bytes = std.enc.hex_decode_vec(name) ?? return false
+    std.enc.hex_str(bytes) == name
+}
+
+/// Only one predecessor occupies the private displacement slot at a time.
+/// The journal names every retirement; their aggregate size can far exceed
+/// the staging limit for a long-lived upload. Reserve the actual peak.
+priv fn pending_bytes(plan: BodyPlan) -> Option<u64> {
+    if plan.incoming.len() + plan.retiring.len() > MAX_BODY_RECORDS { return .None }
+    let peak: u64 = 0
+    for file in plan.retiring { peak = std.num.max(peak, file.size) }
+    if peak > MAX_PENDING_BYTES { return .None }
+    for file in plan.incoming {
+        if file.size > MAX_PENDING_BYTES - peak { return .None }
+        peak += file.size
+    }
+    .Some(peak)
+}
+
+priv fn ensure_store_directory(path: str, parent: str) -> Result<(), StoreError> needs { std.sys.Fs } {
+    if !store_entry_exists(path)? {
+        std.sys.Fs.create_dir_mode(path, 0o700) ?? return .Err(publication_error())
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(parent)) ?? return .Err(publication_error())
+    }
+    if !store_directory(path) { return .Err(publication_error()) }
+    .Ok(())
+}
+
+priv fn body_plan(s: StoreState, proof: Option<VersionDigest>) -> Result<BodyPlan, StoreError> needs { std.sys.Fs } {
+    if s.store_id == "" { return .Err(publication_error()) }
+    let incoming: Vec<IncomingBody> = []
+    for bucket in s.buckets {
+        for obj in bucket.objects {
+            if obj.data.is_empty() { continue }
+            if obj.data.len() != obj.meta.size { return .Err(publication_error()) }
+            incoming.push(IncomingBody {
+                name: StorageName { raw: body_name(bucket.name, obj.meta.key) }, identity: "",
+                digest: publication_digest(obj, proof), size: obj.meta.size,
+            })
+        }
+        for upload in bucket.uploads {
+            for part in upload.parts {
+                let name = part_name(upload.upload_id, part.part_number)
+                if !incoming_part(s, name, part) { continue }
+                if part.size != part.data.len() { return .Err(publication_error()) }
+                incoming.push(IncomingBody {
+                    name: StorageName { raw: name, part: .Some((upload.upload_id.clone(), part.part_number)) }, identity: "", size: part.size, digest: std.enc.hex_str(std.crypto.sha256(part.data)),
+                })
+            }
+        }
+    }
+    // A descriptor removed from a live upload is a replacement. Remember
+    // its folder for validation, but never journal or budget a phantom file.
+    let descriptors = Set.new<str>()
+    let retiring: Vec<RetiringBody> = []
+    for file in s.retiring {
+        if file.name.part is .Some((id, _)) && descriptor_only(file.size, file.owner, file.digest) {
+            let _ = descriptors.insert(id.clone())
+        } else { retiring.push(file.clone()) }
+    }
+    let plan = BodyPlan {
+        store_id: s.store_id.clone(), before: "", workspace: "", bodies: "",
+        parts: "", folders: [], retiring, incoming,
+    }
+    if pending_bytes(plan).is_none() {
+        return .Err(fail_code("CapacityExceeded", "too many pending body files or bytes for one publication"))
+    }
+    if plan.incoming.is_empty() && plan.retiring.is_empty() && s.retired_uploads.is_empty() { return .Ok(move plan) }
+    if s.persisted == "" { return .Err(publication_error()) }
+    ensure_store_directory(std.path.join(s.dir, "parts"), s.dir)?
+    plan.folders = folder_plan(s, plan, descriptors)?
+    if plan.incoming.is_empty() && plan.retiring.is_empty() { return .Ok(move plan) }
+    let retired = Set.new<str>()
+    for i in 0..plan.retiring.len() {
+        let path = canonical_path(s.dir, plan.retiring[i].name)
+        if !confirm_retirement(path, mut plan.retiring[i]) || !retired.insert(plan.retiring[i].name.raw.clone()) {
+            return .Err(publication_error())
+        }
+    }
+    for file in plan.incoming {
+        if !retired.contains(file.name.raw) && store_entry_exists(canonical_path(s.dir, file.name))? {
+            return .Err(publication_error())
+        }
+    }
+    plan.parts = dir_identity(std.path.join(s.dir, "parts"))
+    ensure_store_directory(stage_dir(s.dir), s.dir)?
+    plan.workspace = dir_identity(stage_dir(s.dir))
+    plan.bodies = dir_identity(bodies_dir(s.dir))
+    if plan.parts == "" || plan.workspace == "" || plan.bodies == "" { return .Err(publication_error()) }
+    if store_entry_exists(held_path(s.dir))? { return .Err(publication_error()) }
+    plan.before = snapshot_digest(s.persisted)
+    .Ok(move plan)
+}
+
+/// An interrupted reservation before the journal exists cannot have payload
+/// bytes. Leave any such name alone, charge it against the next admission,
+/// and choose another exclusive name. Never adopt a file found on reopen.
+priv fn admit_staging(dir: str, plan: BodyPlan) -> bool needs { std.sys.Fs } {
+    let work = stage_dir(dir)
+    let st = std.sys.Fs.lstat(work) ?? return false
+    if !(st.kind is .Dir) || st.mode & 0o077 != 0 { return false }
+    let entries = std.sys.Fs.list_lossless(work) ?? return false
+    if !entries.invalid.is_empty() || entries.entries.len() + plan.incoming.len() + plan.retiring.len() > MAX_BODY_RECORDS { return false }
+    let peak = pending_bytes(plan) ?? return false
+    let available = MAX_PENDING_BYTES - peak
+    for item in entries.entries {
+        if !(item.kind is .File) { return false }
+        let stat = std.sys.Fs.lstat(std.path.join(work, item.name)) ?? return false
+        if body_stamp(stat) == "" || stat.len > available { return false }
+        available -= stat.len
+    }
+    true
+}
+
+priv fn reserve_stage(dir: str, mut file: IncomingBody) -> Result<(), StoreError> needs { std.sys.Fs } {
+    for slot in 0..=MAX_BODY_RECORDS {
+        file.slot = slot
+        let path = stage_path(dir, file)
+        let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)? } catch {
+            std.sys.IoError { kind: .Exists, .. } => continue,
+            std.sys.IoError { .. } => return .Err(publication_error()),
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        let st = std.sys.Fs.stat_fd(fd) ?? return .Err(publication_error())
+        file.identity = body_identity(st)
+        if file.identity == "" || st.nlink != 1 || st.len != 0 { return .Err(publication_error()) }
+        return .Ok(())
+    }
+    .Err(publication_error())
+}
+
+priv fn fill_stage(dir: str, file: IncomingBody, bytes: [u8]) -> Result<str, StoreError> needs { std.sys.Fs } {
+    let path = stage_path(dir, file)
+    let fd = std.sys.Fs.open(path, .ReadWriteNoFollow) ?? return .Err(publication_error())
+    defer std.sys.Fs.close_quiet(move fd)
+    let empty = std.sys.Fs.stat_fd(fd) ?? return .Err(publication_error())
+    if !(empty.kind is .File) || empty.len != 0 || empty.nlink != 1 || body_identity(empty) != file.identity {
+        return .Err(publication_error())
+    }
+    std.sys.Fs.write_all(fd, bytes) ?? return .Err(publication_error())
+    std.sys.Fs.sync(fd, .Stable) ?? return .Err(publication_error())
+    let full = std.sys.Fs.stat_fd(fd) ?? return .Err(publication_error())
+    let owner = body_stamp(full)
+    if owner == "" || full.len != file.size || snapshot_stamp(path) != owner { return .Err(publication_error()) }
+    .Ok(move owner)
+}

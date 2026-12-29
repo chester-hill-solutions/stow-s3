@@ -1,0 +1,300 @@
+/// Validate task inputs before creation and seed the new workspace under its quotas.
+namespace stow_blood;
+
+priv struct WsSeedCtx {
+    include_sensitive: bool,
+    refuse_sensitive: bool,
+    excluded: Vec<str>,
+    bytes: u64,
+    objects: u64,
+    max_bytes: u64,
+    max_objects: u64,
+}
+
+/// Task requests and persisted registrations have different schemas. Decode the
+/// entire request before reserving a workspace, including every seed.
+priv struct WsTask {
+    version: u64 = 0, root: str = "", working_directory: str = "",
+    registry_dir: str = "", team: str = "", bucket: str = "",
+    inputs: Vec<(str, str)>, include_sensitive_inputs: bool = false, sensitive_paths: str = "",
+    ttl_seconds: u64 = 0, max_workspaces: u64 = 0,
+    max_bytes: u64 = 0, max_objects: u64 = 0, max_checkpoint_bytes: u64 = 0, max_checkpoints: u64 = 0,
+}
+
+priv fn ws_task_inputs(array: std.json.Cursor) -> Result<Vec<(str, str)>, str> {
+    let items = array
+    let out: Vec<(str, str)> = []
+    let bad = "workspace: invalid task input"
+    loop {
+        let next = items.next_elem() ?? return .Err(bad)
+        let .Some(item) = next else { break }
+        let source = ""
+        let destination = ""
+        let seen: Set<str> = Set.new()
+        loop {
+            let field = item.next_field() ?? return .Err(bad)
+            let .Some(entry) = field else { break }
+            let key = ws_json_key(entry.key_str() ?? return .Err(bad))
+            if !seen.insert(key.clone()) { return .Err(bad) }
+            match key {
+                "source" => source = entry.value.as_str() ?? return .Err(bad),
+                "destination" => if !(try entry.value.as_null()).is_ok() {
+                    destination = entry.value.as_str() ?? return .Err(bad)
+                },
+                _ => return .Err(bad),
+            }
+        }
+        if source.is_empty() { return .Err("workspace: task input requires a source") }
+        out.push((source, destination))
+    }
+    .Ok(out)
+}
+
+priv fn ws_task_number(value: std.json.Cursor, name: str) -> Result<u64, str> {
+    let n = value.as_u64() ?? return .Err("workspace: invalid ${name}")
+    // Registries are shared with readers that convert the TTL to signed nanoseconds.
+    if name == "ttl_seconds" && n > std.i64.MAX.to_u64() / 1_000_000_000u64 {
+        return .Err("workspace: invalid ttl_seconds")
+    }
+    ws_checked_limit(n, name)
+}
+
+priv fn ws_task_field(mut task: WsTask, key: str, value: std.json.Cursor) -> Result<(), str> {
+    let bad = "workspace: invalid task manifest field"
+    match key {
+        "version" => task.version = value.as_u64() ?? return .Err(bad),
+        "root" => task.root = value.as_str() ?? return .Err(bad),
+        "working_directory" => task.working_directory = value.as_str() ?? return .Err(bad),
+        "registry_dir" => task.registry_dir = value.as_str() ?? return .Err(bad),
+        "team" => task.team = value.as_str() ?? return .Err(bad),
+        "bucket" => task.bucket = value.as_str() ?? return .Err(bad),
+        "inputs" => task.inputs = ws_task_inputs(value)?,
+        "repositories" => {
+            let repositories = value
+            if (repositories.next_elem() ?? return .Err(bad)).is_some() {
+                return .Err("workspace prepare: repositories are unsupported by this build; stage the selected Git files locally and use inputs")
+            }
+        },
+        "include_sensitive_inputs" => task.include_sensitive_inputs = value.as_bool() ?? return .Err(bad),
+        "sensitive_paths" => task.sensitive_paths = value.as_str() ?? return .Err(bad),
+        "max_bytes" => task.max_bytes = ws_task_number(value, key)?,
+        "max_objects" => task.max_objects = ws_task_number(value, key)?,
+        "max_checkpoint_bytes" => task.max_checkpoint_bytes = ws_task_number(value, key)?,
+        "max_checkpoints" => task.max_checkpoints = ws_task_number(value, key)?,
+        "max_workspaces" => task.max_workspaces = ws_task_number(value, key)?,
+        "ttl_seconds" => task.ttl_seconds = ws_task_number(value, key)?,
+        "max_multipart_uploads" => return .Err("workspace: max_multipart_uploads is unsupported in task manifests"),
+        _ => return .Err("workspace: unknown task manifest field"),
+    }
+    .Ok(())
+}
+
+priv fn ws_parse_task(text: str) -> Result<WsTask, str> {
+    let bad = "workspace: invalid task manifest"
+    let cursor = std.json.Cursor.new(std.bytes.of_str(text))
+    let seen: Set<str> = Set.new()
+    let task = WsTask { inputs: [] }
+    loop {
+        let next = cursor.next_field() ?? return .Err(bad)
+        let .Some(field) = next else { break }
+        let key = ws_json_key(field.key_str() ?? return .Err(bad))
+        if !seen.insert(key.clone()) { return .Err("workspace: duplicate task manifest field") }
+        ws_task_field(mut task, key, field.value)?
+    }
+    if !cursor.at_end() { return .Err("task manifest must contain exactly one JSON value") }
+    if task.version != 1 { return .Err("unsupported task manifest version") }
+    if task.root == "" { return .Err("task manifest root must name a new dedicated directory") }
+    if !ws_valid_team(task.team) { return .Err("workspace: invalid team name") }
+    if !ws_safe_destination(task.working_directory) { return .Err("workspace: invalid working directory") }
+    .Ok(move task)
+}
+
+priv fn ws_seed_stat(source: str) -> Option<std.sys.Stat> needs { std.sys.Fs, std.sys.Stdio } {
+    let st = std.sys.Fs.lstat(source) ?? { std.sys.Stdio.eprintln("seed input: failed to read source"); return .None }
+    if st.kind is std.sys.FileKind.Symlink {
+        std.sys.Stdio.eprintln("symbolic link inputs are not supported")
+        return .None
+    }
+    if !(st.kind is std.sys.FileKind.Dir) && !(st.kind is std.sys.FileKind.File) {
+        std.sys.Stdio.eprintln("only regular files and directories are supported")
+        return .None
+    }
+    .Some(st)
+}
+
+priv fn ws_check_inputs(inputs: Vec<(str, str)>, base: str, root: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    for input in inputs {
+        if !ws_safe_destination(input.1) {
+            std.sys.Stdio.eprintln("workspace: invalid input destination: ${input.1}")
+            return false
+        }
+        let source = ws_resolve_path(base, input.0)
+        let .Some(st) = ws_seed_stat(source) else { return false }
+        if st.kind is std.sys.FileKind.File && ws_seed_clean_rel(input.1) == "" {
+            std.sys.Stdio.eprintln("workspace: file input requires a destination")
+            return false
+        }
+        if st.kind is std.sys.FileKind.Dir && ws_input_contains_root(source, root) {
+            std.sys.Stdio.eprintln("stow: directory input \"${source}\" contains prepare destination ${root}")
+            return false
+        }
+    }
+    true
+}
+
+priv fn ws_valid_portable_segment(segment: str) -> bool {
+    if segment == "" || segment.ends_with(".") || segment.ends_with(" ") { return false }
+    for i in 0..segment.len() {
+        let c: u8 = segment.byte(i)
+        if c < 32u8 || c == 34u8 || c == 42u8 || c == 58u8 || c == 60u8 || c == 62u8 || c == 63u8 || c == 92u8 || c == 124u8 { return false }
+    }
+    let parts: Vec<str> = segment.split(".")
+    let base: str = if parts.len() == 0u64 { segment.clone() } else { parts[0u64].clone() }
+    let lower: str = ws_lower(base)
+    if lower == "con" || lower == "prn" || lower == "aux" || lower == "nul" { return false }
+    if lower.len() == 4u64 && (lower.starts_with("com") || lower.starts_with("lpt")) {
+        let c: u8 = lower.byte(3u64)
+        if c >= 49u8 && c <= 57u8 { return false }
+    }
+    true
+}
+
+priv fn ws_safe_destination(destination: str) -> bool {
+    let d: str = if destination == "" { "." } else { destination.clone() }
+    if d.starts_with("/") || d.contains("\\") { return false }
+    let parts: Vec<str> = d.split("/")
+    let first_real: str = ""
+    let saw_real: bool = false
+    for part in parts {
+        if part == "" || part == "." { continue }
+        if part == ".." { return false }
+        if !ws_valid_portable_segment(part) { return false }
+        if !saw_real {
+            first_real = part.clone()
+            saw_real = true
+        }
+    }
+    if saw_real && ws_lower(first_real) == ".stow" { return false }
+    true
+}
+
+priv fn ws_seed_clean_rel(rel: str) -> str {
+    let out: str = ""
+    let first: bool = true
+    for part in rel.split("/") {
+        if part == "" || part == "." { continue }
+        if !first { out.push("/") }
+        first = false
+        out.push(part)
+    }
+    out
+}
+
+priv fn ws_seed_join(base: str, name: str) -> str {
+    if base == "" { return name.clone() }
+    if name == "" { return base.clone() }
+    "${base}/${name}"
+}
+
+priv fn ws_seed_room(ctx: WsSeedCtx, add_bytes: u64, add_objects: u64) -> bool {
+    if ctx.max_bytes > 0u64 {
+        if ctx.bytes > ctx.max_bytes || add_bytes > ctx.max_bytes - ctx.bytes { return false }
+    }
+    if ctx.max_objects > 0u64 {
+        if ctx.objects > ctx.max_objects || add_objects > ctx.max_objects - ctx.objects { return false }
+    }
+    true
+}
+
+priv fn ws_seed_copy_file(mut ctx: WsSeedCtx, source: str, rel: str, full: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if !ctx.include_sensitive && (wca_sensitive(rel) || wca_sensitive(source)) {
+        if ctx.refuse_sensitive {
+            std.sys.Stdio.eprintln("stow: sensitive-looking input ${rel} is excluded by default; set sensitive_paths=skip to omit it or include_sensitive_inputs to copy it")
+            return false
+        }
+        if !ctx.excluded.contains(rel) { ctx.excluded.push(rel.clone()) }
+        return true
+    }
+    let st = std.sys.Fs.lstat(source) ?? { std.sys.Stdio.eprintln("seed input: failed to read source"); return false }
+    if !(st.kind is std.sys.FileKind.File) {
+        std.sys.Stdio.eprintln("only regular files and directories are supported")
+        return false
+    }
+    if !ws_seed_room(ctx, st.len, 1u64) {
+        std.sys.Stdio.eprintln("stow: seeded bytes or objects exceed workspace limits")
+        return false
+    }
+    ws_ensure_parent(full)
+    let options = std.sys.CopyOptions { overwrite: .FailIfExists }
+    let copied = std.sys.Fs.copy_file_with(source, full, options) ?? { std.sys.Stdio.eprintln("seed input: failed to write destination"); return false }
+    let after = std.sys.Fs.lstat(source) ?? return false
+    if copied != st.len || after != st {
+        std.sys.Stdio.eprintln("seed input: source changed during copy")
+        return false
+    }
+    ctx.bytes += copied
+    ctx.objects += 1u64
+    true
+}
+
+priv fn ws_seed_copy_dir(mut ctx: WsSeedCtx, source: str, dest_rel: str, destination: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let made: bool = try { std.sys.Fs.make_dir_all(destination)?; true } catch { std.sys.IoError { .. } => false }
+    if !made {
+        std.sys.Stdio.eprintln("seed input: failed to write destination");
+        return false
+    }
+    let entries = std.sys.Fs.list(source) ?? { std.sys.Stdio.eprintln("seed input: failed to read source"); return false }
+    for entry in entries {
+        let name: str = entry.name.clone()
+        if name == "." || name == ".." { continue }
+        if !ws_safe_destination(name) {
+            std.sys.Stdio.eprintln("input path is not portable: ${name}")
+            return false
+        }
+        let child_rel: str = ws_seed_join(dest_rel, name)
+        let source_child: str = std.path.join(source, name)
+        let dest_child: str = std.path.join(destination, name)
+        if entry.kind is std.sys.FileKind.Dir {
+            if !ws_seed_copy_dir(mut ctx, source_child, child_rel, dest_child) { return false }
+        } else if entry.kind is std.sys.FileKind.File {
+            if !ws_seed_copy_file(mut ctx, source_child, child_rel, dest_child) { return false }
+        } else if entry.kind is std.sys.FileKind.Symlink {
+            std.sys.Stdio.eprintln("symbolic link input ${source_child} is not supported")
+            return false
+        } else {
+            std.sys.Stdio.eprintln("only regular files and directories are supported")
+            return false
+        }
+    }
+    true
+}
+
+priv fn ws_seed_one(mut ctx: WsSeedCtx, source: str, destination: str, root: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(st) = ws_seed_stat(source) else { return false }
+    let rel = ws_seed_clean_rel(destination)
+    let full = if rel == "" { root.clone() } else { std.path.join(root, rel) }
+    if st.kind is std.sys.FileKind.Dir { return ws_seed_copy_dir(mut ctx, source, rel, full) }
+    ws_seed_copy_file(mut ctx, source, rel, full)
+}
+
+priv fn ws_input_contains_root(source: str, root: str) -> bool needs { std.sys.Fs } {
+    let src = std.sys.Fs.stat(source) ?? return false
+    let .Some(want) = std.sys.Stat.file_id(src) else { return false }
+    let parent = ws_parent(root)
+    let ancestor = if parent == "" { "." } else { parent }
+    for _ in 0..1024u64 {
+        if ancestor == "" { break }
+        let stat: Option<std.sys.Stat> = try { Option<std.sys.Stat>.Some(std.sys.Fs.stat(ancestor)?) }
+            catch { std.sys.IoError { .. } => Option<std.sys.Stat>.None }
+        if stat is .Some(st) {
+            if std.sys.Stat.file_id(st) is .Some(id) {
+                if id == want { return true }
+            }
+        }
+        if ancestor == "/" || ancestor == "." { break }
+        let next = ws_parent(ancestor)
+        if next == ancestor { break }
+        ancestor = next
+    }
+    false
+}

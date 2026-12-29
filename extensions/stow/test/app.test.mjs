@@ -34,7 +34,13 @@ export function applyHostStyleVariables() {}
 export class OpenAIExtensions {
   get modelContext() { return state.connected && state.supported ? {
     getCurrent: () => state.context,
-    update: async params => { state.updates.push(params); state.context = { ...params, updateId: 'next' }; for (const callback of state.events.hostcontextchanged ?? []) callback(); return { updateId: 'next' }; }
+    update: async params => {
+      if (state.refuseUpdate) throw new Error('host refused');
+      state.updates.push(params);
+      state.context = { ...params, updateId: 'next' };
+      for (const callback of state.events.hostcontextchanged ?? []) callback();
+      return { updateId: 'next' };
+    }
   } : undefined; }
 }`;
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -83,6 +89,54 @@ test('attachment requires explicit selection and reconciles composer removal', a
   for (const callback of state.events.hostcontextchanged) callback();
   assert.equal(elements['#objects'].children[0].children[1].checked, false);
   assert.equal(state.updates.length, 1);
+});
+
+test('object selection changes only the selected reference in the latest composer context', async () => {
+  const { state, elements } = await mount();
+  const content = [item('other'), { type: 'text', text: 'keep this draft' }];
+  const structuredContent = { selection: { line: 9 } };
+  state.context = { content, structuredContent, updateId: 'host' };
+  for (const checked of [true, false]) {
+    const checkbox = elements['#objects'].children[0].children[1];
+    checkbox.checked = checked;
+    checkbox.dispatch('change');
+    await tick();
+    assert.deepEqual(state.updates.at(-1), { content: checked ? [...content, item()] : content, structuredContent });
+    assert.equal(elements['#objects'].children[0].children[1].checked, checked);
+  }
+  assert.equal(state.updates.length, 2);
+});
+
+for (const distinct of [10, 9]) {
+  test(`object selection counts all ten host links with ${distinct} different URIs`, async () => {
+    const content = Array.from({ length: 10 }, (_, i) => item(`other-${i % distinct}`));
+    const { state, elements } = await mount({ context: { content } });
+    const checkbox = elements['#objects'].children[0].children[1];
+    checkbox.checked = true;
+    checkbox.dispatch('change');
+    await tick();
+    assert.equal(state.updates.length, 0);
+    assert.equal(elements['#objects'].children[0].children[1].checked, false);
+    assert.match(elements['#status'].textContent, /up to 10/);
+  });
+}
+
+test('a refused attachment restores the current selection and permits retry', async () => {
+  const { state, elements } = await mount({ refuseUpdate: true });
+  const checkbox = () => elements['#objects'].children[0].children[1];
+  checkbox().checked = true;
+  checkbox().dispatch('change');
+  await tick();
+  assert.equal(state.updates.length, 0);
+  assert.equal(checkbox().checked, false);
+  assert.equal(checkbox().disabled, false);
+  assert.match(elements['#status'].textContent, /could not be attached/);
+  state.refuseUpdate = false;
+  checkbox().checked = true;
+  checkbox().dispatch('change');
+  await tick();
+  assert.equal(checkbox().checked, true);
+  assert.deepEqual(state.updates, [{ content: [item()] }]);
 });
 
 test('unsupported hosts keep browsing without attachment controls', async () => {

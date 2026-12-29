@@ -1,0 +1,192 @@
+namespace stow_blood;
+
+priv const WFS_TEST_ID: str = "ws_0123456789abcdef0123456789abcdef"
+
+priv fn wfs_test_editor(root: str) -> Option<WfsEditor> needs { std.sys.Random, std.sys.Fs, std.os.Libc, ExclusiveRename } {
+    if !ws_write_stow_identity(root, WFS_TEST_ID, "workspace", "2026-01-01T00:00:00Z", 0, true) { return .None }
+    if !wfs_initialize(root, WFS_TEST_ID, "workspace") { return .None }
+    let .Some(j) = wfs_scan(root, WFS_TEST_ID, "workspace", "") else { return .None }
+    .Some(WfsEditor { root: root.clone(), id: j.id.clone(), session: random_hex_32(), writable: true })
+}
+
+priv fn wfs_test_call(registry: str, editor: WfsEditor, key: str, resolve: bool = false) -> str needs { ExclusiveRename, std.sys.Fs, std.sys.Random, std.sys.Clock, std.os.Libc } {
+    let cfg = McpWorkspaceProfileConfig {
+        edit: true, files: true, browser: false, resources_only: false, export_root: "", adopt_root: "",
+        max_bytes: 1024, max_files: 8, max_file_bytes: 1024, timeout_ns: 10_000_000_000,
+        read_roots: ["."], write_roots: ["."], cp: mcpwcp_inactive(), owner: .Some(editor.clone()),
+    }
+    let name = if resolve { "stow_workspace_file_resolve_save" } else { "stow_workspace_file_save" }
+    let payload = if resolve { "" } else { ",\"replace\":true,\"text\":\"${key}\"" }
+    let args = std.bytes.of_str("{\"path\":\"note\",\"request_key\":\"${key}\"${payload}}")
+    mcpwf_tool_call(registry, WFS_TEST_ID, cfg, name, std.json.Cursor.new(args), "1") ?? ""
+}
+
+test "file recovery narrows legacy multipart admission only for fresh saves" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Clock.Fixed, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-save-recovery-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = std.r#test.TempDir.path(temp)
+        let registry = "${base}/registry"
+        let root = "${base}/owner"
+        let wid = WFS_TEST_ID
+        let created = "2026-01-01T00:00:00Z"
+        assert wfs_test_editor(root).is_some()
+        let explicit = ws_record_json_full(wid, root, root, "workspace", registry, created, created, 0, 1024, 8, 0, 0, true, 1279, 2)
+        let legacy = explicit.replace(",\"max_multipart_uploads\":2", "")
+        assert legacy != explicit
+        assert ws_register_new(registry, wid, legacy, 0, std.sys.Fs.lstat(root)?).is_ok()
+        for key in ["first", "second"] {
+            assert ws_s3_create_owner(root, UploadEntry {
+                upload_id: random_hex_32(), bucket: "workspace", key: key.clone(), initiated: created.clone(),
+                content_type: "", metadata: [], checksum_algorithm: "", checksum_value: "", parts: [],
+            })
+            if key == "first" {
+                let .Some(single) = wfs_open(registry, wid, legacy, true) else { assert false; return }
+                assert wfs_test_call(registry, single, "single").contains("\"committed\":true")
+            }
+        }
+        let .Some(ordinary) = wfs_open(registry, wid, legacy, false) else { assert false; return }
+        assert wfs_test_call(registry, ordinary, "prior").contains("\"committed\":true")
+        let file = "${root}/note"
+        let original = std.sys.Fs.lstat(file)?.file_id()
+        let .Some(recovery) = wfs_open(registry, wid, legacy, true) else { assert false; return }
+        assert wfs_test_call(registry, recovery, "prior", true).contains("\"replayed\":true")
+        assert wfs_test_call(registry, recovery, "prior").contains("\"replayed\":true")
+        assert wfs_test_call(registry, recovery, "fresh") == mcpwf_error("quota_exceeded")
+        assert std.sys.Fs.lstat(file)?.file_id() == original
+        assert std.sys.Fs.read_text(file)? == "prior"
+        let .Some(j) = wfs_scan(root, wid, "workspace", "fresh") else { assert false; return }
+        assert j.pending.is_none() && j.terminal.is_none()
+        std.sys.write_text(ws_record_path(registry, wid), explicit)?
+        let .Some(allowed) = wfs_open(registry, wid, explicit, true) else { assert false; return }
+        assert wfs_test_call(registry, allowed, "fresh").contains("\"committed\":true")
+        assert std.sys.Fs.read_text(file)? == "fresh"
+    }
+}
+
+test "file save reserves both pending and terminal, and never evicts at entry capacity" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-save-budget-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.path(temp)
+        let .Some(editor) = wfs_test_editor(root) else { assert false; return }
+        let .Some(j) = wfs_scan(root, WFS_TEST_ID, "workspace", "") else { assert false; return }
+        let .Ok(current) = wfs_current(editor, "note", 100) else { assert false; return }
+        let .Some(plan) = wfs_plan(j.id, "note", "one", "", b"A", current) else { assert false; return }
+        let .Some(reserve) = wfs_reservation(plan.clone()) else { assert false; return }
+        let full = mcpwf_error("retention_full")
+        j.count = 1024
+        let result = wfs_publish(editor, j, plan.clone(), current, b"A") { false }
+        assert result == full
+        j.count = 1023
+        j.bytes = 8388608 - reserve + 1
+        let over = wfs_publish(editor, j, plan.clone(), current, b"A") { false }
+        assert over == full
+        assert !std.sys.Fs.exists(std.path.join(root, "note"))?
+        assert !std.sys.Fs.exists("${wfs_marker(root)}/pending.json")?
+        j.bytes -= 1
+        let accepted = wfs_publish(editor, j, plan.clone(), current, b"A") { false }
+        assert accepted.contains("\"committed\":true")
+        let .Some(loaded) = wfs_scan(root, WFS_TEST_ID, "workspace", "one") else { assert false; return }
+        loaded.count = 1024
+        loaded.bytes = 8388608
+        let .Some(replay) = wfs_lookup(editor, loaded, "note", "one", plan.meaning) else { assert false; return }
+        assert replay.contains("\"replayed\":true")
+        // The committed form carries content type twice.
+        let padding = 65536 - reserve / 2
+        for _ in 0..(padding / 2) { plan.planned_entry.content_type.push("x") }
+        assert wfs_reservation(plan.clone()).is_some()
+        plan.planned_entry.content_type.push("x")
+        assert wfs_reservation(move plan).is_none()
+    }
+}
+
+test "blocked terminal retains evidence and resolve repairs without a second payload publication" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-save-blocked-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.path(temp)
+        let .Some(editor) = wfs_test_editor(root) else { assert false; return }
+        let .Some(j) = wfs_scan(root, WFS_TEST_ID, "workspace", "") else { assert false; return }
+        let .Ok(current) = wfs_current(editor, "note", 100) else { assert false; return }
+        let .Some(plan) = wfs_plan(j.id, "note", "one", "", b"A", current) else { assert false; return }
+        let blocker = "${wfs_marker(root)}/receipts"
+        std.sys.write_text(blocker, "obstruction")?
+        let result = wfs_publish(editor, j, plan.clone(), current, b"A") { false }
+        assert result == wfs_unknown("unknown")
+        let before = std.sys.Fs.lstat(std.path.join(root, "note"))?
+        assert std.sys.Fs.read_text(blocker)? == "obstruction"
+        assert ws_file_save_barrier_message(root, WFS_TEST_ID, "workspace").is_some()
+        let slot = "${wfs_marker(root)}/pending.json"
+        let intent = std.sys.Fs.read(slot)?
+        std.sys.Fs.remove(blocker)?
+        let .Some(pending) = wfs_scan(root, WFS_TEST_ID, "workspace", "one") else { assert false; return }
+        let .Some(reply) = wfs_lookup(editor, pending, "note", "one", "") else { assert false; return }
+        assert reply.contains(plan.planned_entry.version_id)
+        // Recreate the cut between receipt rename and pending cleanup.
+        assert wfs_write(editor, ".stow/file-saves/pending.json", intent.view_of(), 0o600, true)
+        let .Some(state) = wfs_scan(root, WFS_TEST_ID, "workspace", "one") else { assert false; return }
+        let .Some(receipt) = state.terminal else { assert false; return }
+        let dir = std.os.DirFd.open_dir_nofollow(wfs_marker(root))?
+        defer std.os.DirFd.close_quiet(move dir)
+        let receipts = dir.open_dir_at_nofollow("receipts")?
+        defer std.os.DirFd.close_quiet(move receipts)
+        let bad = std.os.DirFd.from_raw(-1)
+        defer { let _ = std.os.DirFd.into_raw(move bad) }
+        for _ in 0..2 {
+            assert wfs_settle(dir, bad, receipt, true) == wfs_unknown("unknown")
+            assert std.sys.Fs.exists(slot)?
+        }
+        assert wfs_settle(bad, receipts, receipt, true) == wfs_reply(receipt, true, true)
+        assert std.sys.Fs.exists(slot)?
+        let .Some(retry) = wfs_lookup(editor, state, "note", "one", "") else { assert false; return }
+        assert retry == wfs_reply(receipt, true)
+        assert std.sys.Fs.lstat(std.path.join(root, "note"))?.file_id() == before.file_id()
+        assert ws_file_save_barrier_message(root, WFS_TEST_ID, "workspace").is_none()
+    }
+}
+
+test "save deadline before intent, prepared, before rename and after publication" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.os.Libc, ExclusiveRename } {
+        let temp = std.r#test.TempDir.with_prefix("stow-save-deadline-")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = std.r#test.TempDir.path(temp)
+        let .Some(editor) = wfs_test_editor(root) else { assert false; return }
+        let file = std.path.join(root, "note")
+        let pending = "${wfs_marker(root)}/pending.json"
+        std.sys.write_text(file, "before")?
+        let original = std.sys.Fs.lstat(file)?.file_id()
+        for phase in ["intent", "prepared", "publishing", "published"] {
+            let .Some(j) = wfs_scan(root, WFS_TEST_ID, "workspace", phase) else { assert false; return }
+            let .Ok(current) = wfs_current(editor, "note", 100) else { assert false; return }
+            let .Some(plan) = wfs_plan(j.id, "note", phase, "", b"after", current) else { assert false; return }
+            let reply = wfs_publish(editor, j, plan.clone(), current, b"after") {
+                let doc = std.sys.Fs.read_text(pending) ?? ""
+                phase == "intent" || doc.contains("\"phase\":\"${phase}\"")
+            }
+            let .Some(state) = wfs_scan(root, WFS_TEST_ID, "workspace", phase) else { assert false; return }
+            if phase == "published" {
+                assert reply == wfs_unknown("cancelled")
+                assert state.pending.is_some() && state.terminal.is_none()
+                assert std.sys.Fs.read_text(file)? == "after"
+                let installed = std.sys.Fs.lstat(file)?.file_id()
+                let .Some(resolved) = wfs_lookup(editor, state, "note", phase, "") else { assert false; return }
+                assert resolved.contains(plan.planned_entry.version_id)
+                assert std.sys.Fs.lstat(file)?.file_id() == installed
+                assert !std.sys.Fs.exists(pending)?
+                continue
+            }
+            assert std.sys.Fs.lstat(file)?.file_id() == original
+            assert std.sys.Fs.read_text(file)? == "before"
+            assert state.pending.is_none()
+            if phase == "intent" {
+                assert reply == mcpwf_error("cancelled")
+                assert state.terminal.is_none()
+            } else {
+                assert reply.contains("\"outcome\":\"not_committed\"")
+                let .Some(abort) = state.terminal else { assert false; return }
+                assert abort.phase == "not_committed"
+            }
+        }
+    }
+}

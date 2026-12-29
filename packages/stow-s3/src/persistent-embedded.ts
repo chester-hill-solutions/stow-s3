@@ -1,3 +1,4 @@
+import { byteView } from "./byte-view.js";
 import {
   EmbeddedStow,
   type EmbeddedBucket,
@@ -26,6 +27,7 @@ import {
   replaySnapshot,
 } from "./snapshot-replay.js";
 import { normalizeChange } from "./persistence-format.js";
+import { batchSlots, PendingBudget } from "./pending-budget.js";
 import {
   normalizePersistenceError,
   restoreSnapshot,
@@ -37,11 +39,24 @@ import {
 
 type ProfileState = "open" | "closing" | "closed" | "poisoned";
 
+function capturePut(data: Uint8Array, options?: EmbeddedPutOptions) {
+  return {
+    data: new Uint8Array(data),
+    options: {
+      contentType: options?.contentType,
+      metadata: { ...options?.metadata },
+      ifMatch: options?.ifMatch,
+      ifNoneMatch: options?.ifNoneMatch,
+    },
+  };
+}
+
 export class BrowserEmbeddedStow {
   private state: ProfileState = "open";
   private tail: Promise<void> = Promise.resolve();
   private closePromise: Promise<void> | undefined;
   private durableSnapshot: PersistenceSnapshot;
+  private readonly pendingWrites: PendingBudget;
 
   private constructor(
     private readonly embedded: EmbeddedStow,
@@ -50,6 +65,7 @@ export class BrowserEmbeddedStow {
     durableSnapshot: PersistenceSnapshot,
   ) {
     this.durableSnapshot = durableSnapshot;
+    this.pendingWrites = new PendingBudget(embedded.capabilities().maxBytes || undefined);
   }
 
   static open(
@@ -147,21 +163,24 @@ export class BrowserEmbeddedStow {
     return this.enqueue(() => this.embedded.listBuckets());
   }
 
-  putObject(
+  async putObject(
     bucket: string,
     key: string,
     data: Uint8Array,
     options: EmbeddedPutOptions = {},
   ): Promise<EmbeddedObject> {
-    const capturedData = new Uint8Array(data);
-    const capturedOptions = { ...options, metadata: { ...options.metadata } };
-    return this.enqueue(() => this.persistMutation(
-      () => this.embedded.putObject(bucket, key, capturedData, capturedOptions),
-      (object) => [{
-        type: "putObject",
-        object: { ...object, bucket, key, data: capturedData },
-      }],
-    ));
+    if (this.state !== "open") throw this.stateError();
+    const view = byteView(data);
+    return this.withPendingWrites(view.byteLength, 1, () => {
+      const captured = capturePut(view, options);
+      return this.enqueue(() => this.persistMutation(
+        () => this.embedded.putObject(bucket, key, captured.data, captured.options),
+        (object) => [{
+          type: "putObject",
+          object: { ...object, bucket, key, data: captured.data },
+        }],
+      ));
+    });
   }
 
   getObject(bucket: string, key: string): Promise<EmbeddedObject> {
@@ -187,27 +206,42 @@ export class BrowserEmbeddedStow {
   }
 
   /** Atomically save related objects (for example, a revision and its history record). */
-  writeBatch(mutations: BrowserObjectMutation[]): Promise<void> {
-    const captured = mutations.map((mutation) => mutation.type === "delete"
-      ? { ...mutation }
-      : {
-        ...mutation,
-        data: new Uint8Array(mutation.data),
-        options: { ...mutation.options, metadata: { ...mutation.options?.metadata } },
+  async writeBatch(mutations: BrowserObjectMutation[]): Promise<void> {
+    if (this.state !== "open") throw this.stateError();
+    const count = mutations.length;
+    if (count > 65_536) throw new BrowserPersistenceError("quota_exceeded", "browser batch too large");
+    const captured: BrowserObjectMutation[] = [];
+    let bytes = 0;
+    for (let i = 0; i < count; i++) {
+      const mutation = mutations[i];
+      if (!mutation) throw new TypeError("missing browser mutation");
+      const { type, bucket, key } = mutation;
+      if (type === "delete") {
+        captured.push({ type, bucket, key });
+      } else {
+        const data = byteView(mutation.data);
+        bytes += data.byteLength;
+        captured.push({ type: "put", bucket, key, data, options: mutation.options });
+      }
+    }
+    return this.withPendingWrites(bytes, batchSlots(count), () => {
+      for (const change of captured) {
+        if (change.type === "put") Object.assign(change, capturePut(change.data, change.options));
+      }
+      return this.enqueue(async () => {
+        await this.persistMutation(
+          () => captured.map((mutation): PersistenceChange => {
+            const { bucket, key } = mutation;
+            if (mutation.type === "delete") {
+              this.embedded.deleteObject(bucket, key);
+              return { type: "deleteObject", bucket, key };
+            }
+            const object = this.embedded.putObject(bucket, key, mutation.data, mutation.options);
+            return { type: "putObject", object: { ...object, bucket, key, data: mutation.data } };
+          }),
+          (changes) => changes,
+        );
       });
-    return this.enqueue(async () => {
-      await this.persistMutation(
-        () => captured.map((mutation): PersistenceChange => {
-          const { bucket, key } = mutation;
-          if (mutation.type === "delete") {
-            this.embedded.deleteObject(bucket, key);
-            return { type: "deleteObject", bucket, key };
-          }
-          const object = this.embedded.putObject(bucket, key, mutation.data, mutation.options);
-          return { type: "putObject", object: { ...object, bucket, key, data: mutation.data } };
-        }),
-        (changes) => changes,
-      );
     });
   }
 
@@ -246,6 +280,18 @@ export class BrowserEmbeddedStow {
         this.state = "closed";
       });
     return this.closePromise;
+  }
+
+  private async withPendingWrites<T>(bytes: number, items: number, write: () => Promise<T>): Promise<T> {
+    if (this.state !== "open") throw this.stateError();
+    if (!this.pendingWrites.reserve(bytes, items)) {
+      throw new BrowserPersistenceError("quota_exceeded", "pending browser write limit exceeded");
+    }
+    try {
+      return await write();
+    } finally {
+      this.pendingWrites.release(bytes, items);
+    }
   }
 
   private enqueue<T>(operation: () => T | Promise<T>): Promise<T> {

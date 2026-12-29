@@ -238,6 +238,16 @@ type bloodCheckpointPage struct {
 	} `json:"entries"`
 }
 
+func checkFreshCheckpointReader(t *testing.T, registry, wid, id string) {
+	t.Helper()
+	p := connectBloodWorkspaceMCP(t, registry, wid, "--workspace-files", "--resources-only", "--checkpoint-id", id)
+	defer p.close(t)
+	uri := "stow://workspaces/" + wid + "/checkpoints/" + id + "/files/YS50eHQ"
+	if got := bloodCheckpointRead(t, p, uri); got != "saved" {
+		t.Fatalf("fresh reader returned %q", got)
+	}
+}
+
 func bloodCheckpointRead(t *testing.T, process *bloodMCPSession, uri string) string {
 	t.Helper()
 	result, err := process.session.ReadResource(process.ctx, &mcp.ReadResourceParams{URI: uri})

@@ -23,9 +23,8 @@ export interface StowSession {
     readonly bucket: string;
     readonly endpoint: string;
     /**
-     * Where this session keeps its data. The directory is removed on close unless
-     * the caller supplied it, so this is mainly useful for diagnostics while a
-     * session is open.
+     * Caller storage survives close. An unnamed session removes its temporary
+     * directory only after shutdown, while its identity is unchanged and it is empty.
      */
     readonly dataDir: string;
     /**

@@ -15,6 +15,7 @@ export declare class AsyncEmbeddedStow {
     readonly handle: number;
     private readonly runtimeCapabilities;
     private closed;
+    private readonly streams;
     private constructor();
     static open(host: AsyncEmbeddedHost, options?: EmbeddedStowOptions): Promise<AsyncEmbeddedStow>;
     static openPersistent(host: AsyncEmbeddedHost, options: PersistentAsyncEmbeddedOptions): Promise<AsyncEmbeddedStow>;
@@ -49,7 +50,6 @@ export declare class AsyncEmbeddedStow {
     getObjectStream(bucket: string, key: string, options?: {
         signal?: AbortSignal;
     }): Promise<EmbeddedObjectStream>;
-    private streams;
     headObject(bucket: string, key: string): Promise<EmbeddedObject>;
     listObjects(bucket: string, list?: EmbeddedListOptions): Promise<EmbeddedObjectPage>;
     copyObject(sourceBucket: string, sourceKey: string, destinationBucket: string, destinationKey: string): Promise<EmbeddedObject>;

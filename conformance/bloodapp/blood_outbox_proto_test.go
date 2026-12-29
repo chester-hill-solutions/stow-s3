@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,6 +27,45 @@ import (
 	"github.com/chester-hill-solutions/stow-s3/internal/storage"
 	"github.com/chester-hill-solutions/stow-s3/internal/storage/blood"
 )
+
+// Mirrored DELETE requires an origin that supports If-Match. Serialize all
+// access to this fixture's private store so comparison and removal are atomic.
+func startDeleteOrigin(t *testing.T) (string, auth.Credentials) {
+	t.Helper()
+	creds := auth.Credentials{AccessKeyID: "AK", SecretAccessKey: "SK"}
+	verify := s3api.SigV4Auth(auth.NewVerifier("us-east-1"), creds)
+	store := storage.NewMemoryStore()
+	t.Cleanup(func() { _ = store.Close() })
+	srv, err := s3api.New(s3api.Config{Store: store, Auth: verify, Host: "127.0.0.1", Region: "us-east-1"})
+	bloodMust(t, err, "create test origin")
+	var mu sync.Mutex
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.Method != "DELETE" || r.Header.Get("If-Match") == "" {
+			srv.ServeHTTP(w, r)
+			return
+		}
+		if verify(r) != nil {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		bucket, key, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
+		obj, err := store.HeadObject(r.Context(), bucket, key)
+		if err != nil || !storage.ETagEqual(obj.ETag, r.Header.Get("If-Match")) {
+			w.WriteHeader(http.StatusPreconditionFailed)
+			return
+		}
+		if err := store.DeleteObject(r.Context(), bucket, key); err != nil {
+			t.Errorf("origin delete: %v", err)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(origin.Close)
+	return origin.URL, creds
+}
 
 func startTestUpstream(t *testing.T) (string, auth.Credentials) {
 	t.Helper()

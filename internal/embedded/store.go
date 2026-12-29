@@ -147,10 +147,12 @@ func translate(err error) error {
 	switch {
 	case err == nil || errors.Is(err, ErrMutationCommitted):
 		return err
-	case errors.Is(err, ErrBucketNotFound):
+	case storage.IsOnly(err, ErrBucketNotFound):
 		return storage.ErrBucketNotFound
-	case errors.Is(err, ErrObjectNotFound):
+	case storage.IsOnly(err, ErrObjectNotFound):
 		return storage.ErrObjectNotFound
+	case errors.Is(err, ErrObjectNotFound), errors.Is(err, ErrBucketNotFound):
+		return err
 	case errors.Is(err, ErrBucketExists):
 		return storage.ErrBucketExists
 	case errors.Is(err, ErrBucketNotEmpty):
@@ -272,18 +274,15 @@ func (a *storeAdapter) ListObjectsV2(ctx context.Context, bucket string, options
 	return result, nil
 }
 
-// DeleteObjects and CopyObject are expressed through the primitives rather than
-// refused: both are exactly what they look like, and a store that cannot do them
-// atomically can still do them correctly one at a time. That is a real semantic
-// difference from a native store and is why the internal contract keeps its own
-// versions of these two methods.
+// DeleteObjects returns the confirmed prefix because custom stores delete one
+// key at a time. A missing key counts as deleted only when the failure proves
+// absence; a joined I/O failure leaves that key's outcome unresolved.
 func (a *storeAdapter) DeleteObjects(ctx context.Context, bucket string, keys []string) ([]string, error) {
 	deleted := make([]string, 0, len(keys))
 	for _, key := range keys {
-		if err := a.store.DeleteObject(ctx, bucket, key); err != nil && !errors.Is(err, storage.ErrObjectNotFound) {
-			if !errors.Is(err, ErrObjectNotFound) || errors.Is(err, ErrMutationCommitted) {
-				return deleted, translate(err)
-			}
+		err := translate(a.store.DeleteObject(ctx, bucket, key))
+		if err != nil && !storage.IsOnly(err, storage.ErrObjectNotFound) {
+			return deleted, err
 		}
 		deleted = append(deleted, key)
 	}
@@ -335,10 +334,7 @@ func (a multipartAdapter) CreateMultipartUpload(ctx context.Context, bucket, key
 func (a multipartAdapter) GetMultipartUpload(ctx context.Context, uploadID string) (*storage.MultipartUpload, error) {
 	upload, err := a.multi.GetMultipartUpload(ctx, uploadID)
 	if err != nil {
-		if errors.Is(err, ErrObjectNotFound) && !errors.Is(err, ErrMutationCommitted) {
-			return nil, storage.ErrUploadNotFound
-		}
-		return nil, err
+		return nil, translateUpload(err)
 	}
 	return uploadMetaOf(upload), nil
 }
@@ -368,8 +364,11 @@ func (a multipartAdapter) CompleteMultipartUpload(ctx context.Context, uploadID 
 }
 
 func (a multipartAdapter) AbortMultipartUpload(ctx context.Context, uploadID string) error {
-	err := a.multi.AbortMultipartUpload(ctx, uploadID)
-	if err != nil && errors.Is(err, ErrObjectNotFound) && !errors.Is(err, ErrMutationCommitted) {
+	return translateUpload(a.multi.AbortMultipartUpload(ctx, uploadID))
+}
+
+func translateUpload(err error) error {
+	if storage.IsOnly(err, ErrObjectNotFound) {
 		return storage.ErrUploadNotFound
 	}
 	return err
@@ -393,10 +392,7 @@ func (a multipartAdapter) ListParts(ctx context.Context, uploadID string) ([]sto
 func (a multipartAdapter) ValidateMultipartUpload(ctx context.Context, uploadID, bucket, key string) error {
 	upload, err := a.multi.GetMultipartUpload(ctx, uploadID)
 	if err != nil {
-		if errors.Is(err, ErrObjectNotFound) && !errors.Is(err, ErrMutationCommitted) {
-			return storage.ErrUploadNotFound
-		}
-		return err
+		return translateUpload(err)
 	}
 	if upload.Bucket != bucket || upload.Key != key {
 		return storage.ErrUploadNotFound
@@ -409,11 +405,11 @@ func (a multipartAdapter) ListMultipartUploads(ctx context.Context, bucket strin
 	if err != nil {
 		return nil, err
 	}
-	result := &storage.MultipartListResult{}
+	items := make([]storage.MultipartUpload, 0, len(uploads))
 	for _, upload := range uploads {
-		result.Uploads = append(result.Uploads, *uploadMetaOf(upload))
+		items = append(items, *uploadMetaOf(upload))
 	}
-	return result, nil
+	return storage.PaginateMultipartUploads(items, opts)
 }
 
 func partInfoOf(part Part) *storage.PartInfo {

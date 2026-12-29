@@ -193,16 +193,24 @@ pub fn run_prewarm(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.
     let warmed: u64 = 0
     let failed: u64 = 0
     let skipped: u64 = 0
+    if !op_reload(mut rt) {
+        std.sys.Stdio.eprintln("prewarm: cannot verify the outbox journal")
+        return 1u8
+    }
     for i in 0..keys.len() {
         let key = keys[i]
         let reason = reasons[i].clone()
         if reason == "" {
-            if rt_entry_index(rt, opts.bucket, key) is .Some(index) {
-                warmed += 1
-                results.push(prewarm_json_entry(opts.bucket, key, true, rt.entries[index].meta.size, ""))
-                continue
-            }
             reason = if offline { "offline" } else { "not in the cache: the limits did not leave room for it" }
+            if rt_entry_index(rt, opts.bucket, key) is .Some(index) {
+                if rt_probe_cached(rt, index) is .Err(e) {
+                    if e.code != "ObjectNotFound" { reason = "error: ${e.message}" }
+                } else {
+                    warmed += 1
+                    results.push(prewarm_json_entry(opts.bucket, key, true, rt.entries[index].meta.size, ""))
+                    continue
+                }
+            }
         }
         if offline { skipped += 1 } else { failed += 1 }
         results.push(prewarm_json_entry(opts.bucket, key, false, 0, reason))

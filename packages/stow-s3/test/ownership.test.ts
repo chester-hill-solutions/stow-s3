@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, symlink, stat, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { after, describe, it } from "node:test";
+import { join } from "node:path";
+import { describe, it } from "node:test";
 
 import {
   resetOwnedData,
@@ -39,17 +39,18 @@ async function gone(path: string): Promise<boolean> {
 }
 
 describe("resetOwnedData", () => {
-  it("deletes a directory stow created", async () => {
+  it("refuses a marked directory containing unrelated files", async t => {
     const dir = await ownedDir();
+    t.after(() => rm(dir, { recursive: true, force: true }));
     await writeFile(join(dir, "buckets"), "", "utf8");
 
-    await resetOwnedData(dir);
-
-    assert.ok(await gone(dir), "owned directory should have been removed");
+    await assert.rejects(resetOwnedData(dir), StowOwnershipError);
+    assert.equal(await readFile(join(dir, "buckets"), "utf8"), "");
   });
 
-  it("refuses a directory stow did not create, and leaves it intact", async () => {
+  it("refuses a directory stow did not create, and leaves it intact", async t => {
     const dir = await unownedDir();
+    t.after(() => rm(dir, { recursive: true, force: true }));
 
     await assert.rejects(() => resetOwnedData(dir), StowOwnershipError);
     assert.ok(!(await gone(dir)), "unowned directory must survive the refusal");
@@ -100,16 +101,13 @@ describe("resetOwnedData", () => {
     }
   });
 
-  it("still allows a subdirectory of the working directory", async () => {
-    // The protected-path rule must not be so blunt that the documented
-    // dataDir: ".stow" default stops working.
-    const dir = resolve(join(process.cwd(), ".stow-ownership-test"));
-    await mkdir(dir, { recursive: true });
-    await writeFile(join(dir, STOW_OWNER_MARKER), '{"owner":"stow"}', "utf8");
-    after(() => resetOwnedData(dir));
-
-    await resetOwnedData(dir);
-
-    assert.ok(await gone(dir), "a stow subdirectory of the working directory should be resettable");
+  it("refuses an empty directory and a dangling symlink", async t => {
+    const dir = await mkdtemp(join(tmpdir(), "stow-empty-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    await assert.rejects(resetOwnedData(dir), StowOwnershipError);
+    if (process.platform === "win32") return;
+    const link = join(dir, "link");
+    await symlink("missing", link);
+    await assert.rejects(resetOwnedData(link), StowOwnershipError);
   });
 });

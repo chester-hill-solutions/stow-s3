@@ -1,0 +1,84 @@
+/// One publication record authorizes all changes following a snapshot commit.
+/// A separate name in parts/ makes older writers refuse the store while the
+/// decision is outstanding. Never create metadata temporaries inside parts/.
+namespace stow_blood;
+
+priv fn record_source(dir: str, plan: BodyPlan) -> str {
+    std.path.join(stage_dir(dir), "record-${plan.record_slot}")
+}
+
+priv fn reserve_bodies(dir: str, mut plan: BodyPlan) -> Result<str, StoreError> needs { std.sys.Fs } {
+    if plan.before == "" { return .Ok("") }
+    if !admit_staging(dir, plan) { return .Err(publication_error()) }
+    for i in 0..plan.incoming.len() { reserve_stage(dir, mut plan.incoming[i])? }
+    // The source may be left behind before the first durable link. An
+    // unrecorded reservation contains no payload and cannot be adopted.
+    for slot in 0..=MAX_BODY_RECORDS {
+        plan.record_slot = slot
+        let source = record_source(dir, plan)
+        let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(source), .CreateNew, 0o600)? } catch {
+            std.sys.IoError { kind: .Exists, .. } => continue,
+            std.sys.IoError { .. } => return .Err(publication_error()),
+        }
+        defer std.sys.Fs.close_quiet(move fd)
+        let stat = std.sys.Fs.stat_fd(fd) ?? return .Err(publication_error())
+        plan.record_id = body_identity(stat)
+        if plan.record_id == "" || stat.nlink != 1 || stat.len != 0 { return .Err(publication_error()) }
+        let intent = std.json.encode(plan)
+        if intent.len() > MAX_INTENT_BYTES { return .Err(publication_error()) }
+        std.sys.Fs.write_all(fd, intent) ?? return .Err(publication_error())
+        std.sys.Fs.sync(fd, .Stable) ?? return .Err(publication_error())
+        let journal = intent_path(dir)
+        std.sys.Fs.link_os(std.path.OsPath.from_str(source), std.path.OsPath.from_str(journal)) ?? return .Err(publication_error())
+        if !record_matches(journal, plan, 2) || !sync_store_dir(std.path.join(dir, "parts")) { return .Err(publication_error()) }
+        return .Ok(snapshot_digest(intent))
+    }
+    .Err(publication_error())
+}
+
+priv fn record_matches(path: str, plan: BodyPlan, links: u64) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) ?? return false
+    st.kind is .File && st.nlink == links && plan.record_id != "" && body_identity(st) == plan.record_id
+}
+
+priv fn finish_bodies(dir: str, plan: BodyPlan, committed: bool) -> bool needs { std.sys.Fs } {
+    if plan.before == "" { return true }
+    if !work_matches(dir, plan) { return false }
+    let source = record_source(dir, plan)
+    let journal = intent_path(dir)
+    let linked = store_entry_exists(journal).ok() ?? return false
+    let temporary = plan.record_id != "" && (store_entry_exists(source).ok() ?? return false)
+    if linked && !record_matches(journal, plan, if temporary { 2 } else { 1 }) { return false }
+    if temporary && !record_matches(source, plan, if linked { 2 } else { 1 }) { return false }
+    if committed && (!linked || !install_bodies(dir, plan)) { return false }
+    if !discard_stages(dir, plan, committed) { return false }
+    if temporary {
+        if !record_matches(source, plan, if linked { 2 } else { 1 }) { return false }
+        std.sys.Fs.remove(source) ?? return false
+    }
+    if !sync_store_dir(stage_dir(dir)) { return false }
+    if linked {
+        if !record_matches(journal, plan, 1) { return false }
+        std.sys.Fs.remove(journal) ?? return false
+        if !sync_store_dir(std.path.join(dir, "parts")) { return false }
+    }
+    true
+}
+
+priv fn pending_bodies(s: StoreState, publication: str) -> Result<Option<(BodyPlan, bool)>, StoreError> needs { std.sys.Fs } {
+    let journal = intent_path(s.dir)
+    if !store_entry_exists(journal)? {
+        // An interruption after unlink, before its final directory fence, is
+        // indistinguishable from a completed transaction until this sync.
+        if publication != "" && !sync_store_dir(std.path.join(s.dir, "parts")) { return .Err(reopen_error()) }
+        return .Ok(.None)
+    }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(journal, MAX_INTENT_BYTES) ?? return .Err(reopen_error())
+    let plan = std.json.decode_bytes<BodyPlan>(raw.view_of()) ?? return .Err(reopen_error())
+    if plan.record_slot > MAX_BODY_RECORDS || plan.record_id == "" || !valid_body_name(plan.before) ||
+        !std.bytes.eq(std.json.encode(plan), raw.view_of()) { return .Err(reopen_error()) }
+    let committed = publication == std.enc.hex_str(std.crypto.sha256(raw.view_of()))
+    if !committed && plan.before != snapshot_digest(s.persisted) { return .Err(reopen_error()) }
+    if !valid_plan(s, plan, committed) { return .Err(reopen_error()) }
+    .Ok(.Some((move plan, committed)))
+}

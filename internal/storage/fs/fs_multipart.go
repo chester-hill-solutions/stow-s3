@@ -284,7 +284,7 @@ func (s *FilesystemStore) ListMultipartUploads(_ context.Context, bucket string,
 	entries, err := os.ReadDir(filepath.Join(s.dataDir, ".multipart"))
 	if err != nil {
 		if os.IsNotExist(err) {
-			return storage.PaginateMultipartUploads(nil, opts), nil
+			return storage.PaginateMultipartUploads(nil, opts)
 		}
 		return nil, err
 	}
@@ -302,7 +302,7 @@ func (s *FilesystemStore) ListMultipartUploads(_ context.Context, bucket string,
 		}
 		uploads = append(uploads, manifest.upload(entry.Name()))
 	}
-	return storage.PaginateMultipartUploads(uploads, opts), nil
+	return storage.PaginateMultipartUploads(uploads, opts)
 }
 
 func (s *FilesystemStore) AbortMultipartUpload(_ context.Context, uploadID string) error {

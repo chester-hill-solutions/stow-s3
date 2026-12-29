@@ -3,7 +3,7 @@ import { StowBinaryNotFoundError, resolveStowBinary, stowBinaryAvailable } from 
 import { resetOwnedData } from "./ownership.js";
 import { waitForReady, READY_FD } from "./ready-reader.js";
 import { StowProtocolError } from "./ready.js";
-import { createStowInstance } from "./instance.js";
+import { cleanupFailure, createBucket, createStowInstance } from "./instance.js";
 // The legacy readiness line lives with the rest of the protocol reader. It is
 // re-exported here because it was part of this module's public surface before
 // the reader was split out, and moving a symbol is not a reason to break an
@@ -92,23 +92,36 @@ function createStopProcess(child) {
         return stopPromise;
     };
 }
-async function withTimeout(operation, timeoutMs, message) {
+// The SDK may ignore abort or even abort the caller synchronously inside send.
+// Race the request itself so its owner can always destroy the client.
+export async function sendStartupBucket(client, command, remainingStartupMs, message, signal) {
+    checkCancellation(signal);
+    const request = new AbortController();
     let timer;
+    let onAbort;
     try {
-        return await Promise.race([
-            operation,
-            new Promise((_, reject) => {
-                timer = setTimeout(() => reject(new Error(message)), timeoutMs);
-            }),
-        ]);
+        await new Promise((resolve, reject) => {
+            onAbort = () => {
+                reject(new StowProtocolError("cancelled", "cancelled during bucket setup"));
+                request.abort(signal?.reason);
+            };
+            signal?.addEventListener("abort", onAbort, { once: true });
+            client.send(command, { abortSignal: request.signal }).then(() => resolve(), reject);
+            timer = setTimeout(() => {
+                reject(new Error(message));
+                request.abort();
+            }, remainingStartupMs());
+        });
     }
     finally {
-        if (timer !== undefined) {
-            clearTimeout(timer);
-        }
+        clearTimeout(timer);
+        if (onAbort)
+            signal?.removeEventListener("abort", onAbort);
     }
 }
 function buildServeArgs(options, dataDir, port, host) {
+    const { cacheMaxBytes, cacheMaxObjects, cacheTtlSeconds } = options;
+    assertUsableStartupLimits({ cacheMaxBytes, cacheMaxObjects, cacheTtlSeconds });
     const args = ["serve", "--port", String(port), "--data-dir", dataDir, "--host", host];
     if (options.baseHost) {
         args.push("--base-host", options.baseHost);
@@ -128,14 +141,14 @@ function buildServeArgs(options, dataDir, port, host) {
     if (options.cacheDir) {
         args.push("--cache-dir", options.cacheDir);
     }
-    if (options.cacheMaxBytes !== undefined) {
-        args.push("--cache-max-bytes", String(options.cacheMaxBytes));
+    if (cacheMaxBytes !== undefined) {
+        args.push("--cache-max-bytes", String(cacheMaxBytes));
     }
-    if (options.cacheMaxObjects !== undefined) {
-        args.push("--cache-max-objects", String(options.cacheMaxObjects));
+    if (cacheMaxObjects !== undefined) {
+        args.push("--cache-max-objects", String(cacheMaxObjects));
     }
-    if (options.cacheTtlSeconds !== undefined) {
-        args.push("--cache-ttl", `${options.cacheTtlSeconds}s`);
+    if (cacheTtlSeconds !== undefined) {
+        args.push("--cache-ttl", `${cacheTtlSeconds}s`);
     }
     appendTransportLimits(args, options);
     if (options.allowLiveWrites) {
@@ -192,20 +205,18 @@ export function buildChildEnv(options) {
         childEnv.STOW_ADMIN_TOKEN = options.adminToken;
     return childEnv;
 }
-async function createStartupBuckets(instance, buckets, remainingStartupMs) {
+async function createStartupBuckets(instance, buckets, remainingStartupMs, signal) {
     for (const bucket of buckets) {
-        await withTimeout(instance.createBucket(bucket), remainingStartupMs(), `Timed out creating bucket ${bucket}`);
+        await createBucket(instance.awsSdkV3Config(), bucket, (client, command) => sendStartupBucket(client, command, remainingStartupMs, `Timed out creating bucket ${bucket}`, signal));
     }
 }
 export async function startStow(options = {}) {
     return (await startStowWithReady(options)).instance;
 }
-// Both spellings mean the same thing and are now equally guarded: only a
-// directory stow created is deleted. cleanSlate is kept as an alias because
-// it shipped in 0.2.x, but it is no longer a raw recursive delete of whatever
-// string the caller passed.
-async function resetDataDirIfRequested(options, dataDir) {
+// A reset flag requests a fresh path. Never remove a caller's directory.
+async function resetDataDirIfRequested(options, dataDir, signal) {
     if (options.resetOwnedData || options.cleanSlate) {
+        checkCancellation(signal);
         await resetOwnedData(dataDir);
     }
 }
@@ -225,34 +236,37 @@ function resolveStartableBinary() {
     }
     return binary;
 }
-export async function startStowWithReady(options = {}) {
-    assertRequestLimit(options.maxRequestBytes);
-    assertRequestLimit(options.maxConcurrentRequests, "maxConcurrentRequests");
-    assertUsableStartupLimits(options);
+function checkCancellation(signal) {
+    if (signal?.aborted)
+        throw new StowProtocolError("cancelled", "cancelled before the server was started");
+}
+export async function startStowWithReady(options = {}, lifecycle) {
+    const source = options.signal;
+    const signal = source && typeof AbortSignal.any === "function" ? AbortSignal.any([source]) : source;
+    checkCancellation(signal);
     const dataDir = options.dataDir ?? ".stow";
     const port = options.port ?? 0;
     const host = options.host ?? "127.0.0.1";
-    await resetDataDirIfRequested(options, dataDir);
-    if (options.signal?.aborted) {
-        throw new StowProtocolError("cancelled", "cancelled before the server was started");
-    }
-    const startupDeadline = Date.now() + (options.timeoutMs ?? STARTUP_TIMEOUT_MS);
+    const args = buildServeArgs(options, dataDir, port, host);
+    const env = buildChildEnv(options);
+    const buckets = options.buckets?.slice() ?? [];
+    const timeout = options.timeoutMs ?? STARTUP_TIMEOUT_MS;
+    await resetDataDirIfRequested(options, dataDir, signal);
+    checkCancellation(signal);
+    const startupDeadline = Date.now() + timeout;
     const remainingStartupMs = () => Math.max(1, startupDeadline - Date.now());
     const binary = resolveStartableBinary();
-    const child = spawn(binary, buildServeArgs(options, dataDir, port, host), {
+    const child = spawn(binary, args, {
         // The fourth entry is the readiness descriptor the server writes to.
         stdio: ["ignore", "pipe", "pipe", "pipe"],
-        env: buildChildEnv(options),
+        env,
     });
-    // An abort during startup must not leave a child running. waitForReady owns
-    // the descriptor, but killing the process is the caller's cancellation to
-    // enforce and has to happen whichever stage is in flight.
-    const onAbort = () => {
-        void stopChild(child);
-    };
-    options.signal?.addEventListener("abort", onAbort, { once: true });
+    if (lifecycle)
+        lifecycle.child = child;
+    const stopProcess = createStopProcess(child);
     try {
-        const ready = await waitForReady(child, remainingStartupMs(), options.signal);
+        const ready = await waitForReady(child, remainingStartupMs(), signal);
+        checkCancellation(signal);
         const instance = createStowInstance({
             endpoint: ready.line.endpoint,
             accessKeyId: ready.line.accessKeyId,
@@ -263,17 +277,20 @@ export async function startStowWithReady(options = {}) {
             region: ready.message.region,
             mode: ready.line.mode,
             dataDir,
-            stopProcess: createStopProcess(child),
+            stopProcess,
         });
-        await createStartupBuckets(instance, options.buckets ?? [], remainingStartupMs);
-        return { instance, ready: ready.message };
+        await createStartupBuckets(instance, buckets, remainingStartupMs, signal);
+        checkCancellation(signal);
+        return { instance, ready: ready.message, remainingStartupMs, signal };
     }
     catch (error) {
-        await stopChild(child);
+        try {
+            await stopProcess();
+        }
+        catch (cleanup) {
+            throw cleanupFailure(error, cleanup, "stow startup and shutdown both failed");
+        }
         throw error;
-    }
-    finally {
-        options.signal?.removeEventListener("abort", onAbort);
     }
 }
 export function assertRequestLimit(limit, label = "maxRequestBytes") {
@@ -282,13 +299,16 @@ export function assertRequestLimit(limit, label = "maxRequestBytes") {
     }
 }
 function appendTransportLimits(args, options) {
+    const { maxRequestBytes, maxConcurrentRequests } = options;
+    assertRequestLimit(maxRequestBytes);
+    assertRequestLimit(maxConcurrentRequests, "maxConcurrentRequests");
     if (options.allowInsecureRemote)
         args.push("--allow-insecure-remote");
     if (options.allowInsecureUpstream)
         args.push("--allow-insecure-upstream");
-    if (options.maxConcurrentRequests !== undefined)
-        args.push("--max-concurrent-requests", String(options.maxConcurrentRequests));
-    if (options.maxRequestBytes !== undefined)
-        args.push("--max-request-bytes", String(options.maxRequestBytes));
+    if (maxConcurrentRequests !== undefined)
+        args.push("--max-concurrent-requests", String(maxConcurrentRequests));
+    if (maxRequestBytes !== undefined)
+        args.push("--max-request-bytes", String(maxRequestBytes));
 }
 //# sourceMappingURL=start.js.map

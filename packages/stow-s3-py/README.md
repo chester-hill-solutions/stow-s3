@@ -38,8 +38,13 @@ def test_my_handler():
         assert result == "summarize"
 ```
 
-When the block ends, the server stops and its data directory is removed. If your
-test fails, cleanup happens anyway.
+On block exit, even after an exception, the client tries to stop the server.
+It removes its temporary directory only when shutdown is confirmed, the
+directory and its parent still match the originals, and the directory is
+empty. Keep your files elsewhere. Cleanup is best effort: a `RuntimeWarning`
+reports a retained path without replacing your exception. Verify ownership
+and child exit before manual cleanup. Use a trusted temporary parent because
+the final identity check and removal are separate filesystem operations.
 
 Pass `data_dir` to keep the objects somewhere you own. A supplied directory
 selects the filesystem backend, so what one session writes a later session
@@ -115,8 +120,12 @@ task = prepare_workspace("task.json")
 snapshot = checkpoint_workspace(task["workspace_id"])
 ```
 
-The package also exports resume, same-machine handoff, diff, restore, portable
-checkpoint export, and import helpers. Results are JSON objects from the Go CLI;
+Import `list_workspaces` from `stow_s3` to inspect the registry. The package also
+exports resume, same-machine handoff, diff, restore, portable checkpoint export
+and import helpers. Workspace commands limit stdout, stderr and the handoff
+response document to 16 MiB each. Check the registry before retrying after
+an oversized response: the command may already have changed state.
+Results are JSON objects from the native CLI;
 `WorkspaceCommandError` includes the failed command and stderr. The platform
 binary must be installed or selected with `STOW_BIN`. Workspaces persist beyond
 the process and are separate from disposable `with_session` sessions. See

@@ -3,6 +3,7 @@ package fs
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -19,8 +20,7 @@ import (
 
 const legacyMetaSuffix = ".stowmeta"
 
-// FilesystemStore persists object records on disk with atomic writes.
-// Each object is stored as one versioned record containing its bytes and metadata.
+// FilesystemStore atomically stores each object's bytes and metadata in one versioned record.
 type FilesystemStore struct {
 	dataDir        string
 	lock           *storeLock
@@ -51,42 +51,26 @@ func NewFilesystemStoreWithNamespace(dataDir string, namespace *capacity.Namespa
 }
 
 func newFilesystemStore(dataDir string, namespace *capacity.Namespace) (*FilesystemStore, error) {
-	if _, err := os.Lstat(filepath.Join(dataDir, "state.json")); err == nil {
-		return nil, fmt.Errorf("cannot open a Blood store as a legacy filesystem store: check state.json and use a separate directory")
-	} else if !os.IsNotExist(err) {
-		return nil, fmt.Errorf("inspect filesystem store layout: %w", err)
-	}
-	if namespace == nil {
-		if _, err := os.Lstat(filepath.Join(dataDir, ".capacity-binding.json")); !os.IsNotExist(err) {
-			return nil, capacity.ErrConflict
-		}
-	}
-	if err := os.MkdirAll(filepath.Join(dataDir, "buckets"), 0o755); err != nil {
-		return nil, err
-	}
-	if err := os.MkdirAll(filepath.Join(dataDir, ".multipart"), 0o755); err != nil {
-		return nil, err
-	}
-
-	lockPath := filepath.Join(dataDir, storeLockName)
-	lock, err := acquireStoreLock(lockPath)
+	lock, err := acquireStoreLock(dataDir, namespace)
 	if err != nil {
 		return nil, err
 	}
+	for _, name := range []string{"buckets", ".multipart"} {
+		if err := os.MkdirAll(filepath.Join(dataDir, name), 0o755); err != nil {
+			return nil, errors.Join(err, lock.release())
+		}
+	}
 	if err := removeStaleTemps(dataDir); err != nil {
-		_ = lock.release()
-		return nil, fmt.Errorf("clean staging files: %w", err)
+		return nil, errors.Join(fmt.Errorf("clean staging files: %w", err), lock.release())
 	}
 	warnLegacyLayout(dataDir)
-	// Recorded last: the marker asserts stow has finished initializing the
-	// directory, so a client that sees it may treat the directory as resettable.
 	store := &FilesystemStore{dataDir: dataDir, lock: lock, fencedDirs: make(map[string]struct{})}
 	if store.SupportsGuardedWrites() {
 		if err := store.initializeSaves(); err != nil {
-			_ = lock.release()
-			return nil, err
+			return nil, errors.Join(err, lock.release())
 		}
 	}
+	// The owner marker allows clients to reset this initialized layout.
 	writeOwnerMarker(dataDir)
 	if namespace != nil {
 		if err := store.BindNamespace(namespace); err != nil {

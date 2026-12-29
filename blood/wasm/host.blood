@@ -24,9 +24,8 @@ pub layer WasmClock: std.sys.Clock needs { WasmHost } {
 
 pub layer WasmRandom: std.sys.Random needs { WasmHost } {
     fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
-        let out: Vec<u8> = Vec.new<u8>()
-        for _ in 0..n { out.push(0u8) }
-        if n > 0u64 { let _ = WasmHost.stow_random(mut out) }
+        let out = Vec.filled<u8>(n, 0)
+        if n > 0 { let _ = WasmHost.stow_random(mut out) }
         out
     }
 }
@@ -48,24 +47,21 @@ priv fn host_error_code(code: str) -> str {
     "runtime_error"
 }
 
-pub fn bytes_zeroed(n: u64) -> Vec<u8> {
-    let out: Vec<u8> = Vec.new<u8>()
-    for _ in 0..n { out.push(0u8) }
-    out
-}
-
-pub fn host_call(host_id: u64, request_json: str, data: Vec<u8>) -> HostReply needs { WasmHost } {
-    let req_bytes: Vec<u8> = std.bytes.of_str(request_json)
-    let token: u64 = WasmHost.stow_host_call(host_id, req_bytes.view_of(), data.view_of())
-    let meta_len: u64 = WasmHost.stow_host_meta_len(token)
-    let data_len: u64 = WasmHost.stow_host_data_len(token)
-    let meta: Vec<u8> = bytes_zeroed(meta_len)
-    let reply_data: Vec<u8> = bytes_zeroed(data_len)
-    if meta_len > 0u64 { let _ = WasmHost.stow_host_copy_meta(token, mut meta) }
-    if data_len > 0u64 { let _ = WasmHost.stow_host_copy_data(token, mut reply_data) }
+pub fn host_call(host_id: u64, request_json: str, data: [u8]) -> HostReply needs { WasmHost } {
+    let token = WasmHost.stow_host_call(host_id, request_json, data)
+    let meta_len = WasmHost.stow_host_meta_len(token)
+    let data_len = WasmHost.stow_host_data_len(token)
+    if meta_len == 0 || data_len > CHUNK_LIMIT {
+        WasmHost.stow_host_release(token)
+        return HostReply { ok: false, code: "runtime_error", message: "host store returned an invalid or oversized payload", result: "", data: [] }
+    }
+    let meta = Vec.filled<u8>(meta_len, 0)
+    let reply_data = Vec.filled<u8>(data_len, 0)
+    let complete = WasmHost.stow_host_copy_meta(token, mut meta) == meta_len
+        && (data_len == 0 || WasmHost.stow_host_copy_data(token, mut reply_data) == data_len)
     WasmHost.stow_host_release(token)
-    if meta_len == 0u64 || data_len > 262144u64 {
-        return HostReply { ok: false, code: "runtime_error", message: "host store returned an invalid or oversized payload", result: "", data: Vec.new<u8>() }
+    if !complete {
+        return HostReply { ok: false, code: "runtime_error", message: "host store returned a short response", result: "", data: [] }
     }
     let cur: std.json.Cursor = std.json.Cursor.new(meta.view_of())
     let version: u64 = try { cur.u64_or("version", 0u64)? } catch { std.json.Bad { .. } => 0u64 }

@@ -20,10 +20,11 @@ your operator's permission. No credentials, secrets, or private workspace data.
 For a coding task whose files should persist across process restarts, use a
 prepared workspace. Define a version 1 task manifest and run
 `stow-s3 workspace prepare --manifest task.json`; start the agent with the
-returned `working_directory` as its cwd. The manifest supports local files,
-directories, and explicit refs from local Git repositories. Git preparation
-uses a fresh shallow checkout of the selected commit; dirty files, older
-history, submodules, and Git LFS payloads are excluded. See
+returned `working_directory` as its cwd. Keep `workspace_id` and the effective
+`registry_dir` together. Use local files or directories in `inputs`. For Git
+projects, stage tracked files from a fresh checkout first. The Blood CLI
+does not implement 0.4.4's `repositories` option. Check the expected files
+before launching. See
 [`docs/contracts/task-manifest.md`](../docs/contracts/task-manifest.md) for resume, checkpoint,
 diff, restore, same-machine handoff, and portable archive commands. This is
 filesystem isolation for task editing, not an OS security sandbox; direct file

@@ -1,0 +1,138 @@
+namespace stow_wasm;
+
+@derive(Copy, std.Json)
+priv struct CatalogueUsage { bytes: i64, objects: i64 }
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct HostBucket {
+    name: str,
+    @std.Json(default: true) creation_date: str,
+}
+
+@derive(std.Json)
+priv struct HostCatalogue {
+    buckets: Vec<HostBucket>,
+    @std.Json(default: true) usage: Option<CatalogueUsage>,
+}
+
+/// Admission and public listing share the same catalogue check. Keep display
+/// order separate from name validation and preserve the host's error code.
+priv fn host_catalogue(host_id: u64) -> Result<HostCatalogue, OpResult> needs { WasmHost } {
+    let reply = host_call(host_id, r#"{"version":2,"op":"listBuckets"}"#, b"")
+    if !reply.ok { return .Err(op_err(reply.code, reply.message)) }
+    let invalid = op_err("runtime_error", "invalid host catalogue")
+    let catalog = std.json.decode<HostCatalogue>(reply.result) ?? return .Err(invalid)
+    let names: Vec<str> = []
+    for bucket in catalog.buckets {
+        if stow_blood.validate_bucket_name(bucket.name) is .Err(_) { return .Err(invalid) }
+        names.push(bucket.name.clone())
+    }
+    names.sort()
+    for i in 1..names.len() {
+        if names[i] == names[i - 1] { return .Err(invalid) }
+    }
+    if catalog.usage is .Some(total) {
+        if total.bytes < 0 || total.objects < 0 || (total.objects == 0 && total.bytes != 0)
+            || (names.is_empty() && total.objects != 0) { return .Err(invalid) }
+    }
+    .Ok(move catalog)
+}
+
+priv fn host_page_request(bucket: str, list: ListRequest, limit: u64) -> str {
+    let out = "{\"version\":2,\"op\":\"listObjects\",\"bucket\":${json_str(bucket)},\"list\":{"
+    out.push("\"prefix\":${json_str(list.prefix)},\"delimiter\":${json_str(list.delimiter)},\"cursor\":${json_str(list.cursor)},\"limit\":${limit}}}")
+    out
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct HostPage {
+    objects: Vec<HostObject>,
+    @std.Json(default: true) common_prefixes: Vec<str>,
+    @std.Json(default: true) truncated: bool,
+    @std.Json(default: true, omit_empty: true) next_cursor: str,
+}
+
+priv fn valid_host_rows(page: HostPage, bucket: str, list: ListRequest) -> bool {
+    for i in 0..page.objects.len() {
+        let row = page.objects[i]
+        if row.size < 0 || (row.bucket != "" && row.bucket != bucket)
+            || (i > 0 && row.key <= page.objects[i - 1].key)
+            || !row.key.starts_with(list.prefix) || stow_blood.validate_key(row.key).is_err()
+            || stow_blood.common_prefix_for(row.key, list.prefix, list.delimiter) != "" { return false }
+    }
+    for i in 0..page.common_prefixes.len() {
+        let group = page.common_prefixes[i]
+        if (i > 0 && group <= page.common_prefixes[i - 1])
+            || stow_blood.validate_key(group).is_err()
+            || stow_blood.common_prefix_for(group, list.prefix, list.delimiter) != group { return false }
+    }
+    true
+}
+
+/// Both enumeration and public listing count delimiter groups against the
+/// limit. Accounting stays in signed 64-bit integers through admission.
+priv fn host_page(host_id: u64, bucket: str, list: ListRequest, limit: u64) -> Result<(HostPage, str), OpResult> needs { WasmHost } {
+    let request = host_page_request(bucket, list, limit)
+    let reply = host_call(host_id, request, b"")
+    if !reply.ok { return .Err(op_err(reply.code, reply.message)) }
+    let invalid = op_err("runtime_error", "invalid host object page")
+    let page = std.json.decode<HostPage>(reply.result) ?? return .Err(invalid)
+    let count = page.objects.len() + page.common_prefixes.len()
+    if count > limit || (page.truncated && (count == 0 || page.next_cursor == ""))
+        || !valid_host_rows(page, bucket, list) { return .Err(invalid) }
+    .Ok((move page, move reply.result))
+}
+
+priv fn host_list_objects(host_id: u64, bucket: str, list: ListRequest, limit: u64) -> OpResult needs { WasmHost } {
+    let (page, raw) = match host_page(host_id, bucket, list, limit) {
+        .Ok(result) => result,
+        .Err(err) => return err,
+    }
+    // Older accounting pages can omit these fields. Public objects cannot.
+    let invalid = op_err("runtime_error", "incomplete host object page")
+    let _ = std.json.Cursor.new(raw).field("truncated") ?? return invalid
+    for row in page.objects {
+        if row.bucket == "" || row.etag == "" || row.size > MAX_PUBLIC_SIZE { return invalid }
+    }
+    // List replies carry metadata only. Never forward an inline body or
+    // other unrecognized host fields as part of a public object.
+    op_ok_result(std.json.encode<HostPage>(page))
+}
+
+/// Cursor values are opaque and may repeat. Strict key order proves progress
+/// within each page and across page boundaries, even for legacy hosts.
+priv fn paged_usage(host_id: u64, buckets: Vec<HostBucket>) -> Result<CatalogueUsage, OpResult> needs { WasmHost } {
+    let usage = CatalogueUsage { bytes: 0, objects: 0 }
+    let invalid = op_err("runtime_error", "invalid host catalogue")
+    for bucket in buckets {
+        let list = ListRequest.default()
+        let last = ""
+        loop {
+            let (page, _) = host_page(host_id, bucket.name, list, 1000)?
+            if !page.objects.is_empty() && page.objects[0].key <= last { return .Err(invalid) }
+            for row in page.objects {
+                if row.size > std.i64.MAX - usage.bytes || usage.objects == std.i64.MAX { return .Err(invalid) }
+                usage.bytes += row.size
+                usage.objects += 1
+            }
+            if !page.truncated { break }
+            last = page.objects[page.objects.len() - 1].key.clone()
+            list.cursor = move page.next_cursor
+        }
+    }
+    .Ok(usage)
+}
+
+/// Opening uses one pinned revision. Subsequent admissions read the live
+/// catalogue so a lost publication reply cannot strand stale usage.
+priv fn refresh_usage(mut rt: WasmRuntime) -> Result<(), OpResult> needs { WasmHost } {
+    if rt.backend == "host" {
+        let catalog = host_catalogue(rt.host_id)?
+        let total = catalog.usage ?? paged_usage(rt.host_id, catalog.buckets)?
+        rt.usage_bytes = total.bytes
+        rt.usage_objects = total.objects
+    }
+    .Ok(())
+}

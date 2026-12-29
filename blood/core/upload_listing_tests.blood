@@ -1,0 +1,92 @@
+namespace stow_blood;
+
+test "multipart live cursors follow initiation and break ties by ID" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.MemFs } {
+        let s = new_state("memory", "")
+        assert create_bucket(mut s, "alpha").is_ok()
+        for id in ["z", "c", "a"] {
+            let .Ok(_) = create_multipart(mut s, "alpha", "same", "text/plain", [], "", "") else { assert false; return }
+            let i = s.buckets[0].uploads.len() - 1
+            s.buckets[0].uploads[i].upload_id = id.clone()
+            s.buckets[0].uploads[i].initiated = if id == "z" { "2026-01-01T00:00:00Z" } else { "2026-01-02T00:00:00Z" }
+        }
+        let opts = ListUploadsOptions.default()
+        opts.max_uploads = 1
+        for id in ["z", "a", "c"] {
+            let .Ok(page) = list_multipart_uploads(s, "alpha", opts) else { assert false; return }
+            assert page.uploads.len() == 1 && page.uploads[0].upload_id == id
+            assert page.is_truncated == (id != "c")
+            opts.key_marker = page.next_key_marker
+            opts.upload_id_marker = page.next_upload_id_marker
+        }
+        opts.key_marker = "same"
+        opts.upload_id_marker = "b"
+        opts.max_uploads = 100
+        assert list_multipart_uploads(s, "alpha", opts) is .Err(e) && e.code == "InvalidUploadMarker"
+        opts.upload_id_marker = ""
+        let .Ok(empty) = list_multipart_uploads(s, "alpha", opts) else { assert false; return }
+        assert empty.uploads.is_empty()
+    }
+}
+
+test "multipart listing projects descriptors and serializes grouped keys" {
+    provide { std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.MemFs } {
+        let s = new_state("memory", "")
+        assert create_bucket(mut s, "alpha").is_ok()
+        let .Ok(u) = create_multipart(mut s, "alpha", "a/z/item", "text/plain", [], "CRC32", "") else { assert false; return }
+        assert upload_part(mut s, u.upload_id, 1, std.bytes.of_str("retained")).is_ok()
+        let opts = ListUploadsOptions.default()
+        opts.prefix = "a/"
+        let .Ok(page) = list_multipart_uploads(s, "alpha", opts) else { assert false; return }
+        assert page.uploads.len() == 1 && page.uploads[0].parts.is_empty()
+        assert page.uploads[0].content_type == "text/plain" && page.uploads[0].checksum_algorithm == "CRC32"
+        opts.delimiter = "/"
+        let .Ok(group) = list_multipart_uploads(s, "alpha", opts) else { assert false; return }
+        assert group.uploads.is_empty() && group.common_prefixes == ["a/z/"]
+        assert json_uploads(group).contains("\"common_prefixes\":[\"a/z/\"]")
+        assert s.buckets[0].uploads[0].parts[0].data == std.bytes.of_str("retained")
+    }
+}
+
+test "multipart cursors compare instants across fractional precision and time zones" {
+    let uploads: Vec<UploadEntry> = []
+    for row in [
+        ("legacy-a", "2026-01-01T00:00:00.1Z"),
+        ("legacy-z", "2026-01-01T00:00:00Z"),
+        ("legacy-y", "2026-01-01T01:00:00+01:00"),
+        ("legacy-x", "2026-01-01T00:00:00.000Z"),
+        ("legacy-b", "2026-01-01T00:00:00.000000001Z"),
+    ] {
+        let u = blank_upload()
+        u.key = "same"
+        u.upload_id = row.0.clone()
+        u.initiated = row.1.clone()
+        uploads.push(move u)
+    }
+    let opts = ListUploadsOptions.default()
+    opts.max_uploads = 1
+    for index in [3u64, 2, 1, 4, 0] {
+        let .Ok(page) = upload_page(uploads, "", opts) else { assert false; return }
+        assert page.uploads.len() == 1
+        assert page.uploads[0].upload_id == uploads[index].upload_id
+        assert page.uploads[0].initiated == uploads[index].initiated
+        assert page.is_truncated == (index != 0)
+        opts.key_marker = page.next_key_marker
+        opts.upload_id_marker = page.next_upload_id_marker
+    }
+}
+
+test "malformed upload times sort after valid instants by raw value then ID" {
+    let uploads: Vec<UploadEntry> = []
+    for row in [("d", "bad"), ("z", "2026-01-01T00:00:00Z"), ("c", "bad"), ("e", "!")] {
+        let u = blank_upload()
+        u.key = "same"
+        u.upload_id = row.0.clone()
+        u.initiated = row.1.clone()
+        uploads.push(move u)
+    }
+    let .Ok(page) = upload_page(uploads, "", ListUploadsOptions.default()) else { assert false; return }
+    assert page.uploads.len() == 4
+    assert page.uploads[0].upload_id == "z" && page.uploads[1].upload_id == "e"
+    assert page.uploads[2].upload_id == "c" && page.uploads[3].upload_id == "d"
+}

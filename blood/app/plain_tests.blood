@@ -1,0 +1,27 @@
+namespace stow_plain;
+
+test "plain client refuses individual and batched requests in order" {
+    provide { NoUpstream } {
+        let requests = [
+            http.ClientRequest.new(.Put, "http://127.0.0.1:1/bucket/key").with_bytes_body([1, 2, 3]),
+            http.ClientRequest.get("https://example.invalid/bucket/other"),
+        ]
+        let results = http.Client.execute_all(requests, 2)
+        assert results.len() == requests.len()
+        for i in 0..requests.len() {
+            let req = requests[i]
+            let one = try http.Client.execute(req)
+            assert one is .Err(e) && e is .Request { method, url, kind: .Transport { .. } } && method == req.method && url == req.url
+            assert results[i] == one
+        }
+    }
+}
+
+test "plain client rejects a response handle from another provider" {
+    let handle = http.BodyHandle.mint(http.next_client_issuer(), 1, 1)
+    provide { NoUpstream } {
+        let read = try http.Client.read_body(mut handle, 1)
+        let close = try http.Client.close_body(move handle)
+        assert read.is_err() && close.is_err()
+    }
+}

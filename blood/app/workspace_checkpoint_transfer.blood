@@ -1,0 +1,367 @@
+/// Archive transfer, handoff and registered workspace restoration.
+namespace stow_blood;
+
+priv fn wc_restore_manifest_files(registry: str, manifest: WcManifest, root: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    let dir = wc_open_checkpoint(registry, manifest.id) ?? return Option.Some("checkpoint directory unavailable")
+    defer std.os.DirFd.close_quiet(move dir)
+    for f in manifest.files {
+        let bytes = match wc_read_payload(dir, "files/${f.path}", f.size, f.sha256) {
+            .Ok(v) => v,
+            .Err(message) => return Option.Some(message),
+        }
+        let dest = std.path.join(root, f.path)
+        if !ws_write(dest, bytes) { return Option.Some("stow: restore checkpoint file failed: ${f.path}") }
+        wp_set_mode(dest, f.mode)
+    }
+    Option.None
+}
+
+pub fn ws_preview_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let archive_path: str = ws_flag(args, start, "archive")
+    if archive_path == "" {
+        std.sys.Stdio.eprintln("workspace preview requires --archive")
+        return false
+    }
+    let .Some(limits) = wc_cli_limits(args, start, "preview") else { return false }
+    let (max_bytes, max_files) = limits
+    match wca_read_archive(archive_path, max_bytes, max_files, true) {
+        .Ok(archive) => { print_out("${wca_preview_json(archive)}\n"); true },
+        .Err(e) => { std.sys.Stdio.eprintln("${e}"); false },
+    }
+}
+
+priv const WC_ADOPTION_UNKNOWN: str = "checkpoint retained; adoption unconfirmed; verify the registry and destination before retrying"
+
+/// Admission and both publications share a single mutation gate. No competing
+/// registration can take the admitted slot after the checkpoint is retained.
+priv fn wc_adopt_verified(registry: str, move archive: WcArchive, root: str, fallback_bucket: str, deadline: u64) -> Result<(str, str, str, WsBound), str> needs { ExclusiveRename, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    if wc_deadline_expired(deadline) { return .Err("cancelled") }
+    let cwd = std.sys.Fs.resolve(".") ?? return .Err("working directory unavailable")
+    let destination = std.path.normalize(ws_resolve_path(cwd, root))
+    let creation = ws_lock_creation(registry, destination)?
+    defer unlock_dir(creation)
+    let mutation = ws_lock_registry_mutation(registry)
+    if mutation < 0 { return .Err("workspace: workspace registry is busy") }
+    defer unlock_dir(mutation)
+    let capture = ws_lock_capture(registry, archive.manifest.workspace_id)
+    if capture < 0 { return .Err("workspace: another capture of this workspace is in progress") }
+    defer unlock_dir(capture)
+    ws_admit_workspace(registry, 0, destination)?
+    let bucket = wc_restore_bucket(archive.manifest, destination, fallback_bucket)?
+    let published = wca_publish_archive_locked(registry, move archive) { wc_deadline_expired(deadline) }
+    let manifest = match published {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    // The checkpoint is already visible. A failed restore is no longer a
+    // refusal without effects, and the checkpoint may predate this request.
+    match wc_restore_locked(registry, manifest, destination, false, move bucket) {
+        .Ok(v) => .Ok(v),
+        .Err(e) => .Err("${WC_ADOPTION_UNKNOWN}: ${e}"),
+    }
+}
+
+priv fn wc_restore_registered(registry: str, manifest: WcManifest, root: str) -> Result<(str, str, str, WsBound), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    let bucket = wc_restore_bucket(manifest, root, "")?
+    let creation = ws_lock_creation(registry, root)?
+    defer unlock_dir(creation)
+    let mutation = ws_lock_registry_mutation(registry)
+    if mutation < 0 { return .Err("workspace: workspace registry is busy") }
+    defer unlock_dir(mutation)
+    let capture = ws_lock_capture(registry, manifest.workspace_id)
+    if capture < 0 { return .Err("workspace: another capture of this workspace is in progress: ${manifest.workspace_id}") }
+    defer unlock_dir(capture)
+    ws_admit_workspace(registry, 0, root)?
+    wc_restore_locked(registry, manifest, root, true, move bucket)
+}
+
+priv fn wc_restore_bucket(manifest: WcManifest, root: str, fallback_bucket: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Random } {
+    let bucket = if manifest.version == 2 { ws_new_bucket(manifest.primary_bucket)? } else { ws_new_bucket(fallback_bucket)? }
+    if !(ws_directory_present(root) is .Some(false)) {
+        return .Err("stow: prepare destination already exists: ${root}")
+    }
+    // Restore uses mkdir, not mkdir -p. Refuse an absent parent before
+    // adoption publishes a checkpoint into the destination registry.
+    let parent = std.path.parent(root) ?? return .Err("stow: invalid workspace parent")
+    let st = std.sys.Fs.stat(parent) ?? return .Err("stow: workspace parent unavailable")
+    if !(st.kind is .Dir) { return .Err("stow: invalid workspace parent") }
+    .Ok(bucket)
+}
+
+priv fn wc_restore_locked(registry: str, manifest: WcManifest, root: str, owned: bool, move bucket: str) -> Result<(str, str, str, WsBound), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+    if wc_verify_payload(registry, manifest) is .Some(e) { return .Err(e) }
+    // Reserve the destination exclusively before writing any checkpoint data.
+    std.os.mkdir(root, 0o700) ?? return .Err("stow: create workspace directory failed")
+    let initial = std.sys.Fs.lstat(root) ?? return .Err("stow: workspace directory unavailable")
+    let committed = false
+    defer { if !committed { ws_cleanup_root(root, initial) } }
+    if wc_restore_manifest_files(registry, manifest, root) is .Some(e) { return .Err(e) }
+    let id = "ws_${random_hex_32()}"
+    let created = wc_now()
+    if !ws_write_stow_identity(root, id, bucket, created, 0, owned) {
+        return .Err("write workspace identity: failed")
+    }
+    if wp_restore_objects(registry, manifest, root) is .Some(e) { return .Err(e) }
+    let working = root.clone()
+    if manifest.version == 2 && manifest.working_directory != "." {
+        working = std.path.join(root, manifest.working_directory)
+        std.sys.Fs.make_dir_all(working) ?? return .Err("stow: create working directory failed")
+        if !(ws_directory_present(working) is .Some(true)) { return .Err("stow: invalid working directory") }
+    }
+    let record = ws_record_json_full(id, root, working, bucket, registry, created, created,
+        0, WS_DEFAULT_BYTES, WS_DEFAULT_OBJECTS, 0, 0, owned, 1279)
+    let bound = ws_register_locked(registry, id, record, 0, initial)?
+    committed = true
+    .Ok((id, working, bucket, bound))
+}
+
+priv fn wc_restore_result(registry: str, checkpoint: str, root: str, team: str, result: Result<(str, str, str, WsBound), str>) -> bool needs { std.sys.Stdio } {
+    let (id, working, bucket, bound) = match result {
+        .Ok(v) => v,
+        .Err(e) => { std.sys.Stdio.eprintln(e); return false },
+    }
+    print_out("${ws_result_full(id, root, working, bucket, checkpoint, registry, team, WS_DEFAULT_BYTES, WS_DEFAULT_OBJECTS, 0, 0, bound.limit, bound.used, 0, 0, [])}\n")
+    true
+}
+
+pub fn ws_restore_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    let cp_id: str = ws_flag(args, start, "checkpoint-id")
+    let root: str = ws_flag(args, start, "root")
+    if cp_id == "" || root == "" { std.sys.Stdio.eprintln("workspace restore requires --checkpoint-id and --root"); return false }
+    let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), ws_flag(args, start, "team"))
+    let .Some(manifest) = wc_cli_manifest(registry, cp_id) else { return false }
+    let cwd = std.sys.Fs.resolve(".") ?? { std.sys.Stdio.eprintln("working directory unavailable"); return false }
+    let destination = std.path.normalize(ws_resolve_path(cwd, root))
+    let result = wc_restore_registered(registry, manifest, destination)
+    wc_restore_result(registry, manifest.id, destination, ws_flag(args, start, "team"), result)
+}
+
+pub fn ws_export_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    let cp_id: str = ws_flag(args, start, "checkpoint-id")
+    let output: str = ws_flag(args, start, "output")
+    if cp_id == "" || output == "" { std.sys.Stdio.eprintln("workspace export requires --checkpoint-id and --output"); return false }
+    let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), ws_flag(args, start, "team"))
+    let max_bytes: i64 = ws_flag_i64(args, start, "max-bytes", 0i64)
+    let max_files: i64 = ws_flag_i64(args, start, "max-files", 0i64)
+    let include_sensitive: bool = ws_flag_bool(args, start, "include-sensitive")
+    match wca_export_archive(registry, cp_id, output, max_bytes, max_files, include_sensitive) {
+        .Err(message) => { std.sys.Stdio.eprintln("${message}"); false },
+        .Ok(evidence) => {
+            let resp: str = "{\"version\":1,\"checkpoint_id\":"
+            resp.push(json_string(cp_id))
+            resp.push(",\"archive\":")
+            resp.push(json_string(output))
+            resp.push(",\"sha256\":")
+            resp.push(json_string(evidence.sha256))
+            resp.push(",\"bytes\":${evidence.bytes}")
+            resp.push("}")
+            print_out("${resp}\n")
+            true
+        },
+    }
+}
+
+pub fn ws_import_cmd(args: Vec<str>, start: u64) -> bool needs { ExclusiveRename, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    let input: str = if ws_flag(args, start, "archive") != "" { ws_flag(args, start, "archive") } else { ws_flag(args, start, "input") }
+    if input == "" { std.sys.Stdio.eprintln("workspace import requires --archive"); return false }
+    let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), ws_flag(args, start, "team"))
+    let max_bytes: i64 = ws_flag_i64(args, start, "max-bytes", 0i64)
+    let max_files: i64 = ws_flag_i64(args, start, "max-files", 0i64)
+    let include_sensitive: bool = ws_flag_bool(args, start, "include-sensitive")
+    match wca_import_archive(registry, input, max_bytes, max_files, include_sensitive) {
+        .Ok(manifest) => { print_out("${wca_result_json(manifest)}\n"); true },
+        .Err(e) => { std.sys.Stdio.eprintln("${e}"); false },
+    }
+}
+
+pub fn ws_handoff_cmd(args: Vec<str>, start: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    let id: str = ws_flag(args, start, "id")
+    if id == "" { std.sys.Stdio.eprintln("workspace handoff requires --id"); return false }
+    let team: str = ws_flag(args, start, "team")
+    let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), team)
+    match ws_read_registration(registry, id) {
+        .Some(_) => {},
+        .None => { std.sys.Stdio.eprintln("workspace not found: ${id}"); return false },
+    }
+    let cp_id: str = ws_flag(args, start, "checkpoint-id")
+    let archive = ws_flag(args, start, "archive")
+    if cp_id != "" && archive == "" {
+        let .Some(manifest) = wc_cli_manifest(registry, cp_id) else { return false }
+        if manifest.workspace_id != id {
+            std.sys.Stdio.eprintln("checkpoint belongs to a different workspace")
+            return false
+        }
+    }
+    let output: str = ws_flag(args, start, "output")
+    let version: u64 = if archive != "" { 2u64 } else { 1u64 }
+    let bound_path: str = archive.clone()
+    let bound_sha: str = ""
+    let bound_bytes: u64 = 0u64
+    let bound_files: u64 = 0u64
+    if archive != "" {
+        if cp_id == "" {
+            std.sys.Stdio.eprintln("workspace handoff --archive requires --checkpoint-id")
+            return false
+        }
+        if output != "" {
+            let cwd = std.sys.Fs.resolve(".") ?? { std.sys.Stdio.eprintln("working directory unavailable"); return false }
+            let target = std.path.normalize(ws_resolve_path(cwd, output))
+            let source = std.path.normalize(ws_resolve_path(cwd, archive))
+            if target == source || target.starts_with("${source}/") || source.starts_with("${target}/") {
+                std.sys.Stdio.eprintln("handoff reference and archive must be distinct")
+                return false
+            }
+            // Resolve parent aliases before computing ".." components. The
+            // reference itself may be an existing leaf replaced by ws_write.
+            let parent = std.path.parent(output) ?? "."
+            let base = std.sys.Fs.resolve(if parent == "" { "." } else { parent }) ?? {
+                std.sys.Stdio.eprintln("handoff reference directory unavailable")
+                return false
+            }
+            let bundle = std.sys.Fs.resolve(archive) ?? {
+                std.sys.Stdio.eprintln("handoff archive path unavailable")
+                return false
+            }
+            bound_path = std.path.relative(base, bundle)
+            if ws_directory_present(output) == .Some(true) {
+                std.sys.Stdio.eprintln("handoff reference cannot be a directory")
+                return false
+            }
+        }
+        match wca_export_archive(registry, cp_id, archive, 0, 0, false, id) {
+            .Err(message) => { std.sys.Stdio.eprintln(message); return false },
+            .Ok(evidence) => {
+                bound_sha = evidence.sha256
+                bound_bytes = evidence.bytes
+                bound_files = evidence.files
+            },
+        }
+        if output != "" {
+            // An alias through a parent directory or case folding can name
+            // the just-published file despite distinct normalized paths.
+            let existing = try { Option<std.sys.Stat>.Some(std.sys.Fs.lstat(output)?) } catch {
+                std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => Option<std.sys.Stat>.None,
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln(WCA_PUBLICATION_UNKNOWN); return false },
+            }
+            if existing is .Some(reference) {
+                let published = std.sys.Fs.lstat(archive) ?? { std.sys.Stdio.eprintln(WCA_PUBLICATION_UNKNOWN); return false }
+                if reference.file_id() == published.file_id() {
+                    std.sys.Stdio.eprintln("handoff reference and archive must be distinct")
+                    return false
+                }
+            }
+        }
+    }
+    let doc: str = "{\"version\":${version},\"workspace_id\":"
+    doc.push(json_string(id))
+    if cp_id != "" {
+        doc.push(",\"checkpoint_id\":")
+        doc.push(json_string(cp_id))
+    }
+    doc.push(",\"registry_dir\":")
+    doc.push(json_string(registry))
+    if team != "" {
+        doc.push(",\"team\":")
+        doc.push(json_string(team))
+    }
+    if archive != "" {
+        doc.push(",\"archive\":{\"path\":")
+        doc.push(json_string(bound_path))
+        doc.push(",\"sha256\":")
+        doc.push(json_string(bound_sha))
+        doc.push(",\"bytes\":${bound_bytes},\"files\":${bound_files}}")
+    }
+    doc.push("}")
+    if output != "" {
+        if !ws_write(output, std.bytes.of_str(doc)) {
+            std.sys.Stdio.eprintln(if archive == "" { "write handoff reference: failed" } else { "archive published; handoff reference unconfirmed; verify both paths before retrying" })
+            return false
+        }
+        return true
+    }
+    print_out("${doc}\n")
+    true
+}
+
+pub fn ws_adopt_cmd(args: Vec<str>, start: u64) -> bool needs { ExclusiveRename, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    let input: str = if ws_flag(args, start, "handoff") != "" { ws_flag(args, start, "handoff") } else { ws_flag(args, start, "input") }
+    let root: str = ws_flag(args, start, "root")
+    if input == "" || root == "" { std.sys.Stdio.eprintln("workspace adopt requires --handoff and --root"); return false }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(input, MAX_CHECKPOINT_MANIFEST) ?? {
+        std.sys.Stdio.eprintln("read handoff: failed")
+        return false
+    }
+    let doc = wca_decode_handoff(raw.view_of()) ?? { std.sys.Stdio.eprintln("invalid handoff reference"); return false }
+    let version = doc.version
+    let doc_workspace_id = doc.workspace_id
+    let doc_checkpoint_id = doc.checkpoint_id
+    let doc_registry_dir = doc.registry_dir
+    let doc_team = doc.team
+    if !ws_valid_team(doc_team) { std.sys.Stdio.eprintln("invalid handoff reference: invalid team name"); return false }
+    if version != 1u64 && version != 2u64 {
+        std.sys.Stdio.eprintln("unsupported handoff reference version ${version}")
+        return false
+    }
+    if doc_workspace_id == "" {
+        std.sys.Stdio.eprintln("invalid handoff reference: no workspace id")
+        return false
+    }
+    if version == 1u64 && doc_registry_dir == "" {
+        std.sys.Stdio.eprintln("invalid handoff reference: no registry directory")
+        return false
+    }
+    let archive_doc_path = doc.archive.path
+    let archive_sha = doc.archive.sha256
+    let archive_bytes_expected = doc.archive.bytes
+    if archive_doc_path == "" {
+        std.sys.Stdio.eprintln("stow: handoff archive path is empty")
+        return false
+    }
+    if archive_sha == "" {
+        std.sys.Stdio.eprintln("invalid handoff reference: the archive has no digest")
+        return false
+    }
+    let flag_team: str = ws_flag(args, start, "team")
+    if doc_team != "" && flag_team != "" && doc_team != flag_team {
+        std.sys.Stdio.eprintln("handoff names team \"${doc_team}\" but --team says \"${flag_team}\"")
+        return false
+    }
+    let adopted_team: str = if flag_team != "" { flag_team.clone() } else { doc_team.clone() }
+    let registry: str = ws_registry_dir(ws_flag(args, start, "registry-dir"), adopted_team)
+    let archive_path: str = if archive_doc_path.starts_with("/") {
+        archive_doc_path.clone()
+    } else {
+        let parent = std.path.parent(input) ?? "."
+        std.path.join(parent, archive_doc_path)
+    }
+    let .Some(limits) = wc_cli_limits(args, start, "adopt") else { return false }
+    let (max_bytes, max_files) = limits
+    let archive_data = match wca_read_input(archive_path, max_bytes, max_files) {
+        .Ok(data) => data,
+        .Err(e) => { std.sys.Stdio.eprintln(e); return false },
+    }
+    let archive_digest: str = wca_sha256(archive_data.view_of())
+    if archive_digest != archive_sha {
+        std.sys.Stdio.eprintln("handoff archive ${archive_path} has digest ${archive_digest}, the handoff names ${archive_sha}")
+        return false
+    }
+    if archive_bytes_expected > 0u64 && archive_data.len() != archive_bytes_expected {
+        std.sys.Stdio.eprintln("handoff archive ${archive_path} is ${archive_data.len()} bytes, the handoff names ${archive_bytes_expected}")
+        return false
+    }
+    let expect_sha: str = ws_flag(args, start, "expect-sha256")
+    if expect_sha != "" && archive_digest != expect_sha {
+        std.sys.Stdio.eprintln("stow: handoff archive digest does not match --expect-sha256")
+        return false
+    }
+    let include_sensitive: bool = ws_flag_bool(args, start, "include-sensitive")
+    let archive = match wca_decode_handoff_archive(archive_data.view_of(), doc_workspace_id, doc_checkpoint_id, max_bytes, max_files, include_sensitive) {
+        .Ok(v) => v,
+        .Err(e) => { std.sys.Stdio.eprintln("${e}"); return false },
+    }
+    let cwd = std.sys.Fs.resolve(".") ?? { std.sys.Stdio.eprintln("working directory unavailable"); return false }
+    let destination = std.path.normalize(ws_resolve_path(cwd, root))
+    let checkpoint = archive.manifest.id.clone()
+    let result = wc_adopt_verified(registry, move archive, destination, doc.bucket, 0)
+    wc_restore_result(registry, checkpoint, destination, adopted_team, result)
+}

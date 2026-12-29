@@ -1,0 +1,195 @@
+/// JSON responses and binary object framing for the Go adapter.
+namespace stow_blood;
+
+priv fn jstr(s: str) -> str {
+    std.json.encode(s)
+}
+
+priv fn json_pairs(pairs: Vec<MetaPair>) -> str {
+    let out: str = "["
+    for i in 0..pairs.len() {
+        if i > 0u64 { out.push(",") }
+        out.push("[")
+        out.push(jstr(pairs[i].key))
+        out.push(",")
+        out.push(jstr(pairs[i].value))
+        out.push("]")
+    }
+    out.push("]")
+    out
+}
+
+pub fn json_meta(m: ObjectMeta) -> str {
+    let out: str = "{"
+    out.push("\"bucket\":")
+    out.push(jstr(m.bucket))
+    out.push(",\"key\":")
+    out.push(jstr(m.key))
+    out.push(",\"version_id\":")
+    out.push(jstr(m.version_id))
+    out.push(",\"size\":")
+    out.push("${m.size}")
+    out.push(",\"etag\":")
+    out.push(jstr(m.etag))
+    out.push(",\"content_type\":")
+    out.push(jstr(m.content_type))
+    out.push(",\"last_modified\":")
+    out.push(jstr(m.last_modified))
+    out.push(",\"metadata\":")
+    out.push(json_pairs(m.metadata))
+    out.push(",\"checksum_algorithm\":")
+    out.push(jstr(m.checksum_algorithm))
+    out.push(",\"checksum_value\":")
+    out.push(jstr(m.checksum_value))
+    out.push("}")
+    out
+}
+
+pub fn json_part(p: PartEntry) -> str {
+    let out: str = "{"
+    out.push("\"part_number\":")
+    out.push("${p.part_number}")
+    out.push(",\"etag\":")
+    out.push(jstr(p.etag))
+    out.push(",\"size\":")
+    out.push("${p.size}")
+    out.push(",\"last_modified\":")
+    out.push(jstr(p.last_modified))
+    out.push("}")
+    out
+}
+
+pub fn json_upload(u: UploadEntry) -> str {
+    let out: str = "{"
+    out.push("\"upload_id\":")
+    out.push(jstr(u.upload_id))
+    out.push(",\"bucket\":")
+    out.push(jstr(u.bucket))
+    out.push(",\"key\":")
+    out.push(jstr(u.key))
+    out.push(",\"initiated\":")
+    out.push(jstr(u.initiated))
+    out.push(",\"content_type\":")
+    out.push(jstr(u.content_type))
+    out.push(",\"metadata\":")
+    out.push(json_pairs(u.metadata))
+    out.push(",\"checksum_algorithm\":")
+    out.push(jstr(u.checksum_algorithm))
+    out.push(",\"checksum_value\":")
+    out.push(jstr(u.checksum_value))
+    out.push("}")
+    out
+}
+
+priv fn json_str_array(items: Vec<str>) -> str {
+    std.json.encode(items)
+}
+
+pub fn json_list(r: ListResult) -> str {
+    let out: str = "{"
+    out.push("\"objects\":[")
+    for i in 0..r.objects.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(json_meta(r.objects[i]))
+    }
+    out.push("],\"common_prefixes\":")
+    out.push(json_str_array(r.common_prefixes))
+    out.push(",\"is_truncated\":")
+    out.push(if r.is_truncated { "true" } else { "false" })
+    out.push(",\"continuation_token\":")
+    out.push(jstr(r.continuation_token))
+    out.push(",\"next_continuation_token\":")
+    out.push(jstr(r.next_continuation_token))
+    out.push(",\"key_count\":")
+    out.push("${r.key_count}")
+    out.push("}")
+    out
+}
+
+pub fn json_parts_page(r: ListPartsResult) -> str {
+    let out: str = "{"
+    out.push("\"parts\":")
+    out.push(json_parts(r.parts))
+    out.push(",\"part_number_marker\":")
+    out.push("${r.part_number_marker}")
+    out.push(",\"next_part_number_marker\":")
+    out.push("${r.next_part_number_marker}")
+    out.push(",\"max_parts\":")
+    out.push("${r.max_parts}")
+    out.push(",\"is_truncated\":")
+    out.push(if r.is_truncated { "true" } else { "false" })
+    out.push("}")
+    out
+}
+
+priv fn json_bucket(name: str, created: str) -> str {
+    "{\"name\":${jstr(name)},\"created\":${jstr(created)}}"
+}
+
+priv fn json_parts(parts: Vec<PartEntry>) -> str {
+    let out: str = "["
+    for i in 0..parts.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(json_part(parts[i]))
+    }
+    out.push("]")
+    out
+}
+
+priv fn json_receipt(r: SaveReceiptResult) -> str {
+    let out: str = "{\"found\":"
+    out.push(if r.found { "true" } else { "false" })
+    out.push(",\"outcome\":")
+    out.push(jstr(r.outcome))
+    out.push(",\"replayed\":")
+    out.push(if r.replayed { "true" } else { "false" })
+    out.push(",\"meta\":")
+    if r.has_meta {
+        out.push(json_meta(r.meta))
+    } else {
+        out.push("null")
+    }
+    out.push(",\"error\":")
+    out.push(jstr(r.error_code))
+    out.push("}")
+    out
+}
+
+priv fn error_fields(e: StoreError) -> str {
+    "{\"ok\":false,\"error\":${jstr(e.code)},\"message\":${jstr(e.message)}"
+}
+
+priv fn delete_error_envelope(e: StoreError, deleted: Vec<str>) -> str {
+    let out = error_fields(e)
+    out.push(",\"deleted\":")
+    out.push(json_str_array(deleted))
+    out.push("}")
+    out
+}
+
+pub fn error_envelope(e: StoreError) -> str {
+    let out = error_fields(e)
+    out.push("}")
+    out
+}
+
+pub fn ok_envelope(data: str) -> str {
+    let out: str = "{\"ok\":true,\"data\":"
+    out.push(data)
+    out.push("}")
+    out
+}
+
+/// Raw-object response for the C ABI fast path: one JSON envelope line
+/// (metadata and body length) followed by the object's bytes, with no base64
+/// or JSON string copy.
+priv fn raw_object_wire(entry: ObjectEntry) -> Vec<u8> {
+    let header: str = "{\"ok\":true,\"data\":{\"meta\":"
+    header.push(json_meta(entry.meta))
+    header.push(",\"body_len\":${entry.data.len()}}}")
+    let out: Vec<u8> = Vec.new<u8>()
+    out.push_bytes(std.bytes.of_str(header))
+    out.push_byte(10u8)
+    out.push_bytes(entry.data)
+    out
+}

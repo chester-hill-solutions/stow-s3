@@ -166,12 +166,9 @@ func checkWorkspaceFileSaveDirectory(root *rooted.Root) error {
 		}
 		return storage.ErrSaveRequestUnknown
 	}
-	exact, folded, err := findWorkspaceFileSaveMarker(metadata)
+	exact, err := workspaceJournalMarkers(metadata)
 	closeErr := metadata.Close()
 	if err != nil || closeErr != nil {
-		return storage.ErrSaveRequestUnknown
-	}
-	if folded {
 		return storage.ErrSaveRequestUnknown
 	}
 	if !exact {
@@ -400,26 +397,31 @@ func readWorkspaceFileSaveFileLimit(root *rooted.Root, relative string, maximum 
 	return data, nil
 }
 
-func findWorkspaceFileSaveMarker(metadata *os.File) (bool, bool, error) {
-	exact, folded := false, false
+const multipartCompletion = ".multipart-completion"
+
+func workspaceJournalMarkers(metadata *os.File) (bool, error) {
+	exact := false
 	for count := 0; ; {
 		entries, err := metadata.ReadDir(64)
 		count += len(entries)
 		if count > 4096 {
-			return false, false, storage.ErrSaveRequestUnknown
+			return false, storage.ErrSaveRequestUnknown
 		}
 		for _, entry := range entries {
+			if strings.EqualFold(entry.Name(), multipartCompletion) {
+				return false, storage.ErrWorkspaceFileBlocked
+			}
 			if entry.Name() == "file-saves" {
 				exact = true
 			} else if strings.EqualFold(entry.Name(), "file-saves") {
-				folded = true
+				return false, storage.ErrSaveRequestUnknown
 			}
 		}
 		if errors.Is(err, io.EOF) {
-			return exact, folded, nil
+			return exact, nil
 		}
 		if err != nil {
-			return false, false, err
+			return false, err
 		}
 	}
 }

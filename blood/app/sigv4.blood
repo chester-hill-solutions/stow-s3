@@ -332,7 +332,10 @@ priv fn time_check(amz_date: str, presigned: bool, expires: u64) -> Option<Store
 /// Verifies a SigV4 request (header auth or presigned query).
 /// Returns `None` when authentic, or the S3 error to answer with.
 pub fn verify_request(req: http.Request, body: [u8], creds: Credentials) -> Option<StoreError> needs { std.sys.Clock } {
-    let headers: Vec<RawHeader> = scan_headers(req)
+    verify_with_digest(req, creds, scan_headers(req), || -> [u8; 32] { std.crypto.sha256(body) })
+}
+
+priv fn verify_with_digest(req: http.Request, creds: Credentials, headers: Vec<RawHeader>, sha256: () -> [u8; 32]) -> Option<StoreError> needs { std.sys.Clock } {
     let raw_query: str = std.text.from_utf8_lossy(http.Request.query(req))
     let raw_path: str = std.text.from_utf8_lossy(http.Request.path(req))
     let presigned: bool = query_value_ci(raw_query, "X-Amz-Algorithm") != "" || query_value_ci(raw_query, "X-Amz-Signature") != ""
@@ -445,28 +448,19 @@ pub fn verify_request(req: http.Request, body: [u8], creds: Credentials) -> Opti
             declared.clone()
         }
     }
-    if !presigned {
-        if !std.text.eq_ignore_ascii_case(payload_hash, "UNSIGNED-PAYLOAD") {
-            if payload_hash.starts_with("STREAMING-") || payload_hash.starts_with("streaming-") {
-                return Option<StoreError>.Some(StoreError { code: "NotImplemented", message: "streaming SigV4 payloads are not supported" })
-            }
-            if payload_hash.len() != 64u64 {
-                return Option<StoreError>.Some(StoreError { code: "AccessDenied", message: "invalid x-amz-content-sha256" })
-            }
-            let digest: [u8; 32] = std.crypto.sha256(body)
-            let body_hash: str = std.enc.hex_str(digest)
-            if !std.text.eq_ignore_ascii_case(payload_hash, body_hash) {
-                return Option<StoreError>.Some(StoreError { code: "SignatureDoesNotMatch", message: "payload hash mismatch" })
-            }
+    if !presigned && !std.text.eq_ignore_ascii_case(payload_hash, "UNSIGNED-PAYLOAD") {
+        if payload_hash.starts_with("STREAMING-") || payload_hash.starts_with("streaming-") {
+            return .Some(StoreError { code: "NotImplemented", message: "streaming SigV4 payloads are not supported" })
+        }
+        if payload_hash.len() != 64 { return .Some(StoreError { code: "AccessDenied", message: "invalid x-amz-content-sha256" }) }
+        if !std.text.eq_ignore_ascii_case(payload_hash, std.enc.hex_str(sha256())) {
+            return .Some(StoreError { code: "SignatureDoesNotMatch", message: "payload hash mismatch" })
         }
     }
     if time_check(amz_date, presigned, expires) is .Some(time_err) {
         return Option<StoreError>.Some(time_err)
     }
-    let sorted: Vec<str> = Vec.new<str>()
-    for i in 0..signed.len() {
-        sorted.push(signed[i].clone())
-    }
+    let sorted = signed.clone()
     sorted.sort()
     let canonical_headers: str = ""
     for i in 0..sorted.len() {
@@ -480,9 +474,9 @@ pub fn verify_request(req: http.Request, body: [u8], creds: Credentials) -> Opti
         if value == "" {
             return Option<StoreError>.Some(StoreError { code: "AccessDenied", message: "missing signed header" })
         }
-        canonical_headers.push(name.clone())
+        canonical_headers.push(name)
         canonical_headers.push(":")
-        canonical_headers.push(value.clone())
+        canonical_headers.push(value)
         canonical_headers.push("\n")
     }
     let signed_joined: str = join_strings(sorted, ";")

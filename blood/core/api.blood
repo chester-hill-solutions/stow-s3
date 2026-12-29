@@ -29,70 +29,91 @@ pub fn Store.shared(move s: Store) -> std.sync.Shared<std.sync.Mutex<StoreState>
     std.sync.Shared.new_mutex<StoreState>(state)
 }
 
-priv fn persist_unit(mut s: StoreState, move result: Result<(), StoreError>) -> Result<(), StoreError> needs { std.sys.Fs } {
-    match result {
-        .Ok(_) => persist_state(mut s),
-        .Err(e) => Result<(), StoreError>.Err(e),
-    }
-}
-
-priv fn persist_meta(mut s: StoreState, move result: Result<ObjectMeta, StoreError>) -> Result<ObjectMeta, StoreError> needs { std.sys.Fs } {
-    match result {
-        .Ok(value) => {
-            match persist_state(mut s) {
-                .Ok(_) => Result<ObjectMeta, StoreError>.Ok(value),
-                .Err(e) => Result<ObjectMeta, StoreError>.Err(e),
-            }
-        },
-        .Err(e) => Result<ObjectMeta, StoreError>.Err(e),
-    }
-}
-
-priv fn persist_upload(mut s: StoreState, move result: Result<UploadEntry, StoreError>) -> Result<UploadEntry, StoreError> needs { std.sys.Fs } {
-    match result {
-        .Ok(value) => {
-            match persist_state(mut s) {
-                .Ok(_) => Result<UploadEntry, StoreError>.Ok(value),
-                .Err(e) => Result<UploadEntry, StoreError>.Err(e),
-            }
-        },
-        .Err(e) => Result<UploadEntry, StoreError>.Err(e),
-    }
-}
-
-priv fn persist_part(mut s: StoreState, move result: Result<PartEntry, StoreError>) -> Result<PartEntry, StoreError> needs { std.sys.Fs } {
-    match result {
-        .Ok(value) => {
-            match persist_state(mut s) {
-                .Ok(_) => Result<PartEntry, StoreError>.Ok(value),
-                .Err(e) => Result<PartEntry, StoreError>.Err(e),
-            }
-        },
-        .Err(e) => Result<PartEntry, StoreError>.Err(e),
-    }
+priv fn persist_result<T>(mut s: StoreState, move result: Result<T, StoreError>) -> Result<T, StoreError> needs { std.sys.Fs } {
+    let value = result?
+    persist_state(mut s)?
+    .Ok(move value)
 }
 
 pub fn Store.create_bucket(mut s: Store, name: str) -> Result<(), StoreError> needs { std.sys.Clock, std.sys.Fs } {
     let result: Result<(), StoreError> = stow_blood.create_bucket(mut s.state, name)
-    persist_unit(mut s.state, move result)
+    persist_result(mut s.state, move result)
 }
 
 pub fn Store.delete_bucket(mut s: Store, name: str) -> Result<(), StoreError> needs { std.sys.Fs } {
     let result: Result<(), StoreError> = stow_blood.delete_bucket(mut s.state, name)
-    persist_unit(mut s.state, move result)
+    persist_result(mut s.state, move result)
 }
 
 pub fn Store.head_bucket(s: Store, name: str) -> Result<str, StoreError> {
     stow_blood.head_bucket(s.state, name)
 }
 
-pub fn Store.list_buckets(s: Store) -> Vec<(str, str)> {
+pub fn Store.list_buckets(s: Store) -> Result<Vec<(str, str)>, StoreError> {
     stow_blood.list_buckets(s.state)
 }
 
 pub fn Store.put_object(mut s: Store, bucket: str, key: str, data: Vec<u8>, opts: PutOptions) -> Result<ObjectMeta, StoreError> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let result: Result<ObjectMeta, StoreError> = stow_blood.put_object(mut s.state, bucket, key, data, opts)
-    persist_meta(mut s.state, move result)
+    persist_result(mut s.state, move result)
+}
+
+/// Internal run-through operation. Validate the entire ordered removal set
+/// before changing state. body_plan then confirms all predecessor stamps
+/// under the publication lock before the one metadata commit.
+pub fn Store.put_cache_object(mut s: Store, bucket: str, key: str, data: Vec<u8>, opts: PutOptions,
+    victims: Vec<(str, str, str)>, discard: bool) -> Result<ObjectMeta, StoreError> needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    check_mutable(s.state)?
+    if opts.request_key != "" { return .Err(publication_error()) }
+    // A self-victim never stages an incoming file. Preserve the normal
+    // destination collision check even when no incoming row reaches body_plan.
+    if discard && s.state.kind == "filesystem" && !data.is_empty() {
+        let bi = bucket_index_or_fail(s.state, bucket)?
+        let proof = std.SecureMap.get_cloned_str(s.state.buckets[bi].owners, key) ?? BodyProof {}
+        if proof.owner == "" && store_entry_exists(body_path(s.state.dir, bucket, key))? {
+            return .Err(publication_error())
+        }
+    }
+    verify_cache_victims(s.state, victims, bucket, key)?
+    let stored = stow_blood.put_object(mut s.state, bucket, key, data, opts)?
+    retire_cache_victims(mut s.state, victims)?
+    if discard && stow_blood.delete_object(mut s.state, bucket, key) is .Err(_) {
+        s.state.reopen_required = true
+        return .Err(reopen_error())
+    }
+    persist_state(mut s.state)?
+    .Ok(move stored)
+}
+
+/// Publish the entire prewarm/reopen sweep as one snapshot.
+pub fn Store.evict_cache_objects(mut s: Store, victims: Vec<(str, str, str)>) -> Result<(), StoreError> needs { std.sys.Fs } {
+    if victims.is_empty() { return .Ok(()) }
+    check_mutable(s.state)?
+    verify_cache_victims(s.state, victims, "", "")?
+    retire_cache_victims(mut s.state, victims)?
+    persist_state(mut s.state)
+}
+
+priv fn verify_cache_victims(state: StoreState, victims: Vec<(str, str, str)>, bucket: str, key: str) -> Result<(), StoreError> {
+    let seen = Set.new<str>()
+    for victim in victims {
+        let obj: view ObjectEntry = lookup_object(state, victim.0, victim.1)?
+        if (victim.0 == bucket && victim.1 == key) || obj.meta.version_id != victim.2 ||
+            !seen.insert("${victim.0}/${victim.1}") { return .Err(publication_error()) }
+    }
+    .Ok(())
+}
+
+priv fn retire_cache_victims(mut state: StoreState, victims: Vec<(str, str, str)>) -> Result<(), StoreError> {
+    // Distinct validated keys cannot disappear under exclusive access.
+    // Re-resolve each index after swaps. Never publish a partial plan.
+    for victim in victims {
+        if stow_blood.delete_object(mut state, victim.0, victim.1) is .Err(_) {
+            state.reopen_required = true
+            return .Err(reopen_error())
+        }
+    }
+    .Ok(())
 }
 
 pub fn Store.get_object(s: Store, bucket: str, key: str) -> Result<ObjectEntry, StoreError> needs { std.sys.Fs } {
@@ -103,9 +124,37 @@ pub fn Store.head_object(s: Store, bucket: str, key: str) -> Result<ObjectMeta, 
     stow_blood.head_object(s.state, bucket, key)
 }
 
+/// Read only from the owned file associated with this version. A cache
+/// cannot vouch for a hit on an unowned external body.
+pub fn Store.verified_window(s: Store, bucket: str, key: str, start: u64, length: u64) -> Result<Vec<u8>, StoreError> needs { std.sys.Fs } {
+    let state: view StoreState = s.state
+    let obj = lookup_object(state, bucket, key)?
+    if state.kind != "filesystem" { return entry_window(state, obj, start, length) }
+    let bi = bucket_index_or_fail(state, bucket)?
+    let proof = std.SecureMap.get_cloned_str(state.buckets[bi].owners, key) ?? BodyProof {}
+    let owner = move proof.owner
+    if owner == "" {
+        if obj.meta.size == 0 { return .Ok([]) }
+        return .Err(publication_error())
+    }
+    if length == 0 {
+        if !store_directory(bodies_dir(state.dir)) { return .Err(publication_error()) }
+        let st = std.sys.Fs.lstat(body_path(state.dir, bucket, key)) ?? return .Err(publication_error())
+        if st.len != obj.meta.size || body_stamp(st) != owner { return .Err(publication_error()) }
+        return .Ok([])
+    }
+    file_window(state.dir, bucket, key, obj.meta.size, start, length, state.snapshot_owner, owner)
+}
+
+/// Check identity and length without opening the file.
+pub fn Store.verify_object_body(s: Store, bucket: str, key: str) -> Result<(), StoreError> needs { std.sys.Fs } {
+    let _ = s.verified_window(bucket, key, 0, 0)?
+    .Ok(())
+}
+
 pub fn Store.delete_object(mut s: Store, bucket: str, key: str) -> Result<(), StoreError> needs { std.sys.Fs } {
     let result: Result<(), StoreError> = stow_blood.delete_object(mut s.state, bucket, key)
-    persist_unit(mut s.state, move result)
+    persist_result(mut s.state, move result)
 }
 
 pub fn Store.delete_objects(mut s: Store, bucket: str, keys: Vec<str>) -> DeleteManyResult needs { std.sys.Fs } {
@@ -121,7 +170,7 @@ pub fn Store.delete_objects(mut s: Store, bucket: str, keys: Vec<str>) -> Delete
 
 pub fn Store.copy_object(mut s: Store, request: CopyRequest) -> Result<ObjectMeta, StoreError> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let result: Result<ObjectMeta, StoreError> = stow_blood.copy_object(mut s.state, request)
-    persist_meta(mut s.state, move result)
+    persist_result(mut s.state, move result)
 }
 
 pub fn Store.list_objects(s: Store, bucket: str, opts: ListOptions) -> Result<ListResult, StoreError> {
@@ -130,7 +179,7 @@ pub fn Store.list_objects(s: Store, bucket: str, opts: ListOptions) -> Result<Li
 
 pub fn Store.create_multipart_upload(mut s: Store, bucket: str, key: str, content_type: str, metadata: Vec<MetaPair>, checksum_algorithm: str, checksum_value: str) -> Result<UploadEntry, StoreError> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let result: Result<UploadEntry, StoreError> = stow_blood.create_multipart(mut s.state, bucket, key, content_type, metadata, checksum_algorithm, checksum_value)
-    persist_upload(mut s.state, move result)
+    persist_result(mut s.state, move result)
 }
 
 pub fn Store.get_multipart_upload(s: Store, upload_id: str) -> Result<UploadEntry, StoreError> {
@@ -139,17 +188,17 @@ pub fn Store.get_multipart_upload(s: Store, upload_id: str) -> Result<UploadEntr
 
 pub fn Store.upload_part(mut s: Store, upload_id: str, part_number: u64, move data: Vec<u8>) -> Result<PartEntry, StoreError> needs { std.sys.Clock, std.sys.Fs } {
     let result: Result<PartEntry, StoreError> = stow_blood.upload_part(mut s.state, upload_id, part_number, move data)
-    persist_part(mut s.state, move result)
+    persist_result(mut s.state, move result)
 }
 
 pub fn Store.complete_multipart_upload(mut s: Store, upload_id: str, parts: Vec<PartRef>, claim_algorithm: str, claim_value: str, claim_type: str) -> Result<ObjectMeta, StoreError> needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
     let result: Result<ObjectMeta, StoreError> = stow_blood.complete_multipart(mut s.state, upload_id, parts, claim_algorithm, claim_value, claim_type)
-    persist_meta(mut s.state, move result)
+    persist_result(mut s.state, move result)
 }
 
 pub fn Store.abort_multipart_upload(mut s: Store, upload_id: str) -> Result<(), StoreError> needs { std.sys.Fs } {
     let result: Result<(), StoreError> = stow_blood.abort_multipart(mut s.state, upload_id)
-    persist_unit(mut s.state, move result)
+    persist_result(mut s.state, move result)
 }
 
 pub fn Store.list_parts(s: Store, upload_id: str) -> Result<Vec<PartEntry>, StoreError> {
@@ -172,8 +221,16 @@ pub fn Store.scan_object_usage(s: Store, bucket: str) -> Result<Usage, StoreErro
     stow_blood.scan_object_usage(s.state, bucket)
 }
 
-pub fn Store.usage_revision(s: Store) -> u64 {
-    s.state.revision
+/// Project a reservation against all buckets, including staged parts. A
+/// caller must hold exclusive access through the corresponding mutation.
+pub fn Store.over_quota(s: Store, move usage: QuotaUsage, max_bytes: u64, max_objects: u64) -> Result<bool, StoreError> {
+    check_readable(s.state)?
+    .Ok(native_over_quota(s.state, move usage, max_bytes, max_objects))
+}
+
+pub fn Store.usage_revision(s: Store) -> Result<u64, StoreError> {
+    check_readable(s.state)?
+    .Ok(s.state.revision)
 }
 
 pub fn Store.replay_save_request(s: Store, bucket: str, key: str, data: Vec<u8>, opts: PutOptions) -> Result<SaveReceiptResult, StoreError> {

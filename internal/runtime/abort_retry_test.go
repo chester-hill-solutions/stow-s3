@@ -24,7 +24,7 @@ func (s *wrappedMissingAbortStore) AbortMultipartUpload(ctx context.Context, id 
 
 func TestAbortRetryAccounting(t *testing.T) {
 	for _, exists := range []bool{false, true} {
-		for _, outcome := range []string{"missing", "wrapped-missing", "unknown", "refused"} {
+		for _, outcome := range []string{"missing", "wrapped-missing", "joined-missing", "unknown", "refused"} {
 			t.Run(fmt.Sprintf("exists=%t/%s", exists, outcome), func(t *testing.T) { checkAbortRetry(t, exists, outcome) })
 		}
 	}
@@ -35,7 +35,7 @@ func checkAbortRetry(t *testing.T, exists bool, outcome string) {
 	ctx := context.Background()
 	store, instance := newAbortFaultInstance(t, exists, 1)
 	id := nativeAbortUpload(t, instance, "part")
-	held := outcome == "unknown" || outcome == "refused"
+	held := outcome == "joined-missing" || outcome == "unknown" || outcome == "refused"
 	store.failure, store.refuse = errors.New("abort acknowledgement unavailable"), held
 	if err := instance.AbortMultipartUpload(ctx, id); err != store.failure {
 		t.Fatal(err)
@@ -46,6 +46,9 @@ func checkAbortRetry(t *testing.T, exists bool, outcome string) {
 	case "wrapped-missing":
 		want = fmt.Errorf("abort: %w", storage.ErrUploadNotFound)
 		instance.multipartStore = &wrappedMissingAbortStore{abortFaultStore: store, missing: want}
+	case "joined-missing":
+		want = errors.Join(storage.ErrUploadNotFound, context.Canceled)
+		store.failure = want
 	case "unknown":
 		want = errors.New("abort outcome unavailable")
 		store.failure = want

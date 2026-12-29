@@ -1,0 +1,133 @@
+namespace stow_blood;
+
+priv fn parse_range(spec: str, total: u64) -> Option<(u64, u64)> {
+    if !spec.starts_with("bytes=") {
+        return Option<(u64, u64)>.None
+    }
+    let rest: str = spec[6u64..spec.len()]
+    let dash: u64 = try { rest.find("-")? } catch { std.NotFound {} => return Option<(u64, u64)>.None }
+    let start_text: str = rest[0u64..dash]
+    let end_text: str = rest[dash + 1u64..rest.len()]
+    if start_text == "" {
+        let suffix: u64 = try { std.num.parse_u64(end_text)? }
+        catch { std.Malformed { .. } => return Option<(u64, u64)>.None, std.Overflow { .. } => return Option<(u64, u64)>.None }
+        if suffix == 0u64 || total == 0u64 {
+            return Option<(u64, u64)>.None
+        }
+        let length: u64 = if suffix > total { total } else { suffix }
+        return Option<(u64, u64)>.Some((total - length, total))
+    }
+    let start: u64 = try { std.num.parse_u64(start_text)? }
+    catch { std.Malformed { .. } => return Option<(u64, u64)>.None, std.Overflow { .. } => return Option<(u64, u64)>.None }
+    if start >= total {
+        return Option<(u64, u64)>.None
+    }
+    let end: u64 = if end_text == "" {
+        total
+    } else {
+        let parsed: u64 = try { std.num.parse_u64(end_text)? }
+        catch { std.Malformed { .. } => return Option<(u64, u64)>.None, std.Overflow { .. } => return Option<(u64, u64)>.None }
+        if parsed >= total { total } else { parsed + 1u64 }
+    }
+    if end <= start {
+        return Option<(u64, u64)>.None
+    }
+    Option<(u64, u64)>.Some((start, end))
+}
+
+priv fn check_read_preconditions(conditions: CopyOptions, meta: ObjectMeta, resource: str) -> Option<http.Response> {
+    match object_condition(conditions, meta.etag, meta.last_modified) {
+        .Satisfied => .None,
+        .NotModified => .Some(with_read_validators(http.Response.empty(304), meta)),
+        .Failed => .Some(error_response(412, "PreconditionFailed", "At least one of the pre-conditions you specified did not hold", resource)),
+    }
+}
+
+priv fn regular_file_length(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd) ?? return .None
+    if !(stat.kind is .File) { return .None }
+    .Some(stat.len)
+}
+
+priv enum ReadSelection {
+    Reply(http.Response),
+    Full,
+    Range { start: u64, end: u64 },
+}
+
+priv fn select_read(meta: ObjectMeta, conditions: CopyOptions, is_head: bool, range_header: str, resource: str) -> ReadSelection {
+    if check_read_preconditions(conditions, meta, resource) is .Some(resp) { return .Reply(resp) }
+    if is_head { return .Reply(meta_headers(200, [], meta, true, true)) }
+    select_body(range_header, meta.size, resource)
+}
+
+priv fn select_body(range_header: str, total: u64, resource: str) -> ReadSelection {
+    if range_header == "" { return .Full }
+    let .Some(range) = parse_range(range_header, total) else {
+        let resp = error_response(416, "InvalidRange", "The requested range is not satisfiable", resource)
+        return .Reply(resp.with_header("Content-Range", "bytes */${total}"))
+    }
+    let (start, end) = range
+    .Range { start, end }
+}
+
+priv fn partial_response(move body: Vec<u8>, meta: ObjectMeta, start: u64, total: u64) -> http.Response {
+    let last = start + body.len() - 1
+    meta_headers(206, move body, meta, false, false).with_header("Content-Range", "bytes ${start}-${last}/${total}")
+}
+
+// Workspace and upstream entries already own the selected representation.
+priv fn owned_response(move entry: ObjectEntry, move selection: ReadSelection) -> http.Response {
+    let total = entry.data.len()
+    match move selection {
+        .Reply(resp) => resp,
+        .Full => meta_headers(200, move entry.data, entry.meta, false, true),
+        .Range { start, end } => partial_response(entry.data.slice(start, end), entry.meta, start, total),
+    }
+}
+
+// The source owns validation and the byte window. Both local and retained
+// reads use the same status, headers and range plan. A conditional GET
+// verifies the backing file without reading a byte; HEAD needs metadata only.
+priv fn selected_response(meta: ObjectMeta, move selection: ReadSelection, head: bool, read: (u64, u64) -> Result<Vec<u8>, StoreError>) -> Result<http.Response, StoreError> needs { DownloadWindow } {
+    match move selection {
+        .Reply(resp) => {
+            if !head { let _ = read(0, 0)? }
+            .Ok(resp)
+        },
+        .Full => {
+            if !DownloadWindow.reserve(meta.size) { return .Ok(download_busy("/")) }
+            let bytes = read(0, meta.size)?
+            .Ok(meta_headers(200, move bytes, meta, false, true))
+        },
+        .Range { start, end } => {
+            if !DownloadWindow.reserve(end - start) { return .Ok(download_busy("/")) }
+            let bytes = read(start, end - start)?
+            .Ok(partial_response(move bytes, meta, start, meta.size))
+        },
+    }
+}
+
+// Keep lookup, validation and the selected byte copy under the store mutex.
+priv fn local_read(s: StoreState, info: S3Request, resource: str) -> Result<http.Response, StoreError> needs { DownloadWindow, std.sys.Fs } {
+    let obj: view ObjectEntry = lookup_object(s, info.bucket, info.key)?
+    let head = info.route.op is .HeadObject
+    let selection = select_read(obj.meta, info.conditions, head, info.range_header, resource)
+    selected_response(obj.meta, move selection, head) { start, length =>
+        entry_window(s, obj, start, length)
+    }
+}
+
+priv fn op_get_object(s: StoreState, info: S3Request) -> http.Response needs { DownloadWindow, std.sys.Fs } {
+    let resource = resource_of(info.bucket, info.key)
+    match local_read(s, info, resource) {
+        .Ok(resp) => resp,
+        .Err(e) => read_error(info, e, resource),
+    }
+}
+
+priv fn read_error(info: S3Request, e: StoreError, resource: str) -> http.Response {
+    if info.route.op is .HeadObject { http.Response.empty(error_status(e.code)) } else { store_error_response(e, resource) }
+}

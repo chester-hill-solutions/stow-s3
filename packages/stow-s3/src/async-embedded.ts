@@ -1,3 +1,4 @@
+import { observeClose } from "./close-consumption.js";
 import { EmbeddedStreamOperations, type EmbeddedObjectStream, type EmbeddedStreamPutOptions } from "./async-streams.js";
 import type { ContentProtection, ContentUsage } from "./content-types.js";
 import {
@@ -6,6 +7,7 @@ import {
   EmbeddedStowError,
   fromBridgeObject,
   type BridgeObject,
+  type EmbeddedBinaryResponse,
   type EmbeddedBucket,
   type EmbeddedCapabilities,
   type EmbeddedListOptions,
@@ -34,12 +36,15 @@ export interface PersistentAsyncEmbeddedOptions extends EmbeddedStowOptions {
 
 export class AsyncEmbeddedStow {
   private closed = false;
+  private readonly streams: EmbeddedStreamOperations;
 
   private constructor(
     private readonly host: AsyncEmbeddedHost,
     readonly handle: number,
     private readonly runtimeCapabilities: EmbeddedCapabilities,
-  ) {}
+  ) {
+    this.streams = new EmbeddedStreamOperations(this.invoke.bind(this), handle, host.cancellableAcquisitions);
+  }
 
   static async open(host: AsyncEmbeddedHost, options: EmbeddedStowOptions = {}): Promise<AsyncEmbeddedStow> {
     const result = await invoke<{ handle: number; capabilities: EmbeddedCapabilities }>(host, {
@@ -90,7 +95,10 @@ export class AsyncEmbeddedStow {
   createBucket(bucket: string): Promise<void> { return this.invoke({ op: "createBucket", bucket }); }
   deleteBucket(bucket: string): Promise<void> { return this.invoke({ op: "deleteBucket", bucket }); }
   deleteObject(bucket: string, key: string): Promise<void> { return this.invoke({ op: "deleteObject", bucket, key }); }
-  reset(): Promise<void> { return this.invoke({ op: "reset" }); }
+  async reset(): Promise<void> {
+    await this.invoke<void>({ op: "reset" });
+    this.streams.retire();
+  }
 
   async listBuckets(): Promise<EmbeddedBucket[]> {
     return (await this.invoke<{ buckets: EmbeddedBucket[] }>({ op: "listBuckets" })).buckets;
@@ -161,15 +169,11 @@ export class AsyncEmbeddedStow {
     if ((options.ifMatch || options.ifNoneMatch) && this.runtimeCapabilities.conditionalWrites !== true) {
       return Promise.reject(new EmbeddedStowError("conditional_write_unsupported", "host does not support conditional writes"));
     }
-    return this.streams().put(bucket, key, source, options);
+    return this.streams.put(bucket, key, source, options);
   }
 
   getObjectStream(bucket: string, key: string, options: { signal?: AbortSignal } = {}): Promise<EmbeddedObjectStream> {
-    return this.streams().openRead(bucket, key, options);
-  }
-
-  private streams(): EmbeddedStreamOperations {
-    return new EmbeddedStreamOperations(<T>(request: Record<string, unknown>, data?: Uint8Array, options?: WorkerCallOptions) => this.invoke<T>(request, data, options));
+    return this.streams.openRead(bucket, key, options);
   }
 
   async headObject(bucket: string, key: string): Promise<EmbeddedObject> {
@@ -186,8 +190,12 @@ export class AsyncEmbeddedStow {
 
   async close(): Promise<void> {
     if (this.closed) return;
-    await this.invoke<void>({ op: "close" });
-    this.closed = true;
+    const retire = () => {
+      this.closed = true;
+      this.streams.retire();
+    };
+    const pending = send(this.host, { op: "close", handle: this.handle });
+    decode<void>(await observeClose(this.handle, pending, retire), "close");
   }
 
   private invoke<T>(request: Record<string, unknown>, data?: Uint8Array, options?: WorkerCallOptions): Promise<T> {
@@ -200,13 +208,20 @@ export class AsyncEmbeddedStow {
   }
 }
 
+function send(host: AsyncEmbeddedHost, request: Record<string, unknown>, data?: Uint8Array, options?: WorkerCallOptions) {
+  return host.callBinary(JSON.stringify({ ...request, version: EMBEDDED_BINARY_PROTOCOL_VERSION }), data, options);
+}
+
 async function invoke<T>(host: AsyncEmbeddedHost, request: Record<string, unknown>, data?: Uint8Array, options?: WorkerCallOptions): Promise<T> {
-  const response = await host.callBinary(JSON.stringify({ ...request, version: EMBEDDED_BINARY_PROTOCOL_VERSION }), data, options);
+  return decode<T>(await send(host, request, data, options), request.op);
+}
+
+function decode<T>(response: EmbeddedBinaryResponse, op: unknown): T {
   let parsed: unknown;
   try {
     parsed = JSON.parse(response.metadata);
   } catch {
     throw new EmbeddedStowError("protocol", "embedded host returned invalid JSON metadata");
   }
-  return decodeEmbeddedResponse<T>(parsed, EMBEDDED_BINARY_PROTOCOL_VERSION, response.data, request.op);
+  return decodeEmbeddedResponse<T>(parsed, EMBEDDED_BINARY_PROTOCOL_VERSION, response.data, op);
 }
