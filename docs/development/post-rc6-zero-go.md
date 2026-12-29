@@ -407,7 +407,7 @@ or an explicit retirement decision. Remove each setup step last.
 | 1 | Release `consumer`: Go archive and migration selectors | Compare all 30 names and future additions on all four hosts, with authenticated historical readers, installed packages and only the approved Darwin waiver. Keep the separate shipment check. |
 | 2 | CI `blood`, `conformance`, `filesystem-platforms` and Darwin | M3/M4 cover the object corpus, workspace CLI, leases and failure paths. Compare plain and embedded backends, storage dogfood, parent exit, filesystem locking and platform skips. Windows skips give no workspace assurance. |
 | 3 | `live.yml` and `conformance/live-provider.sh` | The Go mirror drives upstream writes. Native readback and loopback controls do not establish safe conditional mirror writes. Preserve consent, exact refusals, receipts and verified cleanup before replacing the driver. |
-| 4 | CI `build`, `lint`, Darwin, examples and benchmark module | Retain Go build/vet, cgo linkage, nested module and example compilation until consumers migrate. Direct C ABI checks cover storage contracts only. The performance workflow still uses the Go embedded driver; decide its disposition separately. |
+| 4 | CI `lint`, Darwin, examples and benchmark module | Retain Go build/vet, cgo linkage, nested module and example compilation until consumers migrate. Direct C ABI checks cover storage contracts only. The performance workflow still uses the Go embedded driver; decide its disposition separately. |
 | 5 | CI `test`, `standards` and release `test` | `test-all` and `standards` still need Go race, format, vet, quality, full API and state scans. Native contention tests cannot detect every data race. Compare race and fault coverage before retiring these gates. |
 | 6 | `check-coverage` and its pinned toolchain | Preserve the recorded 15,589/19,646 statements (79.35%), 27 package floors and `internal/embedded` ownership mapping to `pkg/stow`. Blood 0.0.26 lacks statement coverage. Agree on instrumentation, thresholds and ownership before changing the ratchet. |
 
@@ -552,16 +552,10 @@ reproduced #239 on each host. Primary `@blob:m9-extra-platforms-774f7eda`,
 SHA-256 `28e02e39206d3c65b7ab6de99556f530c699d7e6b986ffa7a3dfb55443d91f70`.
 M10 has no result for these two targets.
 
-**Smallest decision for review: consolidate duplicate Linux vet execution.**
-In `.github/workflows/ci.yml`, Build already runs `make blood-build` and
-`go vet ./...`; Lint sets up both toolchains to run `make lint`, the same
-library build and pinned vet. Have Build run `make lint` in place of those
-two steps. Preserve the named Lint check as an `always()` job depending on
-Build, requiring explicit success and failing on skip, cancellation or failure.
-This removes one job's Go installation and invocation. It couples Lint to
-other Build failures and loses independent scheduling. Keep `make standards`,
-Darwin vet and every other gate unchanged. Review the status dependency
-before editing CI. This saves a toolchain use; it retires no module or API.
+**Milestone 11.** Build runs the native build and Node tooling tests without
+Go. Packaging copies Go sources as data. Lint runs `make lint` (static
+library and pinned vet), then downloads, builds and test-compiles
+`benchmark/go` against the local SDK. All four required jobs stay independent.
 
 **Source dependency graph** (tracked imports, Makefile and workflow calls;
 no module resolution). The ordinary/plain binaries and WASM build directly

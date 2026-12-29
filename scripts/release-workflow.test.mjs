@@ -19,6 +19,22 @@ test("planning checks versions and native builds need no Go setup", () => {
   for (const job of [plan, build]) assert.doesNotMatch(job, /actions\/setup-go|\.go-version/);
 });
 
+test("CI keeps independent checks and compiles the benchmark module after pinned lint", () => {
+  const ci = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
+  const jobs = ci.split(/^  (?=[\w-]+:$)/m);
+  const targets = { Build: "build", Lint: "lint", Test: "test-race", Conformance: "test-conformance" };
+  const [build, lint] = Object.entries(targets).map(([name, target]) => {
+    const job = jobs.find(block => block.startsWith(`${name.toLowerCase()}:\n    name: ${name}\n`));
+    assert.ok(job?.includes(`\n        run: make ${target}\n`), `missing ${name} check`);
+    assert.doesNotMatch(job.replace("        if: runner.os != 'Windows'\n        shell: bash", ""), /^ +(?:needs|if|continue-on-error):/m);
+    return job;
+  });
+  assert.doesNotMatch(build, /setup-go|\.go-version|blood-build|benchmark\/go|\bgo\s/);
+  assert.match(build, /setup-blood.*run: make build\n.*setup-node.*run: make test-benchmark\n/s);
+  assert.match(lint, /setup-go.*go-version-file: \.go-version.*setup-blood.*run: make lint\n.*working-directory: benchmark\/go\n        run: \|\n/s);
+  assert.ok(lint.includes("          go mod download\n          go build ./...\n          go test -run '^$' ./...\n"));
+});
+
 function condition(block) {
   const found = block.match(/^        if: (.+)$/m);
   assert.ok(found, "anonymous registry verification must have an explicit condition");
