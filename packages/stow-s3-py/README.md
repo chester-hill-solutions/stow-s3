@@ -16,7 +16,9 @@ python3 -m pip install -e 'packages/stow-s3-py[boto3]'
 ```
 
 `boto3` is optional. Omit the extra if you supply another S3 client.
-Use `STOW_BIN` to select the built native server.
+A platform wheel uses its bundled executable first. Otherwise the client checks
+`STOW_BIN`, then `bin/stow-s3` in a Stow source checkout, then `stow-s3` on
+`PATH`. Set `STOW_BIN` for a relocated source tree.
 <!-- repo-only:start -->
 See the [release notes](../../docs/releases/v0.4.4.md) for current distribution and compatibility.
 <!-- repo-only:end -->
@@ -87,6 +89,10 @@ with with_session() as session:
 A session does not inherit `STOW_*`, `S3_*` or `AWS_*` from your shell, so a
 stray credential cannot silently turn a local test into one that writes to a real
 bucket.
+
+Sessions inherit an explicit `GOGC` like other ordinary environment variables.
+They no longer set it for the Blood server. The deprecated `SESSION_GOGC`
+constant remains available with its original value of `"50"`.
 
 Credentials never appear on the child's stdout. They arrive over a versioned
 readiness channel, and a client that does not understand the protocol version

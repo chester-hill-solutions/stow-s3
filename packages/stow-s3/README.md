@@ -305,9 +305,15 @@ stow serve --data-dir .dev-bucket --port 9000
 
 ## Binary resolution
 
-1. `STOW_BIN` environment variable
-2. `bin/stow-s3` relative to the monorepo root (when developing in-repo)
-3. `stow` on `PATH`
+1. Executable from the installed platform package
+2. `STOW_BIN` environment variable
+3. `bin/stow-s3` in a Stow source checkout
+4. `stow-s3` on `PATH`
+
+For a relocated source tree, omit the platform package and set `STOW_BIN`.
+Sessions pass through an explicit `GOGC` and no longer supply a default.
+The deprecated `SESSION_GOGC` constant in the startup module keeps its
+original value of `"50"` for compatibility.
 
 <!-- repo-only:start -->
 ## Development

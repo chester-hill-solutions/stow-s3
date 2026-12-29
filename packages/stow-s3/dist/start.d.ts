@@ -3,13 +3,7 @@ import { type ChildProcess } from "node:child_process";
 import { type StowReady } from "./ready.js";
 import type { StartOptions, StowInstance } from "./types.js";
 export { parseReadyLine, type ReadyLine } from "./ready-reader.js";
-/**
- * The Go collector target a session's own server runs with.
- *
- * A session is short-lived and one of many on the machine, so its peak memory is
- * what matters and its throughput rarely is. The Python client must use the same
- * value; check-version.mjs fails if the two drift.
- */
+/** @deprecated Retained for source compatibility; session startup no longer sets GOGC. */
 export declare const SESSION_GOGC = "50";
 export declare function stopChild(child: ChildProcess, graceMs?: number, waitMs?: number): Promise<void>;
 export declare function sendStartupBucket(client: S3Client, command: CreateBucketCommand, remainingStartupMs: () => number, message: string, signal?: AbortSignal): Promise<void>;

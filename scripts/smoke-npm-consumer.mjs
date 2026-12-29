@@ -5,6 +5,14 @@ import {mkdtemp,writeFile,readFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 assertConsumerBinary(resolveStowBinary,import.meta.url);
+const original = process.env.STOW_BIN;
+try {
+  process.env.STOW_BIN = join(tmpdir(), 'unused-stow-override');
+  assertConsumerBinary(resolveStowBinary,import.meta.url);
+} finally {
+  if (original === undefined) delete process.env.STOW_BIN;
+  else process.env.STOW_BIN = original;
+}
 const session=await openStow();
 try {
  assert.ok(session.endpoint.startsWith('http://127.0.0.1:'));

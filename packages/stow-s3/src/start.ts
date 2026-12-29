@@ -13,13 +13,7 @@ import type { StartOptions, StowInstance } from "./types.js";
 // import path.
 export { parseReadyLine, type ReadyLine } from "./ready-reader.js";
 
-/**
- * The Go collector target a session's own server runs with.
- *
- * A session is short-lived and one of many on the machine, so its peak memory is
- * what matters and its throughput rarely is. The Python client must use the same
- * value; check-version.mjs fails if the two drift.
- */
+/** @deprecated Retained for source compatibility; session startup no longer sets GOGC. */
 export const SESSION_GOGC = "50";
 
 const STARTUP_TIMEOUT_MS = 10_000;
@@ -206,18 +200,6 @@ export function buildChildEnv(options: StartOptions): NodeJS.ProcessEnv {
       if (/^(STOW_|S3_|AWS_)/.test(key)) {
         delete childEnv[key];
       }
-    }
-    // A session is an ephemeral local test fixture that several may run at once,
-    // so its peak memory matters more than its throughput. Measured on 4 MiB
-    // puts, a session's peak RSS per MiB of payload falls from 4.19 to 3.27 at
-    // GOGC=50, and to 2.96 at GOGC=20, at roughly 6% and 45% more put latency
-    // respectively. 50 takes most of the memory for a fraction of the cost.
-    //
-    // A caller who set GOGC themselves keeps their value: an explicit choice in
-    // the environment outranks a default. A long-lived server never reaches this
-    // branch, so its collector is left alone.
-    if (childEnv.GOGC === undefined) {
-      childEnv.GOGC = SESSION_GOGC;
     }
   }
   if (options.accessKey) {

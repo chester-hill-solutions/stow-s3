@@ -11,6 +11,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+import stow_s3.bin as bin_module
 
 from stow_s3 import (
     BinarySource,
@@ -29,6 +30,73 @@ def test_reports_which_source_resolved_the_binary() -> None:
     assert isinstance(resolved.source, BinarySource)
     # A source with no human explanation would leave a user unable to act on it.
     assert describe_source(resolved.source)
+
+
+def test_checkout_binary_requires_the_exact_source_layout_and_markers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    root = tmp_path / "checkout"
+    package = root / "packages" / "stow-s3-py" / "src" / "stow_s3"
+    package.mkdir(parents=True)
+    (root / "blood").mkdir()
+    (root / "blood" / "package.lock").touch()
+    (root / "Makefile").touch()
+    binary = root / "bin" / "stow-s3"
+    binary.parent.mkdir()
+    binary.write_text("#!/bin/sh\nexit 0\n")
+    binary.chmod(0o755)
+    monkeypatch.setattr(bin_module, "__file__", str(package / "bin.py"))
+
+    assert bin_module._monorepo_binary() == binary
+
+    monkeypatch.setattr(bin_module, "__file__", str(root / "vendor/stow-s3-py/src/stow_s3/bin.py"))
+    assert bin_module._monorepo_binary() is None
+    monkeypatch.setattr(bin_module, "__file__", str(package / "bin.py"))
+    (root / "Makefile").unlink()
+    assert bin_module._monorepo_binary() is None
+
+
+def test_ancestor_go_mod_does_not_create_a_checkout_false_positive(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    foreign = tmp_path / "foreign" / "installed" / "stow_s3"
+    foreign.mkdir(parents=True)
+    (tmp_path / "go.mod").touch()
+    binary = tmp_path / "bin" / "stow-s3"
+    binary.parent.mkdir()
+    binary.write_text("#!/bin/sh\nexit 0\n")
+    binary.chmod(0o755)
+    monkeypatch.setattr(bin_module, "__file__", str(foreign / "bin.py"))
+
+    assert bin_module._monorepo_binary() is None
+
+
+def test_resolution_precedence_is_bundled_then_environment_then_checkout(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    bundled = tmp_path / "bundled"
+    checkout = tmp_path / "checkout"
+    monkeypatch.setattr(bin_module, "_bundled_binary", lambda: bundled)
+    monkeypatch.setattr(bin_module, "_monorepo_binary", lambda: checkout)
+    monkeypatch.setenv("STOW_BIN", "/explicit/stow")
+    resolved = bin_module.resolve_stow_binary_detailed()
+    assert resolved.path == str(bundled)
+    assert resolved.source is BinarySource.PLATFORM_WHEEL
+
+    monkeypatch.setattr(bin_module, "_bundled_binary", lambda: None)
+    resolved = bin_module.resolve_stow_binary_detailed()
+    assert resolved.path == "/explicit/stow"
+    assert resolved.source is BinarySource.ENVIRONMENT
+
+    monkeypatch.delenv("STOW_BIN")
+    resolved = bin_module.resolve_stow_binary_detailed()
+    assert resolved.path == str(checkout)
+    assert resolved.source is BinarySource.MONOREPO
+
+    monkeypatch.setattr(bin_module, "_monorepo_binary", lambda: None)
+    resolved = bin_module.resolve_stow_binary_detailed()
+    assert resolved.path == "stow-s3"
+    assert resolved.source is BinarySource.PATH
 
 
 def test_environment_variable_wins_when_it_points_somewhere_real(

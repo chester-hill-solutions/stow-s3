@@ -18,7 +18,10 @@ from pathlib import Path
 #: Name of the binary bundled in a platform wheel, relative to the package.
 BUNDLED_SUBPATH = Path("_bin") / "stow-s3"
 
-#: How far above the package to look for a monorepo checkout.
+#: The checkout root is fixed by the Python package's source layout.
+_MONOREPO_PACKAGE_LAYOUT = Path("packages") / "stow-s3-py" / "src" / "stow_s3"
+
+#: Deprecated compatibility constant; checkout discovery no longer scans ancestors.
 MONOREPO_DEPTH = 8
 
 
@@ -73,17 +76,14 @@ def _bundled_binary() -> Path | None:
 
 
 def _monorepo_binary() -> Path | None:
-    directory = Path(__file__).resolve().parent
-    for _ in range(MONOREPO_DEPTH):
-        if (directory / "go.mod").is_file():
-            candidate = directory / "bin" / "stow-s3"
-            if _is_executable(candidate):
-                return candidate
-        parent = directory.parent
-        if parent == directory:
-            break
-        directory = parent
-    return None
+    package_dir = Path(__file__).resolve().parent
+    if package_dir.parts[-4:] != _MONOREPO_PACKAGE_LAYOUT.parts:
+        return None
+    root = package_dir.parents[3]
+    if not (root / "blood" / "package.lock").is_file() or not (root / "Makefile").is_file():
+        return None
+    candidate = root / "bin" / "stow-s3"
+    return candidate if _is_executable(candidate) else None
 
 
 def resolve_stow_binary_detailed() -> ResolvedBinary:

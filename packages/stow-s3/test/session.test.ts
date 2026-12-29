@@ -33,15 +33,15 @@ describe("the child environment of a session's server", () => {
     }
   };
 
-  it("runs a session's server with a tighter collector target than the Go default", () => {
+  it("does not inject a collector target into a session server", () => {
+    assert.equal(SESSION_GOGC, "50");
     withGogc(undefined, () => {
       const env = buildChildEnv({ isolatedEnvironment: true });
-      assert.equal(env.GOGC, SESSION_GOGC);
-      assert.notEqual(SESSION_GOGC, "100", "a session that matches the Go default is not tuning anything");
+      assert.equal(env.GOGC, undefined);
     });
   });
 
-  it("keeps a collector target the caller set themselves", () => {
+  it("keeps an explicitly supplied collector target for a session", () => {
     withGogc("400", () => {
       assert.equal(buildChildEnv({ isolatedEnvironment: true }).GOGC, "400");
     });
@@ -57,12 +57,12 @@ describe("the child environment of a session's server", () => {
     });
   });
 
-  it("still strips ambient cloud configuration from a session", () => {
+  it("still strips ambient cloud configuration without changing GOGC", () => {
     process.env.S3_ENDPOINT_URL = "https://elsewhere.example";
     try {
       const env = buildChildEnv({ isolatedEnvironment: true });
       assert.equal(env.S3_ENDPOINT_URL, undefined);
-      assert.equal(env.GOGC, SESSION_GOGC, "stripping must not take the collector target with it");
+      assert.equal(env.GOGC, process.env.GOGC);
     } finally {
       delete process.env.S3_ENDPOINT_URL;
     }

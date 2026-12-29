@@ -304,10 +304,7 @@ if (declaredPlatforms.length === 0) {
   }
 }
 
-// Both clients spawn a session's server as a child process and both decide what
-// Go collector target that child runs with. A session's peak memory depends on
-// it, so a silent drift between the two clients would mean the Python and
-// TypeScript sessions behave differently for a reason nobody chose.
+// Keep the deprecated compatibility constants in sync. Neither client sets GOGC.
 const tsSession = readFileSync(resolve(root, "packages/stow-s3/src/start.ts"), "utf8");
 const tsGogc = tsSession.match(/^export const SESSION_GOGC = "(\d+)";/m)?.[1];
 const pySession = readFileSync(resolve(root, "packages/stow-s3-py/src/stow_s3/session.py"), "utf8");
@@ -317,12 +314,10 @@ if (!tsGogc) {
 } else if (!pyGogc) {
   problems.push("packages/stow-s3-py/src/stow_s3/session.py no longer declares SESSION_GOGC");
 } else if (tsGogc !== pyGogc) {
-  problems.push(`session GOGC differs between clients: TypeScript ${tsGogc}, Python ${pyGogc}`);
+  problems.push(`legacy SESSION_GOGC constant differs between clients: TypeScript ${tsGogc}, Python ${pyGogc}`);
 }
 
-// Go writes the data-directory ownership marker; the TypeScript client reads it
-// before deleting anything. If the names drift, every reset silently refuses
-// and a developer is left with data they cannot clear through the package.
+// Keep the legacy ownership marker consistent for readers of existing stores.
 const goOwner = readFileSync(resolve(root, "internal/storage/fs/owner.go"), "utf8");
 const goMarker = goOwner.match(/^const OwnerMarkerName = "([^"]+)"/m)?.[1];
 const tsOwner = readFileSync(resolve(root, "packages/stow-s3/src/ownership.ts"), "utf8");
@@ -335,7 +330,7 @@ if (!goMarker) {
   problems.push(`data directory ownership marker differs between writer and reader: Go ${goMarker}, TypeScript ${tsMarker}`);
 }
 
-// Go writes the versioned readiness record and both clients read it. Each side
+// Blood writes the versioned readiness record and both clients read it. Each side
 // restates the protocol version and each reader rejects any other value. A drift
 // would leave one client refusing a server the other accepts. The build version is
 // gated above; this is the wire version, which moves on its own.
@@ -350,7 +345,7 @@ problems.push(
   }),
 );
 
-// Go writes the readiness record's capability set and both clients read it. Each
+// Blood writes the readiness record's capability set and both clients read it. Each
 // side restates the field names and there is no shared schema, so the three
 // declarations are compared here.
 problems.push(
