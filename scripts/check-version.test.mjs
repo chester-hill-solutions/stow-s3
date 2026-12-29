@@ -298,3 +298,13 @@ test("ownership checks require all three markers to agree", () => {
     }
   }
 });
+
+test("filtered exports still enforce the native versions and ownership marker", () => {
+  const versions = { ...all("1"), goVersion: undefined, nativeOnly: true };
+  const markers = { bloodMarker: ".stow-owner", tsMarker: ".stow-owner", nativeOnly: true };
+  assert.deepEqual(versionProblems(versions), []);
+  assert.deepEqual(ownershipProblems(markers), []);
+  assert.ok(versionProblems({ ...versions, packageVersion: "2" }).length);
+  assert.ok(ownershipProblems({ ...markers, tsMarker: ".other" }).length);
+  assert.ok(ownershipProblems({ ...markers, bloodMarker: undefined }).length);
+});

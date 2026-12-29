@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { isNativeExport } from "./lib/native-export.mjs";
 import { generateReferences, parseArguments } from "./generate-api-reference.mjs";
 
-const references = generateReferences();
+const nativeOnly = isNativeExport(process.cwd());
+const references = generateReferences({ nativeOnly });
+// The archived Go page still has to match its inventory in a filtered export.
+if (nativeOnly) references.set("docs/api/go.md", readFileSync("docs/api/go.md", "utf8"));
 
 test("reference preserves nullable results and exposes public methods without implementation bodies", () => {
   const project = references.get("docs/api/project.md");

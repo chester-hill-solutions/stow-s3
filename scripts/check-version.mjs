@@ -2,13 +2,14 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { isNativeExport } from "./lib/native-export.mjs";
 import { manifestProblems } from "./npm-publication.mjs";
 
 // Blood supplies the native release version. The legacy Go API must still agree.
-export function versionProblems({ goVersion, bloodVersion, packageVersion, pythonProjectVersion, pythonInitVersion }) {
+export function versionProblems({ nativeOnly = false, goVersion, bloodVersion, packageVersion, pythonProjectVersion, pythonInitVersion }) {
   const problems = [];
   if (!bloodVersion) problems.push("blood/app/admin_cors.blood declares no STOW_VERSION");
-  if (!goVersion) problems.push("internal/version/version.go declares no version");
+  if (!nativeOnly && !goVersion) problems.push("internal/version/version.go declares no version");
   if (!packageVersion) problems.push("packages/stow-s3/package.json declares no version");
   if (!pythonProjectVersion) problems.push("packages/stow-s3-py/pyproject.toml has no top-level version");
   for (const [name, value] of [
@@ -28,13 +29,14 @@ export function versionProblems({ goVersion, bloodVersion, packageVersion, pytho
   return problems;
 }
 
-export function ownershipProblems({ bloodMarker, goMarker, tsMarker }) {
+export function ownershipProblems({ nativeOnly = false, bloodMarker, goMarker, tsMarker }) {
   const problems = [];
   if (!bloodMarker) problems.push("blood/core/filesystem.blood no longer declares its ownership marker");
-  if (!goMarker) problems.push("internal/storage/fs/owner.go no longer declares OwnerMarkerName");
+  if (!nativeOnly && !goMarker) problems.push("internal/storage/fs/owner.go no longer declares OwnerMarkerName");
   if (!tsMarker) problems.push("packages/stow-s3/src/ownership.ts no longer declares STOW_OWNER_MARKER");
-  if (bloodMarker && (bloodMarker !== goMarker || bloodMarker !== tsMarker)) {
-    problems.push(`data directory ownership marker differs: Blood ${bloodMarker}, Go ${goMarker}, TypeScript ${tsMarker}`);
+  if (bloodMarker && (bloodMarker !== tsMarker || (!nativeOnly && bloodMarker !== goMarker))) {
+    const legacy = nativeOnly ? "" : `, Go ${goMarker}`;
+    problems.push(`data directory ownership marker differs: Blood ${bloodMarker}${legacy}, TypeScript ${tsMarker}`);
   }
   return problems;
 }
@@ -176,7 +178,8 @@ export function optionalLockProblems(optional, lock) {
 }
 
 const root = resolve(import.meta.dirname, "..");
-const goSource = readFileSync(resolve(root, "internal/version/version.go"), "utf8");
+const nativeOnly = isNativeExport(root);
+const goSource = nativeOnly ? "" : readFileSync(resolve(root, "internal/version/version.go"), "utf8");
 const goVersion = goSource.match(/const Version = "([^"]+)"/)?.[1];
 const bloodSource = readFileSync(resolve(root, "blood/app/admin_cors.blood"), "utf8");
 const bloodVersion = bloodSource.match(/pub const STOW_VERSION: str = "([^"]+)"/)?.[1];
@@ -210,6 +213,7 @@ const pythonInit = readFileSync(resolve(root, "packages/stow-s3-py/src/stow_s3/_
 const pythonInitVersion = pythonInit.match(/^__version__ = "([^"]+)"/m)?.[1];
 problems.push(
   ...versionProblems({
+    nativeOnly,
     goVersion,
     bloodVersion,
     packageVersion: packageJson.version,
@@ -305,13 +309,13 @@ if (!tsGogc) {
 }
 
 // Keep the legacy ownership marker consistent for readers of existing stores.
-const goOwner = readFileSync(resolve(root, "internal/storage/fs/owner.go"), "utf8");
+const goOwner = nativeOnly ? "" : readFileSync(resolve(root, "internal/storage/fs/owner.go"), "utf8");
 const goMarker = goOwner.match(/^const OwnerMarkerName = "([^"]+)"/m)?.[1];
 const tsOwner = readFileSync(resolve(root, "packages/stow-s3/src/ownership.ts"), "utf8");
 const tsMarker = tsOwner.match(/^export const STOW_OWNER_MARKER = "([^"]+)"/m)?.[1];
 const bloodOwner = readFileSync(resolve(root, "blood/core/filesystem.blood"), "utf8");
 const bloodMarker = bloodOwner.match(/fn write_owner_marker\([^\n]+\n(?:[ \t]+[^\n]*\n)*?[ \t]+let path: str = std\.path\.join\(dir, "([^"]+)"\)/)?.[1];
-problems.push(...ownershipProblems({ bloodMarker, goMarker, tsMarker }));
+problems.push(...ownershipProblems({ nativeOnly, bloodMarker, goMarker, tsMarker }));
 
 // Blood writes the versioned readiness record and both clients read it. Each side
 // restates the protocol version and each reader rejects any other value. A drift
@@ -341,4 +345,4 @@ if (problems.length > 0) {
   for (const problem of problems) console.error(problem);
   process.exit(1);
 }
-console.log(`Version source OK (${bloodVersion}); ${PLATFORM_PACKAGES.length} platform packages in step`);
+console.log(`Version source OK (${bloodVersion}${nativeOnly ? ", native only" : ""}); ${PLATFORM_PACKAGES.length} platform packages in step`);

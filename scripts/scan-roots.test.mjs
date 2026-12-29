@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { test } from "node:test";
+import { isNativeExport } from "./lib/native-export.mjs";
 
 const repoRoot = resolve(import.meta.dirname, "..");
 const config = JSON.parse(readFileSync(resolve(repoRoot, "config/scan-roots.json"), "utf8"));
@@ -55,8 +56,10 @@ test("the size list covers the native app and client packages", () => {
 // Every root the list names has to exist, or a gate is carrying a path that
 // resolves to nothing and quietly checking less than it appears to.
 test("every root the list names exists", () => {
+  const nativeOnly = isNativeExport(repoRoot);
   for (const key of ["go", "size"]) {
     for (const root of config[key]) {
+      if (nativeOnly && ["internal", "pkg", "tools"].includes(root)) continue;
       const stat = statSync(resolve(repoRoot, root), { throwIfNoEntry: false });
       assert.ok(stat?.isDirectory(), `${key} root ${root} is not a directory`);
     }
