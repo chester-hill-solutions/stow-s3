@@ -1,0 +1,97 @@
+import io
+import json
+import tarfile
+import unittest
+import zipfile
+from pathlib import Path
+
+from identity import EXCEPTION, VERSION, WORKFLOW, checked, compare, compare_log, executable, paths, read, required, zip_member
+
+
+class IdentityTests(unittest.TestCase):
+    def test_wrong_digest_and_symlink(self):
+        import tempfile
+        with self.assertRaises(ValueError):
+            checked(b"tampered", "0" * 64, "candidate")
+        with tempfile.TemporaryDirectory() as directory:
+            link = Path(directory) / "candidate"
+            link.symlink_to(WORKFLOW)
+            with self.assertRaises(ValueError):
+                read(link)
+
+    def test_noncanonical_members(self):
+        for bad in ("../stow-s3", "nested/./file", "a//b", "/file", "a\\b"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                paths([bad])
+        with self.assertRaises(ValueError):
+            paths(["stow-s3", "stow-s3"])
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, "w") as archive:
+            archive.writestr("expected", b"data")
+            archive.writestr("other", b"data")
+        with self.assertRaises(ValueError):
+            zip_member(stream.getvalue(), "expected")
+
+    def test_tar_mode_link_and_architecture(self):
+        for mode, kind, message in ((0o644, tarfile.REGTYPE, "executable"),
+                                    (0o755, tarfile.SYMTYPE, "link"),
+                                    (0o755, tarfile.REGTYPE, "ELF")):
+            stream = io.BytesIO()
+            with tarfile.open(fileobj=stream, mode="w:gz") as archive:
+                for name in ("stow-s3", "LICENSE", "README.md"):
+                    info = tarfile.TarInfo(name)
+                    info.mode, info.type = mode, kind
+                    archive.addfile(info)
+            with self.assertRaisesRegex(ValueError, message):
+                executable(stream.getvalue(), "linux-arm64")
+
+    def test_every_substitution_and_unexpected_skip_fails(self):
+        names = required(WORKFLOW.read_text())
+        native = [n for n in names if n.startswith("TestBloodServe") or not n.startswith("TestBlood")]
+        migration = sorted(names.difference(native))
+        row = dict(executable="/home/runner/work/_temp/stow-s3", sha256="abc",
+                   native=native, migration=migration, skipped=[], subtests=184, python=True, npm=True, mcp=True)
+        compare(row, "linux-amd64", "abc", names)
+        for section in ("native", "migration"):
+            for name in row[section]:
+                for extra in ([], ["TestOther"], [name, name]):
+                    changed = [n for n in row[section] if n != name] + extra
+                    with self.subTest(name=name, extra=extra), self.assertRaises(ValueError):
+                        compare({**row, section: changed}, "linux-amd64", "abc", names)
+        for change in ({"executable": "/tmp/stow-s3"}, {"sha256": "other"}, {"skipped": [EXCEPTION]},
+                       {"subtests": 183}, {"mcp": False}):
+            with self.assertRaises(ValueError):
+                compare({**row, **change}, "linux-amd64", "abc", names)
+        mac = {**row, "executable": "/Users/runner/work/_temp/stow-s3", "skipped": [EXCEPTION],
+               "migration": [n for n in migration if n != EXCEPTION]}
+        compare(mac, "darwin-arm64", "abc", names)
+        with self.assertRaises(ValueError):
+            compare({**mac, "skipped": []}, "darwin-arm64", "abc", names)
+
+    def test_result_logs_reject_every_missing_failure_and_skip(self):
+        names = required(WORKFLOW.read_text())
+        native = sorted(n for n in names if n.startswith("TestBloodServe") or not n.startswith("TestBlood"))
+        row = dict(job=1, executable="/home/runner/work/_temp/stow-s3", sha256="abc", native=native,
+                   migration=sorted(names.difference(native)), skipped=[], subtests=184,
+                   python=True, npm=True, mcp=True)
+        values = {"binary.path": "/fixture/stow-s3", "binary.version": VERSION,
+                  "platform": "linux/amd64 (supported)"}
+        report = {"protocolVersion": 1, "binaryVersion": VERSION, "ok": True,
+                  "checks": [dict(name=k, detail=v, ok=True, required=True) for k, v in values.items()]}
+        lines = [json.dumps(report), "workspace CLI passed 31 steps"]
+        for name in sorted(names):
+            if name.startswith("TestBlood"):
+                lines.append("RUN " + name)
+            lines.append("PASS " + name)
+
+        def validate(output, status=0):
+            return compare_log("linux-amd64", row, output, status, values["binary.path"], "abc")
+
+        self.assertEqual(validate(lines)["passed"], sorted(names))
+        with self.assertRaises(ValueError):
+            validate(lines, 1)
+        for name in names:
+            for outcome in ("", "FAIL ", "SKIP "):
+                changed = [outcome + name if line == "PASS " + name else line for line in lines]
+                with self.subTest(name=name, outcome=outcome), self.assertRaises(ValueError):
+                    validate(changed)
