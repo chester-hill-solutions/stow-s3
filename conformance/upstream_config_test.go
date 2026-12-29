@@ -75,12 +75,19 @@ func TestRemoveAndVerifyLiveObject(t *testing.T) {
 	const bucket = "conformance-bucket"
 	const key = "conformance/run/object"
 
+	t.Run("no validator cannot delete", func(t *testing.T) {
+		client := &fakeLiveObjectCleaner{}
+		if err := removeAndVerifyLiveObject(t.Context(), client, bucket, key, ""); err == nil || client.deleteCalls != 0 {
+			t.Fatal("cleanup must refuse an unguarded delete")
+		}
+	})
+
 	t.Run("deletes and verifies absence", func(t *testing.T) {
 		client := &fakeLiveObjectCleaner{headErr: storage.ErrObjectNotFound}
-		if err := removeAndVerifyLiveObject(context.Background(), client, bucket, key); err != nil {
+		if err := removeAndVerifyLiveObject(context.Background(), client, bucket, key, `"owned"`); err != nil {
 			t.Fatalf("removeAndVerifyLiveObject: %v", err)
 		}
-		if client.deleteCalls != 1 || client.headCalls != 1 || client.listCalls != 1 {
+		if client.validator != `"owned"` || client.deleteCalls != 1 || client.headCalls != 1 || client.listCalls != 1 {
 			t.Fatalf("calls delete=%d head=%d list=%d", client.deleteCalls, client.headCalls, client.listCalls)
 		}
 		if client.listedOptions.Prefix != key {
@@ -91,7 +98,7 @@ func TestRemoveAndVerifyLiveObject(t *testing.T) {
 	t.Run("rejects a delete failure", func(t *testing.T) {
 		deleteErr := errors.New("delete failed")
 		client := &fakeLiveObjectCleaner{deleteErr: deleteErr}
-		err := removeAndVerifyLiveObject(context.Background(), client, bucket, key)
+		err := removeAndVerifyLiveObject(context.Background(), client, bucket, key, `"owned"`)
 		if !errors.Is(err, deleteErr) {
 			t.Fatalf("removeAndVerifyLiveObject error = %v, want %v", err, deleteErr)
 		}
@@ -105,7 +112,7 @@ func TestRemoveAndVerifyLiveObject(t *testing.T) {
 			headErr: storage.ErrObjectNotFound,
 			listed:  []storage.ObjectMeta{{Bucket: bucket, Key: key}},
 		}
-		err := removeAndVerifyLiveObject(context.Background(), client, bucket, key)
+		err := removeAndVerifyLiveObject(context.Background(), client, bucket, key, `"owned"`)
 		if err == nil || !strings.Contains(err.Error(), "cleanup listing still contains") {
 			t.Fatalf("removeAndVerifyLiveObject error = %v, want residual listing error", err)
 		}
@@ -115,7 +122,7 @@ func TestRemoveAndVerifyLiveObject(t *testing.T) {
 		client := &fakeLiveObjectCleaner{headExists: true}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
 		defer cancel()
-		err := removeAndVerifyLiveObject(ctx, client, bucket, key)
+		err := removeAndVerifyLiveObject(ctx, client, bucket, key, `"owned"`)
 		if err == nil || !strings.Contains(err.Error(), "still exists") {
 			t.Fatalf("removeAndVerifyLiveObject error = %v, want residual head error", err)
 		}
@@ -123,6 +130,7 @@ func TestRemoveAndVerifyLiveObject(t *testing.T) {
 }
 
 type fakeLiveObjectCleaner struct {
+	validator     string
 	deleteErr     error
 	headErr       error
 	headExists    bool
@@ -134,7 +142,8 @@ type fakeLiveObjectCleaner struct {
 	listedOptions storage.ListOptions
 }
 
-func (f *fakeLiveObjectCleaner) DeleteObject(context.Context, string, string, string) error {
+func (f *fakeLiveObjectCleaner) DeleteObject(_ context.Context, _, _, validator string) error {
+	f.validator = validator
 	f.deleteCalls++
 	return f.deleteErr
 }

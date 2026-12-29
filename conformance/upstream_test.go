@@ -44,19 +44,34 @@ func TestUpstreamRunThrough(t *testing.T) {
 	key := liveObjectKey(prefix, provider, runID, time.Now().UnixNano())
 	body := []byte(fmt.Sprintf("live run-through conformance provider=%s run=%s", provider, runID))
 
+	native := liveEnvEnabled("STOW_CONFORMANCE_NATIVE_READBACK")
+	if native {
+		if info, err := os.Stat(os.Getenv("STOW_BLOOD_APP")); err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
+			t.Fatal("native readback requires an executable STOW_BLOOD_APP")
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	upstream, adapter := liveAdapter(t, ctx, upstreamConfig)
+	upstream, adapter := liveAdapter(t, ctx, upstreamConfig, key)
+
+	expectation := mirrorObject(t, ctx, adapter, liveObjectExpectation{bucket: upstreamConfig.Bucket, key: key, body: body})
 	t.Cleanup(func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cleanupCancel()
-		if err := removeAndVerifyLiveObject(cleanupCtx, upstream, upstreamConfig.Bucket, key); err != nil {
+		if err := removeAndVerifyLiveObject(cleanupCtx, upstream, upstreamConfig.Bucket, key, expectation.etag); err != nil {
 			t.Errorf("live cleanup verification: %v", err)
 		}
 	})
-	t.Logf("live provider=%s bucket=%s key=%s", provider, upstreamConfig.Bucket, key)
+	assertLiveObject(t, ctx, upstream, expectation)
+	assertLiveObject(t, ctx, adapter, expectation)
+	if native {
+		assertNativeReadback(t, ctx, upstreamConfig, expectation)
+	}
+}
 
-	meta, err := adapter.PutObject(ctx, upstreamConfig.Bucket, key, bytes.NewReader(body), storage.PutOptions{ContentType: "text/plain"})
+func mirrorObject(t *testing.T, ctx context.Context, adapter *runthrough.Adapter, want liveObjectExpectation) liveObjectExpectation {
+	t.Helper()
+	meta, err := adapter.PutObject(ctx, want.bucket, want.key, bytes.NewReader(want.body), storage.PutOptions{ContentType: "text/plain"})
 	if err != nil {
 		t.Fatalf("mirror PutObject: %v", err)
 	}
@@ -66,9 +81,8 @@ func TestUpstreamRunThrough(t *testing.T) {
 	if pending, terminal := adapter.OutboxStats(); pending != 0 || terminal != 0 {
 		t.Fatalf("outbox after successful mirror: pending=%d terminal=%d", pending, terminal)
 	}
-	expectation := liveObjectExpectation{bucket: upstreamConfig.Bucket, key: key, body: body, etag: meta.ETag}
-	assertLiveObject(t, ctx, upstream, expectation)
-	assertLiveObject(t, ctx, adapter, expectation)
+	want.etag = meta.ETag
+	return want
 }
 
 func liveEnvEnabled(name string) bool {
@@ -152,7 +166,7 @@ func liveUpstreamConfig(t *testing.T) runthrough.UpstreamConfig {
 	return config
 }
 
-func liveAdapter(t *testing.T, ctx context.Context, config runthrough.UpstreamConfig) (*runthrough.S3Client, *runthrough.Adapter) {
+func liveAdapter(t *testing.T, ctx context.Context, config runthrough.UpstreamConfig, key string) (*runthrough.S3Client, *runthrough.Adapter) {
 	t.Helper()
 	upstream, err := runthrough.NewS3Client(config)
 	if err != nil {
@@ -166,6 +180,10 @@ func liveAdapter(t *testing.T, ctx context.Context, config runthrough.UpstreamCo
 	outbox, err := runthrough.NewFileOutbox(filepath.Join(t.TempDir(), "outbox.json"))
 	if err != nil {
 		t.Fatalf("new file outbox: %v", err)
+	}
+	// Require a conditional create even if another writer won the generated key.
+	if err := outbox.SaveUpstreamState(config.Bucket, key, runthrough.UpstreamState{Absent: true}); err != nil {
+		t.Fatal(err)
 	}
 	adapter := runthrough.NewWithOutbox(runthrough.Config{
 		Policy:          runthrough.PolicyMirrorWrites,
@@ -186,8 +204,11 @@ type liveObjectCleaner interface {
 	ListObjectsV2(context.Context, string, storage.ListOptions) (*storage.ListResult, error)
 }
 
-func removeAndVerifyLiveObject(ctx context.Context, upstream liveObjectCleaner, bucket, key string) error {
-	if err := upstream.DeleteObject(ctx, bucket, key, ""); err != nil && !errors.Is(err, storage.ErrObjectNotFound) {
+func removeAndVerifyLiveObject(ctx context.Context, upstream liveObjectCleaner, bucket, key, etag string) error {
+	if etag == "" {
+		return errors.New("refuse cleanup without a validator")
+	}
+	if err := upstream.DeleteObject(ctx, bucket, key, etag); err != nil && !errors.Is(err, storage.ErrObjectNotFound) {
 		return fmt.Errorf("delete %q: %w", key, err)
 	}
 	for {
