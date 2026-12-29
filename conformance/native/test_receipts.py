@@ -46,6 +46,10 @@ class ReceiptTests(unittest.TestCase):
     def test_skip_failures_and_partial_results_are_rejected(self):
         for lines in (
             ["PASS TestOne", "PASS TestTwo", "SKIP TestThree"],
+            ["PASS TestOne", "PASS TestTwo", "ok 3 - extra # SKIP reason"],
+            ["PASS TestOne", "PASS TestTwo", "skipped: extra"],
+            ["PASS TestOne", "PASS TestTwo", "# skip 1"],
+            ["PASS TestOne", "PASS TestTwo", "OK (skipped=1)"],
             ["PASS TestOne", "PASS TestTwo", "--- FAIL: TestThree (0.00s)"],
             ["PASS TestOne", "PASS TestTwo", "ℹ fail 1"],
             ["PASS TestOne"],

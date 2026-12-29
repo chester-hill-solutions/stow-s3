@@ -11,7 +11,7 @@ import tarfile
 import zipfile
 from pathlib import Path
 
-from receipts import required
+from receipts import archive_selectors, required
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/release.yml"
@@ -141,7 +141,7 @@ def compare_log(target, row, lines, status, local_path, candidate_sha):
     from receipts import verify as verify_results
 
     check(status == 0, f"runner failed: {status}")
-    names = required(WORKFLOW.read_text())
+    names = archive_selectors(ROOT)
     compare(row, target, candidate_sha, names)
     verify_results(names, lines, target.split("-")[0], require_runs=True)
     passed = Counter(line[5:] for line in lines if line.startswith("PASS "))
@@ -163,7 +163,7 @@ def verify(evidence, published, output):
           f"https://github.com/chester-hill-solutions/stow-s3/actions/runs/{RUN}", "wrong rehearsal")
     check(set(artifacts["platforms"]) == set(checks["consumers"]) == set(TARGETS), "wrong targets")
     workflow = WORKFLOW.read_text()
-    selectors = required(workflow)
+    selectors = archive_selectors(ROOT)
     check(len(selectors) == 30 and all(f"fetch_release {k} {v}" in workflow for k, v in PINS.items()),
           "release selectors or reader pins changed")
     zips = artifacts["workflow_artifacts"]

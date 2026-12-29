@@ -3,7 +3,7 @@ import unittest
 import tempfile
 from contextlib import redirect_stdout
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from receipts import discover, verify
 from checks import ADMISSION, DESTINATIONS, run_required
@@ -45,8 +45,28 @@ class RequiredChecks(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify(names, good, "linux")
 
-    def test_future_migrations_are_required_even_before_workflow_update(self):
+    def test_filtered_export_keeps_the_migration_floor(self):
         with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "new_test.go"
-            path.write_text("func TestBloodReleasedNext(t *testing.T) {}\nfunc TestBloodMigrationNext(t *testing.T) {}\n")
-            self.assertEqual(discover(path.parent), {"TestBloodReleasedNext", "TestBloodMigrationNext"})
+            directory = Path(folder) / "conformance/bloodapp"
+            names = discover(directory)
+            self.assertEqual(len(names), 14)
+            self.assertIn("TestBloodReleasedStoreMigration", names)
+            self.assertIn("TestBloodMigrationRefusesInvalidFilenames", names)
+            with self.assertRaises(ValueError):
+                verify(names, [], "linux")
+
+    def test_partial_or_future_migrations_cannot_disappear(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder) / "conformance/bloodapp"
+            minimum = discover(directory)
+            with patch.object(Path, "exists", return_value=True):
+                with self.assertRaisesRegex(ValueError, "missing migration declarations"):
+                    discover(directory)
+            source = Mock()
+            with patch.object(Path, "glob", return_value=[source]):
+                source.read_text.return_value = ""
+                with self.assertRaisesRegex(ValueError, "missing migration declarations"):
+                    discover(directory)
+                names = minimum | {"TestBloodReleasedNext", "TestBloodMigrationNext"}
+                source.read_text.return_value = "\n".join(f"func {name}(" for name in names)
+                self.assertEqual(discover(directory), names)

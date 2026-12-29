@@ -39,10 +39,10 @@ _HISTORICAL = {
 _WAIVER = "WAIVED TestBloodMigrationRefusesInvalidFilenames filesystem rejects non-UTF-8 names"
 _NAME = re.compile(r"Test[A-Za-z0-9_]+\Z")
 _FAILURE = re.compile(
-    r"^(?:---\s*)?(?:FAIL(?:\s|:)|SKIP(?:\s|:))"
-    r"|^not ok(?:\s|$)|^FAILED(?:\s|$)|^ERROR(?:\s|:)"
+    r"^(?:---\s*)?(?:FAIL(?:\s|:)|SKIP(?:PED)?(?:\s|:|$))"
+    r"|^ok\b.*#\s*skip\b|^not ok(?:\s|$)|^FAILED(?:\s|$)|^ERROR(?:\s|:)"
     r"|^(?:ℹ|#)\s+fail\s+[1-9][0-9]*\b"
-    r"|^(?:ℹ|#)\s+skipped?\s+[1-9][0-9]*\b",
+    r"|^(?:ℹ|#)\s+skip(?:ped)?\s+[1-9][0-9]*\b|^OK \(skipped=[1-9]",
     re.IGNORECASE,
 )
 
@@ -91,9 +91,22 @@ def required(workflow):
 
 
 def discover(directory):
-    # Mirror release.yml's broader migration selector during the parallel run.
+    # A filtered export keeps the same historical floor, even with no test
+    # directory. In a mixed tree also require the original declarations.
+    prefixes = ("TestBloodMigration", "TestBloodReleased")
+    minimum = {name for name in _HISTORICAL if name.startswith(prefixes)}
     pattern = re.compile(r"^func (TestBlood(?:Migration|Released)\w*)\(", re.MULTILINE)
-    return {name for path in directory.glob("*_test.go") for name in pattern.findall(path.read_text())}
+    paths = list(directory.glob("*_test.go"))
+    found = {name for path in paths for name in pattern.findall(path.read_text())}
+    missing = minimum - found
+    if missing and (paths or (directory.parent.parent / "go.mod").exists()):
+        raise ValueError(f"missing migration declarations: {sorted(missing)}")
+    return minimum | found
+
+
+def archive_selectors(root):
+    workflow = (root / ".github/workflows/release.yml").read_text()
+    return required(workflow) | discover(root / "conformance/bloodapp")
 
 
 def verify(names, lines, platform, *, require_runs=False):
@@ -151,7 +164,6 @@ def verify(names, lines, platform, *, require_runs=False):
 
 if __name__ == "__main__":
     root = Path(__file__).resolve().parents[2]
-    selectors = required((root / ".github/workflows/release.yml").read_text())
-    selectors.update(discover(root / "conformance/bloodapp"))
+    selectors = archive_selectors(root)
     verify(selectors, sys.stdin.read().splitlines(), sys.platform, require_runs=True)
     print(f"Accounted for {len(selectors)} required native archive checks")

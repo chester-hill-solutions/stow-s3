@@ -8,5 +8,4 @@ const corpus = await runSharedCorpus("filesystem");
 assert.equal(corpus.cases, 55);
 assert.equal(corpus.expectedErrors, 20);
 assert.equal(Object.keys(corpus.operations).length, 13);
-console.log("corpus", JSON.stringify(corpus));
-console.log("PASS TestSharedCorpus");
+process.stdout.write(`corpus ${JSON.stringify(corpus)}\nPASS TestSharedCorpus\n`);
