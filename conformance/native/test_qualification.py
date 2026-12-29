@@ -62,6 +62,34 @@ class QualificationTests(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 reader.expiry(binary)
 
+    def test_archive_cannot_change_an_input_before_safety(self):
+        from parity import run
+        from identity import PINS
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            archive = root / "stow-linux-amd64.tar.gz"
+            archive.write_bytes(b"archive")
+            for path in [root, *(root / tag for tag in PINS)]:
+                path.mkdir(exist_ok=True)
+                (path / "stow-s3").write_bytes(b"original")
+                (path / "stow-s3").chmod(0o700)
+
+            def replace_reader(command, env, timeout, **kwargs):
+                self.assertEqual(command[0].name, "check-native-archive.sh")
+                command[-1].write_bytes(b"changed")
+
+            with (patch("parity.executable", return_value=b"original"),
+                  patch("parity.reader", return_value=b"original"),
+                  patch("parity.subprocess.check_output", return_value=b"{}"),
+                  patch("parity.doctor"), patch("parity.stage", side_effect=replace_reader) as invoke,
+                  redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "SHA-256 mismatch")):
+                run("linux-amd64", "1", archive, root, qualify=True)
+            invoke.assert_called_once()
+            env = invoke.call_args.args[1]
+            self.assertEqual(env["TMPDIR"], env["HOME"])
+            self.assertFalse(Path(env["HOME"]).exists())
+
     def test_failure_after_output_is_fatal(self):
         with redirect_stdout(io.StringIO()) as log, self.assertRaises(subprocess.CalledProcessError) as raised:
             stage([sys.executable, "-c", "print('RUN TestProbe');raise SystemExit(23)"], os.environ, 5)

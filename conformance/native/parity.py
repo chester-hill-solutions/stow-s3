@@ -36,6 +36,12 @@ def stage(command, env, timeout, *, capture=True):
         return output.splitlines() if output else []
 
 
+def confirm_inputs(expected):
+    for path, sha in expected.items():
+        checked(read(path), sha, path)
+        check(os.access(path, os.X_OK), f"not executable: {path}")
+
+
 def run(target, version, archive, directory, work=ROOT, qualify=False):
     check(archive.name == f"stow-{target}.tar.gz", "archive target mismatch")
     candidate = directory / "stow-s3"
@@ -43,32 +49,35 @@ def run(target, version, archive, directory, work=ROOT, qualify=False):
     for tag in PINS:
         folder = directory / tag
         expected[folder / "stow-s3"] = digest(reader(folder, tag, target))
+    confirm_inputs(expected)
     for path, sha in expected.items():
-        checked(read(path), sha, path)
-        check(os.access(path, os.X_OK), f"not executable: {path}")
         print(sha, path, flush=True)
     with tempfile.TemporaryDirectory() as home:
-        env = {**child_env(), "HOME": home, "XDG_CONFIG_HOME": home, "APPDATA": home,
+        env = {**child_env(), "HOME": home, "TMPDIR": home, "XDG_CONFIG_HOME": home, "APPDATA": home,
                "AWS_EC2_METADATA_DISABLED": "true", "AWS_CONFIG_FILE": os.devnull,
                "AWS_SHARED_CREDENTIALS_FILE": os.devnull}
         result = subprocess.check_output([candidate, "doctor", "--json"], env=env, timeout=20)
         doctor(json.loads(result), candidate.resolve(strict=True), target, version)
         stage([work / "scripts/check-native-archive.sh", *expected], env, 1200, capture=False)
+        confirm_inputs(expected)
         if qualify:
             from qualification import REQUIRED, verify_safety
 
             print("Running native safety checks including real five-minute reader expiry", flush=True)
-            env["TMPDIR"] = home
             lines = stage([sys.executable, "-B", ROOT / "conformance/native/qualification.py", candidate],
                           env, 600)
             verify_safety(lines)
-        for path, sha in expected.items():
-            checked(read(path), sha, path)
-        if qualify:
+            confirm_inputs(expected)
             print(f"Accounted for {len(REQUIRED)} required native safety checks")
 
 
+def terminate(signum, frame):
+    # Unwind stage and temporary directory cleanup on runner cancellation.
+    raise SystemExit(128 + signum)
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, terminate)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", choices=TARGETS)
     parser.add_argument("version")
