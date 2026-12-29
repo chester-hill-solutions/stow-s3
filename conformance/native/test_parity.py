@@ -82,7 +82,10 @@ class ParityTests(unittest.TestCase):
             marker.chmod(0o400)
             sdk = base / "packages/stow-s3"
             (sdk / "test").mkdir(parents=True)
-            (sdk / "dist").mkdir()
+            nested = sdk / "dist/sub"
+            nested.mkdir(parents=True)
+            (nested / "index.js").touch()
+            nested.chmod(0o555)
             for name in ("native-archive.ts", "shared-corpus.ts"):
                 (sdk / "test" / name).touch()
             fake = base / "node"
@@ -100,6 +103,7 @@ class ParityTests(unittest.TestCase):
                                         cwd=base, capture_output=True, timeout=10)
                 self.assertEqual(result.returncode, 23 if state == "clean" else 1, result)
                 self.assertEqual(list(runner.iterdir()), [marker])
+                self.assertEqual(nested.stat().st_mode & 0o777, 0o555)
                 self.assertEqual(marker.read_bytes(), b"preexisting")
                 self.assertEqual(marker.stat().st_mode & 0o777, 0o400)
                 if state == "directory":

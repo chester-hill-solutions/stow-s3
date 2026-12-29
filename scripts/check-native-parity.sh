@@ -11,7 +11,12 @@ sdk=packages/stow-s3
   echo "Parity needs a clean SDK checkout" >&2; exit 1;
 }
 work=$(mktemp -d "$RUNNER_TEMP/parity.XXXXXXXX")
-trap 'rm -rf -- "$work"' EXIT
+cleanup() {
+  # cp can preserve read-only directories, even on a partial copy.
+  find "$work" -type d -exec chmod u+w {} +
+  rm -rf -- "$work"
+}
+trap cleanup EXIT
 mkdir -p "$work/$sdk/test" "$work/scripts"
 cp scripts/check-native-archive.sh "$work/scripts/"
 ln -s "$PWD/conformance" "$work/conformance"
