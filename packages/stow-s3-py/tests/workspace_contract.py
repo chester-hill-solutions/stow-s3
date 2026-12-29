@@ -26,6 +26,8 @@ from typing import Any, Callable, Iterator
 # used here: the runner reads declared values through _lookup_declared and never
 # needs to know how a path is resolved.
 from workspace_contract_matchers import (
+    Problem,
+    _describe,
     _check_field,
     _lookup_declared,
     _lookup_field,
@@ -37,18 +39,6 @@ CONTRACT_PATH = Path(__file__).resolve().parents[3] / "conformance" / "workspace
 CAPTURE_PATTERN = re.compile(r"\{\{([A-Za-z0-9_]+)\}\}")
 RETURNS_FILE = "file"
 REGISTRY_A = "a"
-
-
-@dataclass
-class Problem:
-    """One thing a driver did that the contract does not allow."""
-
-    step: str
-    field: str
-    message: str
-
-    def __str__(self) -> str:
-        return f"  {self.step}\n    {self.field} {self.message}"
 
 
 @dataclass
@@ -504,13 +494,3 @@ def _judge_refusal(run: Run, step: dict[str, Any], error: Exception) -> None:
                 message=f"the refusal does not say {wanted!r}.\n{message}",
             )
         )
-
-
-def _describe(error: Exception) -> str:
-    """The child's stderr, which is where the refusal text a step asserts on lives."""
-    stderr = getattr(error, "stderr", None)
-    if isinstance(stderr, bytes):
-        stderr = stderr.decode(errors="replace")
-    if isinstance(stderr, str) and stderr.strip():
-        return f"{error}\n{stderr}"
-    return str(error)

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 from typing import Any
 
 _MISSING = object()
@@ -138,3 +139,25 @@ def _length_of(value: Any) -> int:
 
 def _show(value: Any) -> str:
     return json.dumps(value)
+
+
+@dataclass
+class Problem:
+    """One thing a driver did that the contract does not allow."""
+
+    step: str
+    field: str
+    message: str
+
+    def __str__(self) -> str:
+        return f"  {self.step}\n    {self.field} {self.message}"
+
+
+def _describe(error: Exception) -> str:
+    """The child's stderr, which is where the refusal text a step asserts on lives."""
+    stderr = getattr(error, "stderr", None)
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode(errors="replace")
+    if isinstance(stderr, str) and stderr.strip():
+        return f"{error}\n{stderr}"
+    return str(error)

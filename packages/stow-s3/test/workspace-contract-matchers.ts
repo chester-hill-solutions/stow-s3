@@ -266,3 +266,13 @@ function checkMin(field: string, value: JsonValue, want: ContractExpectation): C
 function substituteExpectation(value: JsonValue, substitute: Substitute): JsonValue {
   return typeof value === "string" ? substitute(value) : value;
 }
+
+export function describe(error: unknown): string {
+  if (error instanceof Error) {
+    // execFile's error carries the child's stderr in its message, and the refusal
+    // text a step asserts on lives there rather than on the error's own message.
+    const stderr = (error as { stderr?: string }).stderr ?? "";
+    return stderr.trim() === "" ? error.message : `${error.message}\n${stderr}`;
+  }
+  return String(error);
+}
