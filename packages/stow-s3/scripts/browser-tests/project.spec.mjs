@@ -1,4 +1,5 @@
-import { test, expect } from "@playwright/test";
+import { rm } from "node:fs/promises";
+import { chromium, test, expect } from "@playwright/test";
 
 async function modules(page) {
   await page.goto("/test/harness.html");
@@ -52,6 +53,64 @@ test("project revisions share assets, replace only overlapping chunks, and reope
   expect(result.beforeReads).toBe(0);
   expect(result.undone).toEqual([1]);
   expect(result.original).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+});
+
+test("collection preserves every revision and shared asset across a cold Chromium relaunch", async ({ baseURL }, testInfo) => {
+  const profile = testInfo.outputPath("profile");
+  const documents = [[0, 1, 2, 3, 4], [0, 1, 2, 3, 255], [5, 6, 7, 8, 9]];
+  const asset = [255, 0, 128, 64, 32, 16, 8, 4, 2];
+  async function launch(input) {
+    const context = await chromium.launchPersistentContext(profile, { baseURL, headless: true });
+    try {
+      const page = await context.newPage();
+      await modules(page);
+      return await page.evaluate(async (seed) => {
+        const { IndexedDbContentAdapter, ContentStore, BrowserProject } = window.projectTest;
+        const adapter = new IndexedDbContentAdapter({ databaseName: "cold-reopen" });
+        await adapter.open("projects");
+        const store = new ContentStore(adapter, { chunkBytes: 4, cacheBytes: 0 });
+        const project = await BrowserProject.open(store, { projectId: "design", maxVersions: 3 });
+        try {
+          if (seed) {
+            for (const [index, document] of seed.documents.entries()) {
+              const changes = [{ type: "put", key: "document", data: new Uint8Array(document) }];
+              if (index === 0) changes.push({ type: "put", key: "asset", data: new Uint8Array(seed.asset) });
+              await project.commit(changes);
+            }
+            const orphan = await store.stage(new Uint8Array([91, 92, 93]));
+            const hash = orphan.content.chunks[0].hash;
+            await adapter.releaseStage(orphan.stageId);
+            const before = await adapter.getChunk(hash);
+            await adapter.collect();
+            return { before: before && [...before], after: await adapter.getChunk(hash), versions: (await project.status()).versions };
+          }
+          const { versions } = await project.status();
+          const files = [];
+          for (const { id } of versions) {
+            await project.checkout(id);
+            files.push({ document: [...(await project.read("document"))], asset: [...(await project.read("asset"))] });
+          }
+          return { versions, files };
+        } finally {
+          await project.close();
+          await adapter.close();
+        }
+      }, input);
+    } finally {
+      await context.close();
+    }
+  }
+
+  try {
+    const collected = await launch({ documents, asset });
+    expect(collected.before).toEqual([91, 92, 93]);
+    expect(collected.after).toBeNull();
+    const reopened = await launch();
+    expect(reopened.versions).toEqual(collected.versions);
+    expect(reopened.files).toEqual(documents.map(document => ({ document, asset })));
+  } finally {
+    await rm(profile, { recursive: true, force: true });
+  }
 });
 
 test("project commit failure preserves its complete prior revision", async ({ page }) => {
