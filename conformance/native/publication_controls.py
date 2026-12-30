@@ -20,7 +20,7 @@ OTHER = "b" * 32
 
 
 def raw(client, query, method="POST", *, body=b"", unsigned=False, presign=False,
-        no_auth=False, extra=None, key=KEY, bucket="bucket", lose=False):
+        no_auth=False, extra=None, key=KEY, bucket="bucket", lose=False, capture=False):
     url = f"{client.meta.endpoint_url.rstrip('/')}/{bucket}/{key}?{query}"
     headers = {"x-amz-content-sha256": "UNSIGNED-PAYLOAD" if unsigned else sha256(body).hexdigest()}
     req = AWSRequest(method=method, url=url, data=body, headers={**headers, **(extra or {})})
@@ -32,6 +32,8 @@ def raw(client, query, method="POST", *, body=b"", unsigned=False, presign=False
     try:
         conn.request(method, parsed.path + "?" + parsed.query, body=body, headers=dict(req.headers))
         with conn.getresponse() as response:
+            if capture:
+                return response.status, response.read()
             if not lose:
                 response.read()
             return response.status
