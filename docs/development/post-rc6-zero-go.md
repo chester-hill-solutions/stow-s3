@@ -616,6 +616,36 @@ bridge. Go error types, cgo handle lifetime and Go-specific structural checks
 retire with their implementation. Keep the coverage floors, platform and
 provider gates, four-target release comparison and #239 hold independent.
 
+### M28: Go embedding boundary at `7c64f0a3`
+
+No remaining Go subsystem is cleared for outright deletion. The [API inventory](../api/inventory.json)
+lists 242 Go symbols. The tracked tree has 73 direct `pkg/stow` importers:
+63 package tests, eight mixed conformance files and two examples. No shipping
+executable or Go tool imports it directly. The API generator reads its source
+(`tools/api-reference/main.go:265`). The local receipt `@blob:m28-embedding`
+lists individual sites, including same-package tests and persistence imports.
+These counts cannot establish whether other projects use the API.
+
+| Dependency | Decision before removal |
+| --- | --- |
+| FUSE and guarded saves | Have the owner apply and verify the [compatibility pin](#consumer-bridge) or qualify a replacement. Use the MCP evidence below for the object subset. Keep holds, shared capacity, revisions and error mapping open. |
+| [Aboiteau](../design/aboiteau-native-consumer.md) | Keep registered Workspace prepare/resume, serve and readiness, plus separate R2 recovery. Its documented path requires neither Go embedding nor FUSE. Same-file and cold-recovery acceptance remains with the consumer. |
+| Adapters, callbacks and Git | No downstream caller identified. Keep directory adapter conformance, per-decision policy and Git prepare/restore until replaced or explicitly discontinued. Native prepare refuses nonempty repositories (`blood_registry_admission_test.go:144–186`). |
+| Mixed fixtures and examples | Retain Go/native journal replay, locks, registry admission, cleanup, portable and historical checkpoint checks. Keep the site-linked memory recipe until its public example is replaced or withdrawn. |
+
+**Proposed next cut: storage dogfood** (`.github/workflows/ci.yml:201`).
+It is the only example exercising durable guarded saves. Reuse
+`conformance/native/guarded.py` and the Go replay and publication tests.
+First preserve the two one-entry pages, independent verification output,
+replay after a later write and metadata after index repair and reopen.
+`pkg/stow/workspace_publication_test.go:14` checks committed bytes and usage
+but stops at cleanup. Keep the CI caller until those assertions and the
+standalone report have a replacement or explicit disposition. Removing
+`examples/storage-dogfood/main.go` would save 199 Go lines gross; allow
+roughly 20–50 lines for focused checks if existing fixtures suffice. Review
+the 132-statement coverage entry separately. No API or gate removal follows
+from this inventory.
+
 ### What a consumer can rely on so far
 
 | Need | Demonstrated on disposable data | Remaining gap |
@@ -696,6 +726,6 @@ MinIO, first-write coverage, smoke checks and historical notes are unchanged.
   code has appropriate regression checks. Blood 0.0.26 `test --help` lists
   no statement coverage mode. Passing scenario counts cannot establish the
   current covered-statement floor.
-- Complete the adapter and consumer inventory, recovery and quota checks,
+- Complete downstream consumer decisions, recovery and quota checks,
   remaining consumer migrations, provider harness and remaining packaging
   changes. Require explicit approval before retiring any API or gate.
