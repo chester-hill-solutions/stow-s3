@@ -73,6 +73,7 @@ export const DOCS = [
   "docs/guides/run-through.md",
   "docs/guides/outbox.md",
   "examples/opencode/README.md",
+  "docs/development/blood-offline-sync.md",
   "docs/development/opencode-pilot-instructions.md",
 ];
 
@@ -110,7 +111,7 @@ export function commandSurface(binary) {
   const topLevel = run(binary, ["--help"]);
   const usage = topLevel.match(/commands:\n([\s\S]*?)(?:\n\n|$)/);
   if (!usage) throw new Error(`could not read the command list from ${BINARY} --help`);
-  for (const match of usage[1].matchAll(/^\s{2}([a-z][a-z0-9-]*)\s{2,}/gm)) commands.add(match[1]);
+  for (const match of usage[1].matchAll(/^  ([a-z][a-z0-9-]*)[ \t]+/gm)) commands.add(match[1]);
 
   const workspaceHelp = run(binary, ["workspace", "--help"]);
   const verbLine = workspaceHelp.match(/usage: stow-s3 workspace <([^>]+)>/);
