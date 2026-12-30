@@ -1,0 +1,147 @@
+namespace fieldbook;
+
+priv const ID: str = "0123456789abcdef0123456789abcdef"
+
+priv fn request(action: str, revision: str, destination: str) -> Option<http.Request> needs { std.sys.Clock } {
+    let cfg = stow_blood.UpstreamConfig.disabled()
+    cfg.endpoint = "https://localhost"
+    cfg.access_key = "reader"
+    cfg.secret_key = "app-secret"
+    let query: Vec<(str, str)> = []
+    let method = http.Method.Get
+    let key = "draft"
+    let body = ""
+    if action == "too-large" {
+        method = .Put
+        for _ in 0..65 { body.push("X") }
+    } else if action == "save-B" || action == "save-C" {
+        method = .Put
+        body = if action == "save-B" { "B" } else { "C" }
+    } else if action == "fill-large" { key = "large" }
+    else if action == "fill-map" || action == "read-map" { key = "map.bin" }
+    else if action == "fill-legend" || action == "read-legend" { key = "legend.bin" }
+    else if action == "working" || action == "publication" {
+        method = .Post
+        query.push(("stow-revision", "status"))
+        query.push(("revision", revision.clone()))
+        if action == "publication" {
+            query.push(("id", ID))
+            query.push(("destination", destination.clone()))
+        }
+    } else if action == "select" || action == "send" || action == "denied" || action == "changed" || action == "no-consent" {
+        method = .Post
+        query.push(("stow-publish", if action == "select" { "select" } else { "send" }))
+        query.push(("id", ID))
+        if action == "select" {
+            query.push(("revision", revision.clone()))
+            query.push(("destination", destination.clone()))
+        }
+    } else if action != "online" && action != "current" { return .None }
+    let spec = stow_blood.sign_upstream_request(cfg, method, "bucket", key, query, std.bytes.of_str(body))
+    // Sign canonical sorted pairs; send the required M39/M40 wire order.
+    let target = "/bucket/${key}"
+    for i in 0..query.len() {
+        target.push(if i == 0 { "?" } else { "&" })
+        target.push("${query[i].0}=${query[i].1}")
+    }
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("${http.method_name(method)} ${target} HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${body.len()}\r\n")
+    for h in spec.headers {
+        if action != "denied" || h.0 != "Authorization" { rx.push_str("${h.0}: ${h.1}\r\n") }
+    }
+    rx.push_str("\r\n")
+    rx.push_str(body)
+    let scan: u64 = 0
+    match http.next_request(rx.view_of(), mut scan, 4096) {
+        .Whole { req: wire } => .Some(http.Request.from_wire(wire, move rx)),
+        _ => .None,
+    }
+}
+
+priv fn run(args: Vec<str>, offline: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, http.Client } {
+    let action = args[3]
+    let upstream = stow_blood.UpstreamConfig.disabled()
+    upstream.endpoint = args[1].clone()
+    upstream.access_key = if action == "changed" { "different" } else { "origin" }
+    upstream.secret_key = "synthetic"
+    upstream.bucket_filter = "bucket"
+    // Only literal loopback ports from the synthetic test harness are accepted.
+    let prefix = "http://127.0.0.1:"
+    if !upstream.endpoint.starts_with(prefix) || stow_blood.upstream_config_error(upstream) != "" { return 2 }
+    let port = upstream.endpoint[prefix.len()..]
+    let number = std.num.parse_u64(port) ?? return 2
+    if number == 0 || number > 65535 || port != "${number}" { return 2 }
+    let route: Vec<str> = ["stow-s3-v1", upstream.endpoint.clone(), "us-east-1", "bucket", "path", "origin"]
+    let digest = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(std.json.encode(route))))
+    if args[2] != digest { return 2 }
+    // One operation at a time. Budget for a full cold GET before dispatch.
+    if http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES > 8_388_608 { return 2 }
+    if args.len() == 5 && args[4].len() != 32 { return 2 }
+    let revision = if args.len() == 5 { args[4].clone() } else { "" }
+    for i in 0..revision.len() {
+        let b = revision.byte(i)
+        if !(b >= 48 && b <= 57 || b >= 97 && b <= 102) { return 2 }
+    }
+    let .Some(req) = request(action, revision, args[2]) else { return 9 }
+    let data = "${args[0]}/data"
+    let cache = "${args[0]}/cache"
+    let fd = stow_blood.lock_dir(data)
+    if fd < 0 { return 3 }
+    defer stow_blood.unlock_dir(fd)
+    let cache_fd = stow_blood.lock_dir(cache)
+    if cache_fd < 0 { return 4 }
+    defer stow_blood.unlock_dir(cache_fd)
+    let .Ok(store) = stow_blood.Store.open_filesystem(data) else { return 5 }
+    let .Ok(false) = store.over_quota(stow_blood.new_quota_usage(), 4096, 4) else { return 5 }
+    let .Ok(rt) = stow_blood.RunthroughRuntime.open(upstream, cache, 4096, 2, 0, offline, false) else { return 7 }
+    // This dedicated pair never creates ordinary propagation intents.
+    if !rt.outbox.is_empty() { return 8 }
+    if action != "changed" && rt.outbox_destination != "" && rt.outbox_destination != digest { return 8 }
+    if action == "fill-map" && store.create_bucket("bucket").is_err() { return 6 }
+    let state = stow_blood.Store.shared(move store)
+    defer std.sync.Shared.release_mutex<stow_blood.StoreState>(move state)
+    // Two negative controls grant consent while withholding other requirements.
+    rt.allow_live_writes = action == "send" || action == "denied" || action == "changed"
+    let runtime = std.sync.Shared.new_mutex<stow_blood.RunthroughRuntime>(move rt)
+    defer std.sync.Shared.release_mutex<stow_blood.RunthroughRuntime>(move runtime)
+    let config = stow_blood.StowAppConfig.default()
+    config.mode = "run-through"
+    config.trust_loopback_admin = false
+    config.max_request_bytes = 64
+    config.max_bytes = 4096
+    config.max_objects = 4
+    let creds = stow_blood.Credentials { access_key: "reader", secret_key: "app-secret", signing_region: "us-east-1" }
+    let resp = stow_blood.handle_stow_http(state, creds, config, runtime, mut req)
+    let rev = ""
+    let header = "x-stow-revision: "
+    for h in resp.headers.lines() {
+        if h.starts_with(header) { rev = h[header.len()..].trim().clone() }
+    }
+    let text = match resp.body {
+        .Bytes(bytes) => {
+            if bytes.len() > 4096 { return 12 }
+            std.text.from_utf8(bytes) ?? return 10
+        },
+        .Text(value) => {
+            if value.len() > 4096 { return 12 }
+            value.clone()
+        },
+        .Empty => "",
+        _ => return 11,
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str("${resp.status}|${rev}|${text}\n")) ?? return 13
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 4 || args.len() > 5 { return 2 }
+        let action = args[3]
+        if action == "too-large" || action.starts_with("read-") || action.starts_with("save-") || action == "working" || action == "publication" || action == "current" {
+            provide { http.Client.Stub(http.ClientStubConfig.empty()) } { run(args, true) }
+        } else {
+            provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), std.tasks.PoolTasks } { run(args, false) }
+        }
+    }
+}
