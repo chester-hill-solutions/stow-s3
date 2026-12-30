@@ -27,8 +27,7 @@ priv fn verified(store: stow_blood.Store, meta: stow_blood.ObjectMeta) -> Result
     .Ok(move bytes)
 }
 
-priv fn keep(mut store: stow_blood.Store, key: str, id: str, response: http.Response) -> Result<str, stow_blood.StoreError>
-    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+priv fn verified_cache(key: str, response: http.Response) -> Result<Vec<u8>, stow_blood.StoreError> {
     let (size, digest) = expected(key)?
     if response.status != 200 || response.content_type != TYPE { return .Err(refusal("Unverified")) }
     let .Bytes(data) = response.body else { return .Err(refusal("Unverified")) }
@@ -48,6 +47,14 @@ priv fn keep(mut store: stow_blood.Store, key: str, id: str, response: http.Resp
         }
     }
     if !metadata || !checksum || data.len() != size { return .Err(refusal("Unverified")) }
+    let _ = stow_blood.resolve_put_checksum(false, "SHA256", digest, data)?
+    .Ok(data.clone())
+}
+
+priv fn keep(mut store: stow_blood.Store, key: str, id: str, response: http.Response) -> Result<str, stow_blood.StoreError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let data = verified_cache(key, response)?
+    let (size, digest) = expected(key)?
     let opts = stow_blood.PutOptions.default()
     opts.content_type = TYPE
     opts.metadata = [stow_blood.MetaPair { key: "edition", value: "atlas-1" }]
@@ -77,11 +84,21 @@ priv fn resolve(store: stow_blood.Store, key: str, id: str) -> Result<str, stow_
     .Ok("${meta.version_id}\n")
 }
 
+priv fn labeled(source: str, bytes: Vec<u8>) -> Result<str, stow_blood.StoreError> {
+    let text = std.text.from_utf8(bytes) ?? return .Err(refusal("Unverified"))
+    .Ok("${source}|${text}\n")
+}
+
 priv fn retained(args: Vec<str>, response: http.Response) -> Result<str, stow_blood.StoreError>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let catalog = args.len() == 6
+    if catalog && args[4] == "cache" {
+        return labeled("cache", verified_cache(args[5], response)?)
+    }
     let path = "${args[0]}/kept"
     let dir = std.sys.Fs.lstat(path) ?? return .Err(refusal("PrivateDirectoryRequired"))
     if !(dir.kind is .Dir) || dir.mode & 0o077 != 0 { return .Err(refusal("PrivateDirectoryRequired")) }
+    if catalog && !ready(path) { return .Err(refusal("MissingState")) }
     let lock = stow_blood.lock_dir(path)
     if lock < 0 { return .Err(refusal("Busy")) }
     defer stow_blood.unlock_dir(lock)
@@ -97,6 +114,11 @@ priv fn retained(args: Vec<str>, response: http.Response) -> Result<str, stow_bl
         return .Ok("ready\n")
     }
     if store.over_quota(stow_blood.new_quota_usage(), LIMIT, 1)? { return .Err(refusal("OverBudget")) }
+    if catalog {
+        let meta = store.head_object("bucket", args[5])?
+        if meta.key != args[5] { return .Err(refusal("Unverified")) }
+        return labeled("retained", verified(store, meta)?)
+    }
     if args.len() == 5 {
         let key = if args[3] == "keep-map" { "map.bin" } else { "legend.bin" }
         return keep(mut store, key, args[4], response)

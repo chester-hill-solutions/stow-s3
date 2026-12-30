@@ -58,6 +58,33 @@ priv fn request(action: str, revision: str, destination: str) -> Option<http.Req
     }
 }
 
+// Catalog reads require existing Fieldbook stores, never initialization or recovery.
+priv fn ready(path: str) -> bool needs { std.sys.Fs } {
+    let dir = std.sys.Fs.lstat(path) ?? return false
+    if !(dir.kind is .Dir) { return false }
+    for file in ["state.json", "buckets", ".stow-owner"] {
+        let entry = std.sys.Fs.lstat("${path}/${file}") ?? return false
+        if !(entry.kind is .File) { return false }
+    }
+    for file in [".save-pending.json", "parts/.stow-publication"] {
+        let .Ok(false) = stow_blood.store_entry_exists("${path}/${file}") else { return false }
+    }
+    true
+}
+
+// An offline GET can initialize missing provenance. Require this fixture's
+// earlier positive observation, even when its cached bytes have been evicted.
+priv fn observed(rt: stow_blood.RunthroughRuntime, key: str) -> bool {
+    let identity = std.bytes.Bytes.new()
+    identity.push_str("bucket")
+    identity.push_byte(0u8)
+    identity.push_str(key)
+    for (name, etag, absent, unknown) in rt.provenance {
+        if std.bytes.eq(identity.view_of(), name) { return !absent && !unknown && etag != "" }
+    }
+    false
+}
+
 priv fn run(args: Vec<str>, offline: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, http.Client } {
     let action = args[3]
     let upstream = stow_blood.UpstreamConfig.disabled()
@@ -76,13 +103,16 @@ priv fn run(args: Vec<str>, offline: bool) -> u8 needs { std.sys.Fs, std.sys.Clo
     if args[2] != digest { return 2 }
     // One operation at a time. Budget for a full cold GET before dispatch.
     if http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES > 8_388_608 { return 2 }
+    let catalog = action == "catalog"
+    if catalog && (args.len() != 6 || (args[4] != "cache" && args[4] != "retained") || expected(args[5]).is_err()) { return 2 }
     if args.len() == 5 && args[4].len() != 32 { return 2 }
     let revision = if args.len() == 5 { args[4].clone() } else { "" }
     for i in 0..revision.len() {
         let b = revision.byte(i)
         if !(b >= 48 && b <= 57 || b >= 97 && b <= 102) { return 2 }
     }
-    let .Some(req) = request(action, revision, args[2]) else { return 9 }
+    let op = if !catalog { action.clone() } else if args[5] == "map.bin" { "read-map" } else { "read-legend" }
+    let .Some(req) = request(op, revision, args[2]) else { return 9 }
     let data = "${args[0]}/data"
     let cache = "${args[0]}/cache"
     let fd = stow_blood.lock_dir(data)
@@ -91,12 +121,24 @@ priv fn run(args: Vec<str>, offline: bool) -> u8 needs { std.sys.Fs, std.sys.Clo
     let cache_fd = stow_blood.lock_dir(cache)
     if cache_fd < 0 { return 4 }
     defer stow_blood.unlock_dir(cache_fd)
+    if catalog && (!ready(data) || !ready(cache)) { return 5 }
     let .Ok(store) = stow_blood.Store.open_filesystem(data) else { return 5 }
     let .Ok(false) = store.over_quota(stow_blood.new_quota_usage(), 4096, 4) else { return 5 }
+    if catalog {
+        let .Err(missing) = store.head_object("bucket", args[5]) else { return 5 }
+        if missing.code != "ObjectNotFound" { return 5 }
+        // Runtime open reconciles its limits. Refuse excess before it can evict.
+        let .Ok(existing) = stow_blood.Store.open_filesystem(cache) else { return 7 }
+        let .Ok(false) = existing.over_quota(stow_blood.new_quota_usage(), 4096, 2) else { return 7 }
+    }
     let .Ok(rt) = stow_blood.RunthroughRuntime.open(upstream, cache, 4096, if action == "pressure" { 1 } else { 2 }, 0, offline, false) else { return 7 }
     // This dedicated pair never creates ordinary propagation intents.
     if !rt.outbox.is_empty() { return 8 }
     if action != "changed" && rt.outbox_destination != "" && rt.outbox_destination != digest { return 8 }
+    if catalog {
+        if rt.outbox_destination != digest || !observed(rt, args[5]) { return 8 }
+        if args[4] == "retained" { return report_kept(args, http.Response.empty(400)) }
+    }
     if action == "fill-map" && store.create_bucket("bucket").is_err() { return 6 }
     let state = stow_blood.Store.shared(move store)
     defer std.sync.Shared.release_mutex<stow_blood.StoreState>(move state)
@@ -112,7 +154,7 @@ priv fn run(args: Vec<str>, offline: bool) -> u8 needs { std.sys.Fs, std.sys.Clo
     config.max_objects = 4
     let creds = stow_blood.Credentials { access_key: "reader", secret_key: "app-secret", signing_region: "us-east-1" }
     let resp = stow_blood.handle_stow_http(state, creds, config, runtime, mut req)
-    if action == "keep-map" || action == "keep-legend" {
+    if catalog || action == "keep-map" || action == "keep-legend" {
         return report_kept(args, resp)
     }
     let rev = ""
@@ -144,14 +186,44 @@ pub fn main() -> u8 {
             if args.len() != 2 && args.len() != 4 { return 2 }
             return report_kept(args, http.Response.empty(400))
         }
-        if args.len() < 4 || args.len() > 5 { return 2 }
+        if args.len() < 4 || args.len() > 6 { return 2 }
         let action = args[3]
+        if args.len() == 6 && action != "catalog" { return 2 }
         let keeping = action == "keep-map" || action == "keep-legend"
         if keeping && args.len() != 5 { return 2 }
+        if action == "catalog" {
+            provide { CatalogFiles, http.Client.Stub(http.ClientStubConfig.empty()) } { return run(args, true) }
+        }
         if keeping || action == "pressure" || action == "too-large" || action.starts_with("read-") || action.starts_with("save-") || action == "working" || action == "publication" || action == "current" {
             provide { http.Client.Stub(http.ClientStubConfig.empty()) } { run(args, true) }
         } else {
             provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), std.tasks.PoolTasks } { run(args, false) }
         }
     }
+}
+
+// Store open can otherwise bind a legacy snapshot or finish interrupted
+// publication. Permit reads and existing lock files only on this path.
+priv layer CatalogFiles: std.sys.Fs needs { std.sys.Fs } {
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        if !(std.sys.Fs.lstat(path)?.kind is .Dir) { fail std.sys.io(.Denied, "existing directory required") }
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if how is .ReadWriteCreateNoFollow || how is .ReadWriteCreate {
+            if !path.ends_with(".lock") || !(std.sys.Fs.lstat(path)?.kind is .File) {
+                fail std.sys.io(.Denied, "existing lock required")
+            }
+        } else if !(how is .Read || how is .ReadNonBlockNoFollow) {
+            fail std.sys.io(.Denied, "catalog read")
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    fn open_mode_os(_path: std.path.OsPath, _how: std.sys.OpenHow, _mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, "catalog read")
+    }
+    fn link_os(_from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, "catalog read")
+    }
+    fn remove(_path: str) fails { std.sys.IoError } { fail std.sys.io(.Denied, "catalog read") }
+    ..
 }

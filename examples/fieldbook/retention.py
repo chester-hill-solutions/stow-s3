@@ -16,6 +16,28 @@ def headers(handler, data):
         handler.send_header("x-amz-checksum-sha256", base64.b64encode(digest).decode())
 
 
+def catalog(app, root, upstream, endpoint, dest, source, key, expected=None, *, code=None):
+    def files():
+        tree = {}
+        for path in (root, *root.rglob("*")):
+            info = path.lstat()
+            data = os.readlink(path) if path.is_symlink() else path.read_bytes() if path.is_file() else None
+            tree[path] = info.st_ino, info.st_mode, info.st_mtime_ns, data
+        return tree
+
+    before = files()
+    result = subprocess.run([app, root, endpoint, dest, "catalog", source, key],
+                            capture_output=True, timeout=15)
+    assert not upstream.calls and files() == before, (source, key, upstream.calls)
+    if expected is None:
+        assert result.returncode > 0 and not result.stdout, result
+        if code is not None:
+            assert result.returncode == code, result
+    else:
+        assert result.returncode == 0 and not result.stderr, result
+        assert result.stdout == f"{source}|{expected}\n".encode(), result
+
+
 def check(app, root, upstream, endpoint, dest, run, b, c):
     kept = root / "kept"
     journal = root / "cache/outbox.json"
@@ -57,6 +79,22 @@ def check(app, root, upstream, endpoint, dest, run, b, c):
         assert evidence["sha256"] == hashlib.sha256(b"B").hexdigest()
         assert before == (journal.read_bytes(), snapshot.read_bytes())
 
+    def read(source, selected=key, expected=None, **options):
+        catalog(app, root, upstream, endpoint, dest, source, selected, expected, **options)
+
+    read("cache", expected="map")
+    read("cache", "legend.bin", "legend")
+    read("retained")
+    read("auto", code=2)
+    read("cache", "notes.bin", code=2)
+    other_endpoint = "http://127.0.0.1:1"
+    route = ["stow-s3-v1", other_endpoint, "us-east-1", "bucket", "path", "origin"]
+    other_dest = hashlib.sha256(json.dumps(route, separators=(",", ":")).encode()).hexdigest()
+    for source in ("cache", "retained"):
+        catalog(app, root, upstream, endpoint, "0" * 64, source, key, code=2)
+        catalog(app, root, upstream, other_endpoint, other_dest, source, key, code=8)
+    print("PASS signed catalog GET before retention; unknown source, key and route refused")
+
     invoke("inspect", error="PrivateDirectoryRequired")
     assert not kept.exists()
     kept.mkdir(mode=0o700)
@@ -72,6 +110,70 @@ def check(app, root, upstream, endpoint, dest, run, b, c):
     assert len(old) == 32 and old == invoke("keep-map", first)
     original = inspect()
     assert original["version_id"] == old
+    read("retained", expected="map")
+    read("retained", "legend.bin")
+    for folder, code in (("data", 3), ("cache", 4), ("kept", 1)):
+        with (root / folder / ".stow.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            read("retained", code=code)
+            read("cache", expected="map" if folder == "kept" else None, code=code)
+
+    # A valid private copy cannot turn damaged cache bytes into a successful GET.
+    body_name = hashlib.sha256(b"bucket|map.bin").hexdigest()
+    cached = root / "cache/bodies" / body_name
+    saved = cached.rename(root / "saved")
+    try:
+        cached.write_bytes(b"bad")
+        read("cache", code=1)
+    finally:
+        saved.replace(cached)
+    read("cache", expected="map")
+
+    # Exercise the ordinary outbox refusal, independently of the pending publication.
+    try:
+        journal.write_text(json.dumps({"entries": [{"id": "outbox-1", "operation": "delete",
+                                                    "bucket": "bucket", "key": key}]}))
+        for source in ("cache", "retained"):
+            read(source, code=8)
+        journal.write_bytes(b"damaged")
+        for source in ("cache", "retained"):
+            read(source, code=7)
+    finally:
+        journal.write_bytes(before[0])
+
+    # A catalog read must not bind a legacy snapshot, create a lock, or
+    # initialize missing evidence, even with verified retained bytes available.
+    try:
+        legacy = json.loads(before[1])
+        legacy["store_id"] = ""
+        snapshot.write_text(json.dumps(legacy, separators=(",", ":")))
+        read("cache")
+        read("retained")
+    finally:
+        snapshot.write_bytes(before[1])
+    for path in (journal, root / "cache/outbox.json.lock", root / "cache/state.json"):
+        saved = path.rename(root / "missing")
+        try:
+            read("cache")
+            read("retained")
+        finally:
+            saved.rename(path)
+
+    # Give the working store a valid local override under the catalog key.
+    local = json.loads(before[1])
+    local["buckets"][0]["objects"][0]["meta"]["key"] = key
+    bodies = root / "data/bodies"
+    draft = bodies / hashlib.sha256(b"bucket|draft").hexdigest()
+    override = draft.rename(bodies / body_name)
+    try:
+        snapshot.write_text(json.dumps(local, separators=(",", ":")))
+        assert run("read-map") == (c, "C")
+        for source in ("cache", "retained"):
+            read(source, code=5)
+    finally:
+        override.rename(draft)
+        snapshot.write_bytes(before[1])
+    print("PASS catalog contention, pending delete, damaged journal and local override refusal")
     invoke("keep-map", second, error="SaveConflict")
     invoke("keep-legend", first, error="SaveRequestConflict")
     invoke("keep-legend", other, error="Full")
@@ -91,6 +193,7 @@ def check(app, root, upstream, endpoint, dest, run, b, c):
     assert new != old and inspect()["etag"] == original["etag"]
     invoke("release", key, old, error="Stale")
     invoke("read", key, old, error="Stale")
+    read("retained", expected="map")
     invoke("resolve", key, first, error="Stale")
     assert invoke("read", key, new) == "map"
     unchanged()
@@ -98,6 +201,9 @@ def check(app, root, upstream, endpoint, dest, run, b, c):
 
     assert run("read-legend")[1] == "legend"
     assert run("pressure")[1] == "legend"
+    assert "<Code>NoSuchKey</Code>" in run("read-map", code=404)[1]
+    read("cache", code=1)
+    read("retained", expected="map")
     run("read-map", code=404)
     assert invoke("read", key, new) == "map"
     # Recovery and inspection need neither live directory lock.
@@ -112,12 +218,13 @@ def check(app, root, upstream, endpoint, dest, run, b, c):
     unchanged()
     print("PASS cached map evicted; verified private map survives offline")
 
-    path = kept / "bodies" / hashlib.sha256(b"bucket|map.bin").hexdigest()
+    path = kept / "bodies" / body_name
     saved = path.rename(root / "saved")
     try:
         for damage in ("missing", "substituted"):
             if damage == "substituted":
                 path.write_bytes(b"bad")
+            read("retained", code=1)
             invoke("inspect", error="*")
             invoke("read", key, new, error="*")
             invoke("resolve", key, second, error="*")
@@ -136,6 +243,7 @@ def check(app, root, upstream, endpoint, dest, run, b, c):
         invoke("release", key, new, error="MissingState")
         assert not state.exists()
         state.write_bytes(original_state.read_bytes().replace(b"atlas-1", b"atlas-2"))
+        read("retained", code=1)
         invoke("inspect", error="*")
         invoke("release", key, new, error="*")
     finally:
@@ -143,7 +251,11 @@ def check(app, root, upstream, endpoint, dest, run, b, c):
     assert invoke("release", key, new) == "released"
     assert invoke("inspect") == "empty"
     run("read-map", code=404)
+    read("retained", code=1)
+    read("cache", code=1)
     last = invoke("keep-legend", other)
+    read("retained", "legend.bin", "legend")
+    read("retained", code=1)
     assert invoke("read", "legend.bin", last) == "legend"
     assert invoke("release", "legend.bin", last) == "released"
     unchanged()
@@ -158,6 +270,7 @@ def reject(app, root, upstream, endpoint, dest, run):
     if upstream.fault == "checksum":
         assert "checksum mismatch" in body
     upstream.calls.clear()
+    catalog(app, root, upstream, endpoint, dest, "cache", "map.bin")
     result = subprocess.run([app, root, endpoint, dest, "keep-map", "a"*32], capture_output=True, timeout=15)
     assert result.returncode == 1 and not result.stdout and not upstream.calls, result
     empty = subprocess.check_output([app, root, "inspect"], timeout=15)
