@@ -6,7 +6,7 @@ The [planning index](planning-index.md) records document dispositions, not anoth
 Older plans retain design rationale, anchors and dated receipts; their checklists,
 assignments and “next” instructions no longer schedule work.
 
-**M38 native retry safety passed locally on the Go-free branch. W21 remains open.**
+**M39 explicit publication is in design review. M38 passed locally. W21 remains open.**
 Follow the [post-RC6 actions](#post-rc6-actions) on `post-rc6/zero-go`.
 They set the order for this branch. The earlier RC5 repair assignments and
 Y8 measurements below are historical context. W21 remains the adoption track.
@@ -399,6 +399,7 @@ Performance and release qualification remain separate.
 | M35 | Clients + product · W04/W19/W20 | **Accepted locally.** [Existing workflows](blood-offline-sync.md) have limits. Publishing only one chosen revision requires a separate opt-in capability. |
 | M36 | Embedding + consumer owner · W02/W03/W21 | **Verified locally.** [Pantry](post-rc6-zero-go.md#m36-pantry-shopping-lists) uses the direct Blood Store. External adoption remains open. |
 | M38 | Sync + recovery · W02–W04/W20 | **Verified locally.** Bind native recovery to a destination and stop ambiguous resends. [Compatibility decision](#m38-keep-retries-on-the-original-destination). |
+| M39 | Storage + sync · W02–W04/W19/W20 | [Publish one selected offline revision](#m39-publish-one-selected-offline-revision) while later edits remain local. |
 
 The engineering manager accepts each milestone against the exact commit and
 records the test inputs, expected and actual outcomes, failures and reviewer.
@@ -644,6 +645,36 @@ and pairing corrections. Evidence: `@blob:m38-linux`, `@blob:m38-darwin`,
 `@blob:m38-help` and `@blob:m38-review`. Browser behavior is unchanged.
 [Public guide corrections](blood-offline-sync.md#qualification-and-release-notes)
 and live provider qualification remain open before release.
+
+#### M39: publish one selected offline revision
+
+**Acceptance test.** The application saves B locally while disconnected.
+It names that revision in a separate publication request, then saves C
+locally before delivery. Close and reopen. Verify B at the destination
+and C in the working store, including exact bytes and metadata. Repeat
+with a lost success reply and with a competing writer. Inspect the actual
+requests. There must be no transmission of C, unconditional retry, fallback
+to another destination or automatic publication on reconnect.
+
+Apply the [M35 requirements](blood-offline-sync.md#requirements-for-strict-publication)
+and [M38 destination checks](#m38-keep-retries-on-the-original-destination).
+Prove the caller can obtain the selection identity through supported calls.
+Refuse a stale selection, including identical bytes under a new generation.
+After durable selection, a newer local generation must leave the selected
+payload intact. A matching receipt for B says nothing about delivery of C.
+
+- Bind the operation to the selected generation, exact key, verified payload,
+  metadata, original destination and remote condition. A different meaning
+  under the same request ID must conflict. A lookup must never send.
+- Verify scope, fresh authorization and separate live-write consent before
+  every send. Missing authority, damaged evidence, a changed destination
+  or an unsupported condition must stop the operation.
+- Check the storage limit, a refused reservation, restart, cancellation,
+  expiry and reclamation. Distinguish interruption before dispatch from a
+  possible remote effect. Preserve the original edit or a recoverable copy
+  on conflict. Missing evidence cannot establish failure.
+- Keep ordinary offline writes local. Test existing callers and old readers
+  and document recovery and rollback before accepting new persistent state.
 
 #### Independent decisions
 
