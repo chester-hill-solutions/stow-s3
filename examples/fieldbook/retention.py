@@ -16,7 +16,7 @@ def headers(handler, data):
         handler.send_header("x-amz-checksum-sha256", base64.b64encode(digest).decode())
 
 
-def catalog(app, root, upstream, endpoint, dest, source, key, expected=None, *, code=None):
+def offline(app, root, upstream, endpoint, dest, *args):
     def files():
         tree = {}
         for path in (root, *root.rglob("*")):
@@ -26,9 +26,14 @@ def catalog(app, root, upstream, endpoint, dest, source, key, expected=None, *, 
         return tree
 
     before = files()
-    result = subprocess.run([app, root, endpoint, dest, "catalog", source, key],
+    result = subprocess.run([app, root, endpoint, dest, *args],
                             capture_output=True, timeout=15)
-    assert not upstream.calls and files() == before, (source, key, upstream.calls)
+    assert not upstream.calls and files() == before, (args, upstream.calls)
+    return result
+
+
+def catalog(app, root, upstream, endpoint, dest, source, key, expected=None, *, code=None):
+    result = offline(app, root, upstream, endpoint, dest, "catalog", source, key)
     if expected is None:
         assert result.returncode > 0 and not result.stdout, result
         if code is not None:
@@ -82,6 +87,23 @@ def check(app, root, upstream, endpoint, dest, run, b, c):
     def read(source, selected=key, expected=None, **options):
         catalog(app, root, upstream, endpoint, dest, source, selected, expected, **options)
 
+    both = ("verified", "verified")
+    blocked = ("unchecked", "unchecked")
+
+    def check_set(*sources, outcomes=both, route=(endpoint, dest), code=None):
+        result = offline(app, root, upstream, *route, "readiness", *sources)
+        selected = [s if s in ("cache", "retained") else "invalid" for s in sources]
+        selected.extend(["missing"] * (2 - len(selected)))
+        items = [{"key": name, "source": source, "outcome": outcome}
+                 for name, source, outcome in zip((key, "legend.bin"), selected, outcomes)]
+        assert result.returncode == (int(outcomes != both) if code is None else code), result
+        assert not result.stderr and result.stdout.count(b"\n") == 1 and result.stdout.endswith(b"\n"), result
+        assert json.loads(result.stdout) == {"ready": outcomes == both, "items": items}, result
+
+    check_set("cache", "cache")
+    for invalid in ((), ("cache",), ("auto", "cache"), ("cache", "map.bin"), ("cache", "cache", "extra")):
+        check_set(*invalid, outcomes=blocked, code=2)
+    check_set("retained", "cache", outcomes=blocked, code=6)
     read("cache", expected="map")
     read("cache", "legend.bin", "legend")
     read("retained")
@@ -90,6 +112,11 @@ def check(app, root, upstream, endpoint, dest, run, b, c):
     other_endpoint = "http://127.0.0.1:1"
     route = ["stow-s3-v1", other_endpoint, "us-east-1", "bucket", "path", "origin"]
     other_dest = hashlib.sha256(json.dumps(route, separators=(",", ":")).encode()).hexdigest()
+    check_set("cache", "cache", route=(endpoint, "0" * 64), outcomes=blocked, code=2)
+    check_set("cache", "cache", route=(other_endpoint, other_dest), outcomes=blocked, code=8)
+    for invalid_endpoint in ("http://invalid", "inspect"):
+        check_set("cache", "cache", route=(invalid_endpoint, dest), outcomes=blocked, code=2)
+    print("PASS readiness: all cache, missing or invalid selections and wrong routes")
     for source in ("cache", "retained"):
         catalog(app, root, upstream, endpoint, "0" * 64, source, key, code=2)
         catalog(app, root, upstream, other_endpoint, other_dest, source, key, code=8)
@@ -112,9 +139,15 @@ def check(app, root, upstream, endpoint, dest, run, b, c):
     assert original["version_id"] == old
     read("retained", expected="map")
     read("retained", "legend.bin")
+    check_set("retained", "cache")
+    check_set("cache", "retained", outcomes=("verified", "unverified"))
+    check_set("retained", "retained", outcomes=("verified", "unverified"))
     for folder, code in (("data", 3), ("cache", 4), ("kept", 1)):
         with (root / folder / ".stow.lock").open("rb") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            check_set("retained", "cache", outcomes=blocked, code=6 if folder == "kept" else code)
+            if folder == "kept":
+                check_set("cache", "cache")
             read("retained", code=code)
             read("cache", expected="map" if folder == "kept" else None, code=code)
 
@@ -124,10 +157,24 @@ def check(app, root, upstream, endpoint, dest, run, b, c):
     saved = cached.rename(root / "saved")
     try:
         cached.write_bytes(b"bad")
+        check_set("cache", "cache", outcomes=("http_500", "verified"))
+        check_set("retained", "cache")
         read("cache", code=1)
     finally:
         saved.replace(cached)
     read("cache", expected="map")
+
+    # Corrupt only the second item's edition, leaving its checksum valid.
+    cache_state = root / "cache/state.json"
+    saved_state = cache_state.read_bytes()
+    try:
+        damaged = json.loads(saved_state)
+        legend, = [obj["meta"] for obj in damaged["buckets"][0]["objects"] if obj["meta"]["key"] == "legend.bin"]
+        legend["metadata"][0]["value"] = "atlas-2"
+        cache_state.write_text(json.dumps(damaged, separators=(",", ":")))
+        check_set("cache", "cache", outcomes=("verified", "unverified"))
+    finally:
+        cache_state.write_bytes(saved_state)
 
     # Exercise the ordinary outbox refusal, independently of the pending publication.
     try:
@@ -135,9 +182,11 @@ def check(app, root, upstream, endpoint, dest, run, b, c):
                                                     "bucket": "bucket", "key": key}]}))
         for source in ("cache", "retained"):
             read(source, code=8)
+            check_set(source, "cache", outcomes=blocked, code=8)
         journal.write_bytes(b"damaged")
         for source in ("cache", "retained"):
             read(source, code=7)
+            check_set(source, "cache", outcomes=blocked, code=7)
     finally:
         journal.write_bytes(before[0])
 
@@ -156,6 +205,10 @@ def check(app, root, upstream, endpoint, dest, run, b, c):
         try:
             read("cache")
             read("retained")
+            if path == journal:
+                check_set("retained", "cache", outcomes=("unobserved", "unobserved"))
+            else:
+                check_set("retained", "cache", outcomes=blocked, code=5 if path.name == "state.json" else 7)
         finally:
             saved.rename(path)
 
@@ -170,6 +223,7 @@ def check(app, root, upstream, endpoint, dest, run, b, c):
         assert run("read-map") == (c, "C")
         for source in ("cache", "retained"):
             read(source, code=5)
+            check_set(source, "cache", outcomes=("local_override", "verified"))
     finally:
         override.rename(draft)
         snapshot.write_bytes(before[1])
@@ -189,12 +243,16 @@ def check(app, root, upstream, endpoint, dest, run, b, c):
     assert invoke("inspect") == "empty"
     invoke("keep-map", first, error="ObjectNotFound")
     assert invoke("inspect") == "empty"
+    legend_version = invoke("keep-legend", "4" * 32)
+    check_set("cache", "retained")
+    assert invoke("release", "legend.bin", legend_version) == "released"
     new = invoke("keep-map", second)
     assert new != old and inspect()["etag"] == original["etag"]
     invoke("release", key, old, error="Stale")
     invoke("read", key, old, error="Stale")
     read("retained", expected="map")
     invoke("resolve", key, first, error="Stale")
+    check_set("retained", "cache")
     assert invoke("read", key, new) == "map"
     unchanged()
     print("PASS guarded keep, full refusal, ownership, lost replies and same-byte stale release")
@@ -202,6 +260,10 @@ def check(app, root, upstream, endpoint, dest, run, b, c):
     assert run("read-legend")[1] == "legend"
     assert run("pressure")[1] == "legend"
     assert "<Code>NoSuchKey</Code>" in run("read-map", code=404)[1]
+    check_set("cache", "cache", outcomes=("http_404", "verified"))
+    check_set("retained", "cache")
+    check_set("cache", "cache", outcomes=("http_404", "verified"))
+    print("PASS readiness: partial after eviction, mixed after restart, no refill")
     read("cache", code=1)
     read("retained", expected="map")
     run("read-map", code=404)
@@ -225,6 +287,7 @@ def check(app, root, upstream, endpoint, dest, run, b, c):
             if damage == "substituted":
                 path.write_bytes(b"bad")
             read("retained", code=1)
+            check_set("retained", "cache", outcomes=blocked, code=6)
             invoke("inspect", error="*")
             invoke("read", key, new, error="*")
             invoke("resolve", key, second, error="*")
@@ -244,6 +307,7 @@ def check(app, root, upstream, endpoint, dest, run, b, c):
         assert not state.exists()
         state.write_bytes(original_state.read_bytes().replace(b"atlas-1", b"atlas-2"))
         read("retained", code=1)
+        check_set("retained", "cache", outcomes=("unverified", "verified"))
         invoke("inspect", error="*")
         invoke("release", key, new, error="*")
     finally:
@@ -253,7 +317,9 @@ def check(app, root, upstream, endpoint, dest, run, b, c):
     run("read-map", code=404)
     read("retained", code=1)
     read("cache", code=1)
+    check_set("retained", "cache", outcomes=("unverified", "verified"))
     last = invoke("keep-legend", other)
+    check_set("cache", "retained", outcomes=("http_404", "verified"))
     read("retained", "legend.bin", "legend")
     read("retained", code=1)
     assert invoke("read", "legend.bin", last) == "legend"
@@ -271,6 +337,13 @@ def reject(app, root, upstream, endpoint, dest, run):
         assert "checksum mismatch" in body
     upstream.calls.clear()
     catalog(app, root, upstream, endpoint, dest, "cache", "map.bin")
+    if upstream.fault != "checksum":
+        result = offline(app, root, upstream, endpoint, dest, "readiness", "cache", "cache")
+        assert result.returncode == 1 and json.loads(result.stdout) == {
+            "ready": False, "items": [
+                {"key": "map.bin", "source": "cache", "outcome": "unverified"},
+                {"key": "legend.bin", "source": "cache", "outcome": "unobserved"},
+            ]}, result
     result = subprocess.run([app, root, endpoint, dest, "keep-map", "a"*32], capture_output=True, timeout=15)
     assert result.returncode == 1 and not result.stdout and not upstream.calls, result
     empty = subprocess.check_output([app, root, "inspect"], timeout=15)

@@ -89,6 +89,20 @@ priv fn labeled(source: str, bytes: Vec<u8>) -> Result<str, stow_blood.StoreErro
     .Ok("${source}|${text}\n")
 }
 
+priv fn lock_private(path: str) -> Result<i32, stow_blood.StoreError> needs { std.sys.Fs } {
+    let dir = std.sys.Fs.lstat(path) ?? return .Err(refusal("PrivateDirectoryRequired"))
+    if !(dir.kind is .Dir) || dir.mode & 0o077 != 0 { return .Err(refusal("PrivateDirectoryRequired")) }
+    let lock = stow_blood.lock_dir(path)
+    if lock < 0 { return .Err(refusal("Busy")) }
+    .Ok(lock)
+}
+
+priv fn verified_private(store: stow_blood.Store, key: str) -> Result<Vec<u8>, stow_blood.StoreError> needs { std.sys.Fs } {
+    let meta = store.head_object("bucket", key)?
+    if meta.key != key { return .Err(refusal("Unverified")) }
+    verified(store, meta)
+}
+
 priv fn retained(args: Vec<str>, response: http.Response) -> Result<str, stow_blood.StoreError>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let catalog = args.len() == 6
@@ -96,12 +110,9 @@ priv fn retained(args: Vec<str>, response: http.Response) -> Result<str, stow_bl
         return labeled("cache", verified_cache(args[5], response)?)
     }
     let path = "${args[0]}/kept"
-    let dir = std.sys.Fs.lstat(path) ?? return .Err(refusal("PrivateDirectoryRequired"))
-    if !(dir.kind is .Dir) || dir.mode & 0o077 != 0 { return .Err(refusal("PrivateDirectoryRequired")) }
-    if catalog && !ready(path) { return .Err(refusal("MissingState")) }
-    let lock = stow_blood.lock_dir(path)
-    if lock < 0 { return .Err(refusal("Busy")) }
+    let lock = lock_private(path)?
     defer stow_blood.unlock_dir(lock)
+    if catalog && !ready(path) { return .Err(refusal("MissingState")) }
     let action = args[1]
     if action != "init" {
         let state = std.sys.Fs.lstat("${path}/state.json") ?? return .Err(refusal("MissingState"))
@@ -115,9 +126,7 @@ priv fn retained(args: Vec<str>, response: http.Response) -> Result<str, stow_bl
     }
     if store.over_quota(stow_blood.new_quota_usage(), LIMIT, 1)? { return .Err(refusal("OverBudget")) }
     if catalog {
-        let meta = store.head_object("bucket", args[5])?
-        if meta.key != args[5] { return .Err(refusal("Unverified")) }
-        return labeled("retained", verified(store, meta)?)
+        return labeled("retained", verified_private(store, args[5])?)
     }
     if args.len() == 5 {
         let key = if args[3] == "keep-map" { "map.bin" } else { "legend.bin" }
