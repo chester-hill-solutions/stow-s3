@@ -24,11 +24,11 @@ intent:
 | Property | Where it comes from |
 |---|---|
 | It holds a serving process with the caller's filesystem and network privileges for as long as it runs | `stow-s3 serve` binds a listener and reads `AWS_*` / `STOW_*` from the environment |
-| Anyone who can reach the listener and holds the generated credentials has full S3 access to every bucket it serves | SigV4 is enforced per request (`internal/auth`), but there is one credential pair per server, not per user |
-| The default listen address is loopback and the credential pair is generated per process | `--host` defaults to `127.0.0.1`; `main.go` generates credentials when none are given |
-| Admin and metrics routes are reachable from loopback without a credential, and the destructive ones always need the admin token | `internal/s3api/server.go` |
-| A prepared workspace is a directory, not a sandbox | `internal/storage/workspace` writes the caller's own files; there is no syscall-level isolation |
-| Staging credential-looking paths is refused by default | `pkg/stow/prepare.go` skips `.aws/credentials`, `.ssh/`, and gcloud credential paths unless sensitive inputs are explicitly included |
+| The S3 listener uses one credential pair. Clients share the permissions granted to that server. | [Request handling](blood/app/s3.blood) and [SigV4 validation](blood/app/s3_request.blood) |
+| The default listener binds to loopback. Stow generates missing local credentials at startup. | [CLI options](blood/app/cli_options.blood) |
+| Destructive admin routes require a token. Read-only admin routes allow trusted loopback requests without forwarding headers. | [Admin policy](blood/app/admin_cors.blood) |
+| Prepared workspaces use the host filesystem and provide no syscall isolation. | [Workspace preparation](blood/app/workspace_backend.blood) |
+| Preparation skips sensitive-looking paths by default, including SSH files and AWS credentials. | [Input handling](blood/app/workspace_seed.blood) and [path rules](blood/app/workspace_archive.blood) |
 
 **The workspace is the one to be careful with.** Handing a prepared workspace to
 an agent that reads untrusted text hands that agent a directory. Isolation

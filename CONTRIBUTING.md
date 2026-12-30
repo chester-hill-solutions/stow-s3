@@ -115,6 +115,6 @@ was verified. Describe any change to observable S3 behavior against the shared
 compatibility contract. Follow the repository's PR and required-check rules;
 maintainer access is not a reason to bypass them.
 
-Workspace verbs are registered in `cmd/stow-s3/workspace.go`. Add corresponding
+Workspace verbs are registered in `blood/app/workspace_cmd.blood`. Add corresponding
 TypeScript and Python wrappers and a shared case in
 `conformance/workspace/cases.json`; the independent drivers verify one contract.

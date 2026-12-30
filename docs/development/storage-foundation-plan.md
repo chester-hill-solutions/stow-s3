@@ -6,7 +6,7 @@ The [planning index](planning-index.md) records document dispositions, not anoth
 Older plans retain design rationale, anchors and dated receipts; their checklists,
 assignments and “next” instructions no longer schedule work.
 
-**Current priority: remove Go from the post-RC6 checkout (M37).**
+**Go removal is complete on the transition branch. Next: M34 sync recovery.**
 Follow the [post-RC6 actions](#post-rc6-actions) on `post-rc6/zero-go`.
 They set the order for this branch. The earlier RC5 repair assignments and
 Y8 measurements below are historical context. W21 remains the adoption track.
@@ -384,8 +384,9 @@ loopback fixtures and the public surfaces first. Record any step that requires
 operator access.
 
 The milestones below split the existing W items for `post-rc6/zero-go`.
-**M37 takes precedence over M34–M36.** Finish reporting M32 and M33
-at their original revisions. Pause the sync work below during removal.
+M32 and M33 passed on Linux and macOS at their original revisions.
+[M37 verification](post-rc6-zero-go.md#verification-and-remaining-limits)
+covers the Go-free checkout. M34 will use native loopback checks.
 The engineering manager owns integration and independent review.
 Performance and release qualification remain separate.
 
@@ -393,7 +394,7 @@ Performance and release qualification remain separate.
 | --- | --- | --- |
 | M32 | Storage + Multipart · W03/W06/W16 | Count work per mutation. Select one safe reduction or close with evidence that the candidate does no duplicate work. |
 | M33 | Cache · W04/W16 | Prove selective offline availability under restart and eviction. Identify what can be promised for an exact version. |
-| M37 | Engineering manager + release engineering · W16/W20 | [Remove Go](#m37-remove-go-from-the-working-tree) and verify the checkout without its toolchain. |
+| M37 | Engineering manager + release engineering · W16/W20 | **Complete.** [Removed all 828 Go files](#m37-remove-go-from-the-working-tree). Linux and macOS passed without Go. |
 | M34 | Sync + recovery · W02–W04/W20 | Use the M33 fixture to distinguish local-only edits from conditional delivery. Capture both copies and the recovery decision at every interruption. |
 | M35 | Clients + product · W04/W19/W20 | Compare actual browser and native outcomes. Decide whether explicit publication of an offline edit needs an API or a documented workflow. |
 | M36 | Embedding + consumer owner · W02/W03/W21 | Prove a named application can use the selected native surface. Record unsupported capabilities. |
@@ -959,10 +960,12 @@ own repo; optional public Stow integration does not make Stow its execution owne
 
 ## 7. Handover items for engineering, enumerated
 
-1. Start with [M37](#m37-remove-go-from-the-working-tree). Report remaining
-   Go files and toolchain requirements separately from native coverage gaps.
-   Attach the failing input or characterization,
-   control, candidate result, reviewer and stop decision. Use disposable copies.
+1. For [M34](#m34-prove-restart-and-conflict-behavior), extend the existing
+   [native loopback checks](../../conformance/native/readback.py). Start with
+   an offline edit and an authorized edit interrupted by a 503. Verify the
+   recorded condition and both versions after restart. Attach the failing
+   input or characterization, control, result, reviewer and stop decision.
+   Use disposable copies.
    Back out isolated changes on regression; keep the evidence. Restore only a
    stopped, untouched backup with its matching binary. Reconcile subsequent edits
    before switching stores. Never downgrade a modified store in place.

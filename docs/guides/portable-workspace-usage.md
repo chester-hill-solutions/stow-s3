@@ -1,8 +1,10 @@
 # Portable workspace usage
 
 Use native workspaces for file editing, checkpoints, capture recovery, S3 access and local MCP tools.
-Native workspace APIs were introduced in the v0.4.0 release and remain available
-in native downloads and the Go module. See the [v0.4.1 patch notes](../releases/v0.4.1.md)
+Native downloads have included workspace APIs since v0.4.0.
+The Go SDK is retired. Go examples and runtime methods below describe the
+[frozen source](../development/post-rc6-zero-go.md#consumer-bridge).
+For current guarded object edits, use [native object MCP](#native-object-mcp). See the [v0.4.1 patch notes](../releases/v0.4.1.md)
 for the checkpoint policy-mode correction.
 The TypeScript client is published as `@chester-hill-solutions/stow-s3@0.4.4` on npmjs.
 The Python client is not yet published to PyPI; use a source checkout for Python.
@@ -15,7 +17,7 @@ release qualification and remaining work.
 
 ## Workspace lifetime and S3
 
-Go callers use `Workspace.Facade()` to borrow the existing runtime's loopback S3
+Historical Go callers used `Workspace.Facade()` to borrow the existing runtime's loopback S3
 endpoint. `Close` drains HTTP before closing the runtime and releasing liveness.
 Concurrent facade calls return the same endpoint. `Workspace.Destroy` requires
 `EnvironmentDestroy` in the handle's resolved authority, even after `Close`.
@@ -62,8 +64,9 @@ Wrapper support and declared-input checks remain open in [W02/W09](../developmen
 
 ## Managed saves in native storage
 
-Use `Runtime.ReadForSave` and `Runtime.SaveObject` with built-in memory storage or the owned filesystem profile below. Check
-`Capabilities().GuardedSaves` before using them.
+The examples in this section use the retired Go runtime. For the current
+CLI, see [native object MCP](#native-object-mcp) and the [filesystem
+layout](filesystem-store.md).
 An observation includes an opaque `SaveCondition` bound to that runtime and exact
 bucket/key. Saving compares the managed record generation, content and logical
 metadata at the store write gate. A metadata-only or same-byte managed replacement
@@ -294,14 +297,13 @@ byte caps. Zero means unlimited. `GetRegistryPolicy` reads them. Registration,
 capture, import and delta publication share admission. No automatic eviction is
 performed. `DeleteCheckpoint` refuses retained descendants and coordinates with
 active capture/read operations; deleting a checkpoint deletes its replay receipt.
-These policy/deletion APIs are currently Go APIs. Collection remains caller-scheduled.
+These policy and deletion APIs belonged to the retired Go SDK.
 
 ## Native object MCP
 
 The object profile gives MCP callers guarded object editing and retained resolution
 through the existing native binary. It owns one filesystem object store and one
-configured bucket. Use an object-store directory, with the object-record layout
-shown above.
+configured bucket. Use a dedicated [Blood data directory](filesystem-store.md).
 
 ```sh
 stow-s3 mcp --object-dir /absolute/owned-object-store --bucket reports \

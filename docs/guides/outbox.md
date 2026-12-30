@@ -39,8 +39,7 @@ retrying the same condition cannot resolve it.
 ### What the caller knows
 
 If delivery fails after a confirmed local commit, Stow returns
-`500 InternalError` with “local mutation completed”. Embedded Go callers
-can use `errors.Is(err, stow.ErrMutationCommitted)`. Disable automatic client retries
+`500 InternalError` with “local mutation completed”. Disable automatic client retries
 when investigating: replaying a PUT can create another local version.
 Inspect both copies and `/_stow/inspect` first. A terminal 403 requires
 access repair; a terminal 412 requires reconciling the competing version.

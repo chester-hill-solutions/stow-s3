@@ -1,40 +1,20 @@
 # The workspace contract's step vocabulary
 
-`conformance/workspace/cases.json` is a specification, not a fixture. It is read by
-three drivers — the Go runner against the binary, the TypeScript wrapper, and the
-Python wrapper — and every driver has to reach the same conclusion from the same file.
-This page is the schema for a step: what a key does, and which of the three drivers
-owns it.
-
-The case file's own `description` field explains *why* the scenario exists and how the
-harness behaves. This page is the field-by-field reference, and it is checked.
+The [native CLI driver](../../conformance/native/workspace.py), TypeScript
+wrapper and Python wrapper run the same [workspace cases](../../conformance/workspace/cases.json).
+The CLI and Python wrapper share [step handling](../../packages/stow-s3-py/tests/workspace_contract.py).
+The [native controls](../../conformance/native/test_workspace.py) check flag
+handling, output channels and refusal details.
 
 ## Why this page is checked
 
-The three drivers share no type: a Go struct, a TypeScript interface, a Python dict.
-Nothing made them agree, and they did not.
-
-`includeAdopted` was declared on the TypeScript interface, read by the TypeScript and
-Python drivers, and absent from the Go struct, so the three disagreed about what a
-`prune` step means. `tsc` caught the TypeScript half — on a file that had never
-compiled — and the case file passed, because a field no driver reads is not an error
-in any of the three languages: Python's `.get` returns `None`, Go's decoder drops it,
-and TypeScript has nothing left to check once the key is absent.
-
-The same field on the *wrong* interface produced a `tsc` error that read like a typo
-and was a design gap. Both times the steps ran and a typed field went nowhere.
-
-`documentFields` was the other direction: declared in the case file, read by no driver
-at all, on a step whose title said it checked the document it wrote. It asserted only
-that the file appeared, which the previous step's `alsoWritten` already covered.
-
-So two tests in `conformance/workspace_contract_drivers_test.go` hold this page to the
-code: the three declared field sets must be equal, the case file may only name fields
-the drivers read, and every field must appear below.
+A field can appear in a case without any driver reading it. This happened
+with `documentFields`: a test confirmed that a document existed without
+checking its contents. Exercise a failing value whenever adding a field.
+The former Go tests for exact field-set agreement retired with that driver.
+The current checks do not establish automated parity with this table.
 
 ## The fields
-
-Eighteen. Every driver declares all eighteen.
 
 | Field | Type | What it does |
 |---|---|---|
@@ -59,20 +39,12 @@ Eighteen. Every driver declares all eighteen.
 
 ## Two rules the drivers must not break
 
-**Every field is implemented by all three.** Not "the two that are typed" — the
-Python driver reads the same file through unchecked dict access, which is why the
-inconsistency stayed invisible from its side. Two drivers agreeing is not evidence the
-third does.
+**Every driver must implement every field.** Include a case that would
+fail if any driver ignored the field.
 
-**Every driver isolates the default registry.** The contract has steps that
-deliberately name no `--registry-dir`, because `adopt` takes none and that is part of
-what is under test. A driver that lets the child resolve the default from the test
-process's own `HOME` registers a workspace in the developer's real configuration
-directory and then sweeps it. Two of the three did exactly that, on every run, for as
-long as the suite existed; the Go suite saw the count it should and the Python suite
-saw 72, and both were green.
-
-`TestContractDriversIsolateTheDefaultRegistry` fails if that regresses. It reads each
-driver's *directory* rather than one file, because the isolation has already been
-moved out of the runner once and a path-pinned check would have called that a
-regression.
+**Every driver must isolate the default registry.** Some commands omit
+`--registry-dir`. Always give them a private home, including `HOME`,
+`XDG_CONFIG_HOME` and `APPDATA`. See the [TypeScript setup](../../packages/stow-s3/test/workspace-contract-isolation.ts)
+and [Python setup](../../packages/stow-s3-py/tests/workspace_contract.py).
+The native CLI driver checks that the returned default registry is under
+the temporary working directory.

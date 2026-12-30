@@ -3,7 +3,7 @@
 Stow supports the native S3 operations and limits listed below.
 Unlisted behavior is unsupported unless marked provider-tolerant, such as SDK headers that Stow ignores.
 
-**Scope:** local S3-compatible storage served by the standalone Blood application or the Go embedding API, with TypeScript and Python clients.
+**Scope:** local S3-compatible storage served by the standalone Blood application, with TypeScript and Python clients.
 
 **Non-goals (v1):** Versioning, Object Lock, ACLs, bucket policies, IAM, KMS/SSE, lifecycle rules, replication, notifications, S3 Select, batch operations.
 
@@ -15,10 +15,14 @@ This section is normative for the 0.2.0 remediation release and is linked by `do
 
 ### 0.1 Compatibility profile
 
-The supported external profile is the version-pinned AWS SDK v3 (Node) and AWS SDK for Go v2. Stow accepts the safe union of behavior observable through those SDKs. It does not require undocumented Amazon-service strictness. Benign unknown headers are ignored; semantic markers for unsupported operations fail before they can fall through to a supported operation.
+The original profile covered AWS SDK v3 (Node) and AWS SDK for Go v2.
+The shared cases retain expectations from both SDKs. The current runner
+uses the pinned Node SDK. It cannot establish current Go client parity.
+Stow ignores benign unknown headers and rejects unsupported semantic markers
+before dispatch. Undocumented Amazon service restrictions remain outside the contract.
 
 <!-- repo-only:start -->
-Raw HTTP tests cover authentication, routing, safety, malformed input, and protocol edges. Every shared conformance scenario must run through both SDK runners and both storage backends.
+Raw HTTP tests cover authentication, routing, safety, malformed input, and protocol edges. Every shared case must run against both binaries and both storage backends.
 <!-- repo-only:end -->
 
 ### 0.2 Naming and path decoding
@@ -298,7 +302,10 @@ Bucket-specific CORS XML configuration APIs are **out of scope**; CORS is a fixe
 <!-- repo-only:start -->
 ## 2. SDK Flows to Test (Conformance Suite)
 
-Each flow below MUST pass against the local endpoint using the pinned AWS SDK v3 (`@aws-sdk/client-s3`) and AWS SDK for Go v2 runners, with `endpoint`, `forcePathStyle` / virtual-hosted toggles, and stow-issued local dev credentials. The shared corpus is the source of truth; the two runners must agree on the safe union of SDK-observable behavior.
+Each flow below MUST pass with the pinned AWS SDK v3 (`@aws-sdk/client-s3`),
+the local endpoint, the declared URL style and Stow-issued credentials.
+Require each case on both filesystem and memory stores for both the ordinary
+and plain binaries. The historical AWS SDK for Go v2 runner is retired.
 
 ### 2.1 PutObject — Basic Write/Read Round-Trip
 
@@ -674,8 +681,7 @@ Zero and negative overrides are rejected before serving. The native readiness
 capability `maxRequestBytes`, and workspace readiness field `max_request_bytes`,
 report the actual configured limit. TypeScript startup/session/workspace helpers
 accept `maxRequestBytes`; Python session/workspace helpers accept
-`max_request_bytes`. The Go workspace facade has `FacadeWithOptions` and
-`WorkspaceFacadeOptions.MaxRequestBytes` (zero means the Go option was omitted).
+`max_request_bytes`.
 
 The limit applies to bytes read from the HTTP request body, before SigV4 payload
 verification, checksum validation and object/multipart handling. HTTP transfer
@@ -691,8 +697,7 @@ Upstream endpoints must use HTTPS. HTTP is permitted by default only for literal
 loopback IP addresses (including IPv6 `::1`). DNS names such as `localhost` require
 an explicit opt-in even when they resolve to loopback. Operators can use
 `--allow-insecure-upstream`; TypeScript startup exposes `allowInsecureUpstream`.
-The internal Go upstream configuration exposes `AllowInsecureHTTP`. Opt-in permits
-HTTP transport for the selected endpoint; it does not grant upstream writes.
+Opt-in permits HTTP transport for the selected endpoint; it does not grant upstream writes.
 URLs containing user information or fragments, relative URLs, and other schemes
 are rejected before creating the credential-bearing upstream client.
 
@@ -706,8 +711,7 @@ apply independently.
 
 Native `serve` and `workspace serve` admit **16** concurrent HTTP requests by
 default. Set a positive `--max-concurrent-requests` to change this process-wide
-limit across all shards. The Go embedding API and workspace facade options
-expose `MaxConcurrentRequests` (zero selects 16). Admission precedes body
+limit across all shards. Admission precedes body
 buffering and authentication; excess requests fail
 with S3 `SlowDown`, HTTP 503, and `Retry-After: 1`. Native readiness reports
 `maxConcurrentRequests`; workspace facade readiness reports
@@ -718,11 +722,9 @@ connections and total process memory have separate constraints.
 For workspace runtime sessions, staged multipart part bytes share `MaxBytes`
 accounting with committed objects, including reconciliation on reopen. Upload
 initiation also has a separate **1,024 outstanding upload session** default,
-counting every upload even for the same or an existing target. Go runtime and
-workspace options expose `MaxMultipartUploads` (zero selects 1,024; negative is
-invalid). Successful abort/completion frees a slot; failed operations retain it.
+counting every upload even for the same or an existing target. Successful abort/completion frees a slot; failed operations retain it.
 Opening existing data above the cap returns a quota error and preserves all
-uploads. Go capabilities, native readiness (`maxMultipartUploads`), and workspace
+uploads. Native readiness (`maxMultipartUploads`) and workspace
 facade readiness (`max_multipart_uploads`) report the effective cap. The native
 server's unlimited byte/object storage profile remains unlimited unless explicit
 storage quotas are configured; its upload count still defaults to 1,024. Neither

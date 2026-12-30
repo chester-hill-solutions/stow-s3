@@ -1,5 +1,9 @@
 # Persistence adapter contract
 
+> **Historical Go API.** The adapter, host interfaces and test suite below
+> belong to the [frozen source](../development/post-rc6-zero-go.md#consumer-bridge).
+> This checkout no longer supplies them.
+
 A persistence adapter is the smallest thing a platform can implement to give
 Stow somewhere to put objects. It has five operations. Everything else the
 product does — buckets, copies, multipart, checksums, quotas, receipts,

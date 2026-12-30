@@ -119,12 +119,6 @@ Standalone v0.4.4 binaries are available from
 [GitHub Releases](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4).
 Verify the archive with `SHA256SUMS.txt` and run `stow-s3 --version`.
 
-The Go module is published:
-
-```bash
-go get github.com/chester-hill-solutions/stow-s3/pkg/stow
-```
-
 The [npm publication record](../../docs/development/npm-publishing.md#published-044) describes
 the verified release. Automated registry publication and trusted publishing remain disabled.
 
@@ -283,13 +277,6 @@ outbox before retrying.
 - `stow-s3 serve --port 0` — a server you start yourself. A hand-run server
   prints its endpoint and credentials on stdout; a session receives them over
   an inherited file descriptor so they never reach a log.
-- Go, in-process with no HTTP listener and no credentials:
-
-```go
-import stow "github.com/chester-hill-solutions/stow-s3/pkg/stow"
-
-rt, err := stow.Open(stow.Options{Backend: stow.BackendMemory})
-```
 
 Backends are `memory` (throwaway), `filesystem` (survives a restart), and
 run-through (local in front of an upstream bucket).

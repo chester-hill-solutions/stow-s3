@@ -8,9 +8,9 @@ before opening a store. Both formats use `.stow-owner` and `.stow.lock`.
 | Released 0.4.4 and `internal/storage/fs` | `buckets/` directory with `bucket.json` and object records, plus `.multipart/` |
 | Blood, including RC4 | `state.json` with bucket metadata, save receipts and upload descriptors. Version 3 stores raw bytes under `bodies/` and `parts/`. |
 
-The Go embedding API can use either backend. On macOS and Linux the current
-default with cgo uses Blood. Without cgo or with a capacity namespace it
-uses the Go filesystem backend. Check the layout before changing build options.
+The current native application writes the Blood layout. Historical Go
+applications could select either layout depending on build and runtime
+options. Inspect the directory before choosing a migration path.
 Workspaces have a [separate contract](../workspace-contract.md).
 
 For historical Go consumers only: when updating a cgo build, rebuild the Blood static archive and relink the
@@ -114,7 +114,7 @@ separately before resuming service. Stow provides no reverse conversion.
 Current Blood builds write a regular file named `buckets` when creating a store
 or successfully opening an older Blood snapshot. It blocks 0.4.4 from creating
 a `buckets/` directory. Keep this file. Untouched RC4 directories lack it.
-The current Go filesystem backend also refuses `state.json` before initialization.
+The frozen Go filesystem backend also refuses `state.json` before initialization.
 
 ## Copied Blood stores and ownership
 
@@ -138,7 +138,8 @@ outcomes and retained work before moving to any replacement.
 
 ## The 0.4.4 and Go filesystem data directory
 
-`internal/storage/fs` implements `storage.Store` and owns the entire directory.
+The remaining sections describe the historical filesystem backend in the
+[frozen Go source](../development/post-rc6-zero-go.md#consumer-bridge).
 [ADR 0020](../adr/0020-binary-object-records.md) defines its record format.
 
 | Path | What it holds |
@@ -172,9 +173,8 @@ format change without a reader for the old records makes an existing data direct
 rather than partially readable, which is the diagnosable failure rather than a silent one. Records
 written before the binary format carry no magic and are read through the legacy path.
 
-The generated protobuf types live in the `recordpb` subpackage and are checked in. The regeneration gate
-checks that generated Go matches the current schema. It does not prove wire compatibility
-when both are changed; preserving field numbers remains a separate format obligation.
+The [record schema](../../internal/storage/fs/recordpb/record.proto) remains
+available for migration. Preserve field numbers for wire compatibility.
 
 ## Ownership and concurrency
 
@@ -190,8 +190,6 @@ names that start with `.tmp-` throughout the tree.
 
 The Go backend can start without writing the marker. The TypeScript reset
 helper refuses existing paths regardless of the marker.
-`scripts/check-version.mjs` checks that Go and
-`packages/stow-s3/src/ownership.ts` agree on its name.
 
 ## Durability capabilities are platform-gated
 

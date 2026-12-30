@@ -46,11 +46,20 @@ all three keys and SHA-256 digests matched the test before cleanup. Both
 capacity checks and watched removal passed again without creating a store
 in the checkout. This was the only code change after the four gates.
 
-The earlier Linux export (`87d6e7b4`) passed its selected probes. It cannot
-qualify this tree. The final Linux **checkout** run is pending. Use a checkout
-of the commit above with Python 3.12, uv, Bun, Node, clang, lld and pinned
-Blood, and run `scripts/check-native-ci.sh`. Build, Lint, Test and Conformance
-also have independent CI jobs.
+Linux x86-64 passed the full checkout at
+`ef75de025d8964e9271bd86f2f86a1e67865536f` (testbox `job-idk64avw`).
+All 1,751 files matched tree `87401c73ad933df2af42ebeb3e7318dafaac46d0`
+before and after verification. The checkout guard found no Go inputs and
+`go`, `gofmt` and `gccgo` were unavailable. Blood 0.0.26 passed separate
+Build, Lint (20 advisories), Test and Conformance runs. Test executed
+278 Blood tests, 95 native controls and 28 local provider shell cases.
+
+`scripts/check-native-ci.sh` also passed. It checked 55 signed SDK cases
+on two backends and two binaries (220 combinations), 278 uncached tests
+under ThreadSanitizer, six sanitizer variants and 15 safety groups including
+reader expiry. See `@blob:m37-checkout-linux` and `@blob:m37-checkout-darwin`
+on the transition board. The [checkout removal](storage-foundation-plan.md#m37-remove-go-from-the-working-tree)
+is complete. M37 removed 133,450 lines of Go without changing the Blood engine.
 
 Publication is blocked. The 30-selector manifest is validated, but actual
 archive qualification requires the checksum-pinned v0.4.4 and 0.5.0-rc.4
