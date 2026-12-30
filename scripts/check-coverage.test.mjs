@@ -3,6 +3,7 @@ import { test } from "node:test";
 
 import {
   coverageTestArgs,
+  pagingCoverageArgs,
   coverageProblems,
   lowestPerPackage,
   mergeCoverageProfile,
@@ -12,6 +13,10 @@ import {
 } from "./check-coverage.mjs";
 
 test("coverage measurements bypass Go's test-result cache", () => {
+  assert.deepEqual(pagingCoverageArgs("paging.out"), [
+    "test", "./conformance/bloodapp", "-count=1", "-run", "^TestBloodMultipartPagedReopen$",
+    "-coverpkg=./conformance/internal/listingwalk", "-coverprofile", "paging.out",
+  ]);
   assert.deepEqual(coverageTestArgs("coverage.out"), [
     "test",
     "./...",

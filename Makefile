@@ -201,7 +201,7 @@ check-dry:
 check-file-size:
 	node scripts/check-file-size.mjs
 
-check-coverage:
+check-coverage: blood-build blood-app
 	node scripts/check-coverage.mjs
 
 # Measurement, not a gate. A wall-clock threshold on shared CI would be flaky,

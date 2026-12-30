@@ -22,7 +22,7 @@
 // rounding boundary, such as 60.15%, otherwise reports as 60.1 on one run and
 // 60.2 on the next, so the same commit passes and fails.
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readPreviousBaseline } from "./baseline-history.mjs";
@@ -191,13 +191,19 @@ function reportThin(measured, baseline) {
 
 // measure runs the suite and reads the profile.
 function measure(toolchain) {
-  execFileSync(resolve(repoRoot, "scripts/with-frozen-bridge.sh"), [toolchain.command, ...coverageTestArgs(profilePath)], {
-    cwd: repoRoot,
-    env: toolchain.env,
-    stdio: "inherit",
-  });
+  const run = (args, env) => execFileSync(resolve(repoRoot, "scripts/with-frozen-bridge.sh"),
+    [toolchain.command, ...args], { cwd: repoRoot, env, stdio: "inherit" });
   const owners = existsSync(baselinePath) ? JSON.parse(readFileSync(baselinePath, "utf8")).packageOwners ?? {} : {};
-  return coverageFromProfile(readFileSync(profilePath, "utf8"), owners);
+  // The only remaining listing walk runs against the native process. Enable
+  // that probe separately so unrelated opt-in suites keep their own setup.
+  const paging = profilePath + ".paging";
+  try {
+    run(coverageTestArgs(profilePath), toolchain.env);
+    run(pagingCoverageArgs(paging), { ...toolchain.env, STOW_BLOOD_APP: resolve(repoRoot, "bin/stow-blood") });
+    return coverageFromProfile([profilePath, paging].map(path => readFileSync(path, "utf8")).join("\n"), owners);
+  } finally {
+    rmSync(paging, { force: true });
+  }
 }
 
 // Only the conformance helpers and analysis tools remain in the module.
@@ -206,6 +212,11 @@ function measure(toolchain) {
 // including each --baseline sample, while keeping Go's build cache.
 export function coverageTestArgs(profile) {
   return ["test", "./...", "-count=1", "-coverpkg=./conformance/...,./tools/...", "-coverprofile", profile];
+}
+
+export function pagingCoverageArgs(profile) {
+  return ["test", "./conformance/bloodapp", "-count=1", "-run", "^TestBloodMultipartPagedReopen$",
+    "-coverpkg=./conformance/internal/listingwalk", "-coverprofile", profile];
 }
 
 // lowestPerPackage reduces several samples to the floor to record: the aggregate
@@ -305,21 +316,8 @@ export function coverageProblems(
   return problems;
 }
 
-// packageProblems is the per-package half of the ratchet, and it exists because a
-// single aggregate cannot tell a well-tested protocol surface from an untested one.
-//
-// The aggregate is not wrong: it is the right invariant for "did this change reduce
-// what is tested". It is silent about a package that is barely covered at all, and the
-// way it is silent is by being correct — an untested package drags the aggregate down
-// while a well-tested one holds it up, and the recorded number does not say which did
-// what. `cmd/stow-s3`, the package a user types into, sat at 56.4% against a 71.05%
-// aggregate for as long as the aggregate was the only instrument.
-//
-// Floors are recorded at the value each package actually reaches, so recording them
-// freezes what is true rather than asserting what would be nice, and a package can
-// only move up. That is why the thin packages are not excluded: a floor of 56.4% is a
-// low bar, but it is a bar, and reportThin names every package below the aggregate so
-// the gap stays visible rather than being floored away silently.
+// Enforce every recorded package floor independently. A high aggregate can
+// conceal losses in an individual package. Improvements remain reportable.
 export function packageProblems(
   measured,
   baseline,

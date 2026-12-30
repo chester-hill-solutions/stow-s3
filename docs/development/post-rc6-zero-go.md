@@ -8,7 +8,7 @@ been compared and the owner clears the change.
 
 ## M37 first cut: retire Go embedding
 
-Parent `4035e391`. The product owner discontinued the public Go SDK,
+Local cut `8f56b0c5`, parent `4035e391`. The product owner discontinued the public Go SDK,
 callbacks, external adapter API, Go runtime and example applications.
 [ADR 0003](../adr/0003-embedded-runtime.md) keeps explicit capability
 reporting, isolation and safe refusal. The historical record below describes
@@ -19,9 +19,12 @@ remains under `pkg`, `internal` or `examples`. The Go filesystem/workspace
 matrix and storage dogfood invocation belonged to the deleted implementations.
 The retired resume example, its Go-only restart tests and its [cost harness](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/conformance/resume_cost_linux_test.go)
 remain together at the pinned revision. The native multipart paging and
-migration suites still use the shared listing walk. The Go API page is archival; the generator checks its headings against the
-inventory. Remaining coverage floors: corpus 567/716, quality 167/186,
-state-machine tooling 74/95. The aggregate is 808/997. The shared coverage,
+migration suites still use the shared listing walk. The generator checks
+archived Go headings against the inventory. Coverage floors: corpus 567/716,
+quality 167/186, state-machine tooling 74/95 and listing walk 94/120. The
+first mixed run missed the walk because it requires the native binary. Running
+`TestBloodMultipartPagedReopen` explicitly restored coverage to 902/1117
+(80.75%) with the original three package floors intact. The shared coverage,
 quality, state-machine, size and history checks remain required.
 
 The remaining 110 Go files are 85 conformance sources, 19 storage and
@@ -31,6 +34,15 @@ the current C library, tests and tools. Use a full checkout and the existing
 Make targets; prefix direct mixed commands with `scripts/with-frozen-bridge.sh`.
 This fixture is temporary. The module dependencies are still required by
 these checks. Direct SDK imports from this checkout are unsupported.
+
+Darwin arm64, `8f56b0c5`: the clean export passed build, check, lint,
+278 Blood tests, 15 ABI fixtures, 16 signed protocol checks across ordinary
+and plain binaries, 94 native controls, 28 provider shell cases, guarded MCP
+and concurrency/restart checks. The mixed fixture passed vet, direct storage
+contracts, three release conformance and six admission selectors. All 30
+selectors were discovered; the 21 historical cases still require verified
+reader binaries. Independent review identified the site conflict and a stale
+Go policy-matrix claim. The storage contract now marks that evidence historical.
 
 **Release blocked.** The [30-selector mapping](m3-audit.md), archive
 selectors, provider consent checks, historical readers, C fixtures and
