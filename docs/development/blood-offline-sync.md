@@ -1,8 +1,8 @@
 # What can an offline caller prove?
 
 Research at `fc2283e5`, subordinate to [Post-RC6 actions](storage-foundation-plan.md#post-rc6-actions).
-Stow references describe pinned code. The worked example proposes synthetic
-checks, not test results, provider qualification or new API fields.
+M33 and M34 below describe the original test proposals. M35 records the
+decision and loopback results. Live providers remain unqualified.
 
 Keep three answers per version: which bytes opened and when, whether the
 local save committed, and what evidence exists for delivery. After a lost
@@ -69,13 +69,122 @@ excludes the device's own edits. Show where B and C survive in their
 respective stores. Offer keep-local or inspect C before deciding. Avoid
 automatic binary merging and promises of permanent history.
 
-**Proposal only:** if B needs later publication, reuse conditional delivery
-for one explicitly chosen immutable B, destination and trusted baseline.
-Recheck scope, consent and authority on retry. Bind the operation identity
-across restart and bound retention. If the user changes B back to A, never
-substitute that newer revision. Even remote A → C → A can reuse `eA`;
-an ETag guard alone cannot prove uninterrupted history. Stop if B cannot
-be recovered or the target changes.
+**Decision:** Keep native offline saves local and browser sync explicit.
+Neither interface can guarantee “publish only B to this destination” while
+editing continues. That guarantee needs a separate opt-in capability.
+M35 changes no routing, defaults, formats or public interfaces.
+
+### What survives a restart
+
+Start with A at the destination. Save B offline. C is a later local edit;
+X is a competing remote edit. The [native](../../conformance/native/publication_workflow.py),
+[project](../../packages/stow-s3/scripts/browser-tests/project.spec.mjs) and
+[file history](../../packages/stow-s3/scripts/browser-tests/sync.spec.mjs)
+tests at `8fa364ea` used ordinary calls and independently observed synthetic
+destinations.
+
+| Question | Native run-through | Browser project and file history |
+| --- | --- | --- |
+| Can I open B? | A full signed GET returned B after each of two reopens. | Reading after reopen returned B with the saved revision selected. |
+| Did B commit locally? | The offline PUT returned 200. A later save of identical bytes had the same ETag. A read alone cannot identify a save whose reply was lost. | The save returned a revision ID. The caller could check that ID and the contents after reopen. |
+| Did B arrive? | Reconnecting with consent sent nothing for offline B. A local GET cannot distinguish local-only B from delivered B. | `pending` was true before sync. After a lost reply and edit C, `hasUncertainWrite` remained true across reopen. Status alone cannot say whether B arrived. |
+
+Browser file status includes the last remote ETag. Project status exposes
+neither attempt ID nor baseline. Native `/_stow/inspect` is an operator view;
+a trusted loopback listener can allow read-only access. [Retry and discard](../guides/outbox.md)
+always require an admin token.
+Completed native entries disappear. A “local mutation completed” error confirms
+local commit only. Checking the destination requires independent read
+authority. A match establishes observed state; it cannot prove who wrote
+it or rule out intervening changes.
+
+### Workflows available today
+
+**Native:** A new online PUT is a new save. With B current, `If-Match: eA`
+failed locally; `If-Match: eB` passed. The mirror used its own recorded `eA`
+upstream. Only the test inspected private version IDs to distinguish the
+two local saves of B. After C replaced B, `eB` failed locally. In a separate
+probe where only the caller had observed A, a fresh save took the current
+upstream validator for X and replaced X. A denied baseline read left the
+local save committed without an upstream PUT. Never replay a PUT to resolve
+uncertainty about an earlier save.
+
+**Browser:** With one editor, a fixed authorized destination, retained B
+and C, and a known unresolved attempt for B:
+
+1. Pause edits and other sync calls. Keep both revision IDs. Select B
+   (`checkout(b)` for a project, `undo(key)` for the adjacent file version).
+   Stop if its ID or contents differ.
+2. Call `project.sync()` or `history.sync(key)`. Check that B is current
+   and both `pending` and `hasUncertainWrite` are false. Verify the
+   destination independently if needed. On conflict or uncertainty,
+   preserve both versions and stop.
+3. Restore C (`checkout(c)` or `redo(key)`) without syncing. Verify C is
+   current and pending. The destination still held B in these tests.
+
+After the lost manifest reply, reselecting B took one manifest read and
+no resend. Leaving C selected let **one** project `sync()` reconcile B
+and publish C. File history retried a lost request with the original save
+ID and condition, and reconciled a lost reply without another PUT.
+Selection and sync are separate calls. A conflicting or missing manifest
+left B pending and the destination manifest untouched, but a chunk of B
+was already uploaded. Check authority and consent before the first chunk.
+
+### Recovery limits
+
+Keep endpoint, account, bucket and namespace fixed while recovery is possible.
+With the same A at another authorized target, a native restart sent B to a
+second endpoint. Changing the browser host's prefix mapping let explicit
+sync send the same save ID elsewhere. Reopening native storage offline or
+with live writes disabled preserved a pending attempt without contacting
+the origin. While paused, inspect the journal and compare both copies,
+including type, metadata and checksum. Preserve the store and journal and
+keep delivery disabled if the result is uncertain or divergent. Keep browser
+sync paused until the original target is verified.
+
+The following claims need qualification before publication:
+
+- The [compatibility contract](../contracts/compat-contract.md) and
+  [outbox guide](../guides/outbox.md) promise a terminal conflict when
+  upstream changes. That holds only for changes the write condition detects.
+  [ADR 0010](../adr/0010-an-enforcement-site-or-not-a-permission.md)
+  describes the limits of content ETags.
+  In a native probe a competing metadata change kept the ETag. Recovery
+  detected the mismatch, then its original condition still allowed a resend
+  to overwrite that metadata. A prior HEAD cannot close this race. Avoid
+  concurrent metadata writers where the validator covers only bytes.
+- [Project sync](../guides/browser-project-storage.md) can publish later
+  edits in the same recovery call. Acknowledging B leaves C pending only
+  until the next publish step, which may run before `sync()` returns.
+
+### Requirements for strict publication
+
+- Only a deliberate request may select a retained immutable revision.
+  Atomically verify the selection and reserve its bytes, digest and metadata
+  within a byte budget and expiry. Refuse stale, missing or over-budget
+  selections before sending. Later edits never change the selection.
+- Persist a recoverable operation ID bound to that revision, the exact
+  destination (account, endpoint, bucket, namespace and key) and the
+  original trusted validator or confirmed absence.
+  Refuse an unknown baseline or a condition too weak for the protected
+  changes. Never refresh it on retry. An ETag can repeat after A → X → A.
+  Make the ID available to the authorized caller across restart. Report
+  local commit, current readability and delivery separately. Distinguish a
+  destination match from a write acknowledged for that operation.
+- Recheck target, scope, current authorization and [independent write consent](../adr/0005-live-write-requires-explicit-consent.md)
+  before each send. Stop on any mismatch. Reuse each host's conditional
+  delivery and recovery path; keep credentials and storage separate.
+- Cancellation before dispatch prevents sending. After dispatch, cancellation,
+  expiry or a lost reply can leave the effect unknown. Retain bounded
+  evidence for reconciliation. Retry only the same operation while valid.
+  On cancellation or expiry stop sends, release reservations safely and
+  never infer failure from expired evidence. Return an unknown outcome
+  when the record has expired.
+- On conflict preserve the local edit and remote copy. Let the caller
+  keep the edit local or inspect the destination and explicitly start a
+  new operation. No automatic merge or promotion of historical edits on
+  reconnect or upgrade. Review compatibility, retention and migration
+  before adding a route, SDK operation or persistent state.
 
 ## M36 · Ask from the application's privilege level
 
@@ -104,5 +213,5 @@ a durable receipt.
 
 **Open questions:** Does the caller need proof of the writer or only verified
 destination state? How long may offline grants and retained edits outlive
-connectivity? Can existing calls suffice without privileged inspection or a
-new publication action?
+connectivity? What evidence should remain available after an operation
+expires?
