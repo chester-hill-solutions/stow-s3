@@ -94,23 +94,27 @@ priv fn load_tls_server(cli: CliOptions) -> Result<tls.TlsServer, str> needs { s
     Result<tls.TlsServer, str>.Ok(server)
 }
 
-priv layer TlsShards(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, config: StowAppConfig, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>): ShardRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.Client, std.sys.Process, std.tasks.Tasks } {
-    fn run(move server: http.BoundServer, shard_id: u64, shards: u64, admission: std.sync.Shared<HttpCapacity>, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Result<(), str> {
-        let tls_server: tls.TlsServer = match load_tls_server(cli) {
-            .Ok(value) => value,
-            .Err(_) => {
-                server.close()
-                return Result<(), str>.Err("TLS configuration")
+priv layer TlsShards(identities: std.sync.Channel<tls.TlsServer>, cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, config: StowAppConfig, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>): ShardRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.Client, std.sys.Process, std.tasks.Tasks } {
+    fn prepare() -> Result<(), str> {
+        let .Ok(identity) = load_tls_server(cli) else { return .Err("TLS configuration") }
+        match identities.try_send(move identity) {
+            .Ok(_) => .Ok(()),
+            .Err(err) => {
+                match move err {
+                    .Closed { item } => item.close(),
+                    .Full { item } => item.close(),
+                }
+                .Err("TLS configuration")
             },
         }
-        let pool: http.WorkerPool = match open_worker_pool(config, shards) {
-            .Some(value) => value,
-            .None => {
-                tls_server.close()
-                server.close()
-                return Result<(), str>.Err("worker pool")
-            },
+    }
+
+    fn run(move shard: PreparedShard, shard_id: u64, admission: std.sync.Shared<HttpCapacity>, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Result<(), str> {
+        let .Ok(tls_server) = identities.try_recv() else {
+            discard_shard(move shard)
+            return .Err("TLS configuration")
         }
+        let PreparedShard { server, pool } = move shard
         defer pool.release()
         let pending = std.sync.Shared.new_mutex<PendingRequests>(new_pending_requests())
         defer finish_admission(move pending, admission)
@@ -149,7 +153,7 @@ priv layer TlsShards(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<Sto
 
 /// Finish validation before announcing readiness. Both native entry points
 /// use the same listener, signal lifetime and post-bind cleanup.
-priv fn bind_cli(cli: CliOptions, scheme: str) -> Option<(Vec<http.BoundServer>, std.sys.SignalWatcher, StowAppConfig)> needs { std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Stdio, std.sys.Env, std.os.Libc, std.tasks.Tasks } {
+priv fn bind_cli(cli: CliOptions) -> Option<(Vec<http.BoundServer>, std.sys.SignalWatcher, str, u16)> needs { std.sys.Signals, std.sys.Net, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
     let watcher = try { std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])? } catch {
         std.sys.IoError { .. } => { std.sys.Stdio.eprintln("stow_blood: failed to watch signals"); return .None },
     }
@@ -164,17 +168,16 @@ priv fn bind_cli(cli: CliOptions, scheme: str) -> Option<(Vec<http.BoundServer>,
     }
     let (servers, port) = move pair
     let host = std.sys.Ipv4Addr.from_bits(addr).text()
-    if !announce_ready(cli, host, port, scheme) {
-        std.sys.SignalWatcher.close(move watcher) ?? ()
-        std.sys.Stdio.eprintln("stow_blood: failed to write ready message")
-        std.Vec.drain_with<http.BoundServer>(move servers, |move server: http.BoundServer| -> () { server.close() })
-        return .None
-    }
-    .Some((move servers, move watcher, app_config(cli, "${host}:${port}")))
+    .Some((move servers, move watcher, host, port))
 }
 
-priv fn serve_shards(move servers: Vec<http.BoundServer>, move watcher: std.sys.SignalWatcher, config: StowAppConfig) -> u8 needs { ShardRunner, std.sys.Net, std.sys.Signals, std.tasks.Tasks, std.sys.Stdio } {
-    match run_shards(move servers, move watcher, config) {
+priv fn serve_shards(move servers: Vec<http.BoundServer>, move watcher: std.sys.SignalWatcher, config: StowAppConfig, cli: CliOptions, host: str, port: u16, scheme: str) -> u8 needs { ShardRunner, std.sys.Net, std.sys.Signals, std.tasks.Tasks, std.sys.Stdio, std.sys.Env, std.os.Libc } {
+    let banner = startup_banner(cli)
+    let outcome = run_shards(move servers, move watcher, config) {
+        if announce_ready(cli, host, port, scheme, banner) { Result<(), str>.Ok(()) }
+        else { Result<(), str>.Err("failed to write ready message") }
+    }
+    match outcome {
         .Ok(_) => 0u8,
         .Err(message) => { std.sys.Stdio.eprintln("stow_blood: ${message}"); 1u8 },
     }
@@ -191,21 +194,19 @@ priv fn serve_native(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<Sto
         .Err(message) => { std.sys.Stdio.eprintln("stow_blood: ${message}"); return 1u8 },
     }
     validated.close()
-    let .Some(pair) = bind_cli(cli, "https") else { return 1u8 }
-    let (servers, watcher, config) = move pair
-    provide { TlsShards(cli, shared, creds, config, runtime) } {
-        serve_shards(move servers, move watcher, config)
+    let .Some(pair) = bind_cli(cli) else { return 1u8 }
+    let (servers, watcher, host, port) = move pair
+    let config = app_config(cli, "${host}:${port}")
+    // Keep the TLS owner and its cleanup out of the plain executable.
+    let identities = std.sync.Channel.new<tls.TlsServer>(servers.len())
+    defer drain_identities(move identities)
+    provide { TlsShards(identities, cli, shared, creds, config, runtime) } {
+        serve_shards(move servers, move watcher, config, cli, host, port, "https")
     }
 }
 
-priv fn run_plain_shard(move server: http.BoundServer, config: StowAppConfig, shards: u64, pending: std.sync.Shared<std.sync.Mutex<PendingRequests>>, admission: std.sync.Shared<HttpCapacity>) -> Result<(), str> needs { http.WorkerHandler, http.Ticker, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
-    let pool: http.WorkerPool = match open_worker_pool(config, shards) {
-        .Some(value) => value,
-        .None => {
-            server.close()
-            return Result<(), str>.Err("worker pool")
-        },
-    }
+priv fn run_plain_shard(move shard: PreparedShard, config: StowAppConfig, pending: std.sync.Shared<std.sync.Mutex<PendingRequests>>, admission: std.sync.Shared<HttpCapacity>) -> Result<(), str> needs { http.WorkerHandler, http.Ticker, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let PreparedShard { server, pool } = move shard
     defer pool.release()
     provide { http.SseHub.None } {
         scope {
@@ -232,14 +233,14 @@ priv fn run_plain_shard(move server: http.BoundServer, config: StowAppConfig, sh
 }
 
 priv layer PlainShards(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, config: StowAppConfig, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>): ShardRunner needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, http.Client, std.sys.Process, std.tasks.Tasks } {
-    fn run(move server: http.BoundServer, shard_id: u64, shards: u64, admission: std.sync.Shared<HttpCapacity>, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Result<(), str> {
+    fn run(move shard: PreparedShard, shard_id: u64, admission: std.sync.Shared<HttpCapacity>, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Result<(), str> {
         let pending = std.sync.Shared.new_mutex<PendingRequests>(new_pending_requests())
         defer finish_admission(move pending, admission)
         provide {
             ServerWorker(shared, creds, config, runtime, pending, admission),
             ParentTicker(cli.parent_pid, watch_tick_enabled(cli) && shard_id == 0u64, stop, shared, runtime),
         } {
-            run_plain_shard(move server, config, shards, pending, admission)
+            run_plain_shard(move shard, config, pending, admission)
         }
     }
 
@@ -249,9 +250,14 @@ priv layer PlainShards(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<S
 }
 
 priv fn serve_plain(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<StoreState>>, creds: Credentials, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, http.Client, std.sys.Env, std.sys.Process, std.sys.Signals, std.tasks.Tasks } {
-    let .Some(pair) = bind_cli(cli, "http") else { return 1u8 }
-    let (servers, watcher, config) = move pair
+    let .Some(pair) = bind_cli(cli) else { return 1u8 }
+    let (servers, watcher, host, port) = move pair
+    let config = app_config(cli, "${host}:${port}")
     provide { PlainShards(cli, shared, creds, config, runtime) } {
-        serve_shards(move servers, move watcher, config)
+        serve_shards(move servers, move watcher, config, cli, host, port, "http")
     }
+}
+
+priv fn drain_identities(move ch: std.sync.Channel<tls.TlsServer>) {
+    for item in move std.sync.Channel.into_vec<tls.TlsServer>(move ch) { item.close() }
 }

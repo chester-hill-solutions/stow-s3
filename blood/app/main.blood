@@ -6,9 +6,15 @@ priv fn print_out(text: str) needs { std.sys.Stdio } {
     catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln(text) }
 }
 
-priv fn write_ready_fd(fd: i32, payload: str) -> bool needs { std.os.Libc } {
-    try { std.os.write_raw_all(fd, std.bytes.of_str(payload))?; true }
-    catch { std.os.Errno { .. } => false }
+// Readiness contains credentials: never echo it to stderr on a failed write.
+priv fn write_ready(fd: i32, payload: str) -> bool needs { std.sys.Stdio, std.os.Libc } {
+    if fd >= 0 {
+        try { std.os.write_raw_all(fd, std.bytes.of_str(payload))?; true }
+        catch { std.os.Errno { .. } => false }
+    } else {
+        try { std.sys.Stdio.write_out(std.bytes.of_str(payload))?; true }
+        catch { std.sys.IoError { .. } => false }
+    }
 }
 
 priv fn startup_banner(cli: CliOptions) -> str needs { std.sys.Env } {
@@ -51,12 +57,12 @@ priv fn startup_banner(cli: CliOptions) -> str needs { std.sys.Env } {
     out
 }
 
-priv fn announce_ready(cli: CliOptions, host: str, port: u16, scheme: str) -> bool needs { std.sys.Stdio, std.sys.Env, std.os.Libc } {
+priv fn announce_ready(cli: CliOptions, host: str, port: u16, scheme: str, banner: str) -> bool needs { std.sys.Stdio, std.os.Libc } {
     let mode: str = if cli.mode == "run-through" { "run-through" } else { "local" }
     let kind = backend_kind(cli.backend) ?? return false
     // Report the actual bind. A wildcard still needs a usable local dial target.
     let endpoint = if host == "0.0.0.0" { "${scheme}://127.0.0.1:${port}" } else { "${scheme}://${host}:${port}" }
-    print_out(startup_banner(cli))
+    print_out(banner)
     print_out("stow listening on ${scheme}://${host}:${port} (mode=${mode})\n")
     std.sys.Stdio.eprintln("stow-blood mode=${mode} backend=${kind} data-dir=${cli.data_dir} scheme=${scheme}")
     if cli.ready_fd >= 0i32 {
@@ -64,10 +70,9 @@ priv fn announce_ready(cli: CliOptions, host: str, port: u16, scheme: str) -> bo
         let max_bytes_ready: i64 = if cli.max_bytes > 0i64 { cli.max_bytes } else { 0i64 }
         let max_objects_ready: i64 = if cli.max_objects > 0i64 { cli.max_objects } else { 0i64 }
         let ready_json: str = "{\"protocolVersion\":1,\"binaryVersion\":\"${STOW_VERSION}\",\"endpoint\":${json_string(endpoint)},\"region\":${json_string(cli.signing_region)},\"accessKeyId\":${json_string(cli.access_key)},\"secretAccessKey\":${json_string(cli.secret_key)},\"mode\":\"${mode}\",\"backend\":\"${cli.backend}\",\"capabilities\":{\"persistent\":${persistent},\"multipart\":true,\"upstream\":${if mode == "run-through" { "true" } else { "false" }},\"conditionalWrites\":true,\"presignedUrls\":true,\"maxBytes\":${max_bytes_ready},\"maxMultipartUploads\":${DEFAULT_MAX_MULTIPART_UPLOADS},\"maxObjects\":${max_objects_ready},\"maxRequestBytes\":${cli.max_request_bytes},\"maxConcurrentRequests\":${cli.max_concurrent_requests}}}\n"
-        return write_ready_fd(cli.ready_fd, ready_json)
+        return write_ready(cli.ready_fd, ready_json)
     }
-    print_out("STOW_READY endpoint=${endpoint} access_key=${cli.access_key} secret_key=${cli.secret_key} mode=${mode}\n")
-    true
+    write_ready(cli.ready_fd, "STOW_READY endpoint=${endpoint} access_key=${cli.access_key} secret_key=${cli.secret_key} mode=${mode}\n")
 }
 
 priv fn parse_ipv4_bits(host: str) -> Option<u32> {

@@ -34,44 +34,84 @@ priv fn request_stop(stop: std.sync.Shared<std.sync.Atomic<bool>>) {
     })
 }
 
+priv linear struct PreparedShard {
+    server: http.BoundServer,
+    pool: http.WorkerPool,
+}
+
+priv fn discard_shard(move shard: PreparedShard) needs { std.sys.Net } {
+    let PreparedShard { server, pool } = move shard
+    pool.close()
+    pool.release()
+    server.close()
+}
+
 /// Each shard owns its reactor and pool; the whole group shares the same
 /// admission counter, signal watcher and stop flag. The transport stays in a
 /// layer so the plain-only binary has no reference to TLS.
 priv shareable service ShardRunner {
-    fn run(move server: http.BoundServer, shard_id: u64, shards: u64, admission: std.sync.Shared<HttpCapacity>, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Result<(), str>;
+    fn prepare() -> Result<(), str> { .Ok(()) }
+    fn run(move shard: PreparedShard, shard_id: u64, admission: std.sync.Shared<HttpCapacity>, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Result<(), str>;
     fn retry(_stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Result<(), str> { Result<(), str>.Ok(()) }
 }
 
-priv fn run_shards(move servers: Vec<http.BoundServer>, move watcher: std.sys.SignalWatcher, config: StowAppConfig) -> Result<(), str> needs { ShardRunner, std.sys.Net, std.sys.Signals, std.tasks.Tasks } {
+priv fn release_handles(move handles: Vec<http.ServerHandle>) {
+    for handle in move handles { handle.release() }
+}
+
+priv fn run_shards(move servers: Vec<http.BoundServer>, move watcher: std.sys.SignalWatcher, config: StowAppConfig, announce: () -> Result<(), str>) -> Result<(), str> needs { ShardRunner, std.os.Libc, std.sys.Net, std.sys.Signals, std.tasks.Tasks } {
     let shards: u64 = servers.len()
-    let admission = http_capacity(config.max_concurrent_requests)
-    let stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
-    let shard_servers: std.sync.Channel<http.BoundServer> = std.sync.Channel.new<http.BoundServer>(shards)
+    defer std.sys.SignalWatcher.close(move watcher) ?? ()
+    let shard_servers = std.sync.Channel.new<PreparedShard>(shards)
+    defer drain_shard_servers(move shard_servers)
     let handles = Vec.new_linear<http.ServerHandle>()
+    // Prepare the actual bound count (including single-listener fallback).
+    // No reactor or retry task can run until the entire group is ready.
+    let failure = ""
     for server in move servers {
+        if failure != "" { server.close(); continue }
+        if ShardRunner.prepare() is .Err(message) {
+            failure = message
+            server.close()
+            continue
+        }
+        let .Some(pool) = open_worker_pool(config, shards) else {
+            failure = "worker pool"
+            server.close()
+            continue
+        }
         handles.push_linear(server.handle())
-        match shard_servers.send(move server) {
-            .Ok(_) => {},
-            .Err(err) => match err {
-                .Closed { item } => item.close(),
-                .Full { item } => item.close(),
-            },
+        let shard = PreparedShard { server: move server, pool: move pool }
+        if shard_servers.try_send(move shard) is .Err(err) {
+            match move err {
+                .Closed { item } => discard_shard(move item),
+                .Full { item } => discard_shard(move item),
+            }
+            failure = "worker pool"
         }
     }
-    let outcome: Result<(), str> = shard_servers.with_receiver(|rx: std.sync.Receiver<http.BoundServer>| -> Result<(), str> {
+    defer release_handles(move handles)
+    if failure != "" { return .Err(failure) }
+    // A shutdown already queued during preparation supersedes the handoff.
+    let pending = std.sys.Signals.wait(watcher, Option<u64>.Some(0u64)) ?? Option.None<std.sys.Signal>
+    if pending is .Some(_) { return .Ok(()) }
+    announce()?
+    let admission = http_capacity(config.max_concurrent_requests)
+    let stop: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.new_atomic<bool>(false)
+    let outcome: Result<(), str> = shard_servers.with_receiver(|rx: std.sync.Receiver<PreparedShard>| -> Result<(), str> {
         scope {
             let tasks: Vec<std.tasks.Task<Result<(), str>, std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<Result<(), str>, std.tasks.NoError>>()
             for shard_id in 0..shards {
                 let task: std.tasks.Task<Result<(), str>, std.tasks.NoError> = fork {
-                    let rx2: std.sync.Receiver<http.BoundServer> = rx.share()
-                    defer std.sync.Receiver.release<http.BoundServer>(move rx2)
-                    let received: Result<http.BoundServer, std.sync.ChannelClosed> = try {
-                        Result<http.BoundServer, std.sync.ChannelClosed>.Ok(rx2.recv()?)
+                    let rx2: std.sync.Receiver<PreparedShard> = rx.share()
+                    defer std.sync.Receiver.release<PreparedShard>(move rx2)
+                    let received: Result<PreparedShard, std.sync.ChannelClosed> = try {
+                        Result<PreparedShard, std.sync.ChannelClosed>.Ok(rx2.recv()?)
                     } catch {
-                        std.sync.ChannelClosed { .. } => Result<http.BoundServer, std.sync.ChannelClosed>.Err(std.sync.ChannelClosed {})
+                        std.sync.ChannelClosed { .. } => Result<PreparedShard, std.sync.ChannelClosed>.Err(std.sync.ChannelClosed {})
                     }
                     let result: Result<(), str> = match move received {
-                        .Ok(server) => ShardRunner.run(move server, shard_id, shards, admission, stop),
+                        .Ok(shard) => ShardRunner.run(move shard, shard_id, admission, stop),
                         .Err(_) => Result<(), str>.Err("worker pool"),
                     }
                     if result is .Err(_) { request_stop(stop) }
@@ -107,9 +147,6 @@ priv fn run_shards(move servers: Vec<http.BoundServer>, move watcher: std.sys.Si
             }
         }
     })
-    for handle in move handles { handle.release() }
-    std.sys.SignalWatcher.close(move watcher) ?? ()
-    shard_servers.close_drain<http.BoundServer>(|move server: http.BoundServer| -> () { server.close() })
     std.sync.Shared.release_atomic<bool>(move stop)
     std.sync.Shared.release<HttpCapacity>(move admission)
     outcome
@@ -189,4 +226,8 @@ priv fn bind_servers_with_fallback(addr: u32, port: u16, shards: u64, max_body: 
     let servers = Vec.new_linear<http.BoundServer>()
     servers.push_linear(move server)
     .Some((move servers, actual))
+}
+
+priv fn drain_shard_servers(move ch: std.sync.Channel<PreparedShard>) needs { std.sys.Net } {
+    for item in move std.sync.Channel.into_vec<PreparedShard>(move ch) { discard_shard(move item) }
 }

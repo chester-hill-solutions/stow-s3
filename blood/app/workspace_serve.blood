@@ -6,14 +6,14 @@ priv layer WorkspaceShardTicker(pid: i32, stop: std.sync.Shared<std.sync.Atomic<
 }
 
 priv layer WorkspaceShards(ctx: WsServeCtx, tree: std.sync.Shared<std.sync.Semaphore>, config: StowAppConfig, parent_pid: i32): ShardRunner needs { ExclusiveRename, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc, std.sys.Process, std.tasks.Tasks } {
-    fn run(move server: http.BoundServer, _shard_id: u64, shards: u64, admission: std.sync.Shared<HttpCapacity>, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Result<(), str> {
+    fn run(move shard: PreparedShard, _shard_id: u64, admission: std.sync.Shared<HttpCapacity>, stop: std.sync.Shared<std.sync.Atomic<bool>>) -> Result<(), str> {
         let pending = std.sync.Shared.new_mutex<PendingRequests>(new_pending_requests())
         defer finish_admission(move pending, admission)
         provide {
             WorkspaceServeWorker(ctx, config, tree, pending, admission),
             WorkspaceShardTicker(parent_pid, stop),
         } {
-            run_plain_shard(move server, config, shards, pending, admission)
+            run_plain_shard(move shard, config, pending, admission)
         }
     }
 }
@@ -109,16 +109,6 @@ pub fn ws_serve_cmd(args: Vec<str>, start: u64) -> bool needs { ExclusiveRename,
                 return false
             },
         }
-    if ready_fd >= 0i32 {
-        if !write_ready_fd(ready_fd, result) {
-            std.sys.Stdio.eprintln("workspace serve: failed to write readiness")
-            std.sys.SignalWatcher.close(move watcher) ?? ()
-            std.Vec.drain_with<http.BoundServer>(move servers, |move server: http.BoundServer| -> () { server.close() })
-            return false
-        }
-    } else {
-        print_out(result)
-    }
     let created: str = if ws_field(record, "created") != "" { ws_field(record, "created") } else { std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() }) }
     let serve_creds: Credentials = Credentials { access_key: access_key.clone(), secret_key: secret_key.clone(), signing_region: "us-east-1" }
     let config: StowAppConfig = StowAppConfig {
@@ -146,7 +136,10 @@ pub fn ws_serve_cmd(args: Vec<str>, start: u64) -> bool needs { ExclusiveRename,
     let tree: std.sync.Shared<std.sync.Semaphore> = std.sync.Shared.new<std.sync.Semaphore>(std.sync.Semaphore.new(config.max_concurrent_requests))
     defer std.sync.Shared.release<std.sync.Semaphore>(move tree)
     let outcome: Result<(), str> = provide { WorkspaceShards(ctx, tree, config, parent_pid) } {
-        run_shards(move servers, move watcher, config)
+        run_shards(move servers, move watcher, config) {
+            if write_ready(ready_fd, result) { Result<(), str>.Ok(()) }
+            else { Result<(), str>.Err("failed to write readiness") }
+        }
     }
     match outcome {
         .Ok(_) => true,

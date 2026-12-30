@@ -161,7 +161,7 @@ test "serve announcements select the actual IPv4 address and bound port" {
             let options = parse_serve_options(["serve", "--host", pair.0.clone(), "--port=0", "--memory"])?
             let .Some(addr) = parse_ipv4_bits(options.host) else { assert false; return }
             let host = std.sys.Ipv4Addr.from_bits(addr).text()
-            assert announce_ready(options, host, 42123, "https")
+            assert announce_ready(options, host, 42123, "https", startup_banner(options))
             let text = std.sys.Stdio.Capture.stdout_text()?
             assert text.contains("STOW_READY endpoint=https://${pair.1}:42123 ")
             assert text.contains("stow listening on https://${host}:42123 ")
