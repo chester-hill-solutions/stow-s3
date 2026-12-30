@@ -18,7 +18,11 @@ priv fn pub_observe_nosuchkey(body: [u8], expected: str) -> bool {
     !message.contains("<") && !message.contains(">") && xml_unescape(message).is_some()
 }
 
-priv fn pub_observe(config: UpstreamConfig, bucket: str, key: str) -> Result<Option<ObjectEntry>, StoreError> needs { http.Client, std.sys.Clock } {
+priv fn pub_observe(config: UpstreamConfig, bucket: str, key: str) -> Result<Option<ObjectEntry>, StoreError> needs { DownloadWindow, http.Client, std.sys.Clock } {
+    // Like a cold GET, charge the full response bound before fetching.
+    if !DownloadWindow.reserve(PUB_LIMIT) {
+        return .Err(StoreError { code: "SlowDown", message: "download capacity in use" })
+    }
     let extra: Vec<(str, str)> = [("x-amz-checksum-mode", "ENABLED")]
     let spec = sign_upstream_request_extra(config, http.Method.Get, bucket, key, [], [], extra)
     let resp = upstream_execute(move spec, PUB_LIMIT)?

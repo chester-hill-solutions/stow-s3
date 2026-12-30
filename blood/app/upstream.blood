@@ -239,7 +239,7 @@ pub fn upstream_get(config: UpstreamConfig, bucket: str, key: str) -> Result<Obj
     Result<ObjectEntry, StoreError>.Ok(ObjectEntry { data: move resp.body, meta })
 }
 
-priv fn upstream_put(config: UpstreamConfig, move object: ObjectEntry, if_match: str, if_none_match: str) -> Result<str, StoreError> needs { http.Client, std.sys.Clock } {
+priv fn upstream_put(config: UpstreamConfig, move object: ObjectEntry, if_match: str, if_none_match: str, native_publication: bool = false) -> Result<str, StoreError> needs { http.Client, std.sys.Clock } {
     let ObjectEntry { data, meta } = move object
     let extra: Vec<(str, str)> = []
     if meta.content_type != "" { extra.push(("content-type", meta.content_type.clone())) }
@@ -252,8 +252,10 @@ priv fn upstream_put(config: UpstreamConfig, move object: ObjectEntry, if_match:
     if if_match != "" { extra.push(("if-match", if_match.clone())) }
     if if_none_match != "" { extra.push(("if-none-match", if_none_match.clone())) }
     let spec = sign_upstream_request_extra(config, http.Method.Put, meta.bucket, meta.key, [], move data, extra)
-    let resp = upstream_execute(move spec)?
-    if resp.is_ok() {
+    // Selected publication reuses the observation window and qualifies only
+    // the native PutObject final response. Ordinary delivery keeps its policy.
+    let resp = upstream_execute(move spec, if native_publication { PUB_LIMIT } else { 0 })?
+    if resp.is_ok() && (!native_publication || resp.status == 200) {
         return Result<str, StoreError>.Ok(normalize_etag(header_text(resp.headers, "etag")))
     }
     Result<str, StoreError>.Err(upstream_error_status(resp.status))

@@ -320,3 +320,31 @@ def check_reclamation(binary, root):
         require(len(writes) == 3 and writes[1:] == [("PUT", "*", sha256(B).hexdigest())] * 2,
                 "wrong guarded retry")
         print("PASS full slot, offline expiry, retained uncertain digest, reclamation, explicit guarded retry")
+
+
+def check_accepted(binary, root):
+    """A 202 from a create-only PUT cannot release B or certify delivery."""
+    writes = []
+
+    def permit(method, path, headers):
+        if method == "GET":
+            return True
+        writes.append((method, path, headers.get("If-None-Match")))
+        return False
+
+    args = ["serve", "--host=127.0.0.1", "--port=0", "--data-dir", root / "origin"]
+    with server(binary, args) as (origin, _), s3_client(origin) as remote, \
+            loopback_proxy(origin["endpoint"], permit, refusal=202) as (url, _, _):
+        remote.create_bucket(Bucket="bucket")
+        pair = dict(origin, endpoint=url)
+        with local_pair(binary, pair, root) as client:
+            revision = save(client)
+            publish(client, "select", ID, revision, destination(pair))
+        with local_pair(binary, pair, root, mirror=True) as client:
+            result = publish(client, "send", ID)
+            require(result["state"] == "uncertain" and result["effect"] == "unknown", "202 acknowledged")
+        with local_pair(binary, pair, root, mirror=True) as client:
+            require(publish(client, "status", ID) == result, "202 lost uncertainty")
+            require(publish(client, "read", ID, revision) == B, "202 released capture")
+        require(writes == [("PUT", "/bucket/" + KEY, "*")] and absent(remote, KEY), "202 wire sequence")
+        print("PASS HTTP 202 remains uncertain with B retained across restart")

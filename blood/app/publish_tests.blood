@@ -93,3 +93,35 @@ test "publication reserves the last receipt and reclaims only after its retentio
     assert pub_decode(pub_encode(book)).is_none()
     assert pub_prune(mut book, 7 * PUB_DAY + 2) && book.receipts.is_empty()
 }
+
+test "publication respects reply capacity without consuming the capture or starting an observation" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Random.Fixed, std.sys.Process.Test, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let config = pub_observe_config()
+        let rt = RunthroughRuntime.open(config, "/cache", 0, 0, 0, false, true)?
+        let s = load_state("filesystem", "/data")?
+        assert create_bucket(mut s, "bucket").is_ok()
+        assert persist_state(mut s).is_ok()
+        let book = pub_fixture(config, 1)
+        book.pair = pub_pair(s, rt.cache_dir)
+        book.receipts[0].fingerprint = pub_fingerprint(book, book.receipts[0])
+        assert pub_save(mut rt, book)
+        let state = std.sync.Shared.new_mutex<StoreState>(move s)
+        defer std.sync.Shared.release_mutex(move state)
+        let req = test_request(.GetObject, "bucket", "key")
+        req.publish_date = "19700101T000000Z"
+        req.publish_id = book.slot.clone()
+        provide { RejectDownload } {
+            req.publish_action = "read"
+            let busy = pub_request(mut rt, state, req)
+            assert busy.status == 503 && response_text(busy).contains("<Code>SlowDown</Code>")
+            assert pub_observe(config, "bucket", "key") is .Err(e) && e.code == "SlowDown"
+            req.publish_action = "status"
+            assert response_text(pub_request(mut rt, state, req)) == response_text(pub_reply(book.receipts[0]))
+            assert rt.publications == pub_encode(book) && http.ClientStubCtrl.requests().is_empty()
+        }
+        provide { CallerOwnedReplies } {
+            req.publish_action = "read"
+            assert response_text(pub_request(mut rt, state, req)) == "B"
+        }
+    }
+}

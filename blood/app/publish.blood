@@ -25,7 +25,7 @@ priv fn pub_commit(mut rt: RunthroughRuntime, book: PublicationBook, at: u64) ->
     pub_reply(book.receipts[at])
 }
 
-priv fn pub_request(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mutex<StoreState>>, info: S3Request) -> http.Response needs { std.sys.Clock, std.sys.Fs, http.Client } {
+priv fn pub_request(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mutex<StoreState>>, info: S3Request) -> http.Response needs { DownloadWindow, std.sys.Clock, std.sys.Fs, http.Client } {
     if time_check(info.publish_date, false, 0).is_some() { return pub_error(403, "expired request") }
     if !rt_bucket_allowed(rt, info.bucket) { return pub_error(403, "publication out of scope") }
     if !op_reload(mut rt) { return pub_unknown() }
@@ -53,6 +53,7 @@ priv fn pub_request(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.M
         if action == "read" {
             if book.slot != p.id { return pub_error(410, "capture released") }
             let .Some(object) = pub_object(book, p) else { return pub_unknown() }
+            if !DownloadWindow.reserve(object.meta.size) { return download_busy("/") }
             return meta_headers(200, move object.data, object.meta, false, true).with_header("x-stow-revision", p.revision)
         }
         if action == "cancel" && book.slot == p.id {
@@ -80,7 +81,7 @@ priv fn pub_request(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.M
     match pub_observe(rt.upstream, info.bucket, info.key) {
         .Ok(.None) => {},
         .Ok(.Some(_)) => return pub_error(409, "destination occupied"),
-        .Err(_) => return pub_error(502, "unverified destination absence"),
+        .Err(e) => return if e.code == "SlowDown" { download_busy("/") } else { pub_error(502, "unverified destination absence") },
     }
     state.with_mutex(|mut s: StoreState| -> http.Response {
         let lock = std.path.join(s.dir, ".stow-publication.lock")
@@ -120,7 +121,7 @@ priv fn pub_capture(mut rt: RunthroughRuntime, mut book: PublicationBook, info: 
     pub_commit(mut rt, book, at)
 }
 
-priv fn pub_send(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mutex<StoreState>>, mut book: PublicationBook, at: u64, signed_date: str) -> http.Response needs { std.sys.Fs, std.sys.Clock, http.Client } {
+priv fn pub_send(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mutex<StoreState>>, mut book: PublicationBook, at: u64, signed_date: str) -> http.Response needs { DownloadWindow, std.sys.Fs, std.sys.Clock, http.Client } {
     let p = book.receipts[at].clone()
     if !(upstream_write(rt, p.bucket) is .Propagate) { return pub_error(403, "live write not authorized") }
     let .Some(obj) = pub_object(book, p) else { return pub_unknown() }
@@ -133,7 +134,8 @@ priv fn pub_send(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mute
             } else { book.receipts[at].state = "conflict" }
             return pub_commit(mut rt, book, at)
         },
-        .Err(_) => {
+        .Err(e) => {
+            if e.code == "SlowDown" { return download_busy("/") }
             book.receipts[at].retry_after = now + rt_outbox_delay_ns(p.attempts)
             if !p.attempted {
                 if !pub_save(mut rt, book) { return pub_unknown() }
@@ -162,7 +164,7 @@ priv fn pub_send(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mute
     })
     if time_check(signed_date, false, 0).is_some() || pair != book.pair || op_hold(rt) != "" || !(upstream_write(rt, p.bucket) is .Propagate) ||
         std.time.wall_ns() >= p.expires { return pub_unknown() }
-    match upstream_put(rt.upstream, move obj, "", "*") {
+    match upstream_put(rt.upstream, move obj, "", "*", true) {
         .Ok(_) => pub_release(mut book, at, "acknowledged", std.time.wall_ns()),
         .Err(err) => {
             if err.code == "PreconditionFailed" { book.receipts[at].state = "conflict" }

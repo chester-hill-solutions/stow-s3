@@ -457,12 +457,16 @@ HTTP 200 returns a receipt for the named operation; check **both** `state`
 and `effect`. `read` instead returns the retained body, type, user metadata,
 checksum when recorded and the selected revision. Check these before
 accepting the copy. `status` and `read` make no upstream requests.
+Retained reads and bounded upstream observations share the server download
+budget. HTTP 503 `SlowDown` leaves the capture intact. Retry after the
+indicated delay. An upstream PUT returning HTTP 202 leaves delivery
+`uncertain` with `effect: unknown`, even though the request was accepted.
 
 | State | What the caller can conclude |
 | --- | --- |
 | `selected` | B is reserved. A local save of C can now proceed. |
 | `uncertain` | A PUT may have taken effect. Repeat only explicit `send` for this ID after `retry_after_ns`, if still authorized. |
-| `acknowledged` | The conditional PUT received a successful upstream reply. |
+| `acknowledged` | The conditional PUT received the native HTTP 200 response. |
 | `matched` | After an attempt, a complete read matched B. The writer is unknown. No second PUT was needed. |
 | `conflict` | The key was occupied or the condition failed. Preserve both copies. Read B before cancellation or expiry. |
 | `held` | A deterministic delivery error stopped further sends. Inspect independently. |
