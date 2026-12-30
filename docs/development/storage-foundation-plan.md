@@ -6,7 +6,7 @@ The [planning index](planning-index.md) records document dispositions, not anoth
 Older plans retain design rationale, anchors and dated receipts; their checklists,
 assignments and “next” instructions no longer schedule work.
 
-**M44 is in progress. M41–M43 passed locally. W21 remains open.**
+**M41–M44 passed locally. W21 remains open.**
 Follow the [post-RC6 actions](#post-rc6-actions) on `post-rc6/zero-go`.
 They set the order for this branch. The earlier RC5 repair assignments and
 Y8 measurements below are historical context. W21 remains the adoption track.
@@ -369,7 +369,7 @@ only backlog; the milestones below decompose those IDs without a second queue.
 | W17 | Run an early Workers shared-core/execution/persistence spike with synthetic data. Select a minimal adapter topology and supported operations; reject unsupported native assumptions before building a deployment promise. | W01; existing WASM/browser mechanisms | S4-4 |
 | W18 | Qualify protected native, Railway and Workers profiles separately. Prove warm denial, outage/freshness, key/policy expiry/rotation, restart/redeploy, persistence and resource bounds. Initial edge profile is read-only; write propagation needs separate qualified behavior. | W04, W07, W16; W17 for Workers; W08/W11 only if advertised | S4-4 |
 | W19 | **Partial; published-binary direct Luna profile qualified, 2026-11-14.** [Receipt and method](../history/implementation/2026-11-14-interrupted-cross-host.md) prove a model-written progress save, an actual midturn interruption with post-interrupt status, confirmed owner/bridge shutdown, explicit save-receipt recovery, checkpoint export and sender deletion, then fresh-context continuation on a separate native Linux cloud host. Both macOS ARM64 and Linux amd64 use verified public v0.4.1 binaries; no local QEMU substitute. This direct `gpt-6-luna`/medium official-SDK profile does not qualify Aboiteau, other callers, OS isolation or protected tenancy. Earlier OpenCode/Free Router outcomes remain unchanged. | Existing baseline; explicit model/host profile | S3-1–S3-3, S4-1 |
-| W20 | **Stable: v0.4.4. Blood: [RC6 on hold](#post-rc6-actions) pending a supported HTTP 507 fix and requalification.** The [release notes](../releases/v0.4.4.md) document the adapter fixes. The [release record](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4) provides four native archives and checksums. npm serves **0.4.4** with [anonymous verification](npm-publishing.md#published-044) of all five packages. Python is source-only. Automated npm and PyPI publication remain disabled. Fresh AWS, R2 and custom provider qualification and registry trust are separate work. Preserve legacy-format diagnostics, reproducible artifacts and scoped provider exceptions. | Applicable feature evidence, W16, required Linux/provider checks | S2-1–S2-5 |
+| W20 | **Stable: v0.4.4. Blood: [RC6 on hold](#post-rc6-actions) pending a supported HTTP 507 fix and requalification.** [M44](#m44-carry-the-http-507-correction-locally) passed on two hosts as a separate local build. The [release notes](../releases/v0.4.4.md) document the adapter fixes. The [release record](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4) provides four native archives and checksums. npm serves **0.4.4** with [anonymous verification](npm-publishing.md#published-044) of all five packages. Python is source-only. Automated npm and PyPI publication remain disabled. Fresh AWS, R2 and custom provider qualification and registry trust are separate work. Preserve legacy-format diagnostics, reproducible artifacts and scoped provider exceptions. | Applicable feature evidence, W16, required Linux/provider checks | S2-1–S2-5 |
 | W21 | **Application consumer pilot remaining; direct caller acceptance qualified.** The [interrupted direct Luna host](../history/implementation/2026-11-14-interrupted-cross-host.md) closes the bounded alternate caller profile, not Aboiteau application adoption. Reuse Aboiteau B2 native-amd64 and C2 R2 receipts; its current Dockerfile/source patch and smoke digest do not select the current published native artifact (v0.4.4). Next qualify an explicit public-artifact pin in the actual consumer/controller before claiming its newer-version acceptance. Preserve failed QEMU runs. cococlips/pg_backup remain source-fit S3 transfer candidates after demonstrated access/ownership. No new Stow runner/client SDK. | W06; supported artifact/profile | S4-1 |
 | W22 | Run independent repeat-use study and decide deepen/narrow/rework. Two teams each complete at least three genuine save/reopen/review events over two weeks and retain use; measure setup/recovery effort, correctness and costs against actual alternatives. Research/outreach requires its own actual evidence/authorization. | Usable supported workflow; W19/W21 evidence | S4-2, S4-3 |
 | W23 | **Released v0.4.0 native profile.** Opt-in live workspace overview, bounded complete direct-child observations, regular-file resources, shared read leases and exclusive registered-removal guard. [Contract](../contracts/workspace-resources-contract.md) and [dated qualification](../reviews/2026-11-11-workspace-resources.md). Maintain platform regressions; host/second-host/protected claims remain separate. | Existing workspace/MCP baseline; W04 for protected claims | Workspace access extension, 2026-11-11 |
@@ -410,7 +410,7 @@ Performance and release qualification remain separate.
 | M41 | Cache + clients · W04/W16/W19 | **Verified locally.** [Verify selected objects offline](#m41-verify-selected-objects-offline), including partial availability under pressure. |
 | M42 | Embedding + sync · W04/W19 | **Verified locally.** [Synchronize from an embedded Blood application](#m42-synchronize-from-an-embedded-blood-application) with caller-controlled connections. |
 | M43 | Retention + recovery · W03/W04/W16 | **Verified locally.** [Retain and recover selected data](#m43-retain-and-recover-selected-data) under a storage limit. |
-| M44 | Compatibility · W19/W20 | **In progress.** [Carry the HTTP 507 correction locally](#m44-carry-the-http-507-correction-locally) for opt-in builds. |
+| M44 | Compatibility · W19/W20 | **Verified locally.** [Carry the HTTP 507 correction locally](#m44-carry-the-http-507-correction-locally) for opt-in builds. |
 
 The engineering manager accepts each milestone against the exact commit and
 records the test inputs, expected and actual outcomes, failures and reviewer.
@@ -1000,6 +1000,37 @@ identities. Exercise the original path again without the opt-in.
 Remove the patch when a supported pin passes the same tests unmodified.
 Until then, local use and release qualification remain separate decisions.
 
+**Local acceptance.** At `a29183df`, [the opt-in build](blood-http507.md)
+reports `0.5.0-rc.6+local.http507`. With stock boto3 and botocore 1.45.8,
+both listeners passed the unchanged quota probe on each of two builds
+per host. The ordinary binary was identical before and after on each host
+and still reproduced `ConnectionClosedError` on both listeners.
+
+| Host | Patched executable SHA-256 (both builds) | Evidence |
+| --- | --- | --- |
+| macOS arm64 | `99c7af63b09adf9b476e9117246cf99f8c60f6e528cb4b6178c708d32a0016ca` | `@blob:m44-darwin` |
+| Linux x86_64 | `5d2b9214b1b35f306e493a837183118d864575134242c0efb867dc096378ccb1` | `@blob:m44-linux` |
+
+Drift, already-fixed inputs and a no-op patch were refused. Independent
+Luna review found no isolation blocker (`@blob:m44-review`). On macOS
+the staged files matched the diagnostic patch and the mapping assertions
+passed (`@blob:m44-mapping`). The full upstream HTTP suite needs a
+dependency outside the lock and was not run. Remove the opt-in output
+to roll back. No installed package or default artifact needs restoring.
+
+[HTTP permits an empty reason phrase](https://www.rfc-editor.org/rfc/rfc9112.html#section-4).
+[Botocore #3811](https://github.com/boto/botocore/issues/3811) tracks the
+parser bug. An isolated equivalent of [PR #3812](https://github.com/boto/botocore/pull/3812)
+also recovered the typed 507 (`@blob:boto-3812-507-verified`). Keep stock
+clients in the acceptance test. The Blood patch covers existing clients.
+No four-platform release qualification follows from these local builds.
+
+**Separate site blocker.** Standalone documentation checks passed.
+The site build stopped at `site/index.html:139`: it still includes
+`examples/stow-recipes/go/start-small/main.go`, removed at `8f56b0c5`.
+The reference predates M44. Keep the website frozen until its examples
+can be updated separately. The site test suite did not run.
+
 #### Independent decisions
 
 - **Capacity · W16.** The [RC6 results](https://github.com/chester-hill-solutions/stow-s3/issues/235#issuecomment-8205340552)
@@ -1407,8 +1438,7 @@ own repo; optional public Stow integration does not make Stow its execution owne
 
 ## 7. Handover items for engineering, enumerated
 
-1. [M43](#m43-retain-and-recover-selected-data) passed local engineering checks.
-   [M44](#m44-carry-the-http-507-correction-locally) is active.
+1. [M44](#m44-carry-the-http-507-correction-locally) passed local engineering checks.
    For subsequent work, attach the failing input or characterization, control,
    result, reviewer and stop decision. Use disposable copies.
    Back out isolated changes on regression; keep the evidence. Restore only a
