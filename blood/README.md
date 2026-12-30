@@ -270,7 +270,7 @@ For [embedded synchronization](../docs/development/blood-offline-sync.md#m42--sy
 together and passes signed requests to `handle_stow_http` in process.
 Run `bash examples/fieldbook/check.sh` from the repository root with
 Blood 0.0.26, the locked packages cached and Python 3 available. The
-example uses a fixed catalog and a synthetic loopback origin. It needs
+example accepts fixed or caller-defined catalogs and uses a synthetic loopback origin. It needs
 no local Stow listener.
 
 | Application question | Fieldbook operation |
@@ -284,6 +284,74 @@ Keep the returned generation ID for exact reads and release. All owners
 must cooperate with the directory locks. Captures commit individually.
 The logical budget excludes receipts and filesystem overhead. A verified
 private copy grants no publication rights.
+
+### Typed offline operations (Blood 0.0.26)
+
+The [core-only example](../examples/fieldbook/local.blood) is built and run
+by Fieldbook's check in its own workspace with just `stow_core`, Clock, Fs
+and Random. It checks a headerless Markdown edition after reopening and
+rejects an identical replacement. No HTTP client, listener or publication
+authority is needed.
+
+**Direct Store.** Obtain an `OfflineObject` from an independent trusted
+catalog: bucket, key, positive length, content type, complete user metadata,
+standard padded base64 SHA-256 and `StoredChecksum`. Choose `.Absent` only
+when both stored checksum fields must be empty. `.Sha256` requires both
+the algorithm and matching value. Both modes recompute the full digest.
+Use the exact 32-character lowercase hex generation in `OfflineEdition`.
+The [core operations](core/offline.blood) validate typed inputs without
+relying on a particular CLI. The supported subset is up to 1 MiB per
+body, up to 16 unique lower-case metadata names (letters, digits, dot,
+underscore or hyphen, max 64 bytes, no `x-amz-` prefix), and nonempty
+trimmed printable ASCII values and content types up to 256 bytes.
+
+- `store.read_edition(edition)` returns an owned buffer. No partial body
+  is a success. `store.offline_readiness(editions)` validates the entire
+  list first (1–64 distinct bucket/key pairs, at most 8 MiB total),
+  then verifies each in order, discarding one body before reading the
+  next. Check `ready` and the parallel `verified` flags. An error or
+  false result cannot establish availability.
+- Use a dedicated private Store for `retain(object, bytes, request_id,
+  budget)`. Supply a `.Sha256` expectation for the private bucket and
+  a positive `RetentionBudget` for the whole Store. The caller owns the
+  input bytes; Store takes its own copy. A save is create-only. Persist
+  the ID and intended meaning first. `resolve_retained(object, request_id)`
+  checks the receipt and the live edition; replay `retain` with the original
+  inputs to check the full save meaning. An unknown response cannot authorize
+  replacement. `release_retained(edition)` rechecks the exact generation
+  and body before deletion. The caller must enforce private Store identity,
+  access, profile and sibling policy. No API pins a generation or reserves
+  physical disk space.
+
+**Signed application.** [The response adapters](app/offline_reply.blood)
+accept only the actual path-style requests and their matching direct
+`handle_stow_http` results. The handler authenticates the requests. The
+adapters check selectors and evidence; they cannot authenticate arbitrary
+response bytes or establish which runtime an unpaired reply came from.
+`verified_cache_get` requires the signed full GET, wire SHA-256, type and
+complete user metadata. It returns a caller-owned copy. The application
+checks source, overrides, provenance, destination and outbox policy.
+
+For [sync evidence](app/sync_evidence.blood), supply `SyncIntent` with
+the exact selected edition, working revision and lowercase hex working
+SHA-256, operation ID and destination digest. `observe_revisions` checks
+both signed M40 exchanges. Add the matching M39 status with `with_status`.
+Inspect `report()` for partial evidence and require `complete()` for a
+verified combined result. A valid conflict or uncertain observation still
+requires a decision. `recover_bytes` separately checks the signed retained
+read and returns an owned copy. Only the caller can authorize and dispatch
+a fresh create-only send. Use `confirms_send` on a **fresh post-send**
+observation, then check for `matched` or `acknowledged`. Agreement alone
+can also describe failure. No helper selects, sends, retries or grants consent.
+
+Acquire cooperative ownership **before opening** a filesystem Store and
+hold through the entire operation, including release. Fieldbook locks data,
+cache, then private Store when used. Keep each exchange on the same pair,
+with the caller's read-only filesystem guard and offline client during
+inspection. A report describes one observation; never reuse it as authority
+after unlocking. See [the collection guide](../examples/fieldbook/README.md)
+for the stricter application limits and [the recovery caller](../examples/fieldbook/recovery.blood)
+for explicit consent and restoration of offline policy.
 
 ## Run-through and prewarm
 
