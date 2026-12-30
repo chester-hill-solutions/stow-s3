@@ -41,6 +41,9 @@ def workspace_policy(binary):
         require(view["authority"] == expected, "resume changed read-only policy")
         with server(binary, ["workspace", "serve", *args], workspace=True) as (ready, _), s3_client(ready) as client:
             require(ready["authority"] == expected, "server widened grant")
+            from publication_controls import raw, ID
+            require(raw(client, f"stow-publish=read&id={ID}", bucket="workspace", key="seed.txt") >= 400,
+                    "workspace treated publication as ordinary GET")
             with refused("AccessDenied", 403):
                 client.put_object(Bucket="workspace", Key="blocked.txt", Body=b"no")
             require(get(client, "seed.txt", bucket="workspace")[0] == b"seed", "read denied")
@@ -80,11 +83,13 @@ def main():
     from outbox_legacy import check_legacy
     from outbox_order import check_order
     from publication_workflow import check_publication
+    from selected_publication import check_selected
+    from publication_controls import check_admission, check_controls, check_reclamation
     from recovery_boundaries import check_boundaries
     candidate = ROOT / "bin/stow-s3"
     before = digest(read(candidate))
     for case in (check_readback, check_mirror_create, check_reconnect, check_faults,
-                 check_legacy, check_order, check_publication, check_boundaries):
+                 check_legacy, check_order, check_publication, check_boundaries, check_selected, check_controls, check_admission, check_reclamation):
         with tempfile.TemporaryDirectory() as directory:
             case(candidate, Path(directory))
         print("PASS", case.__name__, flush=True)
