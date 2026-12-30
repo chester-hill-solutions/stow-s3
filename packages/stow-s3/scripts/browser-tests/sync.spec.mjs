@@ -15,6 +15,61 @@ test("selected stages publish through the host transport and cached reads stay o
   expect((await remoteStats(request, key)).writes).toBe(1);
 });
 
+for (const remap of [true, false]) {
+  test(`unsafe file recovery: ${remap ? "host remaps key" : "metadata changes under same ETag"}`, async ({ page, request }) => {
+    test.skip(Boolean(process.env.STOW_BROWSER_REMOTE_CONFIG) || process.env.STOW_BROWSER_ALLOW_LIVE === "1", "Local recovery characterization only");
+    await openHarness(page);
+    const key = testKey();
+    const url = `/api/object?key=${encodeURIComponent(key)}`;
+    const other = `/api/object?key=${encodeURIComponent("other/" + key)}`;
+    await invoke(page, "save", key, "A");
+    const { remoteETag } = await invoke(page, "sync", key);
+    expect(remoteETag).toBeTruthy();
+    const body = remap ? "B" : "A";
+    await invoke(page, "save", key, body, { metadata: { revision: "B" } });
+    const writes = [];
+    let reopened = false;
+    await page.route("**/api/object?*", async route => {
+      const req = route.request();
+      expect(new URL(req.url()).searchParams.get("key")).toBe(key);
+      if (req.method() === "PUT") {
+        writes.push([req.headers()["if-match"], req.headers()["x-stow-save-id"], req.postData()]);
+        if (!reopened) {
+          expect((await route.fetch()).status()).toBe(200);
+          return route.abort("connectionreset");
+        }
+      }
+      // Same SDK bucket/key. Only the host's route changes.
+      return route.continue(remap && reopened ? { url: new URL(other, req.url()).href } : {});
+    });
+    expect((await invoke(page, "sync", key)).error).toBe("transport_error");
+    const initial = await request.get(url);
+    const id = initial.headers()["x-stow-save-id"];
+    expect(id).toBeTruthy();
+    expect(await initial.text()).toBe(body);
+    const target = remap ? other : url;
+    const competitor = await request.put(target, {
+      data: "A", headers: {
+        ...(remap ? { "if-none-match": "*" } : { "if-match": remoteETag }),
+        "x-stow-save-id": "other-writer", "x-stow-metadata": JSON.stringify({ revision: "X" }),
+      },
+    });
+    expect(competitor.status()).toBe(200);
+    expect(competitor.headers().etag).toBe(remoteETag);
+    expect(JSON.parse((await request.get(target)).headers()["x-stow-metadata"])).toEqual({ revision: "X" });
+    reopened = true;
+    await reloadHarness(page);
+    expect((await invoke(page, "status", key)).hasUncertainWrite).toBe(true);
+    expect(writes).toHaveLength(1);
+    expect(await invoke(page, "sync", key)).toMatchObject({ pending: false, hasUncertainWrite: false });
+    expect(writes).toEqual([[remoteETag, id, body], [remoteETag, id, body]]);
+    const final = await request.get(target);
+    expect(await final.text()).toBe(body);
+    expect(final.headers()["x-stow-save-id"]).toBe(id);
+    expect(JSON.parse(final.headers()["x-stow-metadata"])).toEqual({ revision: "B" });
+  });
+}
+
 for (const applied of [false, true]) {
   test(`single writer reselects retained B before retry, lost ${applied ? "reply" : "request"}`, async ({ page, context, request }) => {
     await openHarness(page);

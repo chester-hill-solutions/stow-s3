@@ -250,8 +250,10 @@ test("project sync permits local saves and reconciles a lost hosted reply", asyn
   expect(result.current).toEqual([3]);
 });
 
-for (const scenario of ["competing writer", "missing destination", "retry current", "reselect B"]) {
+for (const scenario of ["competing writer", "missing destination", "retry current", "reselect B", "unsafe retarget"]) {
   test(`offline project after reopen: ${scenario}`, async ({ page }) => {
+    test.skip(scenario === "unsafe retarget" && (Boolean(process.env.STOW_BROWSER_REMOTE_CONFIG) || process.env.STOW_BROWSER_ALLOW_LIVE === "1"),
+      "Local recovery characterization only");
     await modules(page);
     const result = await page.evaluate(async (scenario) => {
       const { IndexedDbContentAdapter, ContentStore, BrowserProject } = window.projectTest;
@@ -301,6 +303,19 @@ for (const scenario of ["competing writer", "missing destination", "retry curren
         await save("A");
         await project.sync();
         const a = await observe("original");
+        let copiedTag;
+        if (scenario === "unsafe retarget") {
+          const doc = JSON.parse(new TextDecoder().decode(a.data));
+          const chunkKey = `stow-projects/${projectId}/chunks/${doc.files[0].content.chunks[0].hash}`;
+          const chunk = await host.getObject("original", `original/${chunkKey}`);
+          await host.putObject("other", `other/${chunkKey}`, chunk.data, {
+            basis: { absent: true }, contentType: chunk.contentType, metadata: chunk.metadata, saveId: chunk.saveId,
+          });
+          const copy = await host.putObject("other", `other/${manifest}`, a.data, {
+            basis: { absent: true }, contentType: a.contentType, metadata: a.metadata, saveId: a.saveId,
+          });
+          copiedTag = copy.etag;
+        }
         calls.length = 0;
         offline = true;
         const b = await save("B");
@@ -309,6 +324,28 @@ for (const scenario of ["competing writer", "missing destination", "retry curren
         const status = await project.status();
         offline = false;
         const automatic = calls.splice(0);
+        if (scenario === "unsafe retarget") {
+          // B was accepted at the original target, but the reply was lost. Reopening
+          // against an identical A at another namespace must not replay that write.
+          drop = true;
+          const lost = await project.sync().then(() => null, e => e.message);
+          const firstAttempt = calls.splice(0);
+          const originalB = await observe("original");
+          await open("other");
+          const reopened = await project.status();
+          offline = true;
+          const denied = await project.sync().then(() => null, e => e.message);
+          const blocked = calls.splice(0);
+          const stillUncertain = await project.status();
+          offline = false;
+          const synced = await project.sync();
+          const retry = calls.splice(0);
+          const secondB = await observe("other");
+          return { b, local, status, automatic, manifest, tag: a.etag, copiedTag, target, lost, firstAttempt,
+            originalB: await remoteByte("original", originalB), reopened, denied, blocked, stillUncertain,
+            synced, retry, originalId: originalB.saveId, secondId: secondB.saveId,
+            secondRevision: secondB.metadata["stow-project-revision"], secondBytes: await remoteByte("other", secondB) };
+        }
         if (scenario === "competing writer") {
           // An independent store publishes a different, valid project manifest.
           const peer = new IndexedDbContentAdapter({ databaseName: crypto.randomUUID() });
@@ -360,6 +397,27 @@ for (const scenario of ["competing writer", "missing destination", "retry curren
     expect(result.automatic).toEqual([]);
     expect(result.local).toBe("B");
     expect(result.status).toMatchObject({ currentVersionId: b, pending: true, hasUncertainWrite: false });
+    if (scenario === "unsafe retarget") {
+      expect(result.lost).toBe("lost manifest reply");
+      expect(result.originalB).toBe("B");
+      expect(result.reopened).toMatchObject({ currentVersionId: b, pending: true, hasUncertainWrite: true });
+      expect(result.denied).toBeTruthy();
+      expect(result.blocked.filter(call => call.method === "PUT")).toEqual([]);
+      expect(result.stillUncertain.hasUncertainWrite).toBe(true);
+      expect(result.synced).toMatchObject({ pending: false, hasUncertainWrite: false });
+      expect(result.secondBytes).toBe("B");
+      expect(result.secondRevision).toBe(b);
+      expect(result.secondId).toBe(result.originalId);
+      expect(result.copiedTag).toBe(result.tag);
+      expect(result.originalId).toBeTruthy();
+      expect(result.firstAttempt.filter(call => call.method === "PUT" && call.key === manifest)).toEqual([
+        { method: "PUT", bucket: "original", key: manifest, revision: b, id: result.originalId, basis: { etag: result.tag } },
+      ]);
+      expect(result.retry.filter(call => call.method === "PUT" && call.key === manifest)).toEqual([
+        { method: "PUT", bucket: "other", key: manifest, revision: b, id: result.originalId, basis: { etag: result.tag } },
+      ]);
+      return;
+    }
     const writes = attempted.filter(call => call.method === "PUT");
     expect(writes).toHaveLength(2);
     expect(writes[0]).toMatchObject({ bucket: target, basis: { absent: true }, key: expect.stringContaining("/chunks/") });

@@ -80,10 +80,11 @@ def main():
     from outbox_legacy import check_legacy
     from outbox_order import check_order
     from publication_workflow import check_publication
+    from recovery_boundaries import check_boundaries
     candidate = ROOT / "bin/stow-s3"
     before = digest(read(candidate))
     for case in (check_readback, check_mirror_create, check_reconnect, check_faults,
-                 check_legacy, check_order, check_publication):
+                 check_legacy, check_order, check_publication, check_boundaries):
         with tempfile.TemporaryDirectory() as directory:
             case(candidate, Path(directory))
         print("PASS", case.__name__, flush=True)
