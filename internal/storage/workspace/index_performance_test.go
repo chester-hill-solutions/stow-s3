@@ -49,24 +49,3 @@ func TestCompactIndexRetainsExistingLayoutAndMetadata(t *testing.T) {
 		t.Fatal("indented index no longer readable")
 	}
 }
-
-func BenchmarkWorkspaceIndex(b *testing.B) {
-	for _, count := range []int{1000, 10000} {
-		b.Run(fmt.Sprintf("%d", count), func(b *testing.B) {
-			index := performanceIndex(filepath.Join(b.TempDir(), "index.json"), count)
-			b.ReportAllocs()
-			b.ResetTimer()
-			for n := 0; n < b.N; n++ {
-				if err := index.save(); err != nil {
-					b.Fatal(err)
-				}
-			}
-			b.StopTimer()
-			info, err := os.Stat(index.path)
-			if err != nil {
-				b.Fatal(err)
-			}
-			b.ReportMetric(float64(info.Size()), "file-bytes")
-		})
-	}
-}

@@ -152,26 +152,3 @@ func TestConcurrentMissingAbortRecovery(t *testing.T) {
 	assertNativeAbortState(t, instance, false, false)
 	checkNativeAbortCapacity(t, instance, store)
 }
-
-func BenchmarkAbortRetryAccountingLifecycle(b *testing.B) {
-	for _, outcome := range []string{"missing", "unknown"} {
-		b.Run(outcome, func(b *testing.B) {
-			failure := errors.New("abort acknowledgement unavailable")
-			confirmation := failure
-			if outcome == "missing" {
-				confirmation = storage.ErrUploadNotFound
-			}
-			upload := &storage.MultipartUpload{UploadID: "upload", Bucket: "probe", Key: "target"}
-			part := &storage.PartInfo{PartNumber: 1, Size: 4}
-			b.ReportAllocs()
-			b.ResetTimer()
-			for n := 0; n < b.N; n++ {
-				state := newUsageState(Options{})
-				state.finishUpload(upload, false, nil)
-				state.finishPart(upload.UploadID, part, nil)
-				state.finishAbort(upload.UploadID, false, failure)
-				state.finishAbort(upload.UploadID, false, confirmation)
-			}
-		})
-	}
-}

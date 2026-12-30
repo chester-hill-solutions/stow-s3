@@ -1,7 +1,6 @@
 package stow_test
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -137,42 +136,5 @@ func assertBufferedPutRefusal(t *testing.T, base *stow.Runtime, result stow.Obje
 		}
 	} else if !errors.Is(err, stow.ErrObjectNotFound) {
 		t.Fatalf("refusal published destination: %+v %v", stored, err)
-	}
-}
-
-func BenchmarkCustomStoreBufferedPutPublication(b *testing.B) {
-	for _, size := range []int{4 << 10, 1 << 20} {
-		for _, committed := range []bool{false, true} {
-			b.Run(fmt.Sprintf("%d/committed=%t", size, committed), func(b *testing.B) {
-				ctx := context.Background()
-				base, err := stow.Open(stow.Options{MaxBytes: 4 << 20})
-				if err != nil {
-					b.Fatal(err)
-				}
-				if err := base.CreateBucket(ctx, "probe"); err != nil {
-					b.Fatal(err)
-				}
-				store := &copyPublicationStore{Store: base}
-				if committed {
-					store.writeErr = errors.Join(stow.ErrMutationCommitted, errors.New("after local PUT"))
-				}
-				outer, err := stow.Open(stow.Options{Store: store, MaxBytes: 4 << 20})
-				if err != nil {
-					b.Fatal(err)
-				}
-				b.Cleanup(func() { _ = outer.Close() })
-				body := bytes.Repeat([]byte("x"), size)
-				opts := stow.PutOptions{ContentType: "text/plain", Metadata: map[string]string{"state": "published"}}
-				b.ReportAllocs()
-				b.SetBytes(int64(size))
-				b.ResetTimer()
-				for n := 0; n < b.N; n++ {
-					_, err := outer.PutObject(ctx, "probe", "target", body, opts)
-					if !errors.Is(err, store.writeErr) {
-						b.Fatal(err)
-					}
-				}
-			})
-		}
 	}
 }

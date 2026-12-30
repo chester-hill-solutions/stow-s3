@@ -1,7 +1,6 @@
 package stow_test
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -11,7 +10,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/chester-hill-solutions/stow-s3/internal/embedded"
 	stowruntime "github.com/chester-hill-solutions/stow-s3/internal/runtime"
 	"github.com/chester-hill-solutions/stow-s3/internal/s3api"
 	"github.com/chester-hill-solutions/stow-s3/internal/storage"
@@ -191,35 +189,4 @@ func serveCustomMultipartWithoutPanic(t *testing.T, server *s3api.Server, reques
 		}
 	}()
 	server.ServeHTTP(response, request)
-}
-
-func BenchmarkCustomMultipartCompletionLifecycle(b *testing.B) {
-	ctx := context.Background()
-	store := newSinglePartPublicationStore()
-	outer, err := stow.Open(stow.Options{Store: store, MaxBytes: 128 << 10, MaxObjects: 1})
-	if err != nil {
-		b.Fatal(err)
-	}
-	b.Cleanup(func() { _ = outer.Close() })
-	if err := outer.CreateBucket(ctx, "probe"); err != nil {
-		b.Fatal(err)
-	}
-	inner := embedded.UnwrapInstance(outer)
-	body := bytes.Repeat([]byte("x"), 4096)
-	b.ReportAllocs()
-	b.SetBytes(int64(len(body)))
-	b.ResetTimer()
-	for n := 0; n < b.N; n++ {
-		upload, err := inner.CreateMultipartUpload(ctx, "probe", "target", storage.MultipartOptions{ContentType: "text/plain", Metadata: map[string]string{"state": "completed"}})
-		if err != nil {
-			b.Fatal(err)
-		}
-		part, err := inner.UploadPart(ctx, upload.UploadID, 1, bytes.NewReader(body))
-		if err != nil {
-			b.Fatal(err)
-		}
-		if _, err := inner.CompleteMultipartUpload(ctx, upload.UploadID, []storage.PartInfo{*part}); err != nil {
-			b.Fatal(err)
-		}
-	}
 }

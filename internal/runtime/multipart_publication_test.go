@@ -1,7 +1,6 @@
 package runtime
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -236,33 +235,4 @@ func TestCommittedCompletionWithRemovedUploadReleasesParts(t *testing.T) {
 		t.Fatalf("completed meta=%+v usage=%+v reserved=%d error=%v", meta, instance.Usage(), instance.reservedBytes, err)
 	}
 	mustCreateUpload(t, ctx, instance, "probe", "target")
-}
-
-func BenchmarkWorkspaceMultipartCompletion(b *testing.B) {
-	ctx := context.Background()
-	store, err := workspace.New(workspace.Options{Root: b.TempDir(), Bucket: "probe"})
-	if err != nil {
-		b.Fatal(err)
-	}
-	instance, err := OpenWithStore(Options{Backend: BackendWorkspace, MaxBytes: 128 << 10, MaxObjects: 1}, store, nil)
-	if err != nil {
-		b.Fatal(err)
-	}
-	b.Cleanup(func() { _ = instance.Close() })
-	body := bytes.Repeat([]byte("x"), 4096)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for j := 0; j < b.N; j++ {
-		upload, err := instance.CreateMultipartUpload(ctx, "probe", "target", storage.MultipartOptions{})
-		if err != nil {
-			b.Fatal(err)
-		}
-		part, err := instance.UploadPart(ctx, upload.UploadID, 1, bytes.NewReader(body))
-		if err != nil {
-			b.Fatal(err)
-		}
-		if _, err := instance.CompleteMultipartUpload(ctx, upload.UploadID, []storage.PartInfo{*part}); err != nil {
-			b.Fatal(err)
-		}
-	}
 }

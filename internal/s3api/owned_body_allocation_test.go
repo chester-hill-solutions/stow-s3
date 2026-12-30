@@ -31,10 +31,6 @@ func BenchmarkAuthenticatedHTTPPut(b *testing.B) {
 	benchmarkAuthenticatedHTTPPut(b, false)
 }
 
-func BenchmarkAuthenticatedHTTPPutParallel(b *testing.B) {
-	benchmarkAuthenticatedHTTPPut(b, true)
-}
-
 func benchmarkAuthenticatedHTTPPut(b *testing.B, parallel bool) {
 	ctx := context.Background()
 	instance, err := runtime.Open(runtime.Options{MaxBytes: 8 << 20, MaxObjects: 4})

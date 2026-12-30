@@ -1,7 +1,6 @@
 package runtime
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -172,63 +171,5 @@ func TestStoreAdapterCopyRefusalKeepsDestination(t *testing.T) {
 				t.Fatalf("refusal changed destination: %+v usage=%+v error=%v", object, f.instance.Usage(), err)
 			}
 		})
-	}
-}
-
-type adapterCopyOutcomeStore struct {
-	*storage.MemoryStore
-	failure error
-}
-
-func (s *adapterCopyOutcomeStore) CopyObject(ctx context.Context, sb, sk, db, dk string) (*storage.ObjectMeta, error) {
-	return s.CopyObjectCond(ctx, storage.CopyRequest{SourceBucket: sb, SourceKey: sk, DestBucket: db, DestKey: dk})
-}
-
-func (s *adapterCopyOutcomeStore) CopyObjectCond(ctx context.Context, req storage.CopyRequest) (*storage.ObjectMeta, error) {
-	meta, err := s.MemoryStore.CopyObjectCond(ctx, req)
-	if err != nil {
-		return meta, err
-	}
-	return meta, s.failure
-}
-
-func BenchmarkStoreAdapterCopyPublication(b *testing.B) {
-	for _, mode := range []string{"plain", "etag"} {
-		for _, committed := range []bool{false, true} {
-			b.Run(fmt.Sprintf("%s/committed=%t", mode, committed), func(b *testing.B) {
-				store := &adapterCopyOutcomeStore{MemoryStore: storage.NewMemoryStore()}
-				if committed {
-					store.failure = storage.CommittedError(errors.New("after local copy"))
-				}
-				instance, err := OpenWithStore(Options{MaxBytes: 4 << 20}, store, nil)
-				if err != nil {
-					b.Fatal(err)
-				}
-				b.Cleanup(func() { _ = instance.Close() })
-				ctx := context.Background()
-				if err := instance.CreateBucket(ctx, "probe"); err != nil {
-					b.Fatal(err)
-				}
-				source, err := instance.PutObject(ctx, "probe", "source", bytes.Repeat([]byte("x"), 1<<20), PutOptions{Metadata: map[string]string{"state": "original"}})
-				if err != nil {
-					b.Fatal(err)
-				}
-				adapter, err := NewStoreAdapter(instance)
-				if err != nil {
-					b.Fatal(err)
-				}
-				f := &adapterCopyFixture{adapter: adapter, source: source}
-				req := f.request(mode)
-				b.ReportAllocs()
-				b.SetBytes(1 << 20)
-				b.ResetTimer()
-				for n := 0; n < b.N; n++ {
-					_, err := f.copy(ctx, mode, req)
-					if !errors.Is(err, store.failure) {
-						b.Fatal(err)
-					}
-				}
-			})
-		}
 	}
 }

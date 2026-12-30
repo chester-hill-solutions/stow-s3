@@ -178,29 +178,3 @@ func TestCustomCommittedPartS3Error(t *testing.T) {
 		t.Fatalf("S3 committed part escaped quota: %v", err)
 	}
 }
-
-func BenchmarkCustomPartPublication(b *testing.B) {
-	for _, outcome := range []string{"success", "committed"} {
-		b.Run(outcome, func(b *testing.B) {
-			store, outer := openPartPublicationRuntime(b, 128<<10)
-			inner := embedded.UnwrapInstance(outer)
-			upload, err := inner.CreateMultipartUpload(context.Background(), "probe", "target", storage.MultipartOptions{})
-			if err != nil {
-				b.Fatal(err)
-			}
-			if outcome == "committed" {
-				store.partErr = errors.Join(stow.ErrMutationCommitted, errors.New("after stored part"))
-			}
-			body := bytes.Repeat([]byte("x"), 4096)
-			b.ReportAllocs()
-			b.SetBytes(int64(len(body)))
-			b.ResetTimer()
-			for n := 0; n < b.N; n++ {
-				_, err := inner.UploadPart(context.Background(), upload.UploadID, 1, bytes.NewReader(body))
-				if !errors.Is(err, store.partErr) {
-					b.Fatal(err)
-				}
-			}
-		})
-	}
-}

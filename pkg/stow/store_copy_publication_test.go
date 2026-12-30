@@ -1,7 +1,6 @@
 package stow_test
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -195,35 +194,4 @@ func copyPublicationWithoutPanic(t *testing.T, outer *stow.Runtime) (object stow
 		}
 	}()
 	return outer.CopyObject(context.Background(), "probe", "source", "probe", "target")
-}
-
-func BenchmarkCustomStoreCopyPublication(b *testing.B) {
-	for _, size := range []int{4 << 10, 1 << 20} {
-		b.Run(fmt.Sprint(size), func(b *testing.B) {
-			ctx := context.Background()
-			base, err := stow.Open(stow.Options{MaxBytes: 4 << 20})
-			if err != nil {
-				b.Fatal(err)
-			}
-			if err := base.CreateBucket(ctx, "probe"); err != nil {
-				b.Fatal(err)
-			}
-			if _, err := base.PutObject(ctx, "probe", "source", bytes.Repeat([]byte("x"), size), stow.PutOptions{}); err != nil {
-				b.Fatal(err)
-			}
-			outer, err := stow.Open(stow.Options{Store: &copyPublicationStore{Store: base}, MaxBytes: 4 << 20})
-			if err != nil {
-				b.Fatal(err)
-			}
-			b.Cleanup(func() { _ = outer.Close() })
-			b.ReportAllocs()
-			b.SetBytes(int64(size))
-			b.ResetTimer()
-			for j := 0; j < b.N; j++ {
-				if _, err := outer.CopyObject(ctx, "probe", "source", "probe", "target"); err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
-	}
 }

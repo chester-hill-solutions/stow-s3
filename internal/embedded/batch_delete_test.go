@@ -171,38 +171,3 @@ func TestCustomStoreBatchDeleteS3MissingKey(t *testing.T) {
 		})
 	}
 }
-
-type batchDeleteBenchmarkStore struct {
-	Store
-	result error
-}
-
-func (s batchDeleteBenchmarkStore) DeleteObject(context.Context, string, string) error {
-	return s.result
-}
-
-func BenchmarkCustomStoreBatchDelete(b *testing.B) {
-	for _, test := range []struct {
-		name   string
-		result error
-	}{
-		{"confirmed", nil},
-		{"internal-missing", storage.ErrObjectNotFound},
-	} {
-		b.Run(test.name, func(b *testing.B) {
-			adapter := adaptStore(batchDeleteBenchmarkStore{result: test.result})
-			keys := make([]string, 1000)
-			for n := range keys {
-				keys[n] = fmt.Sprint(n)
-			}
-			b.ReportAllocs()
-			b.ResetTimer()
-			for n := 0; n < b.N; n++ {
-				deleted, err := adapter.DeleteObjects(context.Background(), "probe", keys)
-				if err != nil || len(deleted) != len(keys) {
-					b.Fatalf("deleted=%d error=%v", len(deleted), err)
-				}
-			}
-		})
-	}
-}

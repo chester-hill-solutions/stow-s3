@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 	"time"
 )
@@ -71,96 +70,4 @@ func seedSnapshotState(state *outboxState, fixture snapshotCostFixture) {
 	for n := 0; n < fixture.prepared; n++ {
 		state.prepare(OutboxEntry{Operation: OutboxPut, Bucket: "bucket", Key: fmt.Sprintf("prepared-%06d", n), UpstreamAbsent: true, CreatedAt: stamp})
 	}
-}
-
-func BenchmarkFileOutboxSnapshot(b *testing.B) {
-	root := os.Getenv("STOW_OUTBOX_SNAPSHOT_FIXTURES")
-	if root == "" {
-		b.Skip("requires separately seeded snapshot fixtures")
-	}
-	for _, fixture := range snapshotCostFixtures() {
-		b.Run(fixture.name, func(b *testing.B) {
-			for _, stage := range []string{"pending", "prepared", "writer-pending", "writer-prepared"} {
-				b.Run(stage, func(b *testing.B) {
-					path := filepath.Join(root, fixture.name)
-					if stage == "writer-pending" || stage == "writer-prepared" {
-						benchmarkSnapshotWriter(b, path, fixture, stage == "writer-prepared")
-						return
-					}
-					benchmarkSnapshotRead(b, path, fixture, stage == "prepared")
-				})
-			}
-		})
-	}
-}
-
-func snapshotCostRead(outbox *FileOutbox, prepared bool) ([]OutboxEntry, error) {
-	if prepared {
-		return outbox.PreparedSnapshot()
-	}
-	return outbox.PendingSnapshot()
-}
-
-func snapshotCostOpen(b *testing.B, path string, prepared bool) (*FileOutbox, int64) {
-	b.Helper()
-	outbox, err := NewFileOutbox(path)
-	if err != nil {
-		b.Fatal(err)
-	}
-	if _, err := snapshotCostRead(outbox, prepared); err != nil {
-		b.Fatal(err)
-	}
-	info, err := os.Stat(path)
-	if err != nil {
-		b.Fatal(err)
-	}
-	return outbox, info.Size()
-}
-
-func verifySnapshotCost(b *testing.B, entries []OutboxEntry, fixture snapshotCostFixture, prepared bool) {
-	b.Helper()
-	count, first := fixture.active, uint64(1)
-	if prepared {
-		count, first = fixture.prepared, uint64(fixture.active+1)
-	}
-	if entries == nil || len(entries) != count {
-		b.Fatalf("snapshot size=%d nil=%t, want %d", len(entries), entries == nil, count)
-	}
-	for n, entry := range entries {
-		if entry.ID != fmt.Sprintf("outbox-%d", first+uint64(n)) || entry.Prepared != prepared {
-			b.Fatalf("snapshot row %d: %+v", n, entry)
-		}
-	}
-}
-
-func snapshotCostMemory(b *testing.B) {
-	b.Helper()
-	runtime.GC()
-	var memory runtime.MemStats
-	runtime.ReadMemStats(&memory)
-	b.ReportMetric(float64(memory.HeapAlloc), "process-live-heap-B")
-}
-
-func benchmarkSnapshotRead(b *testing.B, path string, fixture snapshotCostFixture, prepared bool) {
-	b.Helper()
-	outbox, size := snapshotCostOpen(b, path, prepared)
-	var entries []OutboxEntry
-	runtime.GC()
-	b.ReportAllocs()
-	b.ResetTimer()
-	for n := 0; n < b.N; n++ {
-		next, err := snapshotCostRead(outbox, prepared)
-		runtime.KeepAlive(entries)
-		entries = next
-		if err != nil {
-			b.Fatal(err)
-		}
-	}
-	b.StopTimer()
-	b.ReportMetric(float64(size), "journal-B")
-	b.ReportMetric(float64(outboxReadCostHWM(b)), "process-HWM-B")
-	verifySnapshotCost(b, entries, fixture, prepared)
-	snapshotCostMemory(b)
-	runtime.KeepAlive(entries)
-	runtime.KeepAlive(outbox)
 }

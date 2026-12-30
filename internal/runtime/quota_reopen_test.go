@@ -182,17 +182,3 @@ func quotaScanFixture(t testing.TB) *storage.MemoryStore {
 	}
 	return store
 }
-
-func BenchmarkQuotaReconciliation(b *testing.B) {
-	store := quotaScanFixture(b)
-	defer store.Close()
-	ctx := context.Background()
-	opts := Options{MaxBytes: 12, MaxObjects: 1, MaxMultipartUploads: 1}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for j := 0; j < b.N; j++ {
-		if _, err := scanStoredUsage(ctx, opts, store, store); err != nil {
-			b.Fatal(err)
-		}
-	}
-}

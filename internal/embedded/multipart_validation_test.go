@@ -67,30 +67,3 @@ func TestMultipartValidationErrors(t *testing.T) {
 		})
 	}
 }
-
-func BenchmarkMultipartValidation(b *testing.B) {
-	for _, entries := range []int{0, 1, 512} {
-		b.Run(fmt.Sprintf("success/metadata=%d", entries), func(b *testing.B) {
-			store := &validationLookupStore{upload: MultipartUpload{Bucket: "probe", Key: "target", Metadata: make(map[string]string)}}
-			for n := 0; n < entries; n++ {
-				store.upload.Metadata[fmt.Sprint(n)] = "value"
-			}
-			benchmarkMultipartValidation(b, store)
-		})
-	}
-	b.Run("wrapped-missing", func(b *testing.B) {
-		benchmarkMultipartValidation(b, &validationLookupStore{err: fmt.Errorf("lookup: %w", ErrObjectNotFound)})
-	})
-}
-
-func benchmarkMultipartValidation(b *testing.B, store *validationLookupStore) {
-	adapter := multipartAdapter{multi: store}
-	b.ReportAllocs()
-	b.ResetTimer()
-	for n := 0; n < b.N; n++ {
-		err := adapter.ValidateMultipartUpload(context.Background(), "upload", "probe", "target")
-		if (err == nil) != (store.err == nil) {
-			b.Fatal(err)
-		}
-	}
-}

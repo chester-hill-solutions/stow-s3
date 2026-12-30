@@ -177,30 +177,3 @@ func TestCustomCommittedInitiationS3Error(t *testing.T) {
 		t.Fatalf("S3 failed initiation cannot be recovered: %v", err)
 	}
 }
-
-func BenchmarkCustomInitiationLifecycle(b *testing.B) {
-	for _, outcome := range []string{"success", "committed-recovery"} {
-		b.Run(outcome, func(b *testing.B) {
-			f := newInitiationFixture(b, false)
-			if outcome == "committed-recovery" {
-				f.store.initiationErr = errors.Join(stow.ErrMutationCommitted, errors.New("after upload initiation"))
-			}
-			opts := storage.MultipartOptions{ContentType: "text/plain", Metadata: map[string]string{"state": "init"}}
-			b.ReportAllocs()
-			b.ResetTimer()
-			for n := 0; n < b.N; n++ {
-				_, err := f.inner.CreateMultipartUpload(context.Background(), "probe", "target", opts)
-				if !errors.Is(err, f.store.initiationErr) {
-					b.Fatal(err)
-				}
-				err = f.inner.AbortMultipartUpload(context.Background(), f.store.published.UploadID)
-				if errors.Is(err, storage.ErrUploadNotFound) {
-					err = f.store.AbortMultipartUpload(context.Background(), f.store.published.UploadID)
-				}
-				if err != nil {
-					b.Fatal(err)
-				}
-			}
-		})
-	}
-}

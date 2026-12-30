@@ -183,15 +183,3 @@ func TestCustomCommittedAbortS3Error(t *testing.T) {
 	assertCustomAbortGone(t, f)
 	checkCustomAbortCapacity(t, f)
 }
-
-func BenchmarkCustomAbortSuccessLifecycle(b *testing.B) {
-	f := newAbortPublicationFixture(b, false)
-	b.ReportAllocs()
-	b.ResetTimer()
-	for n := 0; n < b.N; n++ {
-		id := customAbortUpload(b, f)
-		if err := f.inner.AbortMultipartUpload(context.Background(), id); err != nil {
-			b.Fatal(err)
-		}
-	}
-}

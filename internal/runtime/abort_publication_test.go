@@ -180,24 +180,3 @@ func TestCommittedAbortKeepsSharedReservation(t *testing.T) {
 		t.Fatal(err)
 	}
 }
-
-func BenchmarkAbortAccountingLifecycle(b *testing.B) {
-	for _, outcome := range []string{"success", "committed"} {
-		b.Run(outcome, func(b *testing.B) {
-			var failure error
-			if outcome == "committed" {
-				failure = storage.CommittedError(errors.New("after abort"))
-			}
-			upload := &storage.MultipartUpload{UploadID: "upload", Bucket: "probe", Key: "target"}
-			part := &storage.PartInfo{PartNumber: 1, Size: 4}
-			b.ReportAllocs()
-			b.ResetTimer()
-			for n := 0; n < b.N; n++ {
-				state := newUsageState(Options{})
-				state.finishUpload(upload, false, nil)
-				state.finishPart(upload.UploadID, part, nil)
-				state.finishAbort(upload.UploadID, false, failure)
-			}
-		})
-	}
-}
