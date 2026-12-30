@@ -87,6 +87,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -134,8 +136,8 @@ jobs:
           STOW_BLOOD_APP: ${{ github.workspace }}/bin/stow-s3
         run: |
           sha256sum "$STOW_BLOOD_APP"
-          go test ./conformance -count=1 -run '^TestNativeReadbackLoopback$' -v
-          go test ./conformance/bloodapp -count=1 -run '^TestBlood(ProviderLoopbackSignedS3|OutboxPropagatesPublishedObjects|MirrorFailureAcknowledgment|OutboxRetryVerifiesVersionAndValidators)$' -v
+          scripts/with-frozen-bridge.sh go test ./conformance -count=1 -run '^TestNativeReadbackLoopback$' -v
+          scripts/with-frozen-bridge.sh go test ./conformance/bloodapp -count=1 -run '^TestBlood(ProviderLoopbackSignedS3|OutboxPropagatesPublishedObjects|MirrorFailureAcknowledgment|OutboxRetryVerifiesVersionAndValidators)$' -v
 
       - name: Run disposable live conformance
         id: live
@@ -153,7 +155,7 @@ jobs:
           STOW_SESSION_TOKEN: ${{ env.STOW_CONFORMANCE_DRY_RUN == 'false' && secrets.STOW_LIVE_SESSION_TOKEN || '' }}
           STOW_LIVE_BUCKET: ${{ vars.STOW_LIVE_BUCKET }}
           STOW_LIVE_BUCKET_PREFIX: ${{ vars.STOW_LIVE_BUCKET_PREFIX }}
-        run: ./conformance/live-provider.sh test
+        run: scripts/with-frozen-bridge.sh ./conformance/live-provider.sh test
 
       - name: Report provider status
         if: always()

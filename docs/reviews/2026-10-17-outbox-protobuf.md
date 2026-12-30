@@ -52,7 +52,7 @@ durability contract was already corrected in the previous change.
 
 ## Implementation and storage contracts
 
-[file_outbox_proto.go](../../internal/runthrough/file_outbox_proto.go) converts the
+[file_outbox_proto.go](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/runthrough/file_outbox_proto.go) converts the
 three maps, sequence and fencing-token counters to generated messages. All 23
 `OutboxEntry` fields and all upstream-state flags are preserved. Entry map identity
 is distinct from the embedded entry ID. Sorting before encoding keeps output
@@ -66,7 +66,7 @@ length, schema version and unknown fields at the snapshot, provenance and entry
 levels before returning a state. Unknown fencing fields cannot be silently dropped
 on a later rewrite. The payload length field is bounded by `uint32`.
 
-[file_outbox.go](../../internal/runthrough/file_outbox.go) selects the binary decoder
+[file_outbox.go](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/runthrough/file_outbox.go) selects the binary decoder
 by its prefix and retains the previous JSON reader for migration. It still reloads
 under the same process/file locks on every operation. Common state normalization
 preserves prepared-entry migration, active/prepared overlap rejection and attempted-

@@ -75,9 +75,9 @@ It is a deterministic injected-permission failure, not a claimed production inci
 [probe](https://github.com/chester-hill-solutions/stow-s3/blob/e549d047b3b5aa220563a486deb4e7aa8caa4a19/docs/reviews/2026-10-18-correctness-closure/raw/initial/workspace_probe.formatted.go.txt).
 
 The trace is existing error-to-absence conversion in
-[workspace rooted reads](../../internal/storage/workspace/rooted_reads.go#L40),
-[path resolution](../../internal/storage/workspace/resolve.go#L22), and
-[GetObject](../../internal/storage/workspace/objects.go#L121). `putLocked` accepts
+[workspace rooted reads](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/storage/workspace/rooted_reads.go#L40),
+[path resolution](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/storage/workspace/resolve.go#L22), and
+[GetObject](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/storage/workspace/objects.go#L121). `putLocked` accepts
 the missing result from `peekLocked` as an absent destination, so the existing
 precondition check admits the replacement. The smallest correction must preserve
 I/O uncertainty through these read/lookup boundaries and prevent overwrite on
@@ -97,8 +97,8 @@ value authenticates. The same signer with two values produces a valid signature
 that Stow refuses. Conversely, sign the first value, then append a second value
 without resigning: Stow still authenticates the modified request.
 
-[headerValue](../../internal/auth/sigv4.go#L249) returns only `values[0]`, which
-[canonicalHeaders](../../internal/auth/sigv4_canonical.go#L80) then canonicalizes.
+[headerValue](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/auth/sigv4.go#L249) returns only `values[0]`, which
+[canonicalHeaders](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/auth/sigv4_canonical.go#L80) then canonicalizes.
 The signature covers the complete multi-value header in the SDK, not just the
 first element. The AWS rules require the values to be joined after normalization.
 [AWS signing reference](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv-create-signed-request.html).
@@ -133,8 +133,8 @@ The native S3 route over a memory store reports the tag
 | COPY with source If-None-Match | 200 | 412 |
 
 Exact-tag controls return their correct statuses. The defect is in the shared
-[write/COPY matcher](../../internal/storage/preconditions.go#L78); the
-[HTTP read validator helper](../../internal/s3api/validators.go#L166) has the same
+[write/COPY matcher](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/storage/preconditions.go#L78); the
+[HTTP read validator helper](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/s3api/validators.go#L166) has the same
 case-folding pattern, but the dynamic matrix here qualifies PUT/COPY only.
 Multipart's separate `storage.ETagEqual` is already case-sensitive and must not
 be mislabeled as the source. An entity tag is opaque and compares character for
@@ -161,7 +161,7 @@ correct encoded ordering is `%C3%A9=first&z=last`. An independent literal canoni
 request/HMAC fixture and the actual pinned Node `@smithy/signature-v4` 5.7.4 signer
 both produce signatures Stow refuses. Their ASCII controls authenticate.
 The source sorts decoded keys in
-[canonicalQueryString](../../internal/auth/sigv4_canonical.go#L43), then encodes.
+[canonicalQueryString](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/auth/sigv4_canonical.go#L43), then encodes.
 The signing rules put encoding before ordering.
 [AWS canonical-request rules](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv-create-signed-request.html).
 

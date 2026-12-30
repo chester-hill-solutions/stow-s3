@@ -49,7 +49,7 @@ the client. Every request retains the Start validator and checks exact Range,
 If-Match, 206, Content-Range and length. Each sample consumes 5,243,197 range-body
 bytes with six GETs and no prefix resend or range retry.
 
-Separate W06.B [failure conformance](../../../conformance/resume_download_failure_test.go)
+Separate W06.B [failure conformance](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/conformance/resume_download_failure_test.go)
 passes on all three retained profiles. Corrupt/truncated prefixes and
 checksum-corrupt/truncated-JSON progress refuse before another GET, preserving
 their inputs. A body-reader error after 65,536 bytes of the second range leaves

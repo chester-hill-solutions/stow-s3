@@ -72,22 +72,22 @@ claim that those newly identified gaps were already tested or resolved.
 
 ## 4. Existing code/product references to reuse or extend
 
-- [Workspace lifecycle](../../../pkg/stow/workspace.go):
+- [Workspace lifecycle](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/pkg/stow/workspace.go):
   identity, embedded runtime, close/destroy and per-workspace limits.
-- [Input preparation](../../../pkg/stow/prepare.go): existing
+- [Input preparation](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/pkg/stow/prepare.go): existing
   file/Git preparation and returned working directory for an external consumer.
-- [External capture](../../../pkg/stow/checkpoint_external.go):
+- [External capture](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/pkg/stow/checkpoint_external.go):
   `CheckpointOf` works without acquiring another process's workspace session.
-- [Capture implementation](../../../pkg/stow/checkpoint_capture_core.go):
+- [Capture implementation](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/pkg/stow/checkpoint_capture_core.go):
   shared scan/copy/verify/publication path; retain refusal of detected changes.
-- [Checkpoint types](../../../pkg/stow/checkpoint.go),
-  [archive export](../../../pkg/stow/checkpoint_archive.go),
-  [import](../../../pkg/stow/checkpoint_import.go) and
-  [delta application](../../../pkg/stow/delta_apply.go):
+- [Checkpoint types](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/pkg/stow/checkpoint.go),
+  [archive export](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/pkg/stow/checkpoint_archive.go),
+  [import](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/pkg/stow/checkpoint_import.go) and
+  [delta application](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/pkg/stow/delta_apply.go):
   reuse existing versioned state and define any new context preservation end to end.
 - Native storage composition (`cmd/stow-s3/store.go`),
   runtime adapter (`cmd/stow-s3/runtime_store.go`),
-  [workspace storage](../../../internal/storage/workspace):
+  [workspace storage](https://github.com/chester-hill-solutions/stow-s3/tree/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/storage/workspace):
   extend for the shared directory/S3 surface; avoid a second synchronized store.
 - [TypeScript workspace wrapper](../../../packages/stow-s3/src/workspace.ts)
   and [Python wrapper](../../../packages/stow-s3-py/src/stow_s3/workspace.py):

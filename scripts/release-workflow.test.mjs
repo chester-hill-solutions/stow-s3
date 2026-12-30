@@ -138,7 +138,9 @@ test("the native consumer tests the downloaded server without a local Blood buil
 function runGate(command, input, { status = 0, host = "Linux", target = "linux-amd64" } = {}) {
   const script = `
     uname() { echo "$HOST_OS"; }
-    go() {
+    scripts/with-frozen-bridge.sh() {
+      [[ $1 == go ]] || return 2
+      shift
       local IFS=" "
       echo "$*" >&2
       cat

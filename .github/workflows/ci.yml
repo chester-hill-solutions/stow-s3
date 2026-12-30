@@ -95,6 +95,8 @@ jobs:
       - *setup-flypassed
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -115,6 +117,8 @@ jobs:
       - *setup-flypassed
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -129,47 +133,6 @@ jobs:
       - name: Blood checks, application tests and conformance
         run: make test-blood
 
-  filesystem-platforms:
-    name: Filesystem tests (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
-    steps:
-      - *setup-flypassed
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: .go-version
-          cache: true
-      - name: Set up Blood
-        if: runner.os == 'macOS'
-        uses: ./.github/actions/setup-blood
-      - name: Build Blood static library
-        if: runner.os == 'macOS'
-        run: make blood-build
-
-      # -v because a whole package can skip: internal/storage/workspace needs
-      # an atomic regular-file open and an advisory file lock, and Windows has
-      # neither today, so it reports why and runs nothing. Without -v that line
-      # is swallowed, and a lane that silently stops testing a package is the
-      # failure mode this job exists to catch. Do not remove the skip by making
-      # these tests pass on an uncertified host; see docs/workspace-contract.md
-      # section 6, and the job's green run on windows is not evidence the
-      # workspace backend works there.
-      - name: Test filesystem and workspace backends
-        if: runner.os != 'Windows'
-        run: &filesystem-tests go test -v ./internal/storage/fs ./internal/storage/workspace
-      - name: Test filesystem and workspace backends on Windows
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: *filesystem-tests
-
   conformance:
     name: Conformance
     runs-on: ubuntu-latest
@@ -183,6 +146,8 @@ jobs:
       # failure a shared contract cannot detect about itself.
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -196,9 +161,6 @@ jobs:
 
       - name: Conformance
         run: make test-conformance
-
-      - name: Dogfood native persisted storage
-        run: go run ./examples/storage-dogfood
 
   node:
     name: TypeScript package and shared corpus
@@ -390,6 +352,8 @@ jobs:
       - *setup-flypassed
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -407,13 +371,11 @@ jobs:
       - name: Parent-death watch and editor recovery
         run: make test-blood-processes
 
-      # The Go build must also work on the platform it ships to, which a
-      # cross-compiled release artifact alone does not prove.
-      - name: Build and vet
+      - name: Build and vet remaining conformance and tools
         run: |
           make blood-build
-          go build ./...
-          go vet ./...
+          scripts/with-frozen-bridge.sh go build ./...
+          scripts/with-frozen-bridge.sh go vet ./...
 
       # The Conformance job runs on Linux only. The suite shells out to
       # conformance/live-provider.sh, whose shebang resolves to macOS's
@@ -431,6 +393,8 @@ jobs:
       - *setup-flypassed
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0

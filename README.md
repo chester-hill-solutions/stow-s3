@@ -60,7 +60,7 @@ Node.js 20 or newer is required. Python uses a source checkout.
 - [Prepare and checkpoint a workspace](#a-workspace-end-to-end)
 - [Start a disposable S3 session](#quick-start-a-scoped-session)
 - [Run the native server](#quick-start-cli-server)
-- [Embed Go or WebAssembly](#embedded-go-runtime)
+- [Use WebAssembly](#nodejs-webassembly-and-browser-profiles)
 - [Work offline with a read-through cache](#run-through-mode-the-offline-cache)
 - [Installation options](#install)
 - [Diagnose an installation](#diagnostics-stow-doctor)
@@ -79,7 +79,6 @@ Node.js 20 or newer is required. Python uses a source checkout.
 - **Workspace:** prepare a directory, capture checkpoints, compare changes, and transfer work.
   The embedded API and `workspace serve` share one runtime.
   The S3 filesystem backend uses a separate object-record format.
-  Native Go APIs support [guarded saves and recovery receipts](docs/guides/portable-workspace-usage.md#managed-saves-in-native-storage).
   MCP callers can use the [fixed-bucket object tools](docs/guides/portable-workspace-usage.md#native-object-mcp).
   Native v0.4.0 adds [scoped file resources](docs/guides/workspace-resources.md),
   [managed file saves](docs/guides/workspace-file-saves.md) and
@@ -135,7 +134,6 @@ undo and redo. Applications own document semantics and conflict resolution.
 - A scoped session API for TypeScript and Python: one call starts a private
   server, hands back a ready S3 client, and cleans everything up on close.
 - A run-through cache: local data with an upstream behind it, usable offline.
-- A Go runtime for in-process, memory-backed storage.
 - A WebAssembly runtime for Node.js and browser integrations.
 - [Browser file history](docs/guides/browser-file-history.md) with persisted undo/redo stages,
   read-through access, and explicit conditional sync to S3-compatible storage.
@@ -179,7 +177,7 @@ Use Stow for:
 - local development and tests that need an S3 API;
 - disposable object storage in CI;
 - cached reads when an upstream is offline;
-- embedded Go, Node.js or browser storage.
+- Node.js or browser storage.
 
 ## A workspace, end to end
 
@@ -412,11 +410,7 @@ See the [v0.4.4 release notes](docs/releases/v0.4.4.md) for upgrade compatibilit
 The [npm publication record](docs/development/npm-publishing.md#published-044) describes the
 verified release. Future automated registry publication remains disabled.
 
-The Go module is published:
-
-```bash
-go get github.com/chester-hill-solutions/stow-s3/pkg/stow
-```
+**The public Go SDK is retired.** Do not start new integrations with `pkg/stow`; its API reference and package headings are retained as frozen history from the compatibility snapshot [`fe9af036`](https://github.com/chester-hill-solutions/stow-s3/commit/fe9af036). The shipping native implementation is Blood.
 
 For Python or local TypeScript development, use a source checkout:
 
@@ -605,8 +599,7 @@ survives cache eviction/restart, and payload rehydration from the local object
 store for Go-origin PUT entries. Portable object checkpoints, capture deadlines, checkpoint policy
 files and Go-compatible file-save barriers are also implemented. MCP object and
 workspace profiles enforce concurrent call admission and busy responses across
-parallel HTTP transport calls. Go embedding-only policy source callbacks stay on
-the Go API surface.
+parallel HTTP transport calls. Embedding-only policy source callbacks belonged to the retired Go API and are not part of the shipping Blood interface.
 Run-through caches reconcile their index on startup, enforce TTL/limits against
 persisted entries and hold eviction during bulk prewarm. File-save journal barriers validate full Go
 record seals, integrity and phase proofs, and run-through live writes prepare
@@ -680,43 +673,9 @@ try {
 }
 ```
 
-## Embedded Go runtime
+## Retired Go SDK
 
-The public Go package provides an in-process, memory-backed runtime. It does not start an HTTP listener and does not require AWS credentials:
-
-```go
-package main
-
-import (
-  "context"
-  "log"
-
-  stow "github.com/chester-hill-solutions/stow-s3/pkg/stow"
-)
-
-func main() {
-  runtime, err := stow.Open(stow.Options{
-    Backend:    stow.BackendMemory,
-    MaxBytes:   10 << 20,
-    MaxObjects: 1000,
-  })
-  if err != nil {
-    log.Fatal(err)
-  }
-  defer runtime.Close()
-
-  ctx := context.Background()
-  if err := runtime.CreateBucket(ctx, "assets"); err != nil {
-    log.Fatal(err)
-  }
-
-  if _, err := runtime.PutObject(ctx, "assets", "hello.txt", []byte("hello"), stow.PutOptions{
-    ContentType: "text/plain",
-  }); err != nil {
-    log.Fatal(err)
-  }
-}
-```
+The public Go SDK and Go examples are retired. The historical API inventory is preserved at [docs/api/go.md](docs/api/go.md), frozen at the compatibility snapshot [`fe9af036`](https://github.com/chester-hill-solutions/stow-s3/commit/fe9af036); it is not current installation or integration guidance. The shipping native server is the Blood application.
 
 ## Node.js, WebAssembly, and browser profiles
 
@@ -875,7 +834,7 @@ make test-all
 make standards
 ```
 
-`make test-all` covers the Go API surface, the shared conformance suite against the
+`make test-all` uses the frozen test fixture from a full Git checkout for the shared conformance suite against the
 Blood backends and standalone application, the TypeScript client, the Python client,
 and the WebAssembly bridge.
 `make standards` checks formatting, race safety, documentation and quality
@@ -896,8 +855,8 @@ To update the toolchain, change both version files, rebuild, and commit the outp
 | --- | --- |
 | [blood/](blood/README.md) | Blood server, CLI, workspace, MCP and WASM implementations |
 | [blood/wasm/](blood/wasm) | Blood WASM runtime for Node and browser hosts |
-| [pkg/stow/](pkg/stow) | Public Go API surface |
-| [internal/](internal) | Go API internals (embedded runtime, S3 facade, storage and workspace) |
+| [docs/api/go.md](docs/api/go.md) | Frozen historical Go API inventory (retired at `fe9af036`) |
+| [internal/](internal) | Repository internals and compatibility/test support |
 | [packages/](packages) | TypeScript, Python and native platform packages |
 | [conformance/](conformance) | Shared compatibility and workspace cases |
 | [examples/](examples) and [extensions/](extensions) | Runnable integrations and the optional MCP browser |

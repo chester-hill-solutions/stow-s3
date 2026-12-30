@@ -9,7 +9,7 @@ Contract reference: [docs/contracts/compat-contract.md](../docs/contracts/compat
 ```bash
 make test-conformance
 # or
-go test ./conformance/... -count=1 -v
+scripts/with-frozen-bridge.sh go test ./conformance/... -count=1 -v
 # Node shared-corpus runner (after the package build)
 cd packages/stow-s3 && npx tsx --test test/integration.test.ts
 ```
@@ -93,12 +93,12 @@ this repository's suite.
 | SigV4 enforced | `TestSigV4RejectsUnsigned` |
 | Shared declarative corpus | `TestSharedCorpus` (Go v2; memory/filesystem/runtime adapter) and the Node shared-corpus suite |
 
-## Retained-store transfer continuation
+## Historical Go transfer continuation
 
-The consumer-owned [resume example](../examples/resumable-transfer/download.go)
+The consumer-owned [resume example](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/examples/resumable-transfer/download.go)
 uses ordinary AWS SDK v2 calls and durable local progress. Upload restart and
-lost-reply cases live in [resume_upload_test.go](resume_upload_test.go). The
-[download tests](resume_download_test.go) add:
+lost-reply cases live in [resume_upload_test.go](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/conformance/resume_upload_test.go). The
+[download tests](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/conformance/resume_download_test.go) add:
 
 - `TestResumeDownloadRetainedRestartNoPrefixResend`: filesystem, runtimefs and
   workspace servers reopen the same retained store. A fresh SDK client/downloader
@@ -111,7 +111,7 @@ lost-reply cases live in [resume_upload_test.go](resume_upload_test.go). The
   profile, an SDK overwrite after restart produces PreconditionFailed/412 against
   the saved validator, with the prefix and state byte-for-byte unchanged.
 
-The [failure tests](resume_download_failure_test.go) add W06.B coverage on
+The [failure tests](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/conformance/resume_download_failure_test.go) add W06.B coverage on
 filesystem, runtimefs and workspace:
 
 - Corrupt/truncated saved prefixes refuse with `ErrChanged`; checksum-corrupt or
@@ -125,7 +125,7 @@ filesystem, runtimefs and workspace:
   payload bytes, including the failed partial range. These are body-reader
   counts; transport prefetch and server/TCP egress are not measured.
 
-Run with `go test ./conformance -run TestResume -count=1` and
+Reproduce at `fe9af036` with `go test ./conformance -run TestResume -count=1` and
 `go test ./examples/resumable-transfer -count=1`. The download fixture is
 5 MiB + 317 bytes in 1 MiB ranges under a 32 MiB test ceiling: the uninterrupted
 restart case's six successful
@@ -198,8 +198,8 @@ toolchains. From the repository root:
 ```bash
 make build blood-build
 export STOW_BLOOD_APP="$PWD/bin/stow-s3"
-go test ./conformance -count=1 -run '^TestNativeReadbackLoopback$'
-go test ./conformance/bloodapp -count=1 -run '^TestBloodProviderLoopbackSignedS3$'
+scripts/with-frozen-bridge.sh go test ./conformance -count=1 -run '^TestNativeReadbackLoopback$'
+scripts/with-frozen-bridge.sh go test ./conformance/bloodapp -count=1 -run '^TestBloodProviderLoopbackSignedS3$'
 STOW_LIVE_PROFILE=aws-s3 STOW_CONFORMANCE_DRY_RUN=true ./conformance/live-provider.sh resolve
 STOW_CONFORMANCE_DRY_RUN=true ./conformance/live-provider.sh test
 ```

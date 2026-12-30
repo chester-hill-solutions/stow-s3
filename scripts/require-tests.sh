@@ -12,7 +12,7 @@ require_tests() {
     fi
   fi
   local IFS='|'
-  go test -count=1 -v "$package" -run "^($*$extra)$" | awk -v required="$*" -v allow="$allow" '
+  scripts/with-frozen-bridge.sh go test -count=1 -v "$package" -run "^($*$extra)$" | awk -v required="$*" -v allow="$allow" '
     { print }
     /^--- PASS: / { passed[$3] = 1 }
     $1 == "---" && $2 == "SKIP:" {

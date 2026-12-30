@@ -6,6 +6,41 @@ historical readers available. The engineering manager owns the transition on
 decision. No replacement check can displace an existing gate until both have
 been compared and the owner clears the change.
 
+## M37 first cut: retire Go embedding
+
+Parent `4035e391`. The product owner discontinued the public Go SDK,
+callbacks, external adapter API, Go runtime and example applications.
+[ADR 0003](../adr/0003-embedded-runtime.md) keeps explicit capability
+reporting, isolation and safe refusal. The historical record below describes
+earlier gates and decisions; its Go installation instructions are obsolete.
+
+This slice removes 718 of 828 tracked Go files. No `.go` implementation
+remains under `pkg`, `internal` or `examples`. The Go filesystem/workspace
+matrix and storage dogfood invocation belonged to the deleted implementations.
+The retired resume example, its Go-only restart tests and its [cost harness](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/conformance/resume_cost_linux_test.go)
+remain together at the pinned revision. The native multipart paging and
+migration suites still use the shared listing walk. The Go API page is archival; the generator checks its headings against the
+inventory. Remaining coverage floors: corpus 567/716, quality 167/186,
+state-machine tooling 74/95. The aggregate is 808/997. The shared coverage,
+quality, state-machine, size and history checks remain required.
+
+The remaining 110 Go files are 85 conformance sources, 19 storage and
+historical test files, and six analysis-tool sources. Mixed checks run in
+a disposable module with the frozen implementations from `fe9af036` and
+the current C library, tests and tools. Use a full checkout and the existing
+Make targets; prefix direct mixed commands with `scripts/with-frozen-bridge.sh`.
+This fixture is temporary. The module dependencies are still required by
+these checks. Direct SDK imports from this checkout are unsupported.
+
+**Release blocked.** The [30-selector mapping](m3-audit.md), archive
+selectors, provider consent checks, historical readers, C fixtures and
+rollback requirements remain in force. A shallow archive-consumer checkout
+without the pinned object fails closed. The website still advertises the Go
+SDK and includes its withdrawn recipe. The historical benchmark sources
+and reports remain available; use the original revision for reproduction.
+The filtered export verifies the native path only. M37 remains open until
+the actual checkout and required checks run without Go or the fixture.
+
 ## Delivery order
 
 1. **Clients.** Use the source package layout and Blood build markers for local

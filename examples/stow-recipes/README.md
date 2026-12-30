@@ -17,7 +17,7 @@ The TypeScript package is available on public npmjs with its native binary:
 npm install @chester-hill-solutions/stow-s3@0.4.4 @aws-sdk/client-s3
 ```
 
-Linux and macOS on x64 or ARM64 need no Go build or `STOW_BIN` setting.
+Linux and macOS on x64 or ARM64 receive the native binary with the npm package.
 The Python client is not yet published to PyPI.
 
 ## Run this checkout's examples
@@ -130,12 +130,6 @@ Each example is a complete, runnable file:
 | Re-run a stage (Python) | [processing_stage.py](processing_stage.py) |
 | Reject a stale update (TypeScript) | [conditional-write.mjs](conditional-write.mjs) |
 | Reject a stale update (Python) | [conditional_write.py](conditional_write.py) |
-
-Go uses the embedded object runtime instead of a server. It stores and reads
-objects in process with no HTTP endpoint, so it is the right surface only when
-the application is written in Go:
-
-<!-- include:examples/stow-recipes/go/start-small/main.go -->
 
 Next: the [getting started guide](../../docs/guides/getting-started.md), the
 [TypeScript client](../../packages/stow-s3/README.md) and the

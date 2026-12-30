@@ -3,7 +3,6 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { apiNotes, operationNotes, fieldNotes } from "../site/api-notes.mjs";
 import { firstSentence, typescriptCatalog } from "./api-typescript.mjs";
-import { isNativeExport } from "./lib/native-export.mjs";
 import { mcpReference } from "./api-mcp.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -13,16 +12,6 @@ const slug = (name) => name.toLowerCase().replaceAll(/[^\p{L}\p{N}_\s-]/gu, "").
 const code = (language, text) => `\n\`\`\`${language}\n${text.trim()}\n\`\`\`\n`;
 const parameterMeaning = (p) => p.name === "metadata" && p.type === "string" ? "Serialized binary-bridge request or response metadata." : fieldNotes[p.name] ?? fieldNotes[p.name.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase())] ?? "";
 const methods = {
-  ReadForSave: "Read bytes and metadata with an opaque condition, including observed absence. The condition grants no permission.",
-  SaveObject: "Compare the observation at publication. Inspect Outcome even when an error is returned. Qualified filesystem stores retain keyed receipts.",
-  ResolveSave: "Resolve the original request key without starting another save. Missing evidence leaves the effect unknown.",
-  ReplacementCondition: "Request unconditional replacement while preserving authorization and quota checks.",
-  Facade: "Start or reuse a loopback S3 endpoint over this workspace's runtime.",
-  FacadeWithOptions: "Start the workspace S3 facade with explicit request and concurrency limits.",
-  RefreshUsage: "Reconcile direct filesystem writes at a quiescent boundary before quota-sensitive operations.",
-  Destroy: "Delete only an eligible owned workspace with EnvironmentDestroy authority. Adopted and protected directories are refused.",
-  CaptureCheckpoint: "Capture paused writers with a persisted unique request key. Replay retained results before admitting a new capture.",
-  ResolveCheckpoint: "Resolve an existing capture request without making another checkpoint.",
   prepareWorkspace: "Create a workspace from a task manifest and return its launch descriptor.",
   checkpointWorkspace: "Capture an immutable checkpoint of paused writers.",
   resumeWorkspace: "Open the workspace selected by ID or a same-machine handoff.",
@@ -94,7 +83,7 @@ function intro(note, language = "ts") {
   return text + `\n## Behavior\n\n${note.behavior.split(/(?<=\.)\s/).map((line) => "- " + line).join("\n")}\n\n## Errors\n\n${note.errors.split(/(?<=\.)\s/).map((line) => "- " + line).join("\n")}\n\n## Example\n${code(language, note.example)}`;
 }
 
-export function generateReferences({ nativeOnly = false, readGoSymbols = readGoApiSymbols } = {}) {
+export function generateReferences() {
   const files = new Map();
   const inventory = [];
   for (const [entry, symbols] of Object.entries(typescriptCatalog())) {
@@ -104,32 +93,19 @@ export function generateReferences({ nativeOnly = false, readGoSymbols = readGoA
     files.set(path, intro(note) + renderSymbols(symbols, "ts"));
     inventory.push({ path, title: note.title, symbols: symbols.map((s) => s.name), members: symbols.flatMap((s) => (s.methods ?? []).map((m) => `${s.name}.${m.name}`)) });
   }
-  if (nativeOnly) {
-    const current = JSON.parse(readFileSync("docs/api/inventory.json", "utf8"));
-    const goEntry = current.find((entry) => entry.path === "docs/api/go.md");
-    if (!goEntry || !Array.isArray(goEntry.symbols) || !Array.isArray(goEntry.members)) {
-      throw new Error("native-only API check needs the existing Go inventory entry");
-    }
-    const page = readFileSync(goEntry.path, "utf8").split("\n## Symbols\n")[1];
-    for (const [prefix, names] of [["## ", goEntry.symbols], ["### ", goEntry.members]]) {
-      const headings = page?.split("\n").filter((line) => line.startsWith(prefix)).map((line) => line.slice(prefix.length));
-      if (!names.length || JSON.stringify(headings) !== JSON.stringify(names)) {
-        throw new Error("archived Go API headings differ from the inventory");
-      }
-    }
-    inventory.push(goEntry);
-  } else {
-    const go = readGoSymbols().sort((a, b) => a.name.localeCompare(b.name));
-    const goNote = {
-      title: "Go API", intro: "Import `github.com/chester-hill-solutions/stow-s3/pkg/stow`. Use Runtime for objects and Workspace for editable directories and checkpoints.",
-      defaults: [["Open", "Memory when no Store is supplied"], ["MaxBytes / MaxObjects", "Zero means unlimited"], ["MaxMultipartUploads", "Zero selects 1,024; negative values are invalid"], ["Authority", "nil permits all operations; ReadWrite excludes upstream and destruction"], ["ListOptions.Limit", "Zero selects 1,000 objects per page; negative values are invalid"], ["CheckpointArchiveOptions", "Defaults to 1 GiB / 100,000 files"]],
-      behavior: "Pass a context to operations for cancellation. Check Capabilities before optional operations. ETag conditions compare content; ReadForSave/SaveObject also detect managed metadata and generation changes. Save results distinguish SaveCommitted, SaveNotCommitted and SaveUnknown. Persist request keys before durable saves or captures. Resolve uncertain results before retrying. Close preserves durable data; Destroy is a separate authorized operation. Workspace embeds Runtime and inherits its object methods. Store extensions advertise conditional, staged, streaming, range and multipart support independently.",
-      errors: "Use errors.Is for sentinel errors and errors.As for structured errors. ErrPreconditionFailed and ErrSaveConflict preserve current data. ErrMutationCommitted means content was published despite a later index error; inspect the returned object before retrying. ErrSaveRequestUnknown and SaveUnknown require resolution. ErrQuotaExceeded bounds managed storage, not process memory or direct host writes.",
-      example: 'runtime, err := stow.Open(stow.Options{MaxBytes: 16 << 20, MaxObjects: 1000})\nif err != nil { return err }\ndefer runtime.Close()\nctx := context.Background()\nif err := runtime.CreateBucket(ctx, "files"); err != nil { return err }\nobject, err := runtime.PutObject(ctx, "files", "note.txt", []byte("hello"), stow.PutOptions{ContentType: "text/plain"})\nif err != nil { return err }\n_ = object',
-    };
-    files.set("docs/api/go.md", intro(goNote, "go") + renderSymbols(go, "go"));
-    inventory.push({ path: "docs/api/go.md", title: goNote.title, symbols: go.map((s) => s.name), members: go.flatMap((s) => (s.methods ?? []).map((m) => `${s.name}.${m.name}`)) });
+  const current = JSON.parse(readFileSync("docs/api/inventory.json", "utf8"));
+  const goEntry = current.find((entry) => entry.path === "docs/api/go.md");
+  if (!goEntry || !Array.isArray(goEntry.symbols) || !Array.isArray(goEntry.members)) {
+    throw new Error("native-only API check needs the existing Go inventory entry");
   }
+  const page = readFileSync(goEntry.path, "utf8").split("\n## Symbols\n")[1];
+  for (const [prefix, names] of [["## ", goEntry.symbols], ["### ", goEntry.members]]) {
+    const headings = page?.split("\n").filter((line) => line.startsWith(prefix)).map((line) => line.slice(prefix.length));
+    if (!names.length || JSON.stringify(headings) !== JSON.stringify(names)) {
+      throw new Error("archived Go API headings differ from the inventory");
+    }
+  }
+  inventory.push(goEntry);
   const python = JSON.parse(execFileSync("python3", ["scripts/python-api-reference.py"], { encoding: "utf8" })).sort((a, b) => a.name.localeCompare(b.name));
   const pyNote = {
     title: "Python API", intro: "Import session, workspace and binary helpers from `stow_s3`. All operations are synchronous.",
@@ -148,9 +124,6 @@ export function generateReferences({ nativeOnly = false, readGoSymbols = readGoA
   return files;
 }
 
-function readGoApiSymbols() {
-  return JSON.parse(execFileSync("go", ["run", "./tools/api-reference"], { encoding: "utf8" }));
-}
 
 export function parseArguments(args) {
   if (args.length === 0) return { check: false, nativeOnly: false };
@@ -166,13 +139,12 @@ export function parseArguments(args) {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const mode = parseArguments(process.argv.slice(2));
-  const nativeOnly = mode.nativeOnly || (mode.check && isNativeExport(root));
-  const files = generateReferences({ nativeOnly });
+  const files = generateReferences();
   if (!mode.check) mkdirSync("docs/api", { recursive: true });
   for (const [path, content] of files) {
     if (mode.check) {
       if (readFileSync(path, "utf8") !== content) throw new Error(`API reference is stale: ${path}`);
     } else writeFileSync(path, content);
   }
-  console.log(`API reference ${nativeOnly ? "native-only " : ""}${mode.check ? "verified" : "written"}: ${files.size - 1} pages`);
+  console.log(`API reference ${mode.check ? "verified" : "written"}: ${files.size - 1} pages`);
 }

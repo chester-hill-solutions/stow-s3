@@ -16,7 +16,7 @@ test("coverage measurements bypass Go's test-result cache", () => {
     "test",
     "./...",
     "-count=1",
-    "-coverpkg=./...",
+    "-coverpkg=./conformance/...,./tools/...",
     "-coverprofile",
     "coverage.out",
   ]);

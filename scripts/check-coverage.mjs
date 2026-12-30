@@ -191,7 +191,7 @@ function reportThin(measured, baseline) {
 
 // measure runs the suite and reads the profile.
 function measure(toolchain) {
-  execFileSync(toolchain.command, coverageTestArgs(profilePath), {
+  execFileSync(resolve(repoRoot, "scripts/with-frozen-bridge.sh"), [toolchain.command, ...coverageTestArgs(profilePath)], {
     cwd: repoRoot,
     env: toolchain.env,
     stdio: "inherit",
@@ -200,11 +200,12 @@ function measure(toolchain) {
   return coverageFromProfile(readFileSync(profilePath, "utf8"), owners);
 }
 
-// An unchanged package can replay a cached -coverpkg=./... profile containing
+// Only the conformance helpers and analysis tools remain in the module.
+// Exclude the immutable fixture from coverage. An unchanged package can replay a cached -coverpkg=./... profile containing
 // obsolete source ranges from other packages. Rerun tests for every sample,
 // including each --baseline sample, while keeping Go's build cache.
 export function coverageTestArgs(profile) {
-  return ["test", "./...", "-count=1", "-coverpkg=./...", "-coverprofile", profile];
+  return ["test", "./...", "-count=1", "-coverpkg=./conformance/...,./tools/...", "-coverprofile", profile];
 }
 
 // lowestPerPackage reduces several samples to the floor to record: the aggregate

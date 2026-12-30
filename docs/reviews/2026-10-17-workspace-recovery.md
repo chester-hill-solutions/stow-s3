@@ -39,7 +39,7 @@ must not strand a newly failed initiation and block later healthy reconciliation
 
 ## Small correction
 
-Only [workspace multipart implementation](../../internal/storage/workspace/multipart.go)
+Only [workspace multipart implementation](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/storage/workspace/multipart.go)
 changes in production. Missing owner metadata becomes UploadNotFound only when
 the upload directory itself is absent. Existing read/decode failures remain
 errors; decoded owner identity must match the directory ID and contain a valid

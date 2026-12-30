@@ -8,21 +8,21 @@ or certify a deployment. Existing direct `PutObject` and S3 behavior stays compa
 
 ## Current implementation and limits
 
-- [Public object/options](../pkg/stow/types.go) expose content ETags and
+- [Public object/options](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/pkg/stow/types.go) expose content ETags and
   `IfMatch`/`IfNoneMatch`. The native memory/filesystem guarded surfaces add opaque
   process-local observations; public object records still do not expose generations.
-  [Store adapters](../pkg/stow/store.go) require positive optional
+  [Store adapters](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/pkg/stow/store.go) require positive optional
   `ConditionalWriteStore` support before forwarding conditional writes.
-- [Runtime writes](../internal/runtime/objects.go) check operation authority and
+- [Runtime writes](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/runtime/objects.go) check operation authority and
   perform quota admission and store mutation under the runtime mutex. Backend
   conditions are checked at the backend write gate. These locks qualify the
   participating in-process path, not arbitrary host writers or independent processes.
-- [Workspace writes](../internal/storage/workspace/objects.go) assign a record
+- [Workspace writes](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/storage/workspace/objects.go) assign a record
   version and write object metadata. Bytes can be published before a later manifest
   write fails. Generic failure therefore does not establish absence of effect.
-  [Workspace lookup](../internal/storage/workspace/resolve.go) can reuse recorded
+  [Workspace lookup](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/storage/workspace/resolve.go) can reuse recorded
   metadata; a cached ETag is not fresh proof against every external file edit.
-- [Authority](../internal/authority/authority.go) is currently an environment-wide
+- [Authority](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/authority/authority.go) is currently an environment-wide
   operation mask. It is not resource policy, caller authentication or a trusted
   namespace registry. Protected-profile identities and policy are target work.
   `Workspace.Destroy` now checks retained destroy authority, including after Close;
@@ -31,10 +31,10 @@ or certify a deployment. Existing direct `PutObject` and S3 behavior stays compa
   host administrative `DestroyRegisteredWorkspace`/`Collect`/`DeleteCheckpoint`
   APIs have no principal binding;
   full resource/background policy compliance is not established by this lifecycle fix.
-- [Checkpoint requests](../pkg/stow/checkpoint_request.go) bind retained receipts
+- [Checkpoint requests](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/pkg/stow/checkpoint_request.go) bind retained receipts
   to workspace and options and can reconcile a saved checkpoint. They do not
   provide a general save receipt. Missing receipts after cleanup do not prove
-  absence of a prior effect. [Conditional tests](../pkg/stow/conditional_put_test.go) exercise real
+  absence of a prior effect. [Conditional tests](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/pkg/stow/conditional_put_test.go) exercise real
   memory/workspace runtimes and a runtime supplied as a custom Store.
 
 The custom-store seam is retained with qualified optional support under the
@@ -293,11 +293,13 @@ from the obvious example passes with the gate deleted. Every allow case in this 
 paired with a deny case for this reason, and each was confirmed by deliberately pointing
 a check at a different operation.
 
-### The refusal matrix, run rather than remembered
+### Historical Go refusal matrix
 
-`scripts/refusal-matrix.mjs` mutates every enforcement site to consult an operation no
-policy grants, and reports the site proven only when the refusal suite then fails **and
-names that operation**. The mutation is a sentinel rather than a deletion, because
+The [retired matrix](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/scripts/refusal-matrix.mjs) targeted the deleted Go authority and runtime.
+It provides no evidence of native policy coverage. Keep paired allow and deny
+cases for each shipping enforcement site. The tool changed each Go site to
+consult an operation no policy granted and required the refusal suite to fail
+**and name that operation**. The mutation is a sentinel rather than a deletion, because
 deleting a call site also breaks compilation whenever it leaves an import unused, which
 reads like a failure but proves nothing about reach.
 

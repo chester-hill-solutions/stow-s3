@@ -1,13 +1,11 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { isNativeExport } from "./lib/native-export.mjs";
 import { generateReferences, parseArguments } from "./generate-api-reference.mjs";
 
-const nativeOnly = isNativeExport(process.cwd());
-const references = generateReferences({ nativeOnly });
+const references = generateReferences();
 // The archived Go page still has to match its inventory in a filtered export.
-if (nativeOnly) references.set("docs/api/go.md", readFileSync("docs/api/go.md", "utf8"));
+references.set("docs/api/go.md", readFileSync("docs/api/go.md", "utf8"));
 
 test("reference preserves nullable results and exposes public methods without implementation bodies", () => {
   const project = references.get("docs/api/project.md");
@@ -48,12 +46,7 @@ test("saved reference includes every current public entry point and matches the 
 });
 
 test("native-only check preserves the Go inventory entry and checks every other generated document", () => {
-  const native = generateReferences({
-    nativeOnly: true,
-    readGoSymbols() {
-      assert.fail("native-only mode must not invoke the Go API generator");
-    },
-  });
+  const native = generateReferences();
   assert.equal(native.has("docs/api/go.md"), false);
   const existing = JSON.parse(readFileSync("docs/api/inventory.json", "utf8"));
   assert.deepEqual(

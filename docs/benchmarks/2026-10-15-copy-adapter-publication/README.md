@@ -115,7 +115,7 @@ This reproduced twice normally: [probe](https://github.com/chester-hill-solution
 not yet been qualified under the race detector. To rerun, copy the probe into
 `pkg/stow/put_review_probe_test.go` and run only
 `TestReviewBufferedPutPreservesCommittedIdentity`; it uses the existing
-[custom-store test fixture](../../../pkg/stow/store_copy_publication_test.go).
+[custom-store test fixture](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/pkg/stow/store_copy_publication_test.go).
 Remove that temporary file afterward. The failing probe is retained as text to
 keep the normal suite green. This neighboring result-preservation change and
 custom multipart adapters remain outside this correction.

@@ -2,7 +2,7 @@
 
 BINARY := bin/stow-s3
 GO_TOOLCHAIN = $(shell tr -d '\r\n' < .go-version)
-PINNED_GO = GOTOOLCHAIN=go$(GO_TOOLCHAIN) go
+PINNED_GO = GOTOOLCHAIN=go$(GO_TOOLCHAIN) scripts/with-frozen-bridge.sh go
 
 # The native binary is the standalone Blood application.
 build: blood-app
@@ -74,7 +74,7 @@ test-live-provider:
 test-blood test-conformance test test-race: export STOW_CONTRACT_BINARY := $(CURDIR)/bin/stow-blood
 test-blood: blood-check blood-lint blood-test blood-build blood-app-dev blood-app-plain
 	$(call check_processes,bin/stow-blood)
-	$(PINNED_GO) test ./internal/storage/blood ./internal/storage ./internal/runtime ./internal/embedded ./internal/s3api ./pkg/stow -count=1
+	$(PINNED_GO) test ./internal/storage/blood ./internal/storage -count=1
 	STOW_CONFORMANCE_BACKEND=blood-memory $(PINNED_GO) test ./conformance -count=1
 	STOW_CONFORMANCE_BACKEND=blood $(PINNED_GO) test ./conformance -count=1
 	STOW_CONFORMANCE_BACKEND=runtime STOW_CONFORMANCE_RUNTIME_BACKEND=blood $(PINNED_GO) test ./conformance -count=1
@@ -178,7 +178,7 @@ check-generated: build-wasm
 	node scripts/check-generated.mjs
 
 format-check:
-	@test -z "$$(gofmt -l $$(find internal conformance tools pkg -name '*.go' -type f))" || (gofmt -l $$(find internal conformance tools pkg -name '*.go' -type f); exit 1)
+	@test -z "$$(gofmt -l $$(find internal conformance tools -name '*.go' -type f))" || (gofmt -l $$(find internal conformance tools -name '*.go' -type f); exit 1)
 
 check-go-quality:
 	node scripts/check-go-quality.mjs

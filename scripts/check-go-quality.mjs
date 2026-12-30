@@ -116,13 +116,27 @@ export function goQualityProblems({ report, baseline, previous }) {
   return problems;
 }
 
+// Run the standalone scanner against the checkout. The compatibility fixture
+// would reintroduce deleted production files into the quality baseline.
 function scan(repoRoot) {
   const out = execFileSync("go", ["run", "./tools/quality", "--json"], {
     cwd: repoRoot,
     encoding: "utf8",
     maxBuffer: 32 * 1024 * 1024,
   });
-  return JSON.parse(out);
+  const report = JSON.parse(out);
+  // The scanner emits a sparse map and a nil slice on clean input. Exercise
+  // each rule before interpreting missing violation counts as zero.
+  if (report.violations === null) {
+    const proof = execFileSync("go", ["test", "-count=1", "-v", "./tools/quality",
+      "-run", "^TestScanReportsEachMetricItClaimsToCheck$"], { cwd: repoRoot, encoding: "utf8" });
+    if (!proof.includes("--- PASS: TestScanReportsEachMetricItClaimsToCheck ")) {
+      throw new Error("Missing Go scanner rule controls");
+    }
+    report.violations = [];
+    report.counts = { any: 0, complexity: 0, "max-params": 0, ...report.counts };
+  }
+  return report;
 }
 
 function readBaseline(repoRoot) {

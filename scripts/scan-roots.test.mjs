@@ -33,7 +33,7 @@ test("the shared list covers tools/ and scripts/", () => {
 // The Go ratchet is what checks Go, so a Go source directory it skips is Go that
 // compiles without a reviewer noticing complexity.
 test("the go list covers every Go source root in the repository", () => {
-  for (const root of ["internal", "conformance", "pkg", "tools"]) {
+  for (const root of ["internal", "conformance", "tools"]) {
     assert.ok(config.go.includes(root), `go roots must include ${root}/`);
   }
 });
@@ -61,7 +61,7 @@ test("every root the list names exists", () => {
   const nativeOnly = isNativeExport(repoRoot);
   for (const key of ["go", "size"]) {
     for (const root of config[key]) {
-      if (nativeOnly && ["internal", "pkg", "tools"].includes(root)) continue;
+      if (nativeOnly && ["internal", "tools"].includes(root)) continue;
       const stat = statSync(resolve(repoRoot, root), { throwIfNoEntry: false });
       assert.ok(stat?.isDirectory(), `${key} root ${root} is not a directory`);
     }

@@ -99,7 +99,7 @@ heap, RSS, an object memory bound or a durability qualification.
 
 ## Small production change and contract checks
 
-Only [part_record.go](../../internal/storage/workspace/part_record.go) changes in
+Only [part_record.go](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/storage/workspace/part_record.go) changes in
 production: compute the upload-directory path once, then join each canonical part
 filename to it. The existing `partPath` behavior is preserved. Descriptor/payload
 atomicity, canonical filename parsing, same-file header/stat validation, ordering,
@@ -108,7 +108,7 @@ shared buffer, global retained state, additional I/O or new helper interface.
 A single directory string lives for the call instead of repeatedly allocating it.
 No latency parity is promised; measured timing increases are shown above.
 
-The [new regression](../../internal/storage/workspace/listing_descriptor_test.go)
+The [new regression](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/storage/workspace/listing_descriptor_test.go)
 passes twice normally and under race on unchanged production code before the
 optimization, then again afterward. This is a measured allocation regression,
 not a newly failing functional contract. The test covers numeric part ordering,

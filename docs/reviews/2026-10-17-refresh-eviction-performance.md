@@ -42,7 +42,7 @@ extra payload or changing storage abstractions.
 
 ## Selected change and contracts
 
-[adapter.go](../../internal/runthrough/adapter.go) keeps the first provenance save
+[adapter.go](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/runthrough/adapter.go) keeps the first provenance save
 before any cached publication or successful direct return. When the separate
 cache has a positive byte limit and the source exceeds the entire limit, it
 removes an older cached copy of that key, then transfers the existing upstream
@@ -50,14 +50,14 @@ reader and its own metadata to GET. HEAD returns the metadata and closes the
 reader. Unrelated cache entries are retained. Empty, exactly fitting, unlimited
 and shared-store cases use the existing cache path.
 
-[cache_read.go](../../internal/runthrough/cache_read.go) contains two small private
+[cache_read.go](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/runthrough/cache_read.go) contains two small private
 admission/deletion helpers and the unchanged cached-open/error-cleanup/fallback
 block moved out of the refresh routine to keep its complexity within the existing
 limit. The changed-ETag fallback still persists the new observation and closes a
 reader on preservation failure. There is no dependency, format, public API, index,
 checkpoint, new cache or storage abstraction.
 
-The [regressions](../../internal/runthrough/refresh_eviction_test.go) cover native
+The [regressions](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/runthrough/refresh_eviction_test.go) cover native
 cache variants, runtime accounting, checksums/properties paired with the reader,
 file-outbox reopen, first-save and stale-copy deletion failures, reader ownership,
 read-time upstream errors, HEAD not consuming an uncacheable body, zero/exact-limit
