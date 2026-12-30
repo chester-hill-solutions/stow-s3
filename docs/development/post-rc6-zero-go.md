@@ -840,6 +840,33 @@ Keep the frozen pin for the external filesystem consumer pending owner review.
 The C and MCP tests use separate stores. Opening a live store concurrently
 through both interfaces is outside this evidence.
 
+### M36: Pantry shopping lists
+
+[Pantry](../../examples/cookbook/pantry/README.md) is a standalone in-repo
+consumer of the [direct Blood Store](../../blood/core/api.blood). It saves
+Crowdsource Cookbook Markdown and builds a checklist from reopened recipes.
+It uses the browser example’s recipe format and keeps its own store.
+`f81c68fe` stages just `stow_core` and the caller. No server, Go, ABI bridge
+or network capability participates.
+
+| Required by the caller | Evidence and boundary |
+| --- | --- |
+| Own the store and admit a replacement | Hold `lock_dir` from before filesystem open through last use; a second process failed while the writer was paused. Each invocation drops the Store and releases the advisory lock. `quota_target` and `over_quota` under the same lock credit the replaced body. The caller enforces 65,536 bytes and 32 objects. These are logical limits, separate from receipt space, input memory and disk capacity. No uncooperative writer or distributed admission guarantee. |
+| Read and replace one edition | Guard creation by absence, then use `object_fingerprint` over generation, type, checksums, metadata and content. Identical bytes got a new version and fingerprint with the same ETag; the stale guard failed. This guard provides no remote guarantee, permanent history or authenticated writer identity. |
+| Recover a missing reply | The staged writer verified `resolve_save_request` after PUT, then was killed before replying. The parent had no acknowledgement. After reopening, `resolve` used read-only `replay_save_request` to bind the request ID to the original key, bytes, options and guard. Wrong meaning conflicted; missing evidence stayed unknown. An old committed receipt survived a later edit; `show` returned the later bytes. The ordinary binary also recovered from failed stdout. Neither case interrupts publication or models power loss. |
+
+Local filesystem access is the trust boundary. The caller supplies a dedicated
+directory, original inputs and unique request IDs. There is no per-user policy,
+automatic retry or outbound sync. Signed S3 access, run-through origin reads,
+consented propagation and outbox recovery require the configured HTTP adapter.
+Operator inspection and token-protected retry/discard remain outside Pantry.
+A local receipt establishes no delivery. See [M35](blood-offline-sync.md).
+
+This qualifies an example application only. W21 stays open for the actual
+Aboiteau controller and image to select and verify a published artifact.
+No external consumer, FUSE, provider, packaging or release qualification
+follows. Receipts: `@blob:m36-verification`, `@blob:m36-linux`, `@blob:m36-darwin`.
+
 ### Provider safety
 
 The provider harness accepts a binary path only. Each scenario starts a

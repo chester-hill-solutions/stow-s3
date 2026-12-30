@@ -6,7 +6,7 @@ The [planning index](planning-index.md) records document dispositions, not anoth
 Older plans retain design rationale, anchors and dated receipts; their checklists,
 assignments and “next” instructions no longer schedule work.
 
-**M35 accepted locally on the Go-free branch. M36 has not started.**
+**M36 engineering checks passed locally on the Go-free branch. W21 remains open.**
 Follow the [post-RC6 actions](#post-rc6-actions) on `post-rc6/zero-go`.
 They set the order for this branch. The earlier RC5 repair assignments and
 Y8 measurements below are historical context. W21 remains the adoption track.
@@ -397,7 +397,7 @@ Performance and release qualification remain separate.
 | M37 | Engineering manager + release engineering · W16/W20 | **Complete.** [Removed all 828 Go files](#m37-remove-go-from-the-working-tree). Linux and macOS passed without Go. |
 | M34 | Sync + recovery · W02–W04/W20 | **Complete locally.** [Signed restart checks](#m34-prove-restart-and-conflict-behavior) distinguish local-only edits, conditional delivery and terminal conflicts. |
 | M35 | Clients + product · W04/W19/W20 | **Accepted locally.** [Existing workflows](blood-offline-sync.md) have limits. Publishing only one chosen revision requires a separate opt-in capability. |
-| M36 | Embedding + consumer owner · W02/W03/W21 | Prove a named application can use the selected native surface. Record unsupported capabilities. |
+| M36 | Embedding + consumer owner · W02/W03/W21 | **Verified locally.** [Pantry](post-rc6-zero-go.md#m36-pantry-shopping-lists) uses the direct Blood Store. External adoption remains open. |
 
 The engineering manager accepts each milestone against the exact commit and
 records the test inputs, expected and actual outcomes, failures and reviewer.
@@ -575,6 +575,14 @@ no interface changed. See `@blob:m35-verification` for evidence and limits.
    [consumer inventory](post-rc6-zero-go.md#m28-go-embedding-boundary-at-7c64f0a3).
    The [M37 decision](#m37-remove-go-from-the-working-tree) stands independently
    of this application pilot.
+
+**M36 engineering result.** [Pantry](../../examples/cookbook/pantry/README.md)
+at `f81c68fe` persisted Cookbook recipes in-process and generated shopping
+lists after reopen on Linux x86_64 and macOS arm64. Both Go-free runs
+passed guarded saves, quotas, owner exclusion and lost-reply recovery.
+See the [consumer inventory](post-rc6-zero-go.md#m36-pantry-shopping-lists)
+and `@blob:m36-verification`. W21 adoption remains open. No public surface,
+storage format or default changed.
 
 #### Independent decisions
 
@@ -978,7 +986,7 @@ own repo; optional public Stow integration does not make Stow its execution owne
 
 ## 7. Handover items for engineering, enumerated
 
-1. [M35](#m35-decide-how-an-offline-edit-can-be-published) is accepted locally.
+1. [M36](post-rc6-zero-go.md#m36-pantry-shopping-lists) passed local engineering checks.
    For subsequent work, attach the failing input or characterization, control,
    result, reviewer and stop decision. Use disposable copies.
    Back out isolated changes on regression; keep the evidence. Restore only a
