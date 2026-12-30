@@ -5,7 +5,7 @@ Local correctness and race tests remain permitted. Build both comparison variant
 on Railway before measurement and record their source identities and resource limits.
 
 Run reproducible storage workloads before publishing capacity claims.
-The suite measures embedded Go storage, the S3 endpoint and a simulated quarantine workflow.
+The native suite measures the S3 endpoint and a simulated quarantine workflow.
 It does not run a DPI engine or block network traffic.
 The [October 12 local evidence](../benchmarks/2026-10-12-performance/README.md) records the first complete exploratory run.
 The [October 13 memory rerun](../benchmarks/2026-10-13-memory-performance/README.md) adds longer capacity windows, a quarantine arrival-rate sweep and a five-minute run.
@@ -124,32 +124,25 @@ Payloads are random fixtures with a changing sequence prefix on writes.
 PUTs overwrite worker keys; quarantine deletes and reuses worker keys.
 This bounds retention and does not simulate unlimited new-key ingestion.
 
-## Embedded Go benchmarks
+## Historical embedded Go measurements
 
-This separate comparison requires the pinned Go toolchain. The performance
-workflow also runs it for both profiles.
+The root `BenchmarkStorage` experiment ended after RC6. It recorded
+in-process time, decimal MB/s, bytes allocated and allocations per operation
+for memory and filesystem PUT, verified GET and simulated quarantine at
+4 KiB, 1 MiB and 8 MiB. The native S3 profiles include HTTP and SDK costs
+and cannot reproduce those measurements.
 
-```sh
-make benchmark-embedded
-```
+For historical reproduction, use the complete source at
+`f3087ef944485b3a2b29131239692f6f6e262947` in an isolated checkout on the
+approved benchmark environment. Use that revision's `.go-version`, Blood
+toolchain and locked packages, build its static library with `make blood-build`,
+then follow its `benchmark-embedded` target and wrapper. The target used ten
+repetitions at 2s; the manual workflow used three at 300ms. Preserve
+`embedded.txt` and `embedded-metadata.json` together. To reproduce an older
+result, use the revision and settings recorded with that result.
 
-This measures memory and filesystem storage without HTTP or SDK overhead.
-It runs 4 KiB, 1 MiB and 8 MiB PUT, verified GET and quarantine workflows.
-Go reports time per workflow, decimal MB/s, allocated bytes and allocations per workflow.
-The harness uses one or four Go execution threads and parallel workers.
-Quarantine includes a verified read, verdict write and two deletes, with no scanner delay.
-Results include worker-local buffer setup but exclude initial fixtures and runtime opening.
-They use warmed caches and bounded worker keys.
-Each runtime has a 256 MiB quota, 4,096 allowed objects and one seed object.
-This smaller retained set differs from the S3 profile's 16 fixtures.
-
-The target runs ten repetitions per point.
-It saves `embedded.txt` and `embedded-metadata.json` with the compiler, source hash, machine and GC settings.
-Use Go's [benchstat](https://pkg.go.dev/golang.org/x/perf/cmd/benchstat) for statistical comparisons.
-It reports medians, confidence intervals and significant differences.
-Keep raw outputs for both builds and run them on the same machine.
-Record the filesystem alongside embedded results.
-Go MB/s uses decimal megabytes; the S3 report uses binary MiB/s.
+The separate `benchmark/go` comparison module and its `embedded.test`
+binary remain in use.
 
 ## Understand the metrics
 
@@ -215,5 +208,5 @@ Measurement-accounting tests run in `make check-scripts`.
 
 The manual **Performance evidence** GitHub Actions workflow runs on Linux and macOS.
 Choose `smoke` or `local` and download its raw measurements and reports.
-It also runs short embedded benchmarks.
+Both profiles use the pinned Blood setup and the native S3 harness.
 Shared-runner results remain exploratory; dedicated-machine qualification stays a separate command.

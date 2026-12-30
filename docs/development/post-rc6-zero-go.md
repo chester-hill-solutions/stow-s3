@@ -412,7 +412,7 @@ or an explicit retirement decision. Remove each setup step last.
 | 1 | Release `consumer`: Go archive and migration selectors | Compare all 30 names and future additions on all four hosts, with authenticated historical readers, installed packages and only the approved Darwin waiver. Keep the separate shipment check. |
 | 2 | CI `blood`, `conformance`, `filesystem-platforms` and Darwin | M3/M4 cover the object corpus, workspace CLI, leases and failure paths. Compare plain and embedded backends, storage dogfood, parent exit, filesystem locking and platform skips. Windows skips give no workspace assurance. |
 | 3 | `live.yml` and `conformance/live-provider.sh` | The Go mirror drives upstream writes. Native readback and loopback controls do not establish safe conditional mirror writes. Preserve consent, exact refusals, receipts and verified cleanup before replacing the driver. |
-| 4 | CI `lint`, Darwin, examples and benchmark module | Retain Go build/vet, cgo linkage, nested module and example compilation until consumers migrate. Direct C ABI checks cover storage contracts only. The performance workflow still uses the Go embedded driver; decide its disposition separately. |
+| 4 | CI `lint`, Darwin, examples and benchmark module | Retain Go build/vet, cgo linkage, nested module and example compilation until consumers migrate. Direct C ABI checks cover storage contracts only. The manual performance workflow now builds with Blood. |
 | 5 | CI `test`, `standards` and release `test` | `test-all` and `standards` still need Go race, format, vet, quality, full API and state scans. Native contention tests cannot detect every data race. Compare race and fault coverage before retiring these gates. |
 | 6 | `check-coverage` and its pinned toolchain | Preserve the recorded 15,589/19,646 statements (79.35%), 27 package floors and `internal/embedded` ownership mapping to `pkg/stow`. Blood 0.0.26 lacks statement coverage. Agree on instrumentation, thresholds and ownership before changing the ratchet. |
 
@@ -654,6 +654,15 @@ origin refuses conditional DELETE. A separate synthetic HTTP fixture covers
 success, refusal, loss, stale listings and malformed pagination. No live
 credentials, configuration or provider are needed. These tests give no
 authority to enable live writes or replace the existing provider gate.
+
+### Retired root benchmark
+
+M21 removed the optional root Go API timing and allocation experiment.
+The last complete source is `f3087ef944485b3a2b29131239692f6f6e262947`;
+see [historical reproduction](performance-testing.md#historical-embedded-go-measurements).
+Neither native profile supplies equivalent in-process Go measurements.
+The separate `benchmark/go` module, its Go build and correctness checks,
+and historical evidence remain intact.
 
 ### Outstanding clearance gates
 
