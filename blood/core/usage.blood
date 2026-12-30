@@ -92,14 +92,54 @@ pub fn quota_exceeds(usage: QuotaUsage, max_bytes: u64, max_objects: u64) -> boo
         (max_objects > 0 && usage.objects + usage.pending.len() > max_objects)
 }
 
+/// Keep exact bytes only. A saturated sum cannot be decremented safely.
+/// Once unrepresentable, use the scan until the next index rebuild.
+priv fn changed_bytes(total: Option<u64>, removed: u64, added: u64) -> Option<u64> {
+    let .Some(bytes) = total else { return .None }
+    if removed > bytes || added > std.u64.MAX - (bytes - removed) { return .None }
+    .Some(bytes - removed + added)
+}
+
+/// A single PUT/COPY reserves one slot unless it replaces an indexed object.
+/// Subtract in the target bucket before saturating the cross-bucket sum.
+priv fn indexed_target(s: StoreState, usage: QuotaUsage) -> Option<QuotaUsage> {
+    if (s.kind != "memory" && s.kind != "filesystem") || s.reopen_required { return .None }
+    if usage.replace_bucket == "" || usage.replace_key == "" || usage.replace_upload != "" ||
+        usage.objects != 0 || usage.pending.len() != 1 || !s.upload_bucket.is_empty() ||
+        !usage.pending.contains("${usage.replace_bucket}/${usage.replace_key}") { return .None }
+    let .Some(bi) = find_bucket(s, usage.replace_bucket) else { return .None }
+    let projected = new_quota_usage()
+    projected.bytes = usage.bytes
+    projected.objects = 1
+    for i in 0..s.buckets.len() {
+        let bucket: view BucketEntry = s.buckets[i]
+        if !bucket.uploads.is_empty() || bucket.objects.len() != bucket.object_index.len() { return .None }
+        let .Some(bytes) = bucket.committed_bytes else { return .None }
+        projected.objects += bucket.objects.len()
+        if i == bi && find_object(bucket, usage.replace_key) is .Some(oi) {
+            let old = bucket.objects[oi].meta.size
+            if old > bytes { return .None }
+            bytes -= old
+            projected.objects -= 1
+        }
+        quota_add_bytes(mut projected, bytes)
+    }
+    .Some(move projected)
+}
+
 pub fn native_over_quota(s: StoreState, move usage: QuotaUsage, max_bytes: u64, max_objects: u64) -> bool {
     // Startup calls this directly, without the request-level quota check.
     if max_bytes == 0 && max_objects == 0 { return false }
+    if indexed_target(s, usage) is .Some(projected) { return quota_exceeds(projected, max_bytes, max_objects) }
+    scan_quota(s, mut usage)
+    quota_exceeds(usage, max_bytes, max_objects)
+}
+
+priv fn scan_quota(s: StoreState, mut usage: QuotaUsage) {
     for bucket in s.buckets {
         quota_stage(mut usage, bucket.uploads)
         for object in bucket.objects {
             quota_committed(mut usage, bucket.name, object.meta.key, object.meta.size)
         }
     }
-    quota_exceeds(usage, max_bytes, max_objects)
 }

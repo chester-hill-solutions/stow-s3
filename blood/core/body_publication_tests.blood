@@ -224,6 +224,7 @@ test "migration stamps remain bound to the verified object and part descriptors"
             std.sys.Fs.make_dir_all(bodies_dir(s.dir))?
             std.sys.Fs.make_dir_all(parts_dir(s.dir, id))?
             add_migrated_object("stage", mut s.buckets[0], move meta, b"data")?
+            assert s.buckets[0].committed_bytes == .Some(4)
             add_migrated_part(mut s, id, 1, b"part")?
             s.buckets[0].uploads[0].parts.push(PartEntry {
                 part_number: 1, size: 4, etag: etag_for(b"part"), last_modified: now_rfc3339(), data: [],

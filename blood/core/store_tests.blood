@@ -201,3 +201,107 @@ test "hash indexes survive swap removal and reindexing" {
         assert list_buckets(s)?.len() == 2u64
     }
 }
+
+/// Compare both sides of every nonzero boundary with the original scan.
+priv fn check_projection(s: StoreState, bucket: str, key: str, fast: bool) {
+    for size in [0u64, 1u64, 7u64, std.u64.MAX] {
+        let usage = quota_target(bucket, key, .Some(size))
+        let reference = usage.clone()
+        scan_quota(s, mut reference)
+        let bytes = reference.bytes
+        let count = reference.objects + reference.pending.len()
+        let indexed = indexed_target(s, usage)
+        assert indexed.is_some() == fast
+        if indexed is .Some(actual) {
+            assert actual.bytes == bytes && actual.objects + actual.pending.len() == count
+        }
+        for (limit, slots) in [(bytes, count), (bytes - std.num.min(bytes, 1), 0u64), (0u64, count - 1), (0u64, 0u64)] {
+            assert native_over_quota(s, usage.clone(), limit, slots) == quota_exceeds(reference, limit, slots)
+        }
+    }
+}
+
+test "indexed quota follows replacements, copies, swap removal and multipart transitions" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let s = new_state("memory", "")
+        create_bucket(mut s, "alpha")?
+        create_bucket(mut s, "beta")?
+        check_projection(s, "beta", "key", true)
+        assert indexed_target(s, new_quota_usage()).is_none()
+        assert indexed_target(s, quota_target("beta", "key", .None)).is_none()
+        assert indexed_target(s, quota_part("upload", 1, 1)).is_none()
+        for (key, body) in [("other", "abc"), ("key", "value"), ("key", ""), ("key", "new")] {
+            let _ = put_object(mut s, "alpha", key, std.bytes.of_str(body), put_opt())?
+            check_projection(s, "alpha", key, true)
+            check_projection(s, "beta", key, true)
+        }
+        let _ = copy_object(mut s, CopyRequest {
+            source_bucket: "alpha", source_key: "key", dest_bucket: "beta", dest_key: "key",
+            options: CopyOptions.default(), replace_metadata: false, content_type: "", metadata: [],
+        })?
+        check_projection(s, "beta", "key", true)
+        let partial = quota_target("beta", "key", .Some(1))
+        quota_committed(mut partial, "alpha", "other", 3)
+        assert indexed_target(s, partial).is_none()
+        delete_object(mut s, "alpha", "other")?
+        check_projection(s, "alpha", "key", true)
+        assert delete_objects(mut s, "alpha", ["key", "missing", "key"]).error.is_none()
+        delete_bucket(mut s, "alpha")?
+        check_projection(s, "beta", "key", true)
+        for abort in [false, true] {
+            let upload = create_multipart(mut s, "beta", "key", "", [], "", "")?
+            check_projection(s, "beta", "missing", false)
+            let part = upload_part(mut s, upload.upload_id, 1, [1u8])?
+            check_projection(s, "beta", "key", false)
+            if abort {
+                abort_multipart(mut s, upload.upload_id)?
+            } else {
+                let refs: Vec<PartRef> = [PartRef { part_number: 1, etag: part.etag }]
+                let _ = complete_multipart(mut s, upload.upload_id, refs, "", "", "")?
+            }
+            check_projection(s, "beta", "key", true)
+        }
+    }
+}
+
+test "overflow keeps scanning until rebuild and replacement subtracts before saturation" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let s = new_state("memory", "")
+        create_bucket(mut s, "alpha")?
+        let _ = put_object(mut s, "alpha", "huge", [], put_opt())?
+        s.buckets[0].objects[0].meta.size = std.u64.MAX
+        rebuild_indexes(mut s)
+        check_projection(s, "alpha", "huge", true)
+        create_bucket(mut s, "beta")?
+        let _ = put_object(mut s, "beta", "one", [1u8], put_opt())?
+        check_projection(s, "alpha", "huge", true)
+        check_projection(s, "beta", "one", true)
+        let _ = put_object(mut s, "alpha", "one", [1u8], put_opt())?
+        check_projection(s, "alpha", "huge", false)
+        check_projection(s, "alpha", "other", false)
+        delete_object(mut s, "alpha", "one")?
+        check_projection(s, "alpha", "huge", false)
+        rebuild_indexes(mut s)
+        check_projection(s, "alpha", "huge", true)
+    }
+}
+
+test "cache evictions and failed filesystem commits restore exact indexed quota" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let store = Store.open_filesystem("data")?
+        store.create_bucket("alpha")?
+        let old = store.put_object("alpha", "old", [1u8], put_opt())?
+        let _ = store.put_cache_object("alpha", "key", [2u8, 3u8], put_opt(), [("alpha", "old", old.version_id)], false)?
+        check_projection(store.state, "alpha", "other", true)
+        let path = state_path("data")
+        std.sys.Fs.rename(path, "saved")?
+        assert store.put_object("alpha", "key", [4u8], put_opt()).is_err()
+        assert !store.state.reopen_required && store.head_object("alpha", "key")?.size == 2
+        check_projection(store.state, "alpha", "other", true)
+        std.sys.Fs.rename("saved", path)?
+        let reopened = Store.open_filesystem("data")?
+        check_projection(reopened.state, "alpha", "other", true)
+        let _ = reopened.put_cache_object("alpha", "key", [5u8], put_opt(), [], true)?
+        check_projection(reopened.state, "alpha", "key", true)
+    }
+}

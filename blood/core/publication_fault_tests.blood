@@ -11,6 +11,7 @@ priv fn overwrite_target() -> Result<(), StoreError> needs { std.sys.Fs, std.sys
 priv fn verified_outcome() -> Result<str, StoreError> needs { std.sys.Fs, std.sys.Random } {
     let after = load_state("filesystem", "data")?
     let obj = get_object(after, "bucket", "key")?
+    if after.buckets[0].committed_bytes != .Some(obj.data.len()) { return .Err(publication_error()) }
     if std.bytes.eq(obj.data, "first") || std.bytes.eq(obj.data, "replacement") {
         if obj.meta.size == obj.data.len() && obj.meta.etag == etag_for(obj.data) {
             return .Ok(obj.meta.etag)

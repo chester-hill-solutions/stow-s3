@@ -667,6 +667,25 @@ metadata document still visit the store. Keep the derived encoder and
 its byte representation; a borrowed replacement needs separate evidence.
 See `@blob:m29-snapshot` for correctness checks. No timing claim.
 
+### M30: native PUT and COPY quota admission
+
+For a single target with no active uploads, `blood/core/usage.blood`
+reads one private byte total and vector length per bucket and looks up
+one destination key. Subtract the replaced size before adding bucket
+totals with saturation. The existing limit comparison still decides
+admission. Unlimited requests retain their early return.
+
+The byte total follows the bucket through swaps. Insert, replace, removal
+and migration maintain it; index rebuild recomputes it on open and rollback.
+A bucket overflow disables this shortcut until rebuild. Multipart, startup
+and other projections retain the reference scan. Workspace still checks
+actual host files. Neither the aggregate nor the M29 positions are durable.
+
+`store_tests.blood` compares exact projected bytes, slots and decisions with
+the scan across mixed operations, including overflow and recovery. See
+`@blob:m30-quota` for the signed loopback and native checks. The remaining
+filesystem write path still constructs a complete snapshot on every commit.
+
 ### What a consumer can rely on so far
 
 | Need | Demonstrated on disposable data | Remaining gap |
