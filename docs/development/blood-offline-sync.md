@@ -871,7 +871,9 @@ both revisions offline and verifies the digests of the readable copies.
   Release shared runtime and store handles before unlocking in reverse
   order, including failures. The harness holds each lock from another
   process, checks refusal, then verifies C after release and after errors.
-- Allow one request per invocation. Fieldbook constructs fixed small
+- The original M42 operations dispatch one request per invocation.
+  Readiness, synchronization reports and recovery can issue several
+  requests in sequence under the same locks. Fieldbook constructs small
   bodies, bounds revision input, sets `max_request_bytes` to 64 and checks
   a 65-byte negative case (`400 EntityTooLarge`). Store limits are 4 KiB
   and four objects; cache limits are 4 KiB and two objects. These are
@@ -1068,7 +1070,8 @@ Fieldbook holds data, cache and, when selected, kept locks in that order
 through both checks and the verdict. The report describes that interval
 among cooperating owners. It reuses the signed offline GET and private
 verification from M48, with separate catalog expectations for each key.
-The one-object retained budget still applies. An identical replacement
+The default retains one object. To retain both, initialize a fresh
+[budgeted profile](#m51--keep-both-copies-within-a-budget). An identical replacement
 can verify while an old generation remains stale. A successful check
 neither reserves future access nor establishes remote freshness, local
 commitment, synchronization or delivery.

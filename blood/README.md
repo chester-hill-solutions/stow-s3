@@ -265,21 +265,25 @@ For a durable store use `Store.open_filesystem(dir)`; every mutating `Store`
 method persists automatically. For the HTTP surface, pass `store.shared()` and
 `Credentials` to the public `stow_blood.StowApp` layer.
 
-For a caller that also needs synchronization, [Fieldbook](../examples/fieldbook/main.blood)
-opens the store and cache together and calls `handle_stow_http` with
-signed requests in process. The application controls when a network
-client is available and when to allow one create-only publication. It
-runs without a local listener. See the [worked example](../docs/development/blood-offline-sync.md#m42--synchronize-from-an-embedded-blood-application)
-for the single-request limit, reply buffering and recovery restrictions.
+For [embedded synchronization](../docs/development/blood-offline-sync.md#m42--synchronize-from-an-embedded-blood-application),
+[Fieldbook](../examples/fieldbook/main.blood) opens a store and cache
+together and passes signed requests to `handle_stow_http` in process.
+Run `bash examples/fieldbook/check.sh` from the repository root with
+Blood 0.0.26, the locked packages cached and Python 3 available. The
+example uses a fixed catalog and a synthetic loopback origin. It needs
+no local Stow listener.
 
-Fieldbook also demonstrates [retaining one copy](../docs/development/blood-offline-sync.md#m43--keep-one-verified-copy-outside-the-cache)
-in a separate filesystem Store. The caller verifies the bytes and
-metadata against a trusted catalog and saves the new generation ID.
-Use that ID for later reads and release, even if the same bytes appear
-again. All writers must cooperate with the directory lock: the caller
-holds it across verification and deletion. The example limits retained
-payload to one object and six bytes. Receipts and filesystem overhead
-use additional space. Keeping a copy grants no publication rights.
+| Application question | Fieldbook operation |
+| --- | --- |
+| Can I open the map and legend offline right now? | [Check both sources](../docs/development/blood-offline-sync.md#m50--check-the-map-and-legend-together) with `readiness`. Require both entries to verify. |
+| What survives cache eviction? | [Keep private copies](../docs/development/blood-offline-sync.md#m51--keep-both-copies-within-a-budget) in a separate Store. The default allows one object and six logical bytes. A fresh `--keep-budget 2 9` profile accommodates both fixtures. |
+| Was this draft delivered? | [Inspect offline](../docs/development/blood-offline-sync.md#m52--inspect-synchronization-offline) with `sync`. Compare the working revision and the exact publication separately. |
+| What if a reply was lost? | [Recover the selected bytes](../docs/development/blood-offline-sync.md#m53--recover-a-selected-draft-after-a-lost-reply) with `recover-read`. A separately authorized `recover-send` can create the object if absent. |
+
+Keep the returned generation ID for exact reads and release. All owners
+must cooperate with the directory locks. Captures commit individually.
+The logical budget excludes receipts and filesystem overhead. A verified
+private copy grants no publication rights.
 
 ## Run-through and prewarm
 
