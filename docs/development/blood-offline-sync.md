@@ -1235,3 +1235,124 @@ the dropped reply, an explicitly authorized fixture action observes B
 with one GET and no second PUT. The expiry rows were checked separately
 with a disposable clock override. Nothing here establishes remote freshness,
 delivery of C, ordinary outbox progress, other keys or future availability.
+
+## M53 · Recover a selected draft after a lost reply
+
+Use the staged Fieldbook executable and synthetic loopback setup from
+M42. Keep the original data/cache pair together. Before selection, record
+the original endpoint, destination digest, key `bucket/draft`, B generation,
+operation ID and expected SHA-256 independently. Keep C's generation when
+you save C. This example uses these fixture values:
+
+```sh
+ID=0123456789abcdef0123456789abcdef
+SHA=df7e70e5021544f4834bbee64a9e3789febc4be81470df629cad6ddb03320a5c
+```
+
+### 1. Reopen offline and inspect
+
+If the selection reply was lost while B is still current, use
+`book "$ROOT" "$ENDPOINT" "$DEST" publication "$B"` first. This M42
+command uses the fixed ID above. Require HTTP 200 and exact M40 publication
+evidence for B, including its confirmed commit and verified digest.
+`working` can be the source at this point. Stop on missing or inconsistent
+evidence. Do not repeat selection or invent a replacement ID.
+
+Once C has been saved, use the M52 inquiry in a fresh process:
+
+```sh
+book "$ROOT" "$ENDPOINT" "$DEST" sync draft "$C" "$B" "$ID"
+```
+
+Check the exit code, all identities and both revisions. Require confirmed,
+readable working C. Read the operation state and B's delivery separately:
+
+| What happened | Evidence in the fixture | Decision |
+| --- | --- | --- |
+| Selection committed; caller lost its reply | `selected`, `not_attempted` | Recover B locally. Decide separately whether to create it upstream. |
+| Send committed its acknowledgement; caller lost the output | `acknowledged`, `acknowledged` | Stop. The retained slot was released. |
+| Origin applied the PUT but its reply was dropped | `uncertain`, `unknown` | Preserve B. The application cannot tell whether the PUT took effect. |
+| Competing create | `conflict`, `not_attempted` or `unknown` | Read B offline and preserve the competitor. Stop sending. |
+| Later observation matched | `matched`, `matched` | Stop. The writer is unknown. |
+
+A failed output write (exit 13) tells you nothing about delivery. Reopen
+and inspect even if the command printed no receipt. A missing, expired or
+unverifiable receipt never authorizes another send.
+
+### 2. Read the retained B bytes offline
+
+With the exact intent above and `publication.readability` equal to
+`retained`, run:
+
+```sh
+book "$ROOT" "$ENDPOINT" "$DEST" recover-read draft "$C" "$B" "$ID" "$SHA"
+```
+
+Accept only exit 0 and the verified raw byte `B` (no added newline).
+Capture stdout separately from live files; discard partial output.
+The [recovery code](../../examples/fieldbook/recovery.blood) checks M52
+again under the data and cache locks, then uses the signed M39 `read`.
+It checks the representation, revision header, type, ETag, length, digest
+and absence of unexpected user metadata or checksum headers. This works
+during conflict without fetching, replacing C or releasing B. A matching
+body saved under another generation cannot substitute for either revision.
+
+### 3. Decide whether to authorize a send
+
+**M39 `send` can create an object.** Use `recover-send` only with fresh
+authority for this exact operation and permission to create B if the
+original destination is verifiably absent. If observation alone is
+permitted, stop at the offline checks. Do not use the bare M42 fixture
+`send` as a recovery shortcut.
+
+For example, after inspecting `uncertain` and respecting the recorded
+`retry_after_ns` when available, the explicit decision is:
+
+```sh
+book "$ROOT" "$ENDPOINT" "$DEST" recover-send draft "$C" "$B" "$ID" "$SHA" uncertain --allow-create
+```
+
+For an inspected `selected` operation, use `selected` in that position.
+The state must still match. The example uses fixed synthetic credentials
+and signs a fresh application request. The flag conveys consent; it cannot
+restore missing credentials or confer permission. Both recovery actions
+recheck the original intent and verified B under cooperative ownership.
+Only the explicit send enables live writes, for one M39 call. M39 enforces
+the delivery window and backoff.
+
+After a lost upstream success, the fixture's one signed GET matches the
+full representation. No second PUT occurs. A verified `NoSuchKey` can
+instead lead to a PUT guarded by `If-None-Match: *`. A competing create
+can win between GET and PUT. Fieldbook never switches to overwrite.
+A preflight error or an ambiguous reply supplies no permission to retry.
+
+After a valid reply, Fieldbook disables consent and checks the receipt
+against a fresh offline report. Exit 0 requires `matched` or `acknowledged`.
+A nonzero exit can include a conflict or uncertain report, or no usable
+output at all. Stop and inspect again. Do not loop or change the route,
+operation ID, key or selected generation.
+
+### Stop conditions and rollback
+
+- Stop on lost authority, contention, changed pair or route, damaged
+  metadata, stale intent, `held`, conflict or inconsistent evidence.
+  Preserve the original stores and any competing object. Restore access
+  through the authorized owner; never edit the journal to force progress.
+- The 24-hour capture deadline includes offline time. Recover the bytes
+  before cancellation or expiry if still authorized. M39 cancellation
+  can prevent future dispatch and release the slot. It cannot retract an
+  admitted request or establish the outcome of a lost reply. Fieldbook
+  never cancels automatically. Receipt history also expires.
+- To roll back the decision before sending, withhold consent and keep C
+  local. After possible dispatch, there is no local rollback of a remote
+  create. Preserve evidence and resolve separately; never delete or
+  replace a remote object as compensation.
+
+Run `bash examples/fieldbook/check.sh` on Blood 0.0.26. The
+[recovery controls](../../examples/fieldbook/recovery_check.py) lose
+application output after durable actions and separately drop an origin
+reply. They compare filesystem trees, working C, retained B, origin
+contents and exact request sequences across restarts. Separate disposable
+clock, credential and response faults exercise refusal without adding
+test switches to the executable. These checks do not simulate a crash
+inside a durable write or a writer bypassing cooperative locks.
