@@ -254,42 +254,33 @@ test "mcp workspace page slots bound scans and continuations and release on refu
     }
 }
 
-// MemFs appends one descriptor per open. Markers isolate body opens from setup.
-priv fn mcp_fd_marker() -> i32 needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open("marker", .Read)?
-    let raw = fd.borrow().raw_fd()
-    std.sys.Fs.close(move fd)?
-    raw
-}
-
 test "mcp preview opens only selected in-limit bodies and never retains observations" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
-        std.sys.write_text("marker", "")?
         let writer = Store.open_filesystem("data")?
         assert writer.create_bucket("objects").is_ok()
         let config = mcp_test_config()
         config.max_object_bytes = 4
         config.browser = true
-        let obs = McpObservations { entries: [] }
-        for key in ["abc", "abcd", "abcde"] {
+        let obs = mcp_observations_empty()
+        let cases = [("abc", 1u64), ("abcd", 1u64), ("abcde", 0u64)]
+        for (key, _) in cases {
             let opts = PutOptions.default()
             opts.content_type = "text/plain"
             assert writer.put_object("objects", key, std.bytes.of_str(key), opts).is_ok()
+        }
+        for (key, expected) in cases {
             let store = Store.open_filesystem("data")?
             let uri = mcp_object_uri("objects", key)
             let line = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/read\",\"params\":{\"uri\":\"${uri}\"}}")
-            let before = mcp_fd_marker()?
-            let response = mcp_handle_line(mut store, mut obs, config, line) ?? ""
-            let opens = mcp_fd_marker()? - before - 1
+            let (response, opens) = mcp_trace_preview(mut store, mut obs, config, key, line)
             assert obs.entries.is_empty()
             assert !response.contains("observation_token")
-            if key.len() > config.max_object_bytes {
-                assert response.contains("\"code\":-32602")
-                assert opens == 0
+            if expected == 0 {
+                assert response == r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"resource not found"}}"#
             } else {
-                assert response.contains("\"text\":\"${key}\"")
-                assert opens == 1
+                assert response == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"contents\":[{\"uri\":\"${uri}\",\"mimeType\":\"text/plain\",\"text\":\"${key}\"}]}}"
             }
+            assert opens == expected
         }
     }
 }
