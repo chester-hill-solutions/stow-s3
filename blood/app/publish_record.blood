@@ -1,0 +1,153 @@
+/// Schema 6 adds one bounded capture and a rolling set of operation receipts.
+/// These are never ordinary queue entries: only a signed send can claim one.
+namespace stow_blood;
+
+priv const PUB_DAY: i64 = 86_400_000_000_000i64
+priv const PUB_LIMIT: u64 = 1_048_576u64
+
+@derive(std.Json)
+priv struct Publication {
+    id: str,
+    bucket: str,
+    key: str,
+    revision: str,
+    sha256: str,
+    fingerprint: str,
+    representation: str,
+    state: str,
+    created: i64,
+    expires: i64,
+    forget: i64,
+    attempted: bool,
+    attempts: u64,
+    retry_after: i64,
+}
+
+@derive(std.Json)
+priv struct PublicationBook {
+    pair: str,
+    destination: str,
+    receipts: Vec<Publication>,
+    slot: str,
+    metadata: str,
+    payload: str,
+}
+
+priv fn pub_empty(pair: str, destination: str) -> PublicationBook {
+    PublicationBook { pair: pair.clone(), destination: destination.clone(), receipts: [], slot: "", metadata: "", payload: "" }
+}
+
+priv fn pub_pair(s: StoreState, cache: str) -> str needs { std.sys.Fs } {
+    if s.kind != "filesystem" || s.store_id == "" || check_mutable(s).is_err() { return "" }
+    let data_id = dir_identity(s.dir)
+    let cache_id = dir_identity(cache)
+    if data_id == "" || cache_id == "" || data_id == cache_id { return "" }
+    let fields: Vec<str> = [data_id, cache_id, s.store_id.clone()]
+    wp_sha256_str(std.json.encode(fields))
+}
+
+/// This comparison survives reclamation without retaining any object headers
+/// or body in a terminal receipt. The operation fingerprint also covers the
+/// original local identity and destination, which a remote read cannot know.
+priv fn pub_representation(meta: ObjectMeta, digest: str) -> str {
+    let fields: Vec<str> = [digest.clone(), rt_effective_ct(meta.content_type),
+        meta.checksum_algorithm.clone(), meta.checksum_value.clone()]
+    let pairs = meta.metadata.clone()
+    pairs.sort_by(|a: MetaPair, b: MetaPair| -> std.Ordering { a.key.cmp(b.key) })
+    for pair in pairs {
+        fields.push(std.text.ascii_lower_str(metadata_header(pair.key)))
+        fields.push(pair.value.clone())
+    }
+    wp_sha256_str(std.json.encode(fields))
+}
+
+priv fn pub_fingerprint(book: PublicationBook, p: Publication) -> str {
+    let fields: Vec<str> = ["create-only-v1", book.pair.clone(), book.destination.clone(), p.id.clone(),
+        p.bucket.clone(), p.key.clone(), p.revision.clone(), p.sha256.clone(), book.metadata.clone()]
+    wp_sha256_str(std.json.encode(fields))
+}
+
+priv fn pub_object(book: PublicationBook, p: Publication) -> Option<ObjectEntry> {
+    if book.slot != p.id || pub_fingerprint(book, p) != p.fingerprint { return .None }
+    let meta = std.json.decode<ObjectMeta>(book.metadata) ?? return .None
+    if meta.bucket != p.bucket || meta.key != p.key || meta.version_id != p.revision || meta.size > PUB_LIMIT { return .None }
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(book.payload), .Standard) ?? return .None
+    if pub_representation(meta, p.sha256) != p.representation || bytes.len() != meta.size || sha256_hex(bytes) != p.sha256 { return .None }
+    .Some(ObjectEntry { meta, data: move bytes })
+}
+
+priv fn pub_open(state: str) -> bool { state == "selected" || state == "uncertain" }
+
+priv fn pub_encode(book: PublicationBook) -> str {
+    let json = std.json.encode(book)
+    "${wp_sha256_str(json)}${json}"
+}
+
+priv fn pub_decode(text: str) -> Option<PublicationBook> {
+    if text.len() <= 64 || text.len() > 1_700_000 || wp_sha256_str(text[64..]) != text[0..64] { return .None }
+    let book = std.json.decode<PublicationBook>(text[64..]) ?? return .None
+    if !wfsb_lower_hex(book.pair, 64) || book.receipts.len() > 64 || book.metadata.len() > 16384 ||
+        book.payload.len() > std.enc.base64_encoded_len(PUB_LIMIT, .Standard) { return .None }
+    let ids: Set<str> = Set.new()
+    for p in book.receipts {
+        if !wfsb_lower_hex(p.id, 32) || !ids.insert(p.id.clone()) || !wfsb_lower_hex(p.revision, 32) ||
+            !wfsb_lower_hex(p.sha256, 64) || !wfsb_lower_hex(p.representation, 64) || !wfsb_lower_hex(p.fingerprint, 64) || std.json.encode(p).len() > 4096 ||
+            p.created <= 0 || p.created > std.i64.MAX - 8 * PUB_DAY || p.expires != p.created + PUB_DAY ||
+            p.forget < p.created || p.forget > p.expires + 7 * PUB_DAY { return .None }
+        if p.id == book.slot {
+            if (!pub_open(p.state) && p.state != "conflict" && p.state != "held") || pub_object(book, p).is_none() { return .None }
+        } else if p.state != "cancelled" && p.state != "expired" && p.state != "matched" && p.state != "acknowledged" {
+            return .None
+        }
+    }
+    if book.slot == "" {
+        if book.metadata != "" || book.payload != "" { return .None }
+    } else if !ids.contains(book.slot) { return .None }
+    .Some(move book)
+}
+
+// The pair locks and runtime mutex cover every admitted observation, PUT
+// and durable result. Cancellation, restart and expiry can retire a slot
+// only after that owner is gone. Preserve attempted and both digests.
+priv fn pub_release(mut book: PublicationBook, at: u64, outcome: str, now: i64) {
+    book.receipts[at].state = outcome.clone()
+    book.receipts[at].forget = std.num.min(now, book.receipts[at].expires) + 7 * PUB_DAY
+    book.slot = ""
+    book.metadata = ""
+    book.payload = ""
+}
+
+priv fn pub_prune(mut book: PublicationBook, now: i64) -> bool {
+    let changed = false
+    for i in 0..book.receipts.len() {
+        if book.slot == book.receipts[i].id && now >= book.receipts[i].expires {
+            pub_release(mut book, i, "expired", now)
+            changed = true
+        }
+    }
+    let before = book.receipts.len()
+    book.receipts.retain { p => p.forget > now }
+    changed || before != book.receipts.len()
+}
+
+priv fn pub_save(mut rt: RunthroughRuntime, book: PublicationBook) -> bool needs { std.sys.Fs } {
+    let encoded = pub_encode(book)
+    if pub_decode(encoded).is_none() { return false }
+    rt.publications = encoded
+    outbox_persist(mut rt)
+}
+
+priv fn pub_cleanup(mut rt: RunthroughRuntime, now: i64) -> bool needs { std.sys.Fs } {
+    if rt.publications == "" { return true }
+    let .Some(book) = pub_decode(rt.publications) else { return false }
+    !pub_prune(mut book, now) || pub_save(mut rt, book)
+}
+
+priv fn pub_blocked(rt: RunthroughRuntime, bucket: str, targets: Vec<str>) -> bool {
+    if rt.publications == "" { return false }
+    let .Some(book) = pub_decode(rt.publications) else { return true }
+    for p in book.receipts {
+        if p.id == book.slot && p.bucket == bucket && targets.contains(p.key) { return true }
+    }
+    false
+}

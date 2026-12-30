@@ -20,6 +20,7 @@ priv fn s3_exchange(req: http.Request, creds: Credentials, config: StowAppConfig
     let path = std.text.from_utf8_lossy(http.Request.path(req))
     let method = method_id_of(req.head.method)
     let response = if is_admin_path(path) {
+        if publish_candidate(std.text.from_utf8_lossy(http.Request.query(req))) { return publish_reject(path) }
         if !admin_authorized(config, req, path) { not_found_plain() }
         else if path == "/_stow/health" { admin_health(method) }
         else { admin(method, path, std.text.from_utf8_lossy(http.Request.query(req))) }

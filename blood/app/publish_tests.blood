@@ -1,0 +1,95 @@
+namespace stow_blood;
+
+priv fn pub_fixture(config: UpstreamConfig, now: i64) -> PublicationBook {
+    let book = pub_empty(wp_sha256_str("pair"), op_destination(config))
+    let meta = empty_meta()
+    meta.bucket = "bucket"
+    meta.key = "key"
+    meta.version_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    meta.size = 1
+    book.metadata = std.json.encode(meta)
+    book.payload = "Qg=="
+    book.slot = "11111111111111111111111111111111"
+    let p = Publication {
+        id: book.slot.clone(), bucket: "bucket", key: "key", revision: meta.version_id.clone(), representation: pub_representation(meta, wp_sha256_str("B")),
+        sha256: wp_sha256_str("B"), fingerprint: "", state: "uncertain", created: now,
+        expires: now + PUB_DAY, forget: now + 8 * PUB_DAY, attempted: true, attempts: 1, retry_after: 0,
+    }
+    p.fingerprint = pub_fingerprint(book, p)
+    book.receipts.push(move p)
+    book
+}
+
+test "publication expires through offline downtime and retains uncertain evidence for seven days" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Process.Test } {
+        let config = UpstreamConfig.disabled()
+        let rt = RunthroughRuntime.open(config, "/cache", 0, 0, 0, true, false)?
+        let book = pub_fixture(config, 1)
+        assert pub_save(mut rt, book)
+        assert pub_cleanup(mut rt, PUB_DAY)
+        assert pub_blocked(rt, "bucket", ["key"])
+        let reopened = RunthroughRuntime.open(config, "/cache", 0, 0, 0, true, false)?
+        assert pub_cleanup(mut reopened, PUB_DAY + 1)
+        let .Some(expired) = pub_decode(reopened.publications) else { assert false; return }
+        assert expired.payload == "" && expired.metadata == "" && expired.slot == ""
+        assert expired.receipts[0].representation == book.receipts[0].representation
+        assert expired.receipts[0].state == "expired" && expired.receipts[0].attempted
+        assert !pub_blocked(reopened, "bucket", ["key"])
+        assert pub_cleanup(mut reopened, 8 * PUB_DAY + 1)
+        let empty = RunthroughRuntime.open(config, "/cache", 0, 0, 0, false, false)?
+        assert empty.outbox_bytes[7] == 54
+        assert pub_decode(empty.publications) is .Some(saved) && saved.receipts.is_empty()
+        assert !op_refresh(mut reopened, op_frame(op_header(op_destination(config))))
+    }
+}
+
+test "publication cancellation retires bytes and never erases possible dispatch" {
+    let book = pub_fixture(UpstreamConfig.disabled(), 1)
+    assert pub_decode(pub_encode(book)).is_some()
+    book.payload = "Qw=="
+    assert pub_decode(pub_encode(book)).is_none()
+    book.payload = "Qg=="
+    pub_release(mut book, 0, "cancelled", 100)
+    assert book.payload == "" && book.receipts[0].attempted
+    assert response_text(pub_reply(book.receipts[0])).contains("\"effect\":\"unknown\"")
+    assert !pub_prune(mut book, 7 * PUB_DAY + 99)
+    assert pub_prune(mut book, 7 * PUB_DAY + 100)
+}
+
+test "publication rename fence failure requires reload before admitting another operation" {
+    let found = false
+    for edge in 1..=96 {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Process.Test } {
+            let config = UpstreamConfig.disabled()
+            let rt = RunthroughRuntime.open(config, "cache", 0, 0, 0, true, false)?
+            rt_observe_read(mut rt, "bucket", "other", "", true)?
+            let prior = rt.outbox_bytes.clone()
+            let book = pub_fixture(config, 1)
+            std.sim.Disk.faults(std.sim.SimFsFaults { space: 0, eio_at: edge })
+            let success = pub_save(mut rt, book)
+            std.sim.Disk.faults(std.sim.SimFsFaults { space: 0, eio_at: 0 })
+            if success || std.bytes.eq(prior, std.sys.Fs.read(rt.outbox_path)?) { continue }
+            assert rt.publications == ""
+            assert op_reload(mut rt) && pub_blocked(rt, "bucket", ["key"])
+            std.sim.Disk.crash(0)
+            let recovered = RunthroughRuntime.open(config, "cache", 0, 0, 0, true, false)?
+            assert recovered.publications == pub_encode(book)
+            found = true
+            break
+        }
+    }
+    assert found
+}
+
+test "publication reserves the last receipt and reclaims only after its retention window" {
+    let book = pub_fixture(UpstreamConfig.disabled(), 1)
+    pub_release(mut book, 0, "cancelled", 2)
+    for i in 1..65 {
+        let p = book.receipts[0].clone()
+        p.id = wp_sha256_str("${i}")[0..32].clone()
+        book.receipts.push(move p)
+        if i == 63 { assert pub_decode(pub_encode(book)).is_some() }
+    }
+    assert pub_decode(pub_encode(book)).is_none()
+    assert pub_prune(mut book, 7 * PUB_DAY + 2) && book.receipts.is_empty()
+}

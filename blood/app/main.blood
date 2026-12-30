@@ -140,6 +140,12 @@ priv fn make_runtime(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<Sto
             rt.watch_trust_ns = cli.upstream_watch_trust_ns
             rt.watch_prefixes = cli.upstream_watch_prefixes.clone()
             rt.watch_prefetch = cli.upstream_watch_prefetch
+            if rt.publications != "" {
+                let .Some(book) = pub_decode(rt.publications) else { return .Err("invalid publication journal") }
+                let pair = shared.with_mutex(|mut s: StoreState| -> str { pub_pair(s, rt.cache_dir) })
+                if book.pair != pair { return .Err("publication store pair mismatch") }
+                if op_hold(rt) == "" && !pub_cleanup(mut rt, std.time.wall_ns()) { return .Err("publication cleanup failed") }
+            }
             if !runthrough_recover_prepared(mut rt, shared) { return .Err("failed to recover outbox journal") }
             // The first request can precede the first tick. Offline servers never poll.
             if rt.watch_enabled && !rt_watch_ensure_scopes(mut rt, watch_bucket_names(shared)) {

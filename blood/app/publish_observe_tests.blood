@@ -1,0 +1,70 @@
+namespace stow_blood;
+
+priv fn pub_observe_config() -> UpstreamConfig {
+    let config = UpstreamConfig.disabled()
+    config.endpoint = "https://objects.example"
+    config.access_key = "access"
+    config.secret_key = "secret"
+    config
+}
+
+test "publication observation accepts only the native exact NoSuchKey document" {
+    let native = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>NoSuchKey</Code><Message>The specified key does not exist</Message><Resource>/bucket/key</Resource></Error>"
+    assert pub_observe_nosuchkey(std.bytes.of_str(native), "/bucket/key")
+    assert !pub_observe_nosuchkey(std.bytes.of_str(native), "/bucket/other")
+    assert !pub_observe_nosuchkey(std.bytes.of_str("<Error><Code>NoSuchBucket</Code><Message>x</Message><Resource>/bucket</Resource></Error>"), "/bucket/key")
+    assert !pub_observe_nosuchkey(std.bytes.of_str("<Error><Code>NoSuchKey</Code><Code>NoSuchKey</Code><Message>x</Message><Resource>/bucket/key</Resource></Error>"), "/bucket/key")
+    assert !pub_observe_nosuchkey(std.bytes.of_str("<Error><Code>NoSuchKey</Code><Message>&bogus;</Message><Resource>/bucket/key</Resource></Error>"), "/bucket/key")
+    assert !pub_observe_nosuchkey(std.bytes.of_str("<Error><Code>NoSuchKey</Code><Message>x</Message><Resource>/bucket/key</Resource></Error>junk"), "/bucket/key")
+    assert !pub_observe_nosuchkey(std.bytes.of_str("<Error><Code>NoSuchKey"), "/bucket/key")
+}
+
+test "publication observation uses signed checksum mode and returns bounded complete bytes" {
+    let body = std.bytes.of_str("object")
+    let stub = http.ClientStubConfig.empty().with_default_reply(http.StubReply.Ok { status: 200, body })
+    provide { std.sys.Clock.Fixed, http.Client.Stub(move stub) } {
+        let observed = pub_observe(pub_observe_config(), "bucket", "key")
+        let .Ok(.Some(entry)) = observed else { assert false; return }
+        assert entry.data.to_str()? == "object"
+        assert entry.meta.bucket == "bucket" && entry.meta.key == "key" && entry.meta.size == 6
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 1
+        assert requests[0].method == .Get
+        assert requests[0].headers.get("x-amz-checksum-mode") == .Some("ENABLED")
+        assert requests[0].headers.get("authorization").is_some()
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "publication observation does not confuse generic or bucket 404 with absence" {
+    for body in ["<Error><Code>NoSuchBucket</Code><Message>x</Message><Resource>/bucket</Resource></Error>", "not XML"] {
+        let stub = http.ClientStubConfig.empty().with_default_reply(http.StubReply.Ok { status: 404, body: std.bytes.of_str(body) })
+        provide { std.sys.Clock.Fixed, http.Client.Stub(move stub) } {
+            assert pub_observe(pub_observe_config(), "bucket", "key") is .Err(_)
+            assert http.ClientStubCtrl.open_body_count() == 0
+        }
+    }
+}
+
+test "publication observation maps only exact NoSuchKey to absent" {
+    let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>NoSuchKey</Code><Message>The specified key does not exist</Message><Resource>/bucket/key</Resource></Error>"
+    let stub = http.ClientStubConfig.empty().with_default_reply(http.StubReply.Ok { status: 404, body: std.bytes.of_str(body) })
+    provide { std.sys.Clock.Fixed, http.Client.Stub(move stub) } {
+        assert pub_observe(pub_observe_config(), "bucket", "key") is .Ok(.None)
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+test "publication observation fails closed on oversized and non-200 responses" {
+    let oversized = Vec.filled<u8>(1_048_577, 120u8)
+    let too_large = http.ClientStubConfig.empty().with_default_reply(http.StubReply.Ok { status: 200, body: oversized })
+    provide { std.sys.Clock.Fixed, http.Client.Stub(move too_large) } {
+        assert pub_observe(pub_observe_config(), "bucket", "key").is_err()
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+    let redirect = http.ClientStubConfig.empty().with_default_reply(http.StubReply.Ok { status: 301, body: [] })
+    provide { std.sys.Clock.Fixed, http.Client.Stub(move redirect) } {
+        assert pub_observe(pub_observe_config(), "bucket", "key").is_err()
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}

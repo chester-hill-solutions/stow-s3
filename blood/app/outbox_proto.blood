@@ -1,4 +1,4 @@
-/// Framed protobuf schema 4/5 outbox journal codec.
+/// Framed protobuf schema 4/5/6 outbox journal codec.
 namespace stow_blood;
 
 priv fn op_write_varint(mut out: Vec<u8>, value: u64) {
@@ -87,7 +87,7 @@ priv fn op_header(destination: str) -> Vec<u8> {
     payload
 }
 
-priv fn op_encode_proto(destination: str, entries: Vec<OutboxEntry>, seq: u64, next_token: u64, provenance: Vec<(str, str, bool, bool)>) -> Vec<u8> {
+priv fn op_encode_proto(destination: str, entries: Vec<OutboxEntry>, seq: u64, next_token: u64, provenance: Vec<(str, str, bool, bool)>, publications: str = "") -> Vec<u8> {
     let sorted = entries.clone()
     sorted.sort_by(|a: OutboxEntry, b: OutboxEntry| -> std.Ordering { a.id.cmp(b.id) })
     let payload = op_header(destination)
@@ -114,12 +114,14 @@ priv fn op_encode_proto(destination: str, entries: Vec<OutboxEntry>, seq: u64, n
         op_write_tag(mut payload, 6u64, 0u64)
         op_write_varint(mut payload, next_token)
     }
+    if publications != "" { payload[1] = 6; op_write_bytes_field(mut payload, 9, publications) }
     op_frame(payload)
 }
 
 priv fn op_frame(payload: Vec<u8>) -> Vec<u8> {
     let out: Vec<u8> = Vec.new<u8>()
     let magic: Vec<u8> = std.bytes.of_str("STOWOUT5")
+    if payload.len() >= 2 && payload[1] == 6 { magic[7] = 54 }
     out.push_bytes(magic.view_of())
     let length: u64 = payload.len()
     out.push_byte((length & 255u64).to_u8())
@@ -217,7 +219,7 @@ priv fn op_decode_entry(data: [u8], bound: bool) -> Option<OutboxEntry> {
 priv fn op_is_proto(data: [u8]) -> bool {
     if data.len < 12u64 { return false }
     let magic: Vec<u8> = std.bytes.of_str("STOWOUT4")
-    if data[7] != 52 && data[7] != 53 { return false }
+    if data[7] != 52 && data[7] != 53 && data[7] != 54 { return false }
     for i in 0..7u64 {
         if data[i] != magic[i] { return false }
     }
@@ -259,7 +261,7 @@ priv fn op_decode_proto(data: [u8]) -> Option<OutboxJournal> {
     let length = data[8].to_u64() | (data[9].to_u64() << 8) | (data[10].to_u64() << 16) | (data[11].to_u64() << 24)
     if length != data.len - 12 { return .None }
     let journal = empty_journal()
-    let bound = data[7] == 53
+    let bound = data[7] >= 53
     let version_ok = false
     let at: u64 = 12
     while at < data.len {
@@ -278,7 +280,11 @@ priv fn op_decode_proto(data: [u8]) -> Option<OutboxJournal> {
             if bound && field == 7 && journal.destination == "" {
                 journal.destination = std.text.from_utf8_slice(data[start..end]) ?? return .None
                 if !wfsb_lower_hex(journal.destination, 64) { return .None }
-            } else if bound && field == 8 {
+            } else if data[7] == 54 && field == 9 && journal.publications == "" {
+                journal.publications = std.text.from_utf8_slice(data[start..end]) ?? return .None
+                let .Some(book) = pub_decode(journal.publications) else { return .None }
+                if book.destination != journal.destination { return .None }
+            } else if data[7] == 53 && field == 8 {
                 if !version_ok || journal.destination == "" || end != data.len || at != 12 + op_header(journal.destination).len() { return .None }
                 let legacy = data[start..end]
                 if legacy.len == 0 || (op_is_proto(legacy) && legacy[7] != 52) { return .None }
@@ -300,13 +306,13 @@ priv fn op_decode_proto(data: [u8]) -> Option<OutboxJournal> {
             at = end
         } else { return .None }
     }
+    if data[7] == 54 && journal.publications == "" { return .None }
     if !version_ok || (bound && journal.destination == "") { return .None }
     .Some(move journal)
 }
 
-/// A journal contains versions and conditions only. The object store holds the
-/// payload; a retry must prove that it still has precisely the recorded version.
 priv struct OutboxJournal {
+    publications: str = "",
     destination: str = "",
     entries: Vec<OutboxEntry>,
     seq: u64,
@@ -432,6 +438,7 @@ priv fn op_restore(mut rt: RunthroughRuntime, move journal: OutboxJournal) {
     rt.outbox_destination = if journal.destination == "" && journal.entries.is_empty() && journal.provenance.is_empty() {
         op_destination(rt.upstream)
     } else { journal.destination }
+    rt.publications = journal.publications
     rt.outbox = journal.entries
     rt.outbox_seq = journal.seq
     rt.outbox_next_token = journal.next_token
@@ -449,7 +456,7 @@ priv fn op_reload(mut rt: RunthroughRuntime) -> bool needs { std.sys.Fs } {
 
 priv fn op_refresh(mut rt: RunthroughRuntime, move raw: Vec<u8>) -> bool {
     if std.bytes.eq(raw, rt.outbox_bytes) { return true }
-    if raw.is_empty() { return false }
+    if raw.is_empty() || (rt.publications != "" && (raw.len() < 12 || raw[7] != 54)) { return false }
     let .Some(journal) = op_decode(raw) else { return false }
     op_restore(mut rt, move journal)
     rt.outbox_bytes = raw
@@ -469,7 +476,7 @@ priv fn op_replace(rt: RunthroughRuntime, encoded: [u8]) -> bool needs { std.sys
 
 priv fn outbox_persist(mut rt: RunthroughRuntime) -> bool needs { std.sys.Fs } {
     if op_hold(rt) != "" { return false }
-    let encoded = op_encode_proto(op_destination(rt.upstream), rt.outbox, rt.outbox_seq, rt.outbox_next_token, rt.provenance)
+    let encoded = op_encode_proto(op_destination(rt.upstream), rt.outbox, rt.outbox_seq, rt.outbox_next_token, rt.provenance, rt.publications)
     if encoded.len() >= 12 && encoded.len() - 12 <= std.u32.MAX.to_u64() && op_replace(rt, encoded) {
         rt.outbox_destination = op_destination(rt.upstream)
         rt.outbox_bytes = encoded

@@ -74,6 +74,13 @@ priv fn persist_version(mut s: StoreState, proof: Option<VersionDigest>) -> Resu
     saved
 }
 
+/// Check even resident and empty values while the caller holds the
+/// publication lock. An unfinished store publication invalidates selection.
+pub fn snapshot_current(s: StoreState) -> bool needs { std.sys.Fs } {
+    s.kind == "filesystem" && s.persisted != "" && s.snapshot_owner != "" &&
+        snapshot_stamp(state_path(s.dir)) == s.snapshot_owner && store_entry_exists(intent_path(s.dir)) is .Ok(false)
+}
+
 priv fn persist_locked(mut s: StoreState, proof: Option<VersionDigest>) -> Result<(), StoreError> needs { std.sys.Fs } {
     let path = state_path(s.dir)
     if s.persisted == "" {

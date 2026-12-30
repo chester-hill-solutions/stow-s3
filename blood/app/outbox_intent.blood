@@ -197,6 +197,9 @@ priv fn journal_error() -> StoreError {
 
 /// A local-only edit cannot change an unresolved tombstone or a prepared payload.
 priv fn rt_admit_targets(rt: RunthroughRuntime, bucket: str, targets: Vec<str>, local_only: bool) -> Result<(), StoreError> {
+    if !local_only && pub_blocked(rt, bucket, targets) {
+        return .Err(StoreError { code: "OperationAborted", message: "selected publication holds this key" })
+    }
     for e in rt.outbox {
         if e.bucket != bucket { continue }
         let unbound = !e.terminal && e.version == "" && e.operation != "delete"
@@ -213,6 +216,7 @@ priv fn rt_admit_targets(rt: RunthroughRuntime, bucket: str, targets: Vec<str>, 
 priv fn rt_prepare(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mutex<StoreState>>, operation: str, bucket: str, targets: Vec<str>, source: S3Copy, create_only: bool) -> Result<Vec<str>, StoreError> needs { std.sys.Fs, std.sys.Clock, http.Client } {
     if !op_reload(mut rt) { return .Err(journal_error()) }
     if op_hold(rt) != "" { return .Err(StoreError { code: "OperationAborted", message: op_hold(rt) }) }
+    if !pub_cleanup(mut rt, std.time.wall_ns()) { return .Err(journal_error()) }
     rt_admit_targets(rt, bucket, targets, false)?
     let keys: Set<str> = Set.new()
     let prior: Vec<(str, str)> = []

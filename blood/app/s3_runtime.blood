@@ -4,6 +4,10 @@
 namespace stow_blood;
 
 priv fn dispatch_s3(state: std.sync.Shared<std.sync.Mutex<StoreState>>, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, config: StowAppConfig, move info: S3Request) -> http.Response needs { DownloadWindow, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.sys.Process } {
+    if info.publish_action != "" {
+        if config.mode != "run-through" || config.read_only { return http.Response.empty(403) }
+        return runtime.with_mutex(|mut rt: RunthroughRuntime| -> http.Response { pub_request(mut rt, state, info) })
+    }
     if config.mode != "run-through" { return dispatch_local(state, config, move info) }
     match info.route.op {
         .GetObject | .HeadObject => {
@@ -51,7 +55,12 @@ priv fn runthrough_list(state: std.sync.Shared<std.sync.Mutex<StoreState>>, runt
 priv fn local_hit(state: std.sync.Shared<std.sync.Mutex<StoreState>>, info: S3Request, resource: str) -> Option<http.Response> needs { DownloadWindow, std.sys.Fs } {
     state.with_mutex(|mut s: StoreState| -> Option<http.Response> {
         match local_read(s, info, resource) {
-            .Ok(response) => .Some(response),
+            .Ok(response) => {
+                if s.kind == "filesystem" && response.status == 200 && head_object(s, info.bucket, info.key) is .Ok(meta) {
+                    return .Some(response.with_header("x-stow-revision", meta.version_id))
+                }
+                .Some(response)
+            },
             .Err(e) => if e.code == "ObjectNotFound" { .None } else { .Some(read_error(info, e, resource)) },
         }
     })

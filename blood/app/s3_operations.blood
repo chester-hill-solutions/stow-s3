@@ -163,7 +163,11 @@ priv fn op_put_object(state: std.sync.Shared<std.sync.Mutex<StoreState>>, config
         if quota_violation(config, s, info.bucket, info.key, size) is .Some(resp) { return LocalResult { response: resp } }
         if check_md5_digest(info.content_md5, resource, || -> [u8; 16] { put.md5() }) is .Some(resp) { return LocalResult { response: resp } }
         match publish_prepared_object(mut s, info.bucket, info.key, move put) {
-            .Ok(meta) => LocalResult { publication: .Confirmed, response: with_checksum_header(http.Response.empty(200).with_header("ETag", meta.etag), meta) },
+            .Ok(meta) => {
+                let response = with_checksum_header(http.Response.empty(200).with_header("ETag", meta.etag), meta)
+                if config.mode == "run-through" && s.kind == "filesystem" { response = response.with_header("x-stow-revision", meta.version_id) }
+                LocalResult { publication: .Confirmed, response }
+            },
             .Err(e) => local_failure(s, store_error_response(e, resource)),
         }
     })

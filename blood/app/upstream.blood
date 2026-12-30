@@ -101,8 +101,9 @@ pub fn upstream_redact_endpoint(raw: str) -> str {
     url.host
 }
 
-priv fn upstream_execute(move spec: UpstreamRequestSpec) -> Result<http.ClientResponse, StoreError> needs { http.Client } {
+priv fn upstream_execute(move spec: UpstreamRequestSpec, limit: u64 = 0) -> Result<http.ClientResponse, StoreError> needs { http.Client } {
     let req: http.ClientRequest = http.ClientRequest.new(spec.method, spec.url)
+    if limit != 0 { req = req.with_max_response_bytes(limit) }
     for i in 0..spec.headers.len() {
         let h = spec.headers[i]
         if h.0 == "Host" {
