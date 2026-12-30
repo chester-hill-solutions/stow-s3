@@ -988,6 +988,11 @@ backups and portable delivery authority remain open.
   Require 8/8, exact archives, matching wheels, packed clients, migration and
   rollback checks. Preserve the [provider exclusions](post-rc6-zero-go.md#provider-safety).
   A green probe alone cannot release the candidate.
+  [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28)
+  still lacks both 507 mappings in its [HTTP/1.1 response tables](https://github.com/anomalyco/blood/blob/c3b7430d145ebedb7248e0b92a86780d14c8c211/pkg/http/h1/response.blood#L44-L94).
+  The [fallback writer](https://github.com/anomalyco/blood/blob/c3b7430d145ebedb7248e0b92a86780d14c8c211/pkg/http/h1/response.blood#L253-L266)
+  still emits an empty reason phrase. This source check leaves the hold
+  and the 0.0.26 pin in place. No 0.0.28 artifacts were qualified.
 - **Later product choices.** Use W21 and W22 to decide whether customers need
   pinned offline sets, automatic tiering or cheaper workspace forks. Require
   real usage and explicit bounds before expanding scope. Peer replication,
