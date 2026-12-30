@@ -1077,3 +1077,72 @@ Run `bash examples/fieldbook/check.sh` on Blood 0.0.26. The
 [application checks](../../examples/fieldbook/retention.py) compare the
 tree and synthetic origin calls across fresh processes, including a
 second cache check after mixed success to detect an unintended refill.
+
+## M51 · Keep both copies within a budget
+
+Use the M43 setup with a **fresh**, dedicated `ROOT/kept` directory
+(mode 0700) and both fixtures already observed in the cache. Repeat
+`--keep-budget COUNT BYTES` before `ROOT` on every private operation.
+The limits are positive decimal integers up to 2 objects and 9 logical
+body bytes. The sole private Store bucket, `fieldbook-COUNT-BYTES`,
+binds that choice even after the last release. Without the prefix,
+M43 still uses `bucket`, one object and six bytes. A different profile
+cannot open or reinitialize an existing private Store. Keep existing
+directories intact; use a separate setup to change limits.
+
+Choose distinct 32-character lowercase hex request IDs and record each
+with its key **before** capture. For example, with the M43 route:
+
+```text
+book --keep-budget 2 9 ROOT init
+book --keep-budget 2 9 ROOT ENDPOINT DEST keep-map MAP_ID
+book --keep-budget 2 9 ROOT ENDPOINT DEST readiness retained retained
+```
+
+The map occupies three bytes. At this point readiness exits 1 with
+`verified` for the map and `unverified` for the legend. After a stop
+or lost reply, reopen with the same limits and resolve the original ID:
+
+```text
+book --keep-budget 2 9 ROOT resolve map.bin MAP_ID
+book --keep-budget 2 9 ROOT inspect
+book --keep-budget 2 9 ROOT ENDPOINT DEST keep-legend LEGEND_ID
+book --keep-budget 2 9 ROOT resolve legend.bin LEGEND_ID
+book --keep-budget 2 9 ROOT ENDPOINT DEST readiness retained retained
+```
+
+Either order works. `resolve` returns the generation only if the
+receipt is committed and the current copy still matches. If resolution
+fails, inspect before deciding what to do. A missing reply alone never
+authorizes a new capture. Complete the pair explicitly while the second
+source still verifies offline. If it has been evicted, the partial set
+stays incomplete. There is no automatic refill or eviction to make room.
+
+Budgeted `inspect` returns a verified JSON array in key order, bounded
+by the selected count. Check each `size` and `version_id`. The pair
+uses 2 slots and 9 bytes. `2 8` runs out of bytes; `1 9` runs out of
+slots. Both return `Full` on the second capture and preserve the first
+copy and receipt. The unprefixed inspection format is unchanged.
+
+After cache pressure or restart, repeat the last readiness command.
+Require exit 0 and two `verified` results. To read or release one copy:
+
+```text
+book --keep-budget 2 9 ROOT ENDPOINT DEST catalog retained legend.bin
+book --keep-budget 2 9 ROOT read map.bin MAP_VERSION
+book --keep-budget 2 9 ROOT release map.bin MAP_VERSION
+```
+
+Use the generation returned by capture or resolution for `MAP_VERSION`.
+Release verifies it under the private lock and leaves the legend alone.
+An identical later capture requires a fresh ID and has a new generation;
+the old release fails. Repeat readiness after any change.
+
+Budgeted capture holds data and cache locks through the private
+operation. It requires the original route, prior evidence, an unmasked
+signed offline read and a verified private inventory. Stop on contention,
+damage or uncertain state. The M48/M50 source rules still apply. Each
+capture commits separately. The budget covers logical object bodies;
+it neither reserves disk space nor pins cache entries. Receipt history
+and filesystem overhead remain separate. Run `bash examples/fieldbook/check.sh`
+on Blood 0.0.26 for the [budget controls](../../examples/fieldbook/budget.py).
