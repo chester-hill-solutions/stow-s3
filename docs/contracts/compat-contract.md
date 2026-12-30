@@ -88,6 +88,30 @@ A legacy journal with work or upstream observations requires explicit
 offline binding to the operator-verified original destination. Normal
 open and consent cannot supply the missing identity. See the
 [compatibility decision](../development/storage-foundation-plan.md#m38-keep-retries-on-the-original-destination).
+
+**Opt-in native publication (M39).** A signed application request may
+select a committed local generation for creation at the same bucket and
+key on one configured destination. Replacing an existing upstream object
+is unsupported. This extension requires a filesystem store, a trusted
+destination mapping and independently authorized access. Use a distinct
+signed POST selector. A malformed or mixed selector must fail before
+ordinary mutation dispatch. No implicit selection, presigned POST,
+workspace or administrative equivalent is part of this profile.
+
+Selection must durably reserve the current generation, contents, metadata,
+operation ID, original destination and verified absence condition before
+returning success. A later local-only edit cannot change the capture.
+Only explicit send may publish it. Recheck scope, destination, authorization,
+expiry and live-write consent. Every PUT requires `If-None-Match: *`.
+A bare 404 cannot establish an absent key. A failed condition cannot
+authorize replacement. Unrelated ordinary outbox work remains independent.
+
+Status and retained-copy reads must never dispatch. Cancellation prevents
+future sends; after dispatch, the previous effect may remain unknown.
+Report an observed match separately from a successful acknowledgement.
+Reuse of a retained operation ID for different input must conflict. Missing
+evidence cannot prove the operation had no effect. See the
+[limits and migration decision](../development/storage-foundation-plan.md#m39-publish-one-selected-offline-revision).
 <!-- repo-only:end -->
 ### 0.5 Conditional operations and checksums
 

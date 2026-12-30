@@ -746,6 +746,12 @@ a stopped backup before upgrading. A changed destination or unbound legacy
 journal can block delivery. After an ambiguous replacement or deletion,
 check both copies before deciding how to proceed. A local save can succeed
 while delivery remains unresolved.
+
+[M39](docs/development/storage-foundation-plan.md#m39-publish-one-selected-offline-revision)
+introduces a separate, signed request to retain one local revision and
+explicitly create it upstream. Save a stopped backup before selecting:
+the first selection upgrades the outbox to schema 6. Reconnecting alone
+never publishes a selection.
 <!-- repo-only:end -->
 ### Working with the network gone
 

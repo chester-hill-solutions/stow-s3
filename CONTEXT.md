@@ -84,6 +84,17 @@ mutation. A retry can repeat this check while a resend remains unsafe.
 Keep unresolved work for review. All writers sharing a journal must use a
 compatible revision.
 
+### Selected publication
+
+A separate [create-only operation](docs/development/storage-foundation-plan.md#m39-publish-one-selected-offline-revision)
+for one local object generation. **Selection** retains its contents and
+metadata while the working key can change. **Send** explicitly requests
+delivery to the bound destination. An **acknowledgement** records a
+successful upstream reply. An **observed match** means the destination
+held the expected representation when checked; the writer may be unknown.
+The operation ID identifies the request across restart. Authorization is
+checked separately.
+
 ### Persisted Backend
 
 Filesystem-backed storage using atomic object records and a versioned data format. It is the default backend. The former `.stowmeta` sidecar format is not migrated by 0.2.0.

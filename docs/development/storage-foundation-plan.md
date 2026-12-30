@@ -6,7 +6,7 @@ The [planning index](planning-index.md) records document dispositions, not anoth
 Older plans retain design rationale, anchors and dated receipts; their checklists,
 assignments and “next” instructions no longer schedule work.
 
-**M39 explicit publication is in design review. M38 passed locally. W21 remains open.**
+**M39 native create-only publication is in progress. M38 passed locally. W21 remains open.**
 Follow the [post-RC6 actions](#post-rc6-actions) on `post-rc6/zero-go`.
 They set the order for this branch. The earlier RC5 repair assignments and
 Y8 measurements below are historical context. W21 remains the adoption track.
@@ -647,6 +647,27 @@ and pairing corrections. Evidence: `@blob:m38-linux`, `@blob:m38-darwin`,
 and live provider qualification remain open before release.
 
 #### M39: publish one selected offline revision
+
+**Decision: native create-only publication.** Capture the current local
+generation while it is still available. Ordinary receipt recovery cannot
+restore its bytes after replacement. A content ETag cannot identify a local
+generation or protect remote metadata. Use the [signed extension](../contracts/compat-contract.md#04-policies-and-propagation)
+only for a verified absent key, with `If-None-Match: *` on every send.
+The operator owns the stable account mapping behind the configured route.
+Keep SDKs, browser sync, direct Store and ABI 1 unchanged.
+
+Reserve one payload up to 1 MiB per data/cache pair for at most 24 hours.
+Bound metadata and recovery records separately. Keep at most 64 terminal
+receipts for up to seven days. Refuse excess work before capture. These are
+product limits for the first implementation. They make no throughput or
+physical disk-space guarantee.
+
+Preserve the original data/cache pair and matching executable in a stopped
+backup before opting in. Keep ordinary schema-5 stores on schema 5. First
+durable selection upgrades the journal to schema 6. Retain that format
+after payload release. Older readers must refuse it. Never downgrade in
+place. Restore only the verified pre-upgrade pair and reconcile subsequent
+work separately. M38 binding still applies to unbound legacy journals.
 
 **Acceptance test.** The application saves B locally while disconnected.
 It names that revision in a separate publication request, then saves C
