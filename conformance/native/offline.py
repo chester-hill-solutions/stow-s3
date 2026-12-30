@@ -169,7 +169,8 @@ def main(binary, root):
         calls.append((method, urlsplit(path).path))
         return method != "DELETE"
 
-    with server(binary, ["serve", "--host=127.0.0.1", "--port=0"]) as (origin, _), \
+    args = ["serve", "--host=127.0.0.1", "--port=0", "--data-dir", root / "origin"]
+    with server(binary, args) as (origin, _), \
             s3_client(origin) as client, loopback_proxy(origin["endpoint"], permit, refusal=503) as (url, _, _):
         client.create_bucket(Bucket="bucket")
         for key, body in {**BODIES, "cold": b"unselected"}.items():
