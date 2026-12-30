@@ -160,6 +160,8 @@ def check_controls(binary, root, old=None):
 def check_admission(binary, root):
     """Race cancellation with a lost success; the in-flight effect owns B."""
     from threading import Event
+    from admission import slow_down, wire
+    from concurrent.futures import wait
 
     entered, release = Event(), Event()
     calls = []
@@ -203,7 +205,7 @@ def check_admission(binary, root):
             else:
                 journal.write_bytes(original)
         require(len(calls) == 1, "invalid store dispatched")
-        with local_pair(binary, pair, root, mirror=True) as client:
+        with local_pair(binary, pair, root, mirror=True, flags=("--max-concurrent-requests=2",)) as client:
             client.put_object(Bucket="bucket", Key="other", Body=b"independent", IfNoneMatch="*")
             require(remote.get_object(Bucket="bucket", Key="other")["Body"].read() == b"independent",
                     "unrelated work blocked")
@@ -211,7 +213,18 @@ def check_admission(binary, root):
                 send = pool.submit(publish, client, "send", ID)
                 try:
                     require(entered.wait(6), "no conditional send")
+                    # A third request must see both server permits held before
+                    # the origin drops the success. Merely scheduling cancel
+                    # on a client thread would not establish that ordering.
+                    endpoint = client.meta.endpoint_url
+                    with wire(endpoint, None, "GET", "/_stow/health") as (_, _, health):
+                        require(health.status == 200, "expected one free permit")
                     cancel = pool.submit(publish, client, "cancel", ID)
+                    # Give cancellation first use of the second permit. The
+                    # wire probe below establishes admission, not the timeout.
+                    wait([cancel], timeout=0.2)
+                    slow_down(endpoint, None, "GET", "/_stow/health")
+                    require(not cancel.done() and not send.done(), "premature reservation release")
                 finally:
                     release.set()
                 require(send.result()["state"] == "uncertain", "lost success not uncertain")
