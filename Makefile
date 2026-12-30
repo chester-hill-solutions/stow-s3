@@ -10,6 +10,10 @@ build: blood-app
 	cp bin/stow-blood $(BINARY)
 
 BLOOD ?= $(HOME)/.blood/bin/blood
+.PHONY: build-local-http507
+build-local-http507:
+	python3 -I scripts/http507.py "$(BLOOD)"
+
 blood-build:
 	mkdir -p blood/target
 	cd blood && $(BLOOD) build stow_cabi --emit staticlib --emit-header target/stow_blood.h -o target/libstow_blood.a
