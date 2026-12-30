@@ -23,7 +23,7 @@ async function fixture(t, profileName, version) {
   await mkdir(join(dir, "s3"));
   const profile = await json(script(`profiles/${profileName}.json`));
   const { targets, nodeAgent, ...settings } = profile;
-  const versions = await json(script("versions.json"));
+  const versions = { ...await json(script("versions.json")), go: "historical" };
   const build = { versions, binaries: { "stow-s3": hash, "s3proxy.jar": hash, minio: hash, rustfs: hash },
     harnessSha256: hash, wasmSha256: hash, sdkLockfileSha256: hash, source: { payloadSha256: hash } };
   const metadata = { build, cpu: "fixture", cgroup: { cpuMax: "max", memoryMax: "max" } };

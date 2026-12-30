@@ -48,7 +48,7 @@ cd stow-s3
 make build build-wasm
 ```
 
-The Go version is pinned in `.go-version`. For the TypeScript library and browser
+Use the [Blood toolchain](../../blood/README.md). For the TypeScript library and browser
 examples, also install and build the package:
 
 ```sh
@@ -56,11 +56,7 @@ npm ci --ignore-scripts --omit=optional --prefix packages/stow-s3
 npm run build --prefix packages/stow-s3
 ```
 
-The Go module can be added directly:
-
-```sh
-go get github.com/chester-hill-solutions/stow-s3/pkg/stow
-```
+The Go embedding SDK is retired. Existing consumers need historical source or a client migration.
 
 Python installation still requires a source checkout. TypeScript applications can use the npm package above.
 <!-- repo-only:start -->

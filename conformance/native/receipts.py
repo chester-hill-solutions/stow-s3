@@ -93,23 +93,20 @@ def required(workflow):
     return set(selected)
 
 
-def discover(directory):
-    # A filtered export keeps the same historical floor, even with no test
-    # directory. In a mixed tree also require the original declarations.
-    prefixes = ("TestBloodMigration", "TestBloodReleased")
-    minimum = {name for name in _HISTORICAL if name.startswith(prefixes)}
-    pattern = re.compile(r"^func (TestBlood(?:Migration|Released)\w*)\(", re.MULTILINE)
-    paths = list(directory.glob("*_test.go"))
-    found = {name for path in paths for name in pattern.findall(path.read_text())}
-    missing = minimum - found
-    if missing and (paths or (directory.parent.parent / "go.mod").exists()):
+def discover():
+    # Use the same registry that executes the pinned-reader probes. An extra
+    # migration must acquire a receipt even before the selector list catches up.
+    from historical import cases
+    registered = set(cases(None, None, None))
+    missing = _HISTORICAL - registered
+    if missing:
         raise ValueError(f"missing migration declarations: {sorted(missing)}")
-    return minimum | found
+    return registered
 
 
 def archive_selectors(root):
     workflow = (root / ".github/workflows/release.yml").read_text()
-    return required(workflow) | discover(root / "conformance/bloodapp")
+    return required(workflow) | discover()
 
 
 def run_verified(binary, required, probes):
@@ -198,6 +195,11 @@ def verify(names, lines, platform, *, require_runs=False, candidate_sha=None):
 if __name__ == "__main__":
     root = Path(__file__).resolve().parents[2]
     selectors = archive_selectors(root)
+    if sys.argv[1:] == ["--selectors"]:
+        if required(sys.stdin.read()) != selectors:
+            raise ValueError("archive selector manifest differs from native checks")
+        print(f"Validated {len(selectors)} selectors; execution requires the authenticated archive step")
+        sys.exit(0)
     verify(selectors, sys.stdin.read().splitlines(), sys.platform, require_runs=True,
            candidate_sha=hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest())
     print(f"Accounted for {len(selectors)} required native archive checks")

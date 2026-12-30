@@ -11,7 +11,7 @@ unchanged. This is a small-fixture accounting result, not a capacity claim.
 - Source payload SHA-256: `49fd7f8c2a53880d8b5ce73d6279e5fb411b541b1e46c5c15cba083d750a325c`.
 - Test binary SHA-256: `ed3f4f1ff863d492f442de5a9b5d165aedf4f4b8188ed41a297f6f702a96ae0f`.
 - Go 1.25.6, Linux amd64, CGO disabled; Docker bases are pinned in the
-  [recipe](../../../benchmark/docker/resume-transfer.Dockerfile).
+  [recipe](https://github.com/chester-hill-solutions/stow-s3/blob/cb9e5b55089c5237d61f8e06004aefe4c9436bd6/benchmark/docker/resume-transfer.Dockerfile).
 - Existing Railway benchmark runner, deployment
   `e4516806-40d1-459c-b798-10e86c443295`; observed `SUCCESS` before execution.
   Effective cgroup ceilings: 4 vCPU (`400000 100000`), 4 GiB RAM. Host model:

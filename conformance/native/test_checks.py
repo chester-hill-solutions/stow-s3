@@ -1,6 +1,5 @@
 import io
 import unittest
-import tempfile
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -45,28 +44,21 @@ class RequiredChecks(unittest.TestCase):
         with self.assertRaises(ValueError):
             verify(names, good, "linux")
 
-    def test_filtered_export_keeps_the_migration_floor(self):
-        with tempfile.TemporaryDirectory() as folder:
-            directory = Path(folder) / "conformance/bloodapp"
-            names = discover(directory)
-            self.assertEqual(len(names), 14)
-            self.assertIn("TestBloodReleasedStoreMigration", names)
-            self.assertIn("TestBloodMigrationRefusesInvalidFilenames", names)
-            with self.assertRaises(ValueError):
-                verify(names, [], "linux")
+    def test_native_registry_keeps_the_migration_floor(self):
+        names = discover()
+        self.assertEqual(len(names | set(DESTINATIONS)), 21)
+        self.assertIn("TestBloodReleasedStoreMigration", names)
+        self.assertIn("TestBloodMigrationRefusesInvalidFilenames", names)
+        with self.assertRaises(ValueError):
+            verify(names, [], "linux")
 
     def test_partial_or_future_migrations_cannot_disappear(self):
-        with tempfile.TemporaryDirectory() as folder:
-            directory = Path(folder) / "conformance/bloodapp"
-            minimum = discover(directory)
-            with patch.object(Path, "exists", return_value=True):
-                with self.assertRaisesRegex(ValueError, "missing migration declarations"):
-                    discover(directory)
-            source = Mock()
-            with patch.object(Path, "glob", return_value=[source]):
-                source.read_text.return_value = ""
-                with self.assertRaisesRegex(ValueError, "missing migration declarations"):
-                    discover(directory)
-                names = minimum | {"TestBloodReleasedNext", "TestBloodMigrationNext"}
-                source.read_text.return_value = "\n".join(f"func {name}(" for name in names)
-                self.assertEqual(discover(directory), names)
+        minimum = discover()
+        with patch("historical.cases", return_value=minimum - {"TestBloodReleasedStoreMigration"}):
+            with self.assertRaisesRegex(ValueError, "missing migration declarations"):
+                discover()
+        names = minimum | {"TestBloodReleasedNext", "TestBloodMigrationNext"}
+        with patch("historical.cases", return_value=names):
+            self.assertEqual(discover(), names)
+            with self.assertRaises(ValueError):
+                verify(discover(), ["PASS " + name for name in minimum], "linux")

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Parallel evidence only: keep release.yml's Go checks until parity is approved.
+# Require native receipts for the candidate and both historical readers.
 set -euo pipefail
 if [[ $# != 3 ]]; then
   echo "usage: $0 /path/to/candidate /path/to/0.4.4 /path/to/0.5.0-rc.4" >&2

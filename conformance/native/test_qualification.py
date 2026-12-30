@@ -19,6 +19,16 @@ from qualification import DETAILS, REQUIRED, probes, verify_safety
 
 
 class QualificationTests(unittest.TestCase):
+    def test_retired_selectors_fail_before_running_native_probes(self):
+        for name in ("STOW_CONFORMANCE_BACKEND", "STOW_CONFORMANCE_RUNTIME_BACKEND",
+                     "STOW_CONFORMANCE_EXTERNAL", "STOW_CONTRACT_BINARY", "STOW_BLOOD_APP"):
+            with self.subTest(name=name):
+                result = subprocess.run([sys.executable, "-EsB", ROOT / "conformance/native/suite.py", "conformance"],
+                                        env={"PATH": os.environ["PATH"], name: "unsupported"},
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(f"unsupported selector: {name}", result.stderr)
+
     def test_all_safety_selectors_are_wired(self):
         audit = (ROOT / "docs/development/m4-qualification.md").read_text()
         names = re.findall(r"^\| `(Test\w+)`", audit, re.M)
@@ -53,12 +63,12 @@ exit "$STATUS"
             proof = "PASS live-provider shell cases: 28"
             for receipt, status in ((proof, 0), ("", 0), (proof, 1), (proof[:-1] + "7", 0), ("SKIP", 0)):
                 run = subprocess.run(["make", "-f", str(ROOT / "Makefile"), "-o", "blood-build", "-o", "blood-app",
-                                      "PINNED_GO=true", "test", "test-race"], cwd=root, capture_output=True,
+                                      "-o", "blood-test", "native_checks=true", "test", "test-race"], cwd=root, capture_output=True,
                                      env=dict(PATH=f"{root}:/usr/bin:/bin", RECEIPT=receipt, STATUS=str(status)))
                 self.assertEqual(run.returncode == 0, receipt == proof and status == 0, run)
             self.assertIn("\nmake test-live-provider ", (ROOT / "scripts/check-native-ci.sh").read_text())
             for target in ("test", "test-race", "test-blood", "test-conformance", "test-all", "standards"):
-                plan = subprocess.check_output(["make", "-n", "PINNED_GO=true", target], cwd=ROOT, text=True)
+                plan = subprocess.check_output(["make", "-n", "-o", "blood-test", "native_checks=true", target], cwd=ROOT, text=True)
                 self.assertEqual(plan.count("conformance/native/live_provider.py"), 1, target)
 
     def test_make_process_overrides_and_exact_proof(self):
@@ -91,7 +101,7 @@ esac
             env = dict(PATH=f"{root}:/usr/bin:/bin", PYTHON=sys.executable, SELECTED=str(binary))
             for target in ("test", "test-race"):
                 cmd = ["make", "-f", str(ROOT / "Makefile"), "-o", "blood-build", "-o", "blood-app",
-                       "-o", "test-live-provider", "PINNED_GO=true", target]
+                       "-o", "test-live-provider", "-o", "blood-test", "native_checks=true", target]
                 for receipt in (proof, proof.replace("safety:", "safety including expiry:")):
                     result = subprocess.run([*cmd, "STOW_TEST_READER_EXPIRY=1"], cwd=root, capture_output=True,
                                             env=dict(env, STOW_BLOOD_APP=str(binary), RECEIPT=receipt, STATUS="0"),

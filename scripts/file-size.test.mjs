@@ -10,8 +10,7 @@ const baseline = "scripts/baselines/file-size.json";
 function fixture(t) {
   const cwd = mkdtempSync(join(tmpdir(), "stow-size-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
-  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
-  for (const name of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "STOW_BASELINE_REF"]) delete env[name];
+  const env = { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
   const git = (...args) => execFileSync("git", args, { cwd, env, encoding: "utf8" }).trim();
   const path = (name) => join(cwd, name);
   for (const name of [baseline, "config/scan-roots.json", "scripts/check-file-size.mjs",

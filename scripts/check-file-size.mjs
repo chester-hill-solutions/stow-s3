@@ -7,11 +7,6 @@ import { compareIdentities } from "./ratchet.mjs";
 const repoRoot = resolve(import.meta.dirname, "..");
 const baselinePath = resolve(repoRoot, "scripts/baselines/file-size.json");
 
-// The root list is shared with the Go quality ratchet through
-// config/scan-roots.json. The two each had their own and they disagreed:
-// tools/ and scripts/ were in neither, so the code that checks the code was
-// itself unchecked, and a gate with a list nobody cross-checks is a list that
-// drifts.
 const roots = JSON.parse(readFileSync(resolve(repoRoot, "config/scan-roots.json"), "utf8")).size;
 const maximum = 500;
 const countLines = (text) => {
@@ -30,7 +25,7 @@ function visit(path) {
     for (const entry of readdirSync(path)) visit(join(path, entry));
     return;
   }
-  if (!/\.(go|ts|tsx|mjs|py|blood)$/.test(path) || path.endsWith(".d.ts")) return;
+  if (!/\.(ts|tsx|mjs|py|blood)$/.test(path) || path.endsWith(".d.ts")) return;
   const lines = countLines(readFileSync(path, "utf8"));
   if (lines <= maximum) return;
   const file = relative(repoRoot, path).split(sep).join("/");

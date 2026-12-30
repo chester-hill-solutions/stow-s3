@@ -8,7 +8,7 @@ trap 'rm -rf "$TMP"' EXIT
 fail() { echo "check-native-abi: $*" >&2; exit 1; }
 
 # --built leaves revisions.c to the native lifecycle gate, which also uses
-# its executable for the plain-store exchange. Go selects one suite at a time.
+# its executable for the plain-store exchange.
 suite=${1---private}
 case "$suite" in
   --private) expected=15 ;;

@@ -9,13 +9,7 @@
 // derived from it rather than written out, for exactly this reason — and this
 // gate asks the binary itself rather than reading its source.
 //
-// The surface comes from running the binary, not from parsing Go. An earlier
-// version of this file read the `switch os.Args[1]` and the workspaceVerbs map
-// with regular expressions, and every refactor that moved either would have
-// silently emptied the surface and turned the gate into a green light.
-// `workspace_contract_registry_test.go` already answers the same question for the
-// contract's own flag table, by running `workspace --help` and each verb's `-h`;
-// this is the same technique applied to the documents.
+// Probe the running CLI, as conformance/native/registry.py does.
 //
 // Two rules, both scoped to code:
 //

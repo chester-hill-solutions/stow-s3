@@ -10,8 +10,8 @@ profile, and writes active/configured/provider/reason values to GITHUB_OUTPUT.
 With no configuration it is an explicit skip unless
 STOW_CONFORMANCE_REQUIRE_CONFIGURED=1.
 
-test runs only the opt-in live provider test. It never prints credentials or
-endpoint values.
+test validates selection and consent. Live writes are unavailable until the
+native driver has qualified ownership, cleanup and readback.
 EOF
 }
 
@@ -160,13 +160,13 @@ resolve() {
 }
 
 run_test() {
-  local dry native scope
+  local dry native
   dry=$(parse_bool STOW_CONFORMANCE_DRY_RUN false)
   native=$(parse_bool STOW_CONFORMANCE_NATIVE_READBACK false)
   export STOW_CONFORMANCE_DRY_RUN=$dry STOW_CONFORMANCE_NATIVE_READBACK=$native
   export STOW_CONFORMANCE_UPSTREAM=1
   if [[ $dry == true ]]; then
-    go test ./conformance -run '^TestUpstreamRunThrough$' -count=1 -v
+    printf 'Dry run only; no provider access or evidence.\n'
     return
   fi
   # resolve classifies the provider in a different process and reports it through
@@ -188,18 +188,11 @@ run_test() {
   fi
   [[ $(parse_bool STOW_CONFORMANCE_DISPOSABLE false) == true ]] ||
     fail "STOW_CONFORMANCE_DISPOSABLE=1 is required for live conformance"
-  scope=go-mirror
   if [[ $native == true ]]; then
     [[ $(classify_endpoint "${STOW_ENDPOINT:-}") == "$STOW_CONFORMANCE_PROVIDER" ]] ||
       fail "native readback requires the matching endpoint profile"
-    scope=go-mirror-native-readback
   fi
-  # A skipped or missing test can also exit zero. Only attest an actual pass,
-  # including cleanup. Do not forward provider errors or object data into CI.
-  go test ./conformance -run '^TestUpstreamRunThrough$' -count=1 -v |
-    awk '/^--- PASS: TestUpstreamRunThrough / {passed=1} END {exit !passed}' ||
-    fail "single-object conformance did not pass; verify ownership before cleanup"
-  emit executed "$scope"
+  fail "live provider writes are disabled pending native ownership and cleanup qualification"
 }
 
 main() {

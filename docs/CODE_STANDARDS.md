@@ -4,14 +4,7 @@ Stow records existing code-quality debt in checked-in baselines.
 New violations fail CI. Remove baseline entries when their debt is removed.
 Do not raise a baseline to make a regression pass.
 
-Coverage instruments module packages across test boundaries. The embedded API and
-its public `pkg/stow` facade retain the original combined coverage floor through
-`packageOwners` in the coverage baseline. Extracting the implementation does not
-lower the floor or stop counting the existing public contract tests.
-
-The Go quality ratchet excludes files carrying Go's generated-code marker.
-Generated protobuf code remains subject to compilation, formatting and tests.
-The benchmark build regenerates its schema with pinned tools and checks for drift.
+Use the [native conformance gates](../conformance/CONFORMANCE.md) for shipping behavior.
 
 ## Commands
 
@@ -24,15 +17,12 @@ make standards
 Run individual checks:
 
 ```sh
-make format-check
 make lint
-make check-go-quality
 make check-state-machines
 make check-ts-quality
 make check-type-escapes
 make check-dry
 make check-file-size
-make check-coverage
 make check-version
 make check-generated
 ```
@@ -50,13 +40,11 @@ npm run check:dry
 
 | Baseline | Records |
 | --- | --- |
-| `scripts/baselines/go-quality.json` | Go quality identities |
 | `scripts/baselines/state-machines.json` | Implicit lifecycle state identities |
 | `scripts/baselines/lint-ratchet.json` | TypeScript warning counts |
 | `scripts/baselines/type-escapes.json` | TypeScript type escapes |
 | `scripts/baselines/dry.json` | TypeScript duplication counts |
 | `scripts/baselines/file-size.json` | Oversized files |
-| `scripts/baselines/go-coverage.json` | Go coverage floors |
 
 New and stale identities both fail. Update a baseline after reviewing the removed debt.
 Baseline generation is a maintenance operation, not permission to accept a regression.
@@ -74,30 +62,16 @@ is its ceiling. Shrinking a file lowers the ceiling on subsequent changes.
 `--baseline` can remove stale entries only. The gate excludes Blood's local
 compiler and build directories (`blood/.blood`, `blood/.stow`, `blood/target`).
 
-Coverage floors use the strictest platform measurement.
-Platform-specific tests can change aggregate coverage; check Linux CI results before updating the baseline, because local measurements alone can set an invalid floor.
-Coverage improvements require an explicit baseline update. Regressions fail.
-
-`tools/quality` scans Go code and prints measurements.
-`scripts/check-go-quality.mjs` applies the ratchet through shared comparison helpers in `scripts/ratchet.mjs`.
-The scanner does not enforce the gate.
-
-The Go comment budget counts production `comment-lines` only.
-`comment-ratio` is reported without a floor; removing code can raise that ratio.
-Test comments are excluded from this budget.
-Structural checks, coverage, formatting and vet still apply to tests.
-
 ## Explicit state machines
 
-`make check-state-machines` scans production Go and TypeScript using their parsers.
+`make check-state-machines` scans production TypeScript using its parser.
 It detects two or more lifecycle booleans in one struct, class or lexical block,
 and TypeScript lifecycle booleans paired with optional cleanup promises.
 A single boolean remains valid for a two-state lifecycle. Use named states and
 transitions when the lifecycle has additional phases or retry behavior.
 
-Go roots and the TypeScript package come from `config/scan-roots.json`;
-TypeScript scanning covers its `src` directory. Go test files, generated Go files,
-TypeScript declarations and generated `dist` output are excluded. The shared
+The TypeScript package comes from `config/scan-roots.json`. The scanner reads
+its `src` directory. TypeScript declarations and generated `dist` output are excluded. The shared
 name vocabulary is in `config/state-machine-rules.json`; `is`/`has` prefixes and
 leading underscores are recognized. This is a structural heuristic, not proof
 that every implicit state machine has been found. It does not infer aliases,
@@ -109,25 +83,6 @@ New findings, stale entries and any identity added to the historical baseline fa
 After removing debt, `--write-baseline` records the reduction and refuses additions.
 The first baseline records existing debt; later baselines may only shrink.
 Parser, scanner and history failures fail the check.
-
-The outbox retains one compatibility baseline for the public and persisted
-`OutboxEntry` fields. Its runtime model lives in
-`internal/runthrough/outbox_lifecycle.go`: publication is prepared or published;
-propagation is ready, retry scheduled or terminal. Claim/preparation leases and
-attempt history are independent of those phases. Publication, failure and lease
-updates use named transitions, with existing mutexes and file transactions owning
-atomicity. A retry schedule becoming due permits an attempt; it does not erase
-history. Releasing ownership retains the obligation to reconcile an earlier
-attempt. Terminal failure prevents further claims until the intent is removed.
-
-## Go standards
-
-- `gofmt -l`, `go vet ./...` and `go test ./...` must pass.
-- `packages/stow-s3/go.mod` prevents Go discovery from entering TypeScript `node_modules`.
-- `tools/quality` reports functions over 200 lines, complexity over 15, and more than five parameters.
-- `any` and `panic` usage count as type or safety escapes.
-- Storage, S3 and run-through tests share the release gate.
-  Backend-specific exemptions require a written reason.
 
 ## TypeScript standards
 
@@ -147,7 +102,7 @@ Changing ESLint rules does not remove these recorded escapes.
 
 ## Duplication and size
 
-`jscpd` checks TypeScript duplication. Go quality and file-size checks track structural metrics and file size.
+`jscpd` checks TypeScript duplication. The size gate checks source files separately.
 Cross-language clone detection is not implemented. Each existing dimension has a separate ratchet.
 
 Tracked `packages/stow-s3/dist` output is excluded from lint and duplication scans.

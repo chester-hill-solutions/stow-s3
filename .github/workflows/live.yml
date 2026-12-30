@@ -90,12 +90,13 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v6
         with:
-          go-version-file: .go-version
-          cache: true
-
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          version: "0.13.4"
+          enable-cache: false
       - name: Determine provider access
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -126,9 +127,9 @@ jobs:
         if: steps.provider.outputs.active == 'true'
         uses: ./.github/actions/setup-blood
 
-      - name: Build CLI and Go bridge
+      - name: Build native CLI
         if: steps.provider.outputs.active == 'true'
-        run: make build blood-build
+        run: make build
 
       - name: Exercise signed Blood requests on loopback
         if: steps.provider.outputs.active == 'true'
@@ -136,8 +137,7 @@ jobs:
           STOW_BLOOD_APP: ${{ github.workspace }}/bin/stow-s3
         run: |
           sha256sum "$STOW_BLOOD_APP"
-          scripts/with-frozen-bridge.sh go test ./conformance -count=1 -run '^TestNativeReadbackLoopback$' -v
-          scripts/with-frozen-bridge.sh go test ./conformance/bloodapp -count=1 -run '^TestBlood(ProviderLoopbackSignedS3|OutboxPropagatesPublishedObjects|MirrorFailureAcknowledgment|OutboxRetryVerifiesVersionAndValidators)$' -v
+          make test-loopback
 
       - name: Run disposable live conformance
         id: live
@@ -155,7 +155,7 @@ jobs:
           STOW_SESSION_TOKEN: ${{ env.STOW_CONFORMANCE_DRY_RUN == 'false' && secrets.STOW_LIVE_SESSION_TOKEN || '' }}
           STOW_LIVE_BUCKET: ${{ vars.STOW_LIVE_BUCKET }}
           STOW_LIVE_BUCKET_PREFIX: ${{ vars.STOW_LIVE_BUCKET_PREFIX }}
-        run: scripts/with-frozen-bridge.sh ./conformance/live-provider.sh test
+        run: ./conformance/live-provider.sh test
 
       - name: Report provider status
         if: always()
@@ -188,7 +188,7 @@ jobs:
           node - <<'JS'
           const {writeFileSync}=require('node:fs');
           const e=process.env;
-          const verified=e.ACTIVE==='true' && e.TEST_OUTCOME==='success' && e.STOW_CONFORMANCE_DRY_RUN==='false' && e.PROFILE===e.PROVIDER && ['go-mirror','go-mirror-native-readback'].includes(e.EXECUTED);
+          const verified=false; // No qualified native provider writer.
           writeFileSync(`receipts/${e.PROFILE}.json`,JSON.stringify({profile:e.PROFILE,provider:e.PROVIDER,status:verified?'verified':'unverified',scope:verified?e.EXECUTED:'none',commit:e.GITHUB_SHA,run:e.GITHUB_RUN_ID,attempt:e.GITHUB_RUN_ATTEMPT}));
           JS
       - name: Upload provider receipt

@@ -45,14 +45,16 @@ test("benchmark evidence keeps only Node-agent and S3 measurements", async () =>
   }
   assert.ok(profiles[0].nodeAgent);
   assert.ok(profiles[1].nodeAgent);
-  assert.equal(Object.hasOwn(await readJson("versions.json"), "go"), true);
+  assert.equal(Object.hasOwn(await readJson("versions.json"), "go"), false);
   const identity = await readFile(new URL("../identity.mjs", import.meta.url), "utf8");
   assert.match(identity, /evidenceVersion: 2/);
   for (const removed of ["embedded.test", "benchmark-go.sum", "benchmarkModuleSumSha256"]) assert.equal(identity.includes(removed), false);
-  const runner = await readFile(new URL("../run.mjs", import.meta.url), "utf8");
-  assert.match(runner, /version: 2/);
-  assert.equal(runner.includes("receipt.embedded"), false);
-  assert.equal(runner.includes("receipt.agent"), false);
+  const { spawnSync } = await import("node:child_process");
+  for (const profile of ["smoke", "comparison", "regression"]) {
+    const result = spawnSync(process.execPath, [decodeURIComponent(new URL("../run.mjs", import.meta.url).pathname), profile], { encoding: "utf8" });
+    assert.equal(result.status, 2);
+    assert.match(result.stderr, /historical comparison image/);
+  }
 });
 
 test("comparison order rotates targets across repetitions", () => {

@@ -1,6 +1,8 @@
 # Stow benchmark environment
 
-This folder defines and runs storage comparisons on Railway.
+The comparison service and its deployment instructions below are historical.
+Use the recorded revision for each result. The current runner refuses all three
+comparison profiles before starting work. See [Verification](#verification) for current checks.
 The IaC partial manages two private services and two 5,120 MB volumes.
 
 The default image remains `Dockerfile`; specialized image recipes live in
@@ -55,7 +57,7 @@ The plan should create only the two services and two volumes.
 The partial rejects environments other than `benchmark`.
 See the [environment record](../docs/benchmarks/railway-environment.json) for the current IDs.
 
-## Package and deploy
+## Package and deploy (historical)
 
 Run from the repository root:
 
@@ -68,7 +70,7 @@ railway up benchmark/context --path-as-root --no-gitignore --project <project-id
 The package contains explicit source directories and the uncommitted benchmark work.
 It excludes credentials, caches and `node_modules`.
 The Docker build verifies pinned MinIO and S3Proxy downloads.
-Node, Go and Java base images use immutable digests.
+Pinned base images use immutable digests.
 The build records binary, harness, source-payload and SDK lockfile hashes.
 
 Verify `SUCCESS` for each submitted deployment before running load.
@@ -167,47 +169,16 @@ Stop both task-owned deployments after exporting results.
 The IaC definitions and result volume remain available for the next run.
 Do not delete volumes containing evidence during routine cleanup.
 
-## Resumable transfer cost probe
+## Historical probes
 
-Package the consumer-owned AWS SDK transfer fixture separately:
-
-```sh
-node benchmark/pack.mjs benchmark/context --resume-transfer
-railway up benchmark/context --path-as-root --no-gitignore --project <project-id> --environment <environment-id> --service benchmark-runner --detach
-```
-
-Use the existing benchmark environment IDs above. Observe `SUCCESS` for that
-deployment, then invoke the probe through scoped Railway SSH:
-
-```sh
-railway ssh --project <project-id> --environment <environment-id> --service benchmark-runner -- node benchmark/resume-transfer.mjs
-railway service files --project <project-id> --environment <environment-id> --service benchmark-runner download /app/verification/resume-transfer ./benchmark/results/resume-transfer --json
-```
-
-This runs three fresh processes per direction and profile, using a 5 MiB + 317
-byte fixture, 5 MiB upload parts and 1 MiB download ranges. Filesystem, runtimefs
-and workspace reopen the retained store; memory keeps the server running and
-replaces only the client. Uploads reconcile lost part/completion replies.
-The probe checks final bytes/digests and payload accounting without speed
-thresholds. It uses container ephemeral storage, not the persistent result volume.
-Process-wide Go allocation deltas combine client and server; Linux high-water
-RSS includes setup. Neither metric isolates Stow's own memory requirement.
-Export the raw evidence before stopping this task-owned runner deployment.
-Do not run performance measurements locally.
+The resume-transfer and disk-performance modes require the retired toolchain.
+The packer rejects both. Reproduce those results from the revisions recorded
+with their evidence. The default image builds and tests the native candidate
+and prints CLI help; it cannot run the historical comparison service.
 
 ## Verification
 
-The default image checks the root storage, runtime and SDK packages under the Go race detector,
-runs the control tests and checks Node startup.
-The smoke profile then exercises every deployed implementation.
-No local Docker or Go build is needed for this workflow.
-The small control tests can also run locally:
-
-```sh
-npm test --prefix benchmark
-```
-
-For full repository validation without a local Go or Docker build, package the
+For full repository validation without a local Docker build, package the
 verification image separately and deploy it to the runner:
 
 ```sh
@@ -215,18 +186,17 @@ node benchmark/pack.mjs benchmark/verify-context --full --verify
 railway up benchmark/verify-context --path-as-root --no-gitignore --project <project-id> --environment benchmark --service benchmark-runner --detach
 ```
 
-This image regenerates protobuf source, builds the SDK WASM, runs `make standards`
-and all four `make test-conformance` lanes, plus Node and WASM tests, in the Railway
+This image builds the SDK WASM, runs `make standards`
+and `make test` and `make test-conformance`, plus Node and WASM tests, in the Railway
 build. Tests run without root privileges. The [Debian hostname resolver](https://manpages.debian.org/bookworm/libnss-myhostname/nss-myhostname.8.en.html)
-resolves the addressing tests' localhost names; native Go uses the cgo resolver. Ratchet
+resolves the addressing tests' localhost names. Ratchet
 checks use the actual parent baseline files from the source checkout, captured
 in temporary cloud Git history. The uploaded source contains no local Git history.
 After observing deployment `SUCCESS`, download `/app/verification` using
 `railway service files`. Inspect its receipt, log and generated-file manifest;
 copy the rebuilt `stow-runtime.wasm` into `packages/stow-s3/dist` when source
 changes require it. Stop the runner after export. The verification image exposes
-health and evidence but does not contain the benchmark executables; redeploy the
-regular benchmark image before running more load.
+health and evidence but does not contain the benchmark executables; the historical comparison profiles remain unavailable.
 Use `--no-gitignore` only with these sanitized contexts. Inherited ignore rules
 can omit tracked historical plans from a full verification upload; the verifier
 checks the source-payload hash before changing files or running gates.

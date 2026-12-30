@@ -98,16 +98,13 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: .go-version
-          cache: true
       - name: Set up Blood
         uses: ./.github/actions/setup-blood
 
-      - name: Test with race detector
-        run: make test-race
+      - *parity-python
+      - *parity-uv
+      - name: Run native unit tests
+        run: make test
 
   blood:
     name: Blood application
@@ -120,11 +117,6 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version-file: .go-version
-          cache: true
       - name: Set up Blood
         uses: ./.github/actions/setup-blood
       - *parity-python
@@ -149,11 +141,6 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: .go-version
-          cache: true
       - name: Set up Blood
         uses: ./.github/actions/setup-blood
       - *parity-python
@@ -195,7 +182,7 @@ jobs:
       # file it reads lives outside the package. This asserts the two drivers of one
       # contract are looking at the same file, which is the thing a shared contract
       # cannot check about itself.
-      - name: The workspace contract is the one the Go driver reads
+      - name: The workspace contract is shared across clients
         run: git diff --exit-code -- conformance/workspace/cases.json
 
   python:
@@ -303,11 +290,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: .go-version
-          cache: true
       - name: Set up Blood
         uses: ./.github/actions/setup-blood
       - name: Set up Node
@@ -319,6 +301,8 @@ jobs:
             packages/stow-s3/package-lock.json
             extensions/stow/package-lock.json
             site/package-lock.json
+      - *parity-python
+      - *parity-uv
       - name: Run standards gate
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
@@ -355,11 +339,6 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: .go-version
-          cache: true
       - name: Set up Blood
         uses: ./.github/actions/setup-blood
       - *parity-python
@@ -371,18 +350,7 @@ jobs:
       - name: Parent-death watch and editor recovery
         run: make test-blood-processes
 
-      - name: Build and vet remaining conformance and tools
-        run: |
-          make blood-build
-          scripts/with-frozen-bridge.sh go build ./...
-          scripts/with-frozen-bridge.sh go vet ./...
-
-      # The Conformance job runs on Linux only. The suite shells out to
-      # conformance/live-provider.sh, whose shebang resolves to macOS's
-      # /bin/bash 3.2, and a bash 4 expansion there failed every case for
-      # developers while CI stayed green. Running the suite here puts the
-      # platform's own shell in front of the tests that depend on it.
-      - name: Conformance
+      - name: Signed native conformance
         run: make test-conformance
 
   lint:
@@ -396,11 +364,6 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: .go-version
-          cache: true
       - name: Set up Blood
         uses: ./.github/actions/setup-blood
 

@@ -1,97 +1,49 @@
-# SDK Conformance Tests
+# Native conformance
 
-Local-mode tests in this package exercise the real `s3api.Server` with **SigV4 auth** (not `DevBypass`). The shared corpus is run through the AWS SDK for Go v2 (`service/s3`) and the Node AWS SDK v3 (`@aws-sdk/client-s3`).
+From the repository root, use the pinned Blood toolchain, a C compiler, Python
+3.12 and uv. The SDK dependencies are hash-locked in `native/parity-requirements.txt`.
 
-Contract reference: [docs/contracts/compat-contract.md](../docs/contracts/compat-contract.md) §2 SDK flows.
-
-## Run
-
-```bash
+```sh
+make test
 make test-conformance
-# or
-scripts/with-frozen-bridge.sh go test ./conformance/... -count=1 -v
-# Node shared-corpus runner (after the package build)
-cd packages/stow-s3 && npx tsx --test test/integration.test.ts
+make test-loopback
 ```
+
+`make test` runs the Blood tests, native controls and provider shell cases.
+The old backend, external binary and contract selectors are unsupported.
+`make test-conformance` builds the ordinary and plain applications and the C
+archive. It runs ABI fixtures, signed protocol probes, process and recovery
+tests, workspace and registry checks, admission and quota scenarios, and
+offline cache probes. The multipart race requires one successful completion,
+one missing upload and the original bytes after invalid replacements. The
+offline probes distinguish a cached hit from an origin request, including a
+deletion during a paginated refresh.
 
 ## Shared declarative corpus
 
-`corpus/cases.json` is the single source of truth for cross-SDK behavior. Each
-case is isolated, declares its own setup and expected SDK-visible result, and is
-executed by both runners:
+The [Node runner](../packages/stow-s3/test/shared-corpus.ts) uses the
+[shared cases](corpus/cases.json). Native Linux CI verifies each case ID on
+both filesystem and memory backends for each binary. For the independent
+four-way corpus check in a clean checkout with Bun and Node installed, build
+both binaries and run `scripts/check-native-parity.sh --corpus`.
 
-- the Go runner in `corpus_*.go` uses the AWS SDK for Go v2 and the configured
-  conformance store (`STOW_CONFORMANCE_BACKEND`: `memory`, `filesystem`,
-  `runtime`, or `adapter`);
-- the Node runner in `packages/stow-s3/test/shared-corpus.ts` uses
-  `@aws-sdk/client-s3` against a fresh local instance for each case.
+## Release qualification
 
-A case can declare `requires`. The runner skips a case whose requirement the
-configured backend does not provide, and reports it as a skip rather than a
-pass, so a capability the backend lacks is visible instead of silent. Today the
-only requirement is `multipart`, which the `adapter` backend does not offer.
+The archive gate requires the shared corpus, workspace, registry, six admission
+selectors and at least 21 migration and destination checks. The native runner
+compares individual starts and results with the manifest and historical reader
+registry. Missing readers, incomplete receipts or an unexpected skip fail
+qualification. The sole filename waiver requires the specific Darwin filesystem
+refusal. See the [transition record](../docs/development/post-rc6-zero-go.md).
 
-### Run the corpus against a persistence adapter
+## Live-provider matrix
 
-The corpus is importable. A host with a Go adapter runs every case in its own
-repository:
-
-```go
-import (
-	"testing"
-
-	"github.com/chester-hill-solutions/stow-s3/conformance/corpus"
-	"github.com/chester-hill-solutions/stow-s3/pkg/stow/persistence"
-)
-
-func TestMyAdapter(t *testing.T) {
-	corpus.RunAdapter(t, func(t *testing.T) persistence.Adapter {
-		return myAdapter(t)
-	})
-}
-```
-
-`RunAdapter` starts a private SigV4 server per case over the adapter bridge
-(`internal/adapterbridge.Bind`), runs the case, and reports pass, fail or skip.
-The adapter contract has no multipart operation, so multipart cases skip and say
-so. The package imports `internal/...` for the bridge, signing and server, so it
-is this repository's lane rather than a package a host imports; a host qualifies
-its adapter with `pkg/stow/persistence/adaptertest`, which is
-[importable](../docs/contracts/persistence-adapter.md#verifying-an-implementation).
-
-Inside this module's tests, a storage that is already an S3 endpoint runs the
-same cases with `corpus.Run`, which builds the client from an endpoint and
-credentials:
-
-```go
-corpus.Run(t, func(t *testing.T) *corpus.Env {
-	return &corpus.Env{
-		Endpoint:    "http://127.0.0.1:9000",
-		Credentials: corpus.Credentials{AccessKeyID: "...", SecretAccessKey: "..."},
-	}
-})
-```
-
-The cases are read from `cases.json` next to the runner, so a run needs a source
-checkout; it is the same file every SDK driver uses. The `adapter` value for
-`STOW_CONFORMANCE_BACKEND` runs the directory reference through the same path in
-this repository's suite.
-
-## Coverage (local mode)
-
-| Flow | Test |
-|------|------|
-| PutObject round-trip | `TestPutGetRoundtrip` |
-| HeadObject metadata | `TestPutGetRoundtrip` |
-| ListObjectsV2 prefix | `TestListObjectsV2Prefix` |
-| DeleteObject | `TestDeleteObject` |
-| CopyObject | `TestCopyObject` |
-| Range GET | `TestRangeGetObject` |
-| Multipart upload | `TestMultipartUpload` |
-| Presigned GET/PUT | `TestPresignedGetPut` |
-| DeleteObjects batch | `TestDeleteObjects` |
-| SigV4 enforced | `TestSigV4RejectsUnsigned` |
-| Shared declarative corpus | `TestSharedCorpus` (Go v2; memory/filesystem/runtime adapter) and the Node shared-corpus suite |
+`make test-loopback` exercises signed mirror and readback behavior locally.
+`conformance/live-provider.sh resolve` validates profile selection.
+`STOW_CONFORMANCE_DRY_RUN=1 ./conformance/live-provider.sh test` makes no
+provider request and produces no evidence. Configured writes require explicit
+disposable consent and are disabled pending native ownership and cleanup
+qualification. No local run qualifies a live provider.
 
 ## Historical Go transfer continuation
 
@@ -146,78 +98,3 @@ records bounded upload/download costs; the opt-in cost tests skip in ordinary CI
 This coverage does not qualify a live S3 provider, physical second host, portable
 unfinished multipart state, signed-link expiry or large-media capacity. Remaining work stays in the
 [canonical plan](../docs/development/storage-foundation-plan.md).
-
-## Live-provider matrix
-
-The [live workflow](../.github/workflows/live.yml) runs separate `aws-s3`,
-`cloudflare-r2` and `custom` jobs. Each job uses its own environment's
-`STOW_LIVE_ENDPOINT`, `STOW_LIVE_ACCESS_KEY_ID`, `STOW_LIVE_SECRET_ACCESS_KEY`,
-optional `STOW_LIVE_SESSION_TOKEN`, `STOW_LIVE_BUCKET` and `STOW_LIVE_BUCKET_PREFIX`.
-`auto` compares each HTTPS endpoint with its profile; several configured
-environments can run. For one authorized scope, select the **specific** profile.
-Missing configuration skips unless `require_configured=true`.
-
-The weekly schedule always runs credential-free. Manual dispatch defaults to
-`dry_run=true`; only explicitly setting it to `false` permits provider access
-and the disposable write. The reusable release call retains its existing
-boolean input and default: explicit `true` stays dry, and explicit `false`
-allows the configured gate to run. A single decision controls both steps'
-credentials, disposable consent, the test and receipt eligibility. Dry runs
-supply no endpoint, access keys or session token to either step.
-
-Before any live run, record the approved provider, bucket, isolated prefix,
-operations, limits, cleanup owner and candidate/client versions. Keep secrets
-out of evidence. See [candidate qualification](../docs/development/blood-release-acceptance.md#candidate-qualification).
-The separate browser workflow requires explicit consent for disposable writes
-and temporary localhost CORS. It does not inherit permission from this suite.
-
-| Scope | What a pass establishes |
-|---|---|
-| Loopback only | The built Blood CLI serves signed requests against synthetic storage: paged listing, GET/HEAD, local multipart checksum, completion and abort, local conditional writes, and separate mirror conflict and retry tests. |
-| `go-mirror` | One Go adapter mirror into the disposable prefix. Verify bytes, ETag and content type locally and remotely. |
-| `go-mirror-native-readback` | The same Go mirror plus signed GET and HEAD through a fresh Blood run-through server for the same object. The local bucket is initialized without enabling upstream writes. |
-
-The additional readback requires manual `native_readback=true` and a concrete
-provider. Locally set `STOW_CONFORMANCE_NATIVE_READBACK=true` and point
-`STOW_BLOOD_APP` at the full CLI in addition to the existing live configuration
-and `STOW_CONFORMANCE_DISPOSABLE=1`. No native live writes, multipart uploads
-or new cleanup targets are enabled. A live pass covers only the recorded scope.
-Real-provider pagination, multipart, native conditional writes and native
-mirror recovery still require separate authorization and evidence.
-
-Both live paths use a single generated key under the approved prefix with
-provider, run/attempt and nonce. Require `If-None-Match: *` on creation.
-After success delete only that key with `If-Match`, then check absence via
-HEAD and exact-key prefix listing. On an ambiguous write, validator mismatch
-or unsupported conditional delete, stop and reconcile the run's prefix with
-the owner. Never retry cleanup with an unconditional or recursive delete.
-
-For offline checks, use an isolated checkout with the pinned Blood and Go
-toolchains. From the repository root:
-
-```bash
-make build blood-build
-export STOW_BLOOD_APP="$PWD/bin/stow-s3"
-scripts/with-frozen-bridge.sh go test ./conformance -count=1 -run '^TestNativeReadbackLoopback$'
-scripts/with-frozen-bridge.sh go test ./conformance/bloodapp -count=1 -run '^TestBloodProviderLoopbackSignedS3$'
-STOW_LIVE_PROFILE=aws-s3 STOW_CONFORMANCE_DRY_RUN=true ./conformance/live-provider.sh resolve
-STOW_CONFORMANCE_DRY_RUN=true ./conformance/live-provider.sh test
-```
-
-Dry runs build and exercise loopback in CI, then skip the live test before
-provider configuration or requests. Skipped, failed and dry runs cannot
-produce a verified receipt. With no opt-in, normal Go tests skip live access.
-
-## Gaps / not yet covered
-
-- **Range reads** (§2.9): covered as of 2026-09-27 by seven `rangeGet` cases in
-  the shared corpus — plain, suffix, open-ended, a clamped end, a whole object
-  requested as a range, and two unsatisfiable requests. Still not covered at the
-  wire in `internal/s3api` for a checksummed object, which is where the defect
-  the corpus cases found lived.
-- **Virtual-hosted URL style** (§2.8): path-style only in this suite; virtual-hosted smoke test pending.
-- **ListObjectsV2** token bounds/invalid-token behavior (§2.4): the shared corpus covers prefix, delimiter, `encoding-type=url`, and multi-page continuation; the negative token matrix is pending.
-- **CopyObject** remaining conditional/status combinations (§2.6): cross-bucket copy, `REPLACE` metadata, and `if-none-match` are in the shared corpus; the full date/if-match matrix is pending.
-- **Presigned URL** expiry and OPTIONS preflight (§2.3): happy-path GET/PUT only.
-- **Run-through / upstream** (§6.4): the provider matrix and disposable object lifecycle are implemented, but the live suite still covers one mirror round-trip rather than all six contract scenarios.
-- **Node AWS SDK v3** (`@aws-sdk/client-s3`): the shared corpus runs through the Node runner in `packages/stow-s3/test/shared-corpus.ts`; direct-runtime differential cases remain future work.

@@ -47,11 +47,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: .go-version
-          cache: true
       - name: Set up Blood
         uses: ./.github/actions/setup-blood
       - name: Set up Node
@@ -141,7 +136,6 @@ jobs:
       # its binary from coming from different builds. The wheel is tagged for
       # that platform rather than left as py3-none-any, because a pure-python tag
       # would let pip install a Linux binary on macOS and fail at run time.
-      - *parity-python
 
       - name: Build wheel
         run: |
@@ -238,28 +232,17 @@ jobs:
         with:
           name: npm-package
           path: dist/npm
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: .go-version
-          cache: true
+      - *parity-python
       - name: Test the downloaded native archive
         env:
-          CGO_ENABLED: "0"
-          STOW_CONFORMANCE_EXTERNAL: blood
           STOW_BLOOD_APP: ${{ runner.temp }}/stow-s3
-          STOW_CONTRACT_BINARY: ${{ runner.temp }}/stow-s3
         run: |
           tar -xzf "dist/native/stow-${{ matrix.target }}.tar.gz" -C "$RUNNER_TEMP" stow-s3
           test "$("$STOW_BLOOD_APP" --version)" = "stow-s3 ${RELEASE_VERSION#v}"
           "$STOW_BLOOD_APP" doctor --json
           shasum -a 256 "$STOW_BLOOD_APP"
-          source scripts/require-tests.sh
-          require_tests ./conformance TestSharedCorpus TestWorkspaceContractHoldsInTheCLI TestTheRegistryFlagTableMatchesTheBinary
-          require_tests ./conformance/bloodapp TestBloodServeGlobalConcurrencyLimitAcrossShards TestBloodServeAdmissionWhileReadingBody TestBloodServeRequestSizeBeforeAuth TestBloodServeAdmissionUntilResponseDrain TestBloodServeSharedDownloadBudget TestBloodServeDownloadSelectionUnderPressure
       - name: Rehearse migration and rollback with published binaries
         env:
-          CGO_ENABLED: "0"
           TARGET: ${{ matrix.target }}
           STOW_BLOOD_APP: ${{ runner.temp }}/stow-s3
           STOW_BLOOD_LEGACY_APP: ${{ runner.temp }}/v0.4.4/stow-s3
@@ -282,7 +265,10 @@ jobs:
           )
           fetch_release v0.4.4 421d0b2a108205b80260b283b568d851c91275f273c1b135c4ab03b861d5b9f3
           fetch_release 0.5.0-rc.4 6090e4a9d4cb213152eef5150228fcbaf7dc99c5ad553e08e4bfb3156179386a
-          source scripts/require-tests.sh
+          # Required selectors are verified against native receipts in the archive step.
+          python3 -B conformance/native/receipts.py --selectors <<'SELECTORS'
+          require_tests ./conformance TestSharedCorpus TestWorkspaceContractHoldsInTheCLI TestTheRegistryFlagTableMatchesTheBinary
+          require_tests ./conformance/bloodapp TestBloodServeGlobalConcurrencyLimitAcrossShards TestBloodServeAdmissionWhileReadingBody TestBloodServeRequestSizeBeforeAuth TestBloodServeAdmissionUntilResponseDrain TestBloodServeSharedDownloadBudget TestBloodServeDownloadSelectionUnderPressure
           require_tests ./conformance/bloodapp --migration \
             TestBloodMCPWorkspacePortableCheckpointObjectsAndDiff \
             TestBloodMigrationBodyOwnership \
@@ -305,14 +291,13 @@ jobs:
             TestBloodWorkspaceCheckpointReadsRC4 \
             TestBloodWorkspaceImportPreservesExistingDestination \
             TestBloodWorkspacePortableCheckpointRoundTrip
+          SELECTORS
       # Intel macOS is cross-built on Apple Silicon. Install every wheel on
       # the same architecture that runs the corresponding native npm package.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: wheel-${{ matrix.target }}
           path: ${{ runner.temp }}/wheel
-      - *parity-python
-
       - name: Run clean wheel consumer on native host
         run: |
           python -m venv "$RUNNER_TEMP/wheel-consumer"
@@ -333,7 +318,7 @@ jobs:
           env -u STOW_BIN -u NODE_PATH node smoke-npm-consumer.mjs "${RELEASE_VERSION#v}"
           env -u STOW_BIN -u NODE_PATH node smoke-mcp-consumer.mjs
 
-      # Additive: reuse the packed-consumer paths only after all existing checks pass.
+      # Additive: authenticate both readers and run the complete candidate-bound selector set.
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: "1.4.4"
@@ -371,6 +356,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Block publication pending native qualification
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          echo "::error::Publication disabled pending native scenario, provider and platform qualification."
+          exit 1
       - name: Download native artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:

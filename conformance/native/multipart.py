@@ -154,3 +154,60 @@ def recovery(binary):
             _complete(client, pending, part["ETag"], data)
         require(not os.path.lexists(path), "completed upload left staged bytes")
     print("verified native multipart repair and cleanup")
+
+
+def competing_completions(binary):
+    """Signed MD5 and admission failures must leave a single completable part."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    with tempfile.TemporaryDirectory() as directory, store(binary, Path(directory), "--max-bytes", "32") as client:
+        target = dict(Bucket="bucket", Key="object")
+        client.create_bucket(Bucket="bucket")
+
+        def start():
+            return dict(target, UploadId=client.create_multipart_upload(**target)["UploadId"])
+
+        first, second = start(), start()
+        empty = "1B2M2Y8AsgTpgAmY7PhCfg=="
+
+        def put(upload, number, body=b"", md5=empty):
+            reply = client.upload_part(**upload, PartNumber=number, Body=body, ContentMD5=md5)
+            return {"PartNumber": number, "ETag": reply["ETag"]}
+
+        event = "before-send.s3.UploadPart"
+        client.meta.events.register_last(event, _empty_put)
+        try:
+            two = put(first, 2)
+            put(second, 1)
+        finally:
+            client.meta.events.unregister(event, _empty_put)
+        one = put(first, 1, b"hello", "XUFAKrxLKna5cZ2REBfFkg==")
+        client.abort_multipart_upload(**second)
+        with refused("NoSuchUpload", 404):
+            put(second, 1, b"wrong")
+        with refused():
+            put(first, 1, b"x" * 33)
+        with refused("InvalidArgument", 400):
+            put(first, 0, b"wrong")
+        with refused("BadDigest", 400):
+            put(first, 1, b"wrong")
+        with refused("InvalidPart", 400):
+            client.complete_multipart_upload(**first, MultipartUpload={"Parts": [two, one]})
+
+        gate = Barrier(2, timeout=10)
+
+        def finish():
+            gate.wait()
+            try:
+                response = client.complete_multipart_upload(**first, MultipartUpload={"Parts": [one]})
+            except ClientError as error:
+                require(error.response["Error"]["Code"] == "NoSuchUpload", "unexpected completion failure")
+                response = error.response
+            return response["ResponseMetadata"]["HTTPStatusCode"]
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = [pool.submit(finish) for _ in range(2)]
+        require(sorted(result.result() for result in results) == [200, 404], "expected one completion")
+        require(get(client, "object", bucket="bucket")[0] == b"hello", "wrong completed bytes")
+    print("PASS signed part digest, admission order and competing completions")

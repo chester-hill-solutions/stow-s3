@@ -13,7 +13,7 @@ default with cgo uses Blood. Without cgo or with a capacity namespace it
 uses the Go filesystem backend. Check the layout before changing build options.
 Workspaces have a [separate contract](../workspace-contract.md).
 
-When updating a cgo build, rebuild the Blood static archive and relink the
+For historical Go consumers only: when updating a cgo build, rebuild the Blood static archive and relink the
 Go application together. The adapter checks for retained replies at open.
 An older archive can report ABI version 1 and still lack
 `stow_blood_open_retaining` or `stow_blood_take_result`. If either symbol

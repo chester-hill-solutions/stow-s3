@@ -7,39 +7,24 @@ and discuss substantial behavior changes before implementation. Read the
 
 ## Build and test
 
-The `.go-version` file pins the Go toolchain that `make` selects. Use Node 20
-or newer for the TypeScript client and Python 3.10 or newer for the Python
-client. See the [website guide](site/README.md) for the Cloudflare tooling.
-
-Coverage also selects `.go-version` and puts that installation's `bin` first in
-the coverage subprocess's `PATH`. Go 1.25 builds some tools, including `covdata`,
-on demand; an absent prebuilt `covdata` is not evidence of a broken installation.
-With an older launcher and an automatically switched Go 1.25.6, a nested coverage
-command can otherwise use the older `go` outside the module and fail with
-`no such tool "covdata"`. See [the upstream issue](https://github.com/golang/go/issues/75031).
-If pinned-toolchain selection fails, install the full Go version in `.go-version`
-from [Go downloads](https://go.dev/dl/) and retry. Do not copy a different version's
-tools into the module cache or remove testless packages from coverage.
+Use the [Blood toolchain](blood/README.md), a C compiler, Python 3.12 and uv.
+The native tests install hash-locked SDK dependencies in a temporary environment.
+Use Node 20 or newer for the TypeScript client. Linux CI runs the native
+ThreadSanitizer suite (`make test-race`) separately.
 
 ```sh
 make build build-wasm
 make test
-make test-race
+make lint
 make test-conformance
 make test-all
 make standards
 ```
 
 `make test-all` covers the native server, shared conformance corpus, TypeScript,
-Python, WASM and caller examples. `make standards` is the required gate: it checks
-formatting, vet, race safety, quality ratchets, coverage, documented commands,
-installation claims, ADR lifecycle, documentation links, site pages and generated
-artifacts. Browser changes also need `make test-browser`; install Chromium with
-`npx playwright install chromium` in `packages/stow-s3` first.
-
-Go WASM tests receive a small environment to fit the runtime's startup buffer.
-It retains temporary-directory, Go runtime, timezone, Windows startup and CI
-process-tracking settings. Host compilation retains the full build environment.
+Python, WASM, agent and benchmark checks. `make standards` checks quality
+ratchets, documented commands, installation claims, ADRs, links, site pages
+and generated artifacts. Browser changes also need `make test-browser`.
 
 Live Railway qualification is separate and writes only disposable test prefixes.
 Use the manual `railway-browser` workflow or the documented local runner in
@@ -48,7 +33,7 @@ Use the manual `railway-browser` workflow or the documented local runner in
 ## Generated output
 
 The TypeScript package's `dist` directory and bundled WASM are deliberately
-tracked. After changing linked Go or TypeScript source, rebuild and commit the
+tracked. After changing Blood or TypeScript source, rebuild and commit the
 matching output:
 
 ```sh
@@ -82,9 +67,7 @@ previews, private configuration or credentials. See [site deployment](site/READM
 
 The [code standards](docs/CODE_STANDARDS.md) define the ratchets. New debt fails,
 and removed debt requires shrinking its recorded baseline. Do not raise a
-baseline to admit a regression. Go comment volume counts production comment
-lines; comment ratio is reported, not ratcheted. Coverage uses covered-statement
-floors and a bounded percentage-drop check.
+baseline to admit a regression.
 
 For documentation changes, run `make check-doc-links check-adr-index check-doc-commands`
 and `make check-api-reference check-scripts`. Keep current API guides separate from dated evidence and

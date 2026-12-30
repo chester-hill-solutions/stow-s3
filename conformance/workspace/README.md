@@ -5,7 +5,7 @@ and three drivers read it:
 
 | Driver | Runs the contract against |
 |---|---|
-| `conformance/workspace_contract_test.go` | the `stow-s3` binary, in a child process |
+| `conformance/native/workspace.py` | the `stow-s3` binary, in a child process |
 | `packages/stow-s3/test/workspace-contract.test.ts` | the TypeScript wrapper |
 | `packages/stow-s3-py/tests/test_workspace_contract.py` | the Python wrapper |
 
@@ -122,7 +122,8 @@ and are taken literally, because a workspace is full of names containing dots â€
 ## Running it
 
 ```sh
-go test ./conformance/ -run TestWorkspaceContractHoldsInTheCLI -v
+make build
+python3 -B conformance/native/workspace.py "$PWD/bin/stow-s3"
 ```
 
 The scenario is one linear pass: the steps share a registry and a work directory,

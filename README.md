@@ -834,20 +834,14 @@ make test-all
 make standards
 ```
 
-`make test-all` uses the frozen test fixture from a full Git checkout for the shared conformance suite against the
-Blood backends and standalone application, the TypeScript client, the Python client,
-and the WebAssembly bridge.
-`make standards` checks formatting, race safety, documentation and quality
-ratchets. New debt and stale debt baselines both fail; the coverage gate separately
-reports improvements above its floor.
+Use Blood, a C compiler, Python 3.12 and uv for the independent native gates:
+`make build`, `make lint`, `make test` and `make test-conformance`.
+`make test-all` adds the client, WASM, agent and benchmark controls.
+`make standards` checks documentation, generated output and quality ratchets.
 
-The [workspace corpus](conformance/workspace/cases.json) defines shared cases.
-Independent Go, TypeScript and Python drivers check the CLI and wrapper results.
-See the [step vocabulary](docs/contracts/workspace-contract-steps.md) for case fields.
-
-`.go-version` and `go.mod` pin the Go toolchain.
-`make check-generated` compares tracked WASM and TypeScript output with a fresh build.
-To update the toolchain, change both version files, rebuild, and commit the output.
+The [workspace corpus](conformance/workspace/cases.json) drives the native CLI,
+TypeScript and Python checks. See the [step vocabulary](docs/contracts/workspace-contract-steps.md)
+and [native conformance guide](conformance/CONFORMANCE.md).
 
 ### Repository map
 

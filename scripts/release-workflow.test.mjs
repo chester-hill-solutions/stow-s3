@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
@@ -19,10 +18,10 @@ test("planning checks versions and native builds need no Go setup", () => {
   for (const job of [plan, build]) assert.doesNotMatch(job, /actions\/setup-go|\.go-version/);
 });
 
-test("CI keeps independent checks and pins the root Go toolchain for lint", () => {
+test("CI keeps independent checks without a Go toolchain", () => {
   const ci = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
   const jobs = ci.split(/^  (?=[\w-]+:$)/m);
-  const targets = { Build: "build", Lint: "lint", Test: "test-race", Conformance: "test-conformance" };
+  const targets = { Build: "build", Lint: "lint", Test: "test", Conformance: "test-conformance" };
   const [build, lint] = Object.entries(targets).map(([name, target]) => {
     const job = jobs.find(block => block.startsWith(`${name.toLowerCase()}:\n    name: ${name}\n`));
     assert.ok(job?.includes(`\n        run: make ${target}\n`), `missing ${name} check`);
@@ -35,7 +34,8 @@ test("CI keeps independent checks and pins the root Go toolchain for lint", () =
   assert.match(native, /setup-blood.*setup-node.*setup-python.*setup-bun.*setup-uv.*- run: scripts\/check-native-ci\.sh\n/s);
   assert.doesNotMatch(build, /setup-go|\.go-version|blood-build|benchmark\/go|\bgo\s/);
   assert.match(build, /setup-blood.*run: make build\n.*setup-node.*run: make test-benchmark\n/s);
-  assert.match(lint, /setup-go.*go-version-file: \.go-version.*setup-blood.*run: make lint\n/s);
+  assert.match(lint, /setup-blood.*run: make lint\n/s);
+  assert.doesNotMatch(ci, /setup-go|\.go-version|with-frozen-bridge/);
   assert.doesNotMatch(ci, /benchmark\/go|benchmark module|benchmark-go\.sum/);
 });
 
@@ -123,49 +123,23 @@ test("packed native consumer exercises installed-carrier MCP resources, editing,
 test("the native consumer tests the downloaded server without a local Blood build", () => {
   const check = step("Test the downloaded native archive");
   assert.match(check, /tar -xzf "dist\/native\/stow-\$\{\{ matrix.target \}\}.tar.gz" -C "\$RUNNER_TEMP" stow-s3/);
-  for (const variable of ["STOW_BLOOD_APP", "STOW_CONTRACT_BINARY"]) {
-    assert.ok(check.includes(`${variable}: \${{ runner.temp }}/stow-s3`));
-  }
-  assert.ok(check.includes("source scripts/require-tests.sh"));
-  assert.match(check, /STOW_CONFORMANCE_EXTERNAL: blood/);
+  assert.ok(check.includes("STOW_BLOOD_APP: ${{ runner.temp }}/stow-s3"));
+  assert.doesNotMatch(workflow, /setup-go|\.go-version|with-frozen-bridge/);
+  assert.match(step("Compare native archives and require default SDK empty PUTs"), /run: scripts\/check-native-parity\.sh --shipment/);
   assert.match(check, /"\$STOW_BLOOD_APP" doctor --json/);
   assert.match(check, /shasum -a 256 "\$STOW_BLOOD_APP"/);
-  assert.match(check, /require_tests \.\/conformance TestSharedCorpus TestWorkspaceContractHoldsInTheCLI TestTheRegistryFlagTableMatchesTheBinary\n/);
-  assert.match(check, /require_tests \.\/conformance\/bloodapp TestBloodServeGlobalConcurrencyLimitAcrossShards TestBloodServeAdmissionWhileReadingBody TestBloodServeRequestSizeBeforeAuth TestBloodServeAdmissionUntilResponseDrain TestBloodServeSharedDownloadBudget TestBloodServeDownloadSelectionUnderPressure\n/);
+  const manifest = step("Rehearse migration and rollback with published binaries");
+  assert.match(manifest, /receipts\.py --selectors/);
+  assert.match(manifest, /require_tests \.\/conformance TestSharedCorpus TestWorkspaceContractHoldsInTheCLI TestTheRegistryFlagTableMatchesTheBinary\n/);
+  assert.match(manifest, /require_tests \.\/conformance\/bloodapp TestBloodServeGlobalConcurrencyLimitAcrossShards TestBloodServeAdmissionWhileReadingBody TestBloodServeRequestSizeBeforeAuth TestBloodServeAdmissionUntilResponseDrain TestBloodServeSharedDownloadBudget TestBloodServeDownloadSelectionUnderPressure\n/);
 });
 
-// Run the checked-in gate with synthetic verbose output, never a real Go binary.
-function runGate(command, input, { status = 0, host = "Linux", target = "linux-amd64" } = {}) {
-  const script = `
-    uname() { echo "$HOST_OS"; }
-    scripts/with-frozen-bridge.sh() {
-      [[ $1 == go ]] || return 2
-      shift
-      local IFS=" "
-      echo "$*" >&2
-      cat
-      return "$GO_STATUS"
-    }
-    source scripts/require-tests.sh
-    ${command}
-  `;
-  return spawnSync("bash", ["-c", script], {
-    cwd: new URL("../", import.meta.url), input, encoding: "utf8",
-    env: { PATH: process.env.PATH, GO_STATUS: String(status), HOST_OS: host, TARGET: target },
-  });
-}
-
-test("native archive gate requires exact passes and propagates Go failures", () => {
-  const run = (input, status) => runGate("require_tests ./example TestOne TestTwo", input, { status });
-  const one = "--- PASS: TestOne (0.01s)\n";
-  const both = one + "--- PASS: TestTwo (0.01s)\n";
-  assert.equal(run(both).stderr.trim(), "test -count=1 -v ./example -run ^(TestOne|TestTwo)$");
-  assert.equal(run(both).status, 0);
-  assert.equal(run(one).status, 1);
-  assert.equal(run(one + "--- PASS: TestTwoExtra (0.01s)\n").status, 1);
-  assert.equal(run(one + "--- SKIP: TestTwo (0.01s)\n").status, 1);
-  assert.equal(run(both + "    --- SKIP: TestTwo/tls (0.01s)\n").status, 1);
-  assert.equal(run(both, 1).status, 1);
+test("tag publication fails before any native artifact can be published", () => {
+  const release = workflow.split("\n  release:\n")[1];
+  const block = step("Block publication pending native qualification");
+  assert.match(block, /if: startsWith\(github.ref, 'refs\/tags\/v'\)/);
+  assert.match(block, /exit 1/);
+  assert.ok(release.indexOf(block) >= 0 && release.indexOf(block) < release.indexOf("Download native artifacts"));
 });
 
 test("packed migration uses pinned public readers on the native consumer matrix", () => {
@@ -177,13 +151,13 @@ test("packed migration uses pinned public readers on the native consumer matrix"
   assert.match(check, /fetch_release v0\.4\.4 [a-f0-9]{64}/);
   assert.match(check, /fetch_release 0\.5\.0-rc\.4 [a-f0-9]{64}/);
   assert.equal(check.match(/shasum -a 256 -c -/g)?.length, 2);
-  assert.match(check, /source scripts\/require-tests\.sh\n +require_tests \.\/conformance\/bloodapp --migration /);
+  assert.match(check, /require_tests \.\/conformance\/bloodapp --migration /);
   assert.doesNotMatch(check, /STOW_CONFORMANCE_EXTERNAL|STOW_CONTRACT_BINARY/);
 });
 
-test("packed migration requires all 21 cases and selects future reader tests", () => {
+test("packed migration requires all 21 cases", () => {
   const check = step("Rehearse migration and rollback with published binaries");
-  const command = check.match(/require_tests [^\n]+(?:\n +TestBlood\w+ *\\?)*/)[0];
+  const command = check.match(/require_tests \.\/conformance\/bloodapp --migration [^\n]+(?:\n +TestBlood\w+ *\\?)*/)[0];
   const names = [
     "ReleasedCompositeETag", "ReleasedDowngradeGuard", "ReleasedStoreMigration", "ReleasedWorkspaceRecovery",
     "MigrationBodyOwnership", "MigrationCommand", "MigrationInterruptedPublication", "MigrationPartTimestampAndChecksum",
@@ -193,41 +167,7 @@ test("packed migration requires all 21 cases and selects future reader tests", (
     "WorkspaceImportPreservesExistingDestination", "WorkspacePortableCheckpointRoundTrip", "WorkspaceCheckpointDeltaIntegrity",
     "MCPWorkspacePortableCheckpointObjectsAndDiff",
   ].map(name => `TestBlood${name}`);
-  const run = (input, options) => runGate(command, input, options);
-  const invalid = "TestBloodMigrationRefusesInvalidFilenames";
-  const pass = name => `--- PASS: ${name} (0.01s)\n`;
-  const all = names.map(pass).join("");
-  const other = all.replace(pass(invalid), "");
-  const mac = { host: "Darwin", target: "darwin-arm64" };
-  const skip = `=== RUN   ${invalid}\n    blood_migration_records_test.go:66: filesystem rejects non-UTF-8 names\n--- SKIP: ${invalid} (0.05s)\n`;
-  const green = run(all);
-  assert.equal(green.status, 0);
-  const selector = green.stderr.trim().split(" -run ")[1];
-  assert.ok(green.stderr.startsWith("test -count=1 -v ./conformance/bloodapp -run ^("));
-  const selected = new RegExp(selector);
-  for (const name of [...names, "TestBloodReleasedFuture", "TestBloodMigrationFuture"]) assert.ok(selected.test(name), name);
-  assert.ok(!selected.test("TestBloodWorkspaceCheckpointReadsRC4Extra"));
-  assert.equal(run(all + pass("TestBloodReleasedFuture")).status, 0);
-  assert.equal(run(all + "--- SKIP: TestBloodMigrationFuture (0.01s)\n").status, 1);
-  assert.equal(run(all, { status: 7 }).status, 7);
-  for (const name of names) {
-    assert.equal(run(all.replace(pass(name), pass(`${name}Extra`)), mac).status, 1, name);
-  }
-  assert.equal(run(all, mac).status, 0);
-  const allowed = run(other + skip, mac);
-  assert.equal(allowed.status, 0);
-  assert.match(allowed.stdout, /::notice::.*TestBloodMigrationRefusesInvalidFilenames/);
-  assert.equal(run(other + skip, { ...mac, target: "darwin-amd64" }).status, 0);
-  assert.equal(run(other + skip, { ...mac, status: 7 }).status, 7);
-  assert.equal(run(other + skip + skip, mac).status, 1);
-  assert.equal(run(other + skip.replace("records_test.go", "faults_test.go"), mac).status, 1);
-  assert.equal(run(other + skip).status, 1);
-  assert.equal(run(other + skip, { target: "darwin-arm64" }).status, 1);
-  assert.equal(run(other + skip, { host: "Darwin" }).status, 1);
-  assert.equal(run(other + skip.replace("filesystem rejects non-UTF-8 names", "STOW_BLOOD_APP not set"), mac).status, 1);
-  assert.equal(run(other + skip.replace("RUN   Test", "RUN   OtherTest"), mac).status, 1);
-  assert.equal(run(all + skip.replaceAll(invalid, `${invalid}/child`), mac).status, 1);
-  assert.equal(run(all + skip.replaceAll(invalid, names[0]), mac).status, 1);
+  assert.deepEqual(command.match(/TestBlood\w+/g)?.sort(), names.sort());
 });
 
 test("Linux archives and wheels target glibc 2.34 without packed relocations", () => {
@@ -278,7 +218,7 @@ test("release test job checks committed generated output before any regeneration
   }
 });
 
-test("Verify release provisions the mixed conformance tools before test-all", () => {
+test("Verify release provisions the native conformance tools before test-all", () => {
   const [, job] = workflow.split(/^  (?:test|build):$/m);
   const ci = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
   const beforeTests = job.slice(job.indexOf("run: make check-generated"), job.indexOf("run: make test-all"));

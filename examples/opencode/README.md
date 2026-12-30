@@ -19,8 +19,8 @@ Stow 0.3.5 is published on npm and as native GitHub downloads.
 This experimental controller is a repository example, not a packaged CLI.
 Build the exact source revision on each pilot host so the controller and binary match.
 
-Prerequisites: macOS or Linux (arm64/x64), Git, Make, Go **1.25.6** (the version in
-`.go-version`), Node.js **24** with npm, and an OpenCode **2.0.16** executable for
+Prerequisites: macOS or Linux (arm64/x64), Git, Make, Blood **0.0.26**,
+ Node.js **24** with npm, and an OpenCode **2.0.16** executable for
 that host. Python, Docker and global Stow installation are not required for this
 pilot. Install missing toolchains using the host's normal package/version manager.
 

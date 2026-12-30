@@ -1,12 +1,10 @@
 # Stow in Blood
 
 This directory contains the Blood implementation of Stow: the object-store
-backend (also compiled to a C-ABI static library linked into the Go API surface
-through `internal/storage/blood`) and the standalone Blood application,
+backend, C ABI and standalone application,
 `stow_blood.main`, that implements the S3-compatible HTTP server, CLI, workspace
 commands, MCP profiles and the static marketing-site preview server. The
-standalone executable builds entirely from Blood. Go remains a public API
-through `pkg/stow`, alongside the TypeScript and Python clients.
+standalone executable builds entirely from Blood.
 
 Blood is fetched and installed from
 <https://github.com/anomalyco/blood>; the project follows the instructions in
@@ -61,45 +59,18 @@ Everything below is implemented in Blood, under `namespace stow_blood`:
 | `app/main.blood` | `stow_blood.main`: CLI dispatch (`serve`, `doctor`, `mcp`, `prewarm`, `workspace`, `site`), flags (`--port`, `--data-dir`, `--backend`, `--memory`, `--tls-cert`, `--tls-key`, `--admin-token`, `--cors-origin`, `--read-only`, `--max-bytes`, `--max-objects`, `--max-request-bytes`, `--max-concurrent-requests`, `--http-shards`, `--upstream-watch*`, `--ready-fd`, `--help`, `--version`), legacy single-dash flag normalization, graceful SIGINT/SIGTERM drain, background outbox retry in run-through mode, opens the Blood store, prints the readiness line and serves the HTTP API. |
 | `app/plain.blood` | `stow_plain.main`: local HTTP and offline cache access. The executable has no TLS or outbound HTTP client. |
 
-The Go side (`internal/storage/blood`) only translates between Go's
-`storage.Store` interface and the JSON wire protocol and maps Blood error codes
-to `internal/storage` sentinels. Every backend decision — validation, checksum
-resolution, guarded writes, save-request replay, persistence, listing and
-multipart assembly — happens in Blood.
-
-`make build` produces this Blood application at `bin/stow-s3` (also
-`bin/stow-blood`) with no Go in the binary. The Go API surface's embedded runtime
-and C-ABI adapter remain for `pkg/stow`; they are library code, not a server or
-CLI implementation.
-
 ## Build and test
 
+From the repository root:
+
 ```sh
-export PATH="$HOME/.blood/bin:$PATH"
-
-# Blood checks and tests
-cd blood && blood check && blood lint && blood test
-
-# Build the static library used by cgo (stow_core + stow_cabi only, no HTTP/TLS)
-cd blood && blood build stow_cabi --emit staticlib -o target/libstow_blood.a
-
-# Go API-surface tests against the Blood backend (from the repository root)
-go test ./internal/storage/blood ./internal/storage ./internal/runtime ./internal/embedded ./internal/s3api ./pkg/stow -count=1
-
-# S3 conformance against the Blood backend
-STOW_CONFORMANCE_BACKEND=blood-memory go test ./conformance -count=1
-STOW_CONFORMANCE_BACKEND=blood go test ./conformance -count=1
-STOW_CONFORMANCE_BACKEND=runtime STOW_CONFORMANCE_RUNTIME_BACKEND=blood go test ./conformance -count=1
-
-# Run the S3 conformance suite against the standalone Blood app binary
-STOW_CONFORMANCE_EXTERNAL=blood go test ./conformance -count=1
-
-# Black-box Blood application tests (MCP, workspace, cache, outbox, parent watch)
-STOW_BLOOD_APP=$PWD/bin/stow-blood go test ./conformance/bloodapp -count=1
+make build lint test
+make test-blood
+make test-conformance
 ```
 
-The root `Makefile` wraps these as `make blood-check`, `make blood-lint`,
-`make blood-test`, `make blood-build` and `make test-blood`.
+The C fixtures in `internal/storage/blood` exercise the static library
+directly. The historical Go adapter described below was retired after RC6.
 
 ### Standalone Blood application
 
@@ -154,12 +125,8 @@ JSON readiness record to that descriptor for the TypeScript and Python
 launchers. Otherwise it prints
 `STOW_READY endpoint=… access_key=… secret_key=… mode=local` on stdout.
 With `--tls-cert FILE --tls-key FILE` it serves TLS 1.3 through Blood's `pkg/tls`
-using `BoundServer.run_tls`; without them it serves plain HTTP on loopback. The
-complete shared S3 conformance suite passes against this binary with
-`STOW_CONFORMANCE_EXTERNAL=blood`.
-
-On non-cgo or non-Unix targets the Go adapter compiles to a stub. On native
-builds the Blood backend is the default for the Go API surface as well.
+using `BoundServer.run_tls`; without them it serves plain HTTP on loopback.
+See [native conformance](../conformance/CONFORMANCE.md) for the signed checks.
 
 ## Wire protocol
 
@@ -187,7 +154,7 @@ On success, `stow_blood_get_object` and `stow_blood_get_object_range` return a
 JSON envelope, one LF byte and exactly `data.body_len` raw bytes. The envelope
 must include both `data.meta.size` (the full object size) and `data.body_len`,
 including explicit zeros. A range returns at most the requested length, clipped
-at the end of the object. The Go adapter rejects a missing separator, absent
+at the end of the object. The historical Go adapter rejects a missing separator, absent
 lengths, extra or missing bytes and a body that disagrees with the selected
 length. An error envelope needs no separator or body.
 
@@ -213,7 +180,7 @@ Legacy opens do not retain replies. On the current archive, a legacy mutation
 with an insufficient buffer returns a conservative capacity **before**
 dispatch. The caller may submit it again with that capacity. Use the actual
 length from the successful call; the result can be shorter than the bound.
-Older archives lack that guarantee. The current Go binding refuses an archive
+Older archives lack that guarantee. The historical Go binding refuses an archive
 without the retained-reply entry points before opening the store.
 
 The normal archive retains at most one reply per handle, up to 256 MiB.
@@ -231,7 +198,7 @@ and call `stow_blood_discard_trapped` on the same thread before any other
 operation. Pass zero for an open trap. A zero result leaves the handle
 intact; a positive result retires it. Stop using the handle if cleanup fails.
 Retirement releases reservations and the directory lock. It cannot recover
-all heap allocations abandoned during trap unwinding. The Go adapter handles
+all heap allocations abandoned during trap unwinding. The historical Go adapter handles
 this sequence in `internal/storage/blood/bridge.h`.
 
 ## Persistence format
@@ -382,26 +349,9 @@ host services. Linux builds use
 `BLOOD_NO_RELR=1` to keep the glibc minimum at 2.34. The wheel builder
 checks the binary's required symbols and loader features with `readelf`.
 
-## Why any code is not Blood
+## Client interfaces
 
-Every storage-backend behaviour is in Blood. What remains outside it is the
-minimum needed to expose the library to Stow's existing Go API and test harness:
-
-- `internal/storage/blood/blood.go` is the C ABI shim. It declares the cgo
-  functions, serializes calls onto the single-writer Blood hot box, encodes Go
-  values as JSON, decodes Blood's answers, and maps Blood error codes to the
-  exported Go sentinels from `internal/storage`. On open, the adapter uses
-  `stow_blood_open_with_error` to return Blood's recovery guidance in a
-  caller-owned buffer. It captures any thread-local trap before returning
-  to Go. The original `stow_blood_open` still returns zero on failure.
-  The adapter makes no storage decisions:
-  bucket/key validation, checksums, preconditions, guarded-write fingerprints,
-  save-request meaning, multipart assembly, listing and persistence are all in
-  Blood.
-- `pkg/stow` is the public Go API surface, with `internal/runtime`, `internal/s3api`,
-  `internal/storage` and their workspace/checkpoint helpers providing its in-process
-  embedded runtime and S3 facade. The npm and Python clients call the Blood binary
-  directly. These are consumers and API surfaces, not the standalone server.
+- The TypeScript and Python clients run the standalone Blood binary.
 - `blood/wasm` is the Blood WASM runtime used by the Node and browser hosts.
   It exports the JSON v1 and binary v2 request protocol and the host-backed
   storage bridge through `stow_open`, `stow_dispatch` and `stow_open_host`.

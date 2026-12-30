@@ -158,7 +158,7 @@ flowchart TD
 1. Run `stow-s3 ui` against the intended registry. Open the printed private link. In the empty state prepare externally and choose **Refresh storage**. In the bucket profile stop other store owners first and supply `--object-dir` and `--bucket`.
 2. Use **Storage → Working files** or **Saved views**. In [Browser and Preview](../../extensions/stow/explorer/views.tsx), page, filter, sort, open a folder, follow breadcrumbs and choose **Copy reference**. Bucket **Find** searches a prefix; the workspace filter covers the displayed page.
 3. With two retained checkpoints choose **Compare**, verify both selectors and inspect changed entries. Compare includes bucket and object changes. File previews show before and after text. **Working files** returns to live state. Refresh also returns to working state.
-4. For a scripted review, use checkpoint inspect pages and `stow_checkpoint_diff` where supported. [Native CLI diff](../../blood/app/workspace_checkpoints.blood) is file-only. For portable objects use Explorer, the [portable MCP comparison](../../conformance/bloodapp/blood_mcp_workspace_files_test.go) or Go `ComparePortableCheckpoints`.
+4. For a scripted review, use checkpoint inspect pages and `stow_checkpoint_diff` where supported. [Native CLI diff](../../blood/app/workspace_checkpoints.blood) is file-only. For portable objects use Explorer, the [portable MCP comparison](https://github.com/chester-hill-solutions/stow-s3/blob/cb9e5b55089c5237d61f8e06004aefe4c9436bd6/conformance/bloodapp/blood_mcp_workspace_files_test.go) or Go `ComparePortableCheckpoints`.
 
 **Friction:** Compare takes two saved versions. A working edit after the latest save is outside that comparison. A partial history scan (up to 1,000 registry manifests), a page filter, binary content or a 64 KiB preview cap can hide relevant evidence. Do not interpret missing results as proof of absence. Explorer is read-only. **Backlog E, F, G.**
 
@@ -186,7 +186,7 @@ flowchart TD
 3. To recover saved bytes, verify the intended checkpoint and run `restore --checkpoint-id … --root …` into a **new** destination. For an archive use `preview` then `import` first. Verify returned identity, working directory and expected contents. Keep the old tree for comparison.
 4. For an RC4 checkpoint with old permission metadata, follow the [version-specific recovery procedure](../workspace-contract.md#recover-an-rc4-checkpoint). Stop if the destination is occupied or required data cannot be verified.
 
-**Friction:** “resume from checkpoint” can mean continuing today's edits or reconstructing yesterday's result. The safest test uses different known bytes in each. [Restore tests](../../conformance/bloodapp/blood_workspace_portable_test.go). **Backlog B, E.**
+**Friction:** “resume from checkpoint” can mean continuing today's edits or reconstructing yesterday's result. The safest test uses different known bytes in each. [Restore tests](https://github.com/chester-hill-solutions/stow-s3/blob/cb9e5b55089c5237d61f8e06004aefe4c9436bd6/conformance/bloodapp/blood_workspace_portable_test.go). **Backlog B, E.**
 
 ### 7. Continue on another host
 
@@ -235,7 +235,7 @@ flowchart TD
 ```
 
 - `list` reveals ownership, readability and TTL. Check active users and recovery state separately. A missing directory can still have saved references. A zero countdown needs the `has_ttl` field for interpretation.
-- `collect` handles eligible expired work; `prune` removes stale registrations and checkpoint references; `destroy` removes an eligible owned workspace and its associated checkpoints. Closing a session has different consequences. See [lifecycle rules](../workspace-contract.md) and [lease tests](../../conformance/bloodapp/blood_workspace_locks_test.go).
+- `collect` handles eligible expired work; `prune` removes stale registrations and checkpoint references; `destroy` removes an eligible owned workspace and its associated checkpoints. Closing a session has different consequences. See [lifecycle rules](../workspace-contract.md) and [lease tests](https://github.com/chester-hill-solutions/stow-s3/blob/cb9e5b55089c5237d61f8e06004aefe4c9436bd6/conformance/bloodapp/blood_workspace_locks_test.go).
 - **Risk:** [the website’s finish snippet](../../site/index.html#L210-L222) puts capture, export and destroy in one copy operation without checking export success. The diagram adds the proposed independent recovery check. No deletion was performed for this review. **Backlog A, H.**
 
 ## Supporting journeys
@@ -357,7 +357,7 @@ accounts and files on macOS ARM64 in Chromium 159. No customer invitation was se
 | E · Review state | Compared a saved text file with the same working path. After two checkpoints and another edit, resume preserved the edit and a separate restore returned the second saved version. The existing native comparison test also passed for portable objects. | [Restore profile](../../extensions/stow/explorer/review.test.mjs) |
 | F · Review limits | Found a second-page file after a first-page miss, saw the partial-history warning with an unreadable manifest, identified a binary file and verified all 65,537 downloaded bytes from saved ranges. | [Limits profile](../../extensions/stow/explorer/UAT.md) |
 | G · Share references | Chrome copied live and saved references. After a later edit, the live MCP profile returned the edit and the selected checkpoint returned the original. Separate extension fixtures cover composer context preservation and unsupported hosts. Live commercial hosts remain unverified. | [Reference profile](../../extensions/stow/explorer/review.test.mjs) · [Composer tests](../../extensions/stow/test/workspace-controller.test.mjs) |
-| H · Cleanup | Inspected ownership, expiry and checkpoint counts. Pruning a synthetic missing registration removed its checkpoints and preserved the moved directory. Collection kept held, current and adopted records with their files and checkpoints. A native conformance test verified live-session refusal. | [Lifecycle tests](../../extensions/stow/explorer/review.test.mjs) · [Native session tests](../../conformance/bloodapp/blood_workspace_locks_test.go) |
+| H · Cleanup | Inspected ownership, expiry and checkpoint counts. Pruning a synthetic missing registration removed its checkpoints and preserved the moved directory. Collection kept held, current and adopted records with their files and checkpoints. A native conformance test verified live-session refusal. | [Lifecycle tests](../../extensions/stow/explorer/review.test.mjs) · [Native session tests](https://github.com/chester-hill-solutions/stow-s3/blob/cb9e5b55089c5237d61f8e06004aefe4c9436bd6/conformance/bloodapp/blood_workspace_locks_test.go) |
 | Directory roles | A recipient accepted an invitation in a separate Chrome profile, downloaded one folder's file, edited it after promotion and lost access on revocation. Tests exercised distinct accounts and folders, expiry, cancellation, replacement, restart, stale edits and the default read-only host. | [Hosted tests](../../extensions/stow/host/test.mjs) |
 
 All twelve local [Explorer profiles](../../extensions/stow/explorer/UAT.md)

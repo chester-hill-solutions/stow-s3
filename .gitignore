@@ -7,20 +7,6 @@
 *.dylib
 # Native binaries staged into the platform packages for packing
 /packages/stow-*/bin/
-# A `go build ./tools/...` from the repository root writes the quality scanner here,
-# named after its package. It was committed once by accident and every local build
-# overwrote the tracked file, so nothing about it belonged in version control.
-/quality
-
-# Go test artifacts
-*.test
-*.out
-coverage.out
-coverage.html
-
-# Go workspace
-vendor/
-
 # Node
 node_modules/
 npm-debug.log*
@@ -62,10 +48,6 @@ coverage/
 /CLIPBOARD.md
 /.agent/
 /.repl/
-
-# A bare `go build ./cmd/stow-wasm` writes the binary here, because the wasm
-# runtime is what that package is; committing it is a 4.8 MB accident.
-/stow-wasm
 
 # Disposable review and measurement evidence. Keep concise reports and required
 # datasets; store new bulk artifacts under output/ or attach them to a release.

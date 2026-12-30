@@ -11,7 +11,7 @@ test('configuration, dry run, duplicate or stale receipts cannot claim verificat
  }
 });
 
-test('live profiles build the pinned CLI and cgo bridge before synthetic and live checks', () => {
+test('live profiles build the pinned native CLI before synthetic and live checks', () => {
   const live = readFileSync('.github/workflows/live.yml', 'utf8');
   const steps = live.split('      - name: ');
   const names = steps.map(step => step.split('\n')[0]);
@@ -20,16 +20,16 @@ test('live profiles build the pinned CLI and cgo bridge before synthetic and liv
   const gated = steps.slice(start, start + 4);
   for (const step of gated) assert.match(step, /if: steps\.provider\.outputs\.active == 'true'/);
   assert.match(gated[0], /uses: \.\/\.github\/actions\/setup-blood/);
-  assert.match(gated[1], /run: make build blood-build/);
-  assert.match(gated[2], /TestNativeReadbackLoopback/);
-  assert.match(gated[2], /ProviderLoopbackSignedS3/);
+  assert.match(gated[1], /run: make build/);
+  assert.match(gated[2], /make test-loopback/);
+  assert.doesNotMatch(live, /setup-go|with-frozen-bridge/);
   assert.doesNotMatch(gated[2], /secrets\.|STOW_CONFORMANCE_DISPOSABLE/);
   assert.match(gated[3], /live-provider\.sh test/);
   assert.match(gated[3], /STOW_CONFORMANCE_DISPOSABLE: \${{ env\.STOW_CONFORMANCE_DRY_RUN == 'false' && '1' \|\| '0' }}/);
   assert.match(live, /workflow_dispatch:\s+inputs:\s+native_readback:[^]+?type: boolean\s+default: false/);
   assert.doesNotMatch(live.split('workflow_dispatch:')[0], /native_readback/);
   assert.match(live, /EXECUTED: \${{ steps.live.outputs.executed }}/);
-  assert.match(live, /e\.STOW_CONFORMANCE_DRY_RUN==='false'.*e\.PROFILE===e\.PROVIDER.*includes\(e\.EXECUTED\)/);
+  assert.match(live, /const verified=false;/);
 });
 
 test('scheduled and default manual profiles stay dry; explicit calls retain their inputs', () => {
@@ -65,7 +65,7 @@ test('scheduled and default manual profiles stay dry; explicit calls retain thei
   for (const line of secrets) assert.match(line, /env\.STOW_CONFORMANCE_DRY_RUN == 'false' && secrets\.STOW_LIVE_\w+ \|\| ''/);
   assert.equal(live.match(/STOW_CONFORMANCE_DRY_RUN=\$dry/g).length, 1);
   assert.doesNotMatch(live, /STOW_CONFORMANCE_DRY_RUN:/);
-  assert.match(live, /e\.STOW_CONFORMANCE_DRY_RUN==='false'/);
+  assert.match(live, /const verified=false;/);
 });
 
 test('browser qualification requires consent before setup, build and credentials', () => {

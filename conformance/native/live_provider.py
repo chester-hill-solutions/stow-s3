@@ -16,7 +16,7 @@ MIXED = "cloudflare-r2-custom"
 MISMATCH = "endpoint-does-not-match-profile"
 MISSING = "missing-configuration"
 DISPOSABLE = "STOW_CONFORMANCE_DISPOSABLE=1 is required"
-FAILED = "single-object conformance did not pass"
+DISABLED = "live provider writes are disabled"
 
 
 def check():
@@ -24,34 +24,19 @@ def check():
         root = Path(directory)
         for tool in ("/bin/bash", "/usr/bin/tr", "/usr/bin/awk"):
             (root / Path(tool).name).symlink_to(tool)
-        # Nothing on PATH can run Go. Record every invocation, including its scope.
-        go = root / "go"
-        go.write_text("""#!/bin/sh
-printf '%s\\n' "$@" "$STOW_CONFORMANCE_PROVIDER" "$STOW_CONFORMANCE_UPSTREAM" \\
-    "$STOW_CONFORMANCE_DRY_RUN" "$STOW_CONFORMANCE_NATIVE_READBACK" >> "$TRACE"
-echo "--- $RESULT: TestUpstreamRunThrough (0.00s)"
-exit "$STATUS"
-""")
-        go.chmod(0o700)
-        output, trace = root / "output", root / "trace"
+        output = root / "output"
         seen = set()
 
-        def run(command, env, lines="", error="", driver=None, result="", status=0):
-            case = command, tuple(sorted(env.items())), result, status
+        def run(command, env, lines="", error=""):
+            case = command, tuple(sorted(env.items()))
             if case in seen:
                 raise AssertionError(f"duplicate case {command}")
             output.write_text("")
-            trace.write_text("")
-            isolated = dict(env, PATH=directory, TRACE=str(trace), RESULT=result, STATUS=str(status))
-            # Local derivation runs without a preceding resolve or any CI output file.
-            if command == "resolve" or driver:
-                isolated["GITHUB_OUTPUT"] = str(output)
+            isolated = dict(env, PATH=directory, GITHUB_OUTPUT=str(output))
             proc = subprocess.run([SCRIPT, command], cwd=SCRIPT.parent, timeout=10,
                                   capture_output=True, text=True, env=isolated)
-            args = ["test", "./conformance", "-run", "^TestUpstreamRunThrough$", "-count=1", "-v"]
-            expected = args + [driver, "1", "false", env.get("STOW_CONFORMANCE_NATIVE_READBACK", "false")] if driver else []
-            if (proc.returncode != int(bool(error)) or proc.stdout != lines or output.read_text() != lines
-                    or trace.read_text().splitlines() != expected or error not in proc.stderr
+            if (proc.returncode != int(bool(error)) or proc.stdout != lines or output.read_text() != (lines if command == "resolve" else "")
+                    or error not in proc.stderr
                     or (not error and proc.stderr) or "executed=" in proc.stderr
                     or CONFIG["STOW_ACCESS_KEY_ID"] in proc.stderr or CONFIG["STOW_SECRET_ACCESS_KEY"] in proc.stderr):
                 raise AssertionError(f"{command} case {len(seen)+1}: unexpected status, output or invocation")
@@ -97,12 +82,11 @@ exit "$STATUS"
         run("test", explicit, error=DISPOSABLE)
 
         consent = dict(STOW_CONFORMANCE_PROVIDER="custom", STOW_CONFORMANCE_DISPOSABLE="1")
-        for result, status in (("SKIP", 0), ("", 0), ("PASS", 1)):
-            run("test", consent, error=FAILED, driver="custom", result=result, status=status)
-        run("test", dict(derived, STOW_CONFORMANCE_DISPOSABLE="1"), "executed=go-mirror\n",
-            driver="cloudflare-r2", result="PASS")
-        run("test", dict(explicit, STOW_CONFORMANCE_DISPOSABLE="1", **NATIVE),
-            "executed=go-mirror-native-readback\n", driver="cloudflare-r2", result="PASS")
+        run("test", consent, error=DISABLED)
+        run("test", dict(derived, STOW_CONFORMANCE_DISPOSABLE="1"), error=DISABLED)
+        run("test", dict(explicit, STOW_CONFORMANCE_DISPOSABLE="1", **NATIVE), error=DISABLED)
+        run("test", dict(consent, STOW_ENDPOINT=R2, **NATIVE), error="matching endpoint")
+        run("test", dict(STOW_CONFORMANCE_DRY_RUN="1"), "Dry run only; no provider access or evidence.\n")
         return len(seen)
 
 
