@@ -974,3 +974,55 @@ No retention operation contacts the origin.
   There is no automatic expiry, cache pin, backup, portable recovery or
   key management. The M39 capture, cache eviction pauses and workspace
   holds have separate lifetimes and purposes.
+
+## M48 · Read a catalog fixture from one explicit source
+
+Use the staged Fieldbook executable and original `ROOT`, `ENDPOINT`
+and `DEST` from M43. Choose **one** source per call:
+
+```text
+book ROOT ENDPOINT DEST catalog cache map.bin
+book ROOT ENDPOINT DEST catalog retained legend.bin
+```
+
+Both sources accept `map.bin` or `legend.bin`. Success prints one line,
+for example `cache|map` or `retained|legend`. The text after `|` is the
+complete UTF-8 fixture; the final newline is framing. Failure returns
+nonzero with no result. A caller that needs a particular generation
+must still use `read KEY VERSION`. An identical replacement can satisfy
+a catalog read while the former version and save receipt remain stale
+for `read`, `release` and `resolve`.
+
+**Why the caller chooses.** After eviction the signed offline GET for
+`map.bin` returns HTTP 404, `NoSuchKey`, “The specified key does not
+exist”, resource `/bucket/map.bin`. A pending delete and a cache miss
+both return `ObjectNotFound` in
+[`rt_resolve_source`](../../blood/app/cache_read.blood).
+[`runthrough_read`](../../blood/app/s3_runtime.blood) maps them to the
+same reply. Never use this reply or any other failure to switch sources.
+
+- `cache` issues the ordinary signed offline full GET. Only a 200 with
+  the catalog type, complete metadata, checksum and length is eligible.
+  The example recomputes SHA-256 over the complete body and rejects
+  partial responses and working revisions.
+- `retained` explicitly asks for the application's private representation.
+  It verifies the current private object against the same catalog under
+  the M43 lock. It makes no HTTP request, does not refill the cache and
+  says nothing about current working state, freshness or delivery.
+
+Keep the original dedicated directories together. Both choices take
+the data and cache locks in that order, verify the route and journal,
+refuse local overrides and ordinary outbox entries, and require the
+fixture's existing positive observation. This prevents an offline hit
+from initializing missing provenance. The observation identifies prior
+use of this key; it cannot prove the directories belong together.
+`retained` takes the private lock last. The example refuses missing
+state, over-budget stores and recovery work. Use M43 separately for
+generation-based recovery without the live pair.
+
+Run `bash examples/fieldbook/check.sh` with Blood 0.0.26. The
+[checks](../../examples/fieldbook/retention.py) start a new process for
+each call, compare the filesystem tree and check for zero origin calls.
+They cover cache hits, eviction, retained recovery, release, damage,
+wrong selection and destination, contention, pending deletion and a
+working override. Draft C and pending publication B survive unchanged.
