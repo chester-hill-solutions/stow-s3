@@ -42,7 +42,7 @@ pub fn rt_watch_cached_trusted(rt: RunthroughRuntime, bucket: str, key: str, met
 }
 
 priv fn rt_delete_matches(e: OutboxEntry, bucket: str, prefix: str) -> bool {
-    !e.prepared && e.operation == "delete" && e.bucket == bucket && e.key.starts_with(prefix)
+    !e.prepared && !e.legacy_prepared && e.operation == "delete" && e.bucket == bucket && e.key.starts_with(prefix)
 }
 
 priv fn rt_pending_delete(rt: RunthroughRuntime, bucket: str, key: str) -> bool {

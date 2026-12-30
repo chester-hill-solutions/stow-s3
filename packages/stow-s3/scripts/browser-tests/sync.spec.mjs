@@ -15,6 +15,8 @@ test("selected stages publish through the host transport and cached reads stay o
   expect((await remoteStats(request, key)).writes).toBe(1);
 });
 
+// Unsafe browser behavior retained as evidence: the host owns routing and
+// the content ETag cannot guard a competing metadata-only change.
 for (const remap of [true, false]) {
   test(`unsafe file recovery: ${remap ? "host remaps key" : "metadata changes under same ETag"}`, async ({ page, request }) => {
     test.skip(Boolean(process.env.STOW_BROWSER_REMOTE_CONFIG) || process.env.STOW_BROWSER_ALLOW_LIVE === "1", "Local recovery characterization only");

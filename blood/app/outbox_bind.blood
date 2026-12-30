@@ -1,0 +1,114 @@
+/// One destination for intents and provenance. Include the signing principal
+/// identifier in the digest; never serialize credentials.
+namespace stow_blood;
+
+priv fn op_destination(config: UpstreamConfig) -> str {
+    let parts: Vec<str> = ["stow-s3-v1", config.endpoint.clone(), config.signing_region.clone(),
+        config.bucket_filter.clone(), if config.virtual_hosted { "virtual" } else { "path" }, config.access_key.clone()]
+    wp_sha256_str(std.json.encode(parts))
+}
+
+priv fn op_hold(rt: RunthroughRuntime) -> str {
+    if rt.outbox_destination == "" {
+        if rt.outbox_bytes.is_empty() { return "" }
+        return "destination_unbound"
+    }
+    if rt.outbox_destination != op_destination(rt.upstream) { return "destination_mismatch" }
+    ""
+}
+
+// No historical pair ID exists. Refuse contradictory evidence for the
+// newest active version of each key, even if the operator supplies its hash.
+priv fn op_versions_match(journal: OutboxJournal, document: PersistState) -> bool {
+    let versions: Map<str, str> = Map.new()
+    for bucket in document.buckets {
+        for object in bucket.objects {
+            let meta = object.meta
+            let id = rt_provenance_identity(bucket.name, meta.key)
+            versions.insert(id, if meta.version_id == "" { meta.etag.clone() } else { meta.version_id.clone() })
+        }
+    }
+    let seen: Set<str> = Set.new()
+    for i in 0..journal.entries.len() {
+        let e = journal.entries[journal.entries.len() - i - 1]
+        let id = rt_provenance_identity(e.bucket, e.key)
+        if !seen.insert(id.clone()) || e.prepared || e.terminal { continue }
+        if e.operation == "delete" {
+            if versions.contains(id) { return false }
+        } else if e.version != "" && versions.lookup(id) != .Some(e.version.clone()) { return false }
+    }
+    true
+}
+
+// Never open the Store here: opening can perform local publication recovery.
+priv fn op_bind_locked(args: Vec<str>, path: str, pair: Vec<str>, target: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(raw) = op_read(path) else { return .Err("cannot read journal") }
+    let .Some(journal) = op_decode(raw) else { return .Err("invalid journal") }
+    if journal.destination != "" || (journal.entries.is_empty() && journal.provenance.is_empty()) {
+        return .Err("expected a nonempty unbound journal")
+    }
+    let backup = args[3]
+    let source = std.sys.Fs.lstat(path) ?? return .Err("missing journal")
+    let saved = std.sys.Fs.lstat(backup) ?? return .Err("missing journal backup")
+    if body_stamp(source) == "" || body_stamp(saved) == "" || body_identity(source) == body_identity(saved) || saved.len != source.len {
+        return .Err("expected an independent regular journal backup")
+    }
+    let .Some(copy) = op_read(backup) else { return .Err("unreadable journal backup") }
+    if !std.bytes.eq(raw, copy) { return .Err("journal backup differs") }
+    let .Some(snapshot) = op_read(state_path(args[1])) else { return .Err("missing data snapshot") }
+    let text = std.text.from_utf8(snapshot) ?? return .Err("invalid data snapshot")
+    let document = std.json.decode<PersistState>(text) ?? return .Err("invalid data snapshot")
+    if document.version != 2 && document.version != 3 { return .Err("unsupported data snapshot") }
+    if !op_versions_match(journal, document) { return .Err("data snapshot contradicts journal") }
+    let review: Vec<str> = ["bind-outbox-v1", std.json.encode(pair), backup.clone(), body_stamp(saved), body_stamp(source),
+        sha256_hex(snapshot), sha256_hex(raw), target.clone()]
+    let digest = wp_sha256_str(std.json.encode(review))
+    if args.len() == 4 {
+        std.sys.Stdio.eprintln("journal-sha256=${sha256_hex(raw)} destination-sha256=${target} entries=${journal.entries.len()} provenance=${journal.provenance.len()}")
+        return .Ok(digest)
+    }
+    if digest != args[4] { return .Err("review changed or confirmation missing") }
+    // Preserve the exact reviewed input, including pre-normalization counters.
+    let payload = op_header(target)
+    op_write_tag(mut payload, 8, 2)
+    op_write_varint(mut payload, raw.len())
+    payload.push_bytes(raw.view_of())
+    if payload.len() > std.u32.MAX.to_u64() { return .Err("journal too large") }
+    let bound = op_frame(payload)
+    if op_decode(bound) is .None { return .Err("cannot validate bound journal") }
+    std.sys.Fs.write_durable(path, bound, .Stable) ?? return .Err("binding uncertain; keep backup and inspect before reopening")
+    .Ok("bound")
+}
+
+priv fn op_bind(args: Vec<str>) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if (args.len() != 4 && args.len() != 5) || !args[1].starts_with("/") || !args[2].starts_with("/") || !args[3].starts_with("/") {
+        return .Err("usage: bind-outbox /data /cache /journal-backup [review-fingerprint]")
+    }
+    let config = upstream_from_env()
+    if !UpstreamConfig.configured(config) || upstream_virtual_hosted() is .None || upstream_config_error(config) != "" {
+        return .Err("invalid upstream configuration")
+    }
+    let data = dir_identity(args[1])
+    let cache = dir_identity(args[2])
+    if data == "" || cache == "" || data == cache { return .Err("expected distinct directories") }
+    let first = lock_dir(args[1])
+    if first < 0 { return .Err("data directory unavailable") }
+    defer unlock_dir(first)
+    let second = lock_dir(args[2])
+    if second < 0 { return .Err("cache directory unavailable") }
+    defer unlock_dir(second)
+    let pair: Vec<str> = [args[1].clone(), data, args[2].clone(), cache]
+    let path = std.path.join(args[2], "outbox.json")
+    std.sys.Fs.with_lock(std.path.join(args[1], ".stow-publication.lock"), .ExclusiveNonBlocking, || -> Result<str, str> {
+        std.sys.Fs.with_lock("${path}.lock", .ExclusiveNonBlocking, || -> Result<str, str> {
+            op_bind_locked(args, path, pair, op_destination(config))
+        }) ?? .Err("journal unavailable")
+    }) ?? .Err("data publication unavailable")
+}
+
+priv fn run_bind_outbox(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    match op_bind(args) {
+        .Ok(value) => { std.sys.Stdio.write_out("${value}\n") ?? return 1; 0 },
+        .Err(reason) => { std.sys.Stdio.eprintln("bind-outbox: ${reason}"); 1 },
+    }
+}

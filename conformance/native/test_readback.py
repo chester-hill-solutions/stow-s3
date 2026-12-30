@@ -27,13 +27,15 @@ class AbsenceTests(unittest.TestCase):
             root = Path(directory)
             file = root / "cache/outbox.json"
             file.parent.mkdir()
-            data = b"STOWOUT4\x12\0\0\0\x08\x04\x12\x0e\x0a\x0abucket\0key\x18\x01"
+            local = {"endpoint": "test", "access_key": "id"}
+            digest = b"700b7adef3f81aba947bcd896f8903facf86508a3b605f629791bd40a5100c39"
+            data = b"STOWOUT5\x54\0\0\0\x08\x05\x3a\x40" + digest + b"\x12\x0e\x0a\x0abucket\0key\x18\x01"
             file.write_bytes(data)
-            prove_absence(root, "key")
+            prove_absence(root, "key", local)
             with self.assertRaises(AssertionError):
-                prove_absence(root, "new")
+                prove_absence(root, "new", local)
             for bad in (b"", data[:-1], data + b"\x20\x01", data[:-1] + b"\0",
                         data.replace(b"bucket", b"second"), data.replace(b"\x18", b"\x20")):
                 file.write_bytes(bad)
                 with self.assertRaises(AssertionError):
-                    prove_absence(root, "key")
+                    prove_absence(root, "key", local)

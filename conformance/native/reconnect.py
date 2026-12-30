@@ -51,6 +51,20 @@ def edit(client, status):
     require(reply["ResponseMetadata"]["HTTPStatusCode"] == status, str(reply))
 
 
+def blocked_same_key(client):
+    for operation in ("put", "delete"):
+        try:
+            if operation == "put":
+                client.put_object(**TARGET, **fields(C, "blocked"))
+            else:
+                client.delete_object(**TARGET)
+        except ClientError as error:
+            require(error.response["ResponseMetadata"]["HTTPStatusCode"] == 409,
+                    f"attempted same-key {operation} was not blocked: {error}")
+        else:
+            raise AssertionError(f"attempted same-key {operation} was accepted")
+
+
 def entries(client):
     view = admin(client, token=TOKEN)
     require(not view["outbox_prepared"], "unexpected prepared mutation")
@@ -124,7 +138,7 @@ def check_case(binary, root, case):
             heads.append(status)
         if method == "PUT":
             outcomes.append(status)
-        if retry.is_set() and (method == "PUT" or case in ("lost", "revoked")):
+        if retry.is_set() and method == "HEAD":
             observed.set()
         if lost and not retry.is_set() and method == "PUT" and status == 200:
             dropped.set()
@@ -155,6 +169,7 @@ def check_case(binary, root, case):
             require(pending["key"] == KEY and pending["operation"] == "put" and pending["version"]
                     and pending["attempts"] == 1 and not pending["terminal"] and pending["next_attempt"],
                     str(pending))
+            blocked_same_key(client)
         require(dropped.is_set() == lost and outcomes == [200 if lost else 503] and len(writes) == 1, str((outcomes, writes)))
         require(stored_version(root) == pending["version"], "intent does not name local version")
         with store(binary, root / "data") as client:
@@ -184,15 +199,15 @@ def check_case(binary, root, case):
             for settings in ({"STOW_ALLOW_LIVE_WRITES": "false"}, {"STOW_BUCKET": "other"}):
                 with local_pair(binary, pair, root, mirror=True, flags=flags, settings=settings) as client:
                     intervention(client, pending)
-                    admin(client, "outbox/retry", token=TOKEN)
+                    admin(client, "outbox/retry", token=TOKEN, status=500 if "STOW_BUCKET" in settings else 200)
                     require(entries(client) == [pending], "loss of consent or scope consumed intent")
             require(len(calls) == before, "retry escaped consent or scope")
-            print("PASS consent and scope withheld: admin retry=200 requests=0 pending unchanged")
+            print("PASS consent and scope withheld: admin retry=200/500 requests=0 pending unchanged")
 
-        terminal = competing or divergent or case == "revoked"
+        terminal = case != "lost"
         retry.set()
         settings = {"STOW_SECRET_ACCESS_KEY": "no-longer-authorized"} if case == "revoked" else {}
-        body, revision = (C, "C") if competing else (A, "A") if case == "revoked" else (B, revision)
+        body, revision = (C, "C") if competing else (A, "A") if not lost else (B, revision)
         for cycle in range(2):
             with local_pair(binary, pair, root, mirror=True, flags=flags,
                             settings=settings if cycle == 0 else {}) as client:
@@ -201,7 +216,9 @@ def check_case(binary, root, case):
                 if terminal:
                     failed, = current
                     require(failed["terminal"] and failed["version"] == pending["version"]
-                            and failed["id"] == pending["id"] and failed["attempts"] == 2
+                            and failed["id"] == pending["id"]
+                            and failed["attempts"] == 2
+                            and (case == "revoked" or failed["last_error"] == "recovery_held")
                             and not failed["next_attempt"] and failed["last_error"], str(current))
                     intervention(client, failed, discard=case == "revoked" and cycle == 1)
                 else:
@@ -210,13 +227,9 @@ def check_case(binary, root, case):
             require(stored_version(root) == pending["version"], "reopen changed local version")
             other = version(remote, body, revision, content_type=content_type, sha=case != "checksum")
         expected = [200 if lost else 503]
-        if case not in ("lost", "revoked"):
-            expected.append(412 if terminal else 200)
-        expected_heads = [403, 403] if case == "revoked" else [200] * (2 if terminal else 1)
+        expected_heads = [403, 403] if case == "revoked" else [200]
         methods = ["PUT", "HEAD"]
-        if len(expected) == 2:
-            methods.append("PUT")
-        if terminal:
+        if case == "revoked":
             methods.append("HEAD")
         require(heads == expected_heads and calls == [(method, "/bucket/" + KEY) for method in methods],
                 f"{case}: unexpected recovery requests {heads} {calls}")

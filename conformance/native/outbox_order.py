@@ -74,54 +74,43 @@ def check_order(binary, root):
                 try:
                     client.delete_object(Bucket="bucket", Key="ordered")
                 except ClientError as error:
-                    raise AssertionError(f"local delete did not commit: {error}") from error
+                    require(error.response["ResponseMetadata"]["HTTPStatusCode"] == 409,
+                            f"attempted same-key DELETE was not blocked: {error}")
+                else:
+                    raise AssertionError("attempted same-key DELETE was accepted")
                 independent = client.put_object(Bucket="bucket", Key="independent", Body=b"other-key",
                                                 ContentType="text/plain", IfNoneMatch="*")
                 require(independent.get("ETag"), "independent write has no ETag")
                 pending = wait_entries(
                     client, "ordered",
-                    lambda e: len(e) == 2 and e[0]["attempts"] >= 1
-                    and not e[0]["terminal"] and e[1]["attempts"] == 0,
-                    "did not observe pending PUT and unattempted DELETE",
+                    lambda e: len(e) == 1 and e[0]["attempts"] >= 1 and not e[0]["terminal"],
+                    "did not observe attempted PUT",
                 )
-                require([e["operation"] for e in pending] == ["put", "delete"]
-                        and all(e["version"] for e in pending),
-                        f"wrong durable same-key intent order: {pending}")
+                require(pending[0]["operation"] == "put" and pending[0]["version"],
+                        f"wrong durable same-key intent: {pending}")
             require([r for r in requests if r[0] not in ("GET", "HEAD")] == [
                 ("PUT", "/bucket/ordered", [tag], None),
                 ("PUT", "/bucket/independent", None, ["*"])], str(requests))
 
-        # The upstream changes while Stow is stopped. The old PUT cannot be
-        # reconstructed from the deleted local key; the queued DELETE must
-        # retain its original ETag guard and leave this competitor untouched.
-        competitor = b"remote-C"
-        competitor_tag = upstream.put_object(Bucket="bucket", Key="ordered", Body=competitor,
-                                             ContentType="text/plain",
-                                             Metadata={"fixture": "competitor"})["ETag"]
-        require(competitor_tag != tag, "stale DELETE needs a different validator")
-        delete_requests = []
-
-        def refuse_stale_delete(method, path, headers):
-            delete_requests.append((method, path, headers.get_all("If-Match"), headers.get_all("If-None-Match")))
-            return method in ("GET", "HEAD")
-
-        with loopback_proxy(origin["endpoint"], refuse_stale_delete, refusal=412) as (endpoint, _, _):
-            pair = {**origin, "endpoint": endpoint}
+            # Keep this exact endpoint through restart. Only the object changes.
+            competitor = b"remote-C"
+            competitor_tag = upstream.put_object(Bucket="bucket", Key="ordered", Body=competitor,
+                                                 ContentType="text/plain",
+                                                 Metadata={"fixture": "competitor"})["ETag"]
+            require(competitor_tag != tag, "expected different validator")
+            requests.clear()
             with local_pair(binary, pair, work, mirror=True) as client:
                 settled = wait_entries(
                     client, "ordered",
-                    lambda e: len(e) == 2 and e[0]["terminal"] and e[0]["last_error"] == "not_found"
-                    and e[1]["terminal"] and e[1]["attempts"] >= 1,
-                    "earlier PUT did not terminalize before guarded DELETE",
+                    lambda e: len(e) == 1 and e[0]["terminal"],
+                    "mismatched ETag did not hold the attempted PUT",
                 )
-                require([e["operation"] for e in settled] == ["put", "delete"]
-                        and settled[1]["last_error"] == "upstream_error",
-                        f"unexpected terminal state after guarded conflict: {settled}")
-                require([e["attempts"] for e in settled] == [2, 1]
+                require(settled[0]["operation"] == "put" and settled[0]["last_error"] == "recovery_held"
+                        and settled[0]["attempts"] == 2
                         and [e["id"] for e in settled] == [e["id"] for e in pending], str(settled))
                 head = ("HEAD", "/bucket/ordered", None, None)
-                require(delete_requests == [head, ("DELETE", "/bucket/ordered", [tag], None), head],
-                        f"expected terminal refresh, guarded DELETE and conflict refresh: {delete_requests}")
+                require(requests == [head],
+                        f"ETag mismatch must not refresh or resend: {requests}")
                 remote, remote_meta = get(upstream, "ordered", bucket="bucket")
                 require(remote == competitor and remote_meta["ETag"] == competitor_tag
                         and remote_meta["Metadata"] == {"fixture": "competitor"},
@@ -129,9 +118,8 @@ def check_order(binary, root):
                 require(digest(remote) == digest(competitor),
                         "competitor digest changed")
 
-            # Terminal evidence is durable: reopening does not resend either
-            # operation, and the synthetic 412 did not alter remote C.
-            prior = len(delete_requests)
+            # Terminal evidence survives another reopen.
+            prior = len(requests)
             with local_pair(binary, pair, work, mirror=True) as client:
                 view = entries(client, "ordered")
                 require(view == settled,
@@ -139,11 +127,11 @@ def check_order(binary, root):
                 remote, remote_meta = get(upstream, "ordered", bucket="bucket")
                 require(remote == competitor and remote_meta["ETag"] == competitor_tag,
                         "second reopen changed competitor")
-            require(len(delete_requests) == prior,
-                    f"terminal entries generated requests on second reopen: {delete_requests}")
+            require(len(requests) == prior,
+                    f"terminal entries generated requests on second reopen: {requests}")
         with store(binary, work / "data") as local:
-            require(get(local, "ordered", bucket="bucket", status=404) == (None, None),
-                    "deleted local key resurrected")
+            require(get(local, "ordered", bucket="bucket")[0] == b"local-B",
+                    "held local PUT was not preserved")
             local_other = get(local, "independent", bucket="bucket")[0]
             require(local_other == b"other-key" and digest(local_other) == digest(b"other-key"),
                     "local unrelated key missing")
@@ -152,8 +140,8 @@ def check_order(binary, root):
                 and digest(remote_other) == digest(b"other-key"),
                 "unrelated remote write did not persist")
 
-        print(f"PASS PUT 503 -> not_found; DELETE scripted 412 {delete_requests} "
-              f"versions={[e['version'] for e in settled]} local=absent remote={digest(remote)} "
+        print(f"PASS PUT 503 -> recovery_held; ETag mismatch requests={requests} "
+              f"versions={[e['version'] for e in settled]} local=preserved remote={digest(remote)} "
               f"independent={digest(remote_other)}")
 
         # An unrelated later local revision cannot replace the body version

@@ -34,7 +34,7 @@ def refused(binary, root, origin, fault):
             require(absent(client, key), "expected confirmed absence")
         journal = root / "cache/outbox.json"
         valid = journal.read_bytes()
-        require(valid.startswith(b"STOWOUT4"), "missing original provenance")
+        require(valid.startswith(b"STOWOUT5"), "missing original provenance")
         damaged = {"empty": b"", "truncated": valid[:-1]}.get(fault)
         executable, prefix = binary, []
         if damaged is None:

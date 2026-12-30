@@ -250,6 +250,8 @@ test("project sync permits local saves and reconciles a lost hosted reply", asyn
   expect(result.current).toEqual([3]);
 });
 
+// M38 characterizes host-controlled routing. Reusing a manifest guard and
+// attempt ID does not authenticate the namespace behind the browser host.
 for (const scenario of ["competing writer", "missing destination", "retry current", "reselect B", "unsafe retarget"]) {
   test(`offline project after reopen: ${scenario}`, async ({ page }) => {
     test.skip(scenario === "unsafe retarget" && (Boolean(process.env.STOW_BROWSER_REMOTE_CONFIG) || process.env.STOW_BROWSER_ALLOW_LIVE === "1"),

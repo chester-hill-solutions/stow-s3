@@ -114,19 +114,12 @@ priv fn upstream_execute(move spec: UpstreamRequestSpec) -> Result<http.ClientRe
     if spec.body.len() > 0u64 {
         req = req.with_bytes_body(move spec.body)
     }
-    // The generic redirect policy also follows method-changing and cross-origin
-    // redirects. Signed requests must retain every header and the original origin.
-    for hop in 0..10u64 {
-        let resp = http.Client.execute(req) ?? return .Err(StoreError { code: "UpstreamError", message: "upstream request failed" })
-        if resp.status != 307u16 && resp.status != 308u16 { return .Ok(resp) }
-        let locations = resp.headers.get_all("location")
-        if locations.len() != 1 || hop == 9 { break }
-        let current = http.parse_url(req.url) ?? break
-        let next = http.resolve_location(current, locations[0]) ?? break
-        if !http.same_origin(current, next) { break }
-        req.url = http.url_text(next)
+    // Even a same-origin redirect can select another tenant or key.
+    let resp = http.Client.execute(req) ?? return .Err(StoreError { code: "UpstreamError", message: "upstream request failed" })
+    if resp.status == 307 || resp.status == 308 {
+        return .Err(StoreError { code: "InvalidRequest", message: "upstream redirect refused" })
     }
-    .Err(StoreError { code: "UpstreamError", message: "upstream redirect refused" })
+    .Ok(resp)
 }
 
 priv fn upstream_error_status(status: u16) -> StoreError {

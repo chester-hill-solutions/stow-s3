@@ -378,6 +378,7 @@ priv fn admin_inspect(s: StoreState, query: str, snapshot: CacheSnapshot, cached
 
 priv fn outbox_error_class(message: str) -> str {
     if message == "" { return "" }
+    if message == "recovery_held" { return "recovery_held" }
     let lower: str = std.text.lower(message)
     if lower.contains("not found") { return "not_found" }
     if lower.contains("timeout") || lower.contains("deadline") { return "timeout" }

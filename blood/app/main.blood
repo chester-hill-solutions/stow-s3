@@ -208,6 +208,7 @@ priv fn dispatch_before_serve(args: Vec<str>) -> Option<u8> needs { ExclusiveRen
             .Some(0)
         },
         "doctor" => .Some(run_doctor(args, 1)),
+        "bind-outbox" => .Some(run_bind_outbox(args)),
         "migrate" => .Some(run_migrate(args)),
         "mcp" => if mcp_args_are_workspace(args, 1) { .Some(run_mcp_workspace(args, 1)) } else { .Some(run_mcp(args, 1)) },
         "prewarm" => .Some(run_prewarm(args, 1)),

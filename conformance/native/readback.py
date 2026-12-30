@@ -1,6 +1,7 @@
 """Probe mirror delivery and cold readback using disposable native loopback stores only."""
 
 import argparse
+import hashlib
 import json
 import tempfile
 from contextlib import contextmanager
@@ -79,22 +80,24 @@ def absent(client, key):
     return False
 
 
-def prove_absence(root, key):
-    prove_baseline(root, key, "")
+def prove_absence(root, key, local):
+    prove_baseline(root, key, "", local)
 
 
-def prove_baseline(root, key, etag):
-    """A fresh single-key STOWOUT4 journal must contain exactly one expected provenance record."""
+def prove_baseline(root, key, etag, local):
+    """A fresh single-key STOWOUT5 journal must contain exactly one expected provenance record."""
     path = root / "cache/outbox.json"
     require(path.is_file() and not path.is_symlink(), "missing private journal")
     identity = b"bucket\0" + key.encode()
-    # outbox_proto.blood: v4, one provenance entry, no unknown bit or intents.
+    # outbox_proto.blood: v5, one provenance entry, no unknown bit or intents.
     # These synthetic keys fit single-byte varints. Reject other layouts outright.
     require(len(identity) < 124, "unexpected fixture key length")
     entry = b"\x0a" + bytes([len(identity)]) + identity
     entry += b"\x12" + bytes([len(etag)]) + etag.encode() if etag else b"\x18\x01"
-    payload = b"\x08\x04\x12" + bytes([len(entry)]) + entry
-    expected = b"STOWOUT4" + len(payload).to_bytes(4, "little") + payload
+    route = ["stow-s3-v1", local["endpoint"], "us-east-1", "bucket", "path", local["access_key"]]
+    digest = hashlib.sha256(json.dumps(route, separators=(",", ":")).encode()).hexdigest().encode()
+    payload = b"\x08\x05\x3a\x40" + digest + b"\x12" + bytes([len(entry)]) + entry
+    expected = b"STOWOUT5" + len(payload).to_bytes(4, "little") + payload
     require(path.read_bytes() == expected, "unexpected ETag or intent" if etag else "no durable proof of absence for this key")
 
 
@@ -117,12 +120,12 @@ def guarded_create(binary, origin, root, key, body, *, before_reopen=None, unkno
         # No write consent while obtaining a baseline. Stop before reading the journal.
         with local_pair(binary, local, root) as probe:
             require(absent(probe, key), "refuse occupied key")
-        prove_absence(root, key)
+        prove_absence(root, key, local)
         if before_reopen:
             before_reopen()
-        prove_absence(root, key)
+        prove_absence(root, key, local)
         with local_pair(binary, local, root, mirror=True) as writer:
-            prove_absence(root, key)
+            prove_absence(root, key, local)
             authorized = True
             try:
                 result = writer.put_object(Bucket="bucket", Key=key, Body=body,
@@ -275,7 +278,7 @@ def check_mirror_create(binary, base):
             for _ in range(2):
                 with local_pair(binary, pair, root, mirror=True) as client:
                     put(client, key, 412, condition=condition)
-                prove_baseline(root, key, tag)
+                prove_baseline(root, key, tag, pair)
             with store(binary, root / "data") as local:
                 require(absent(local, key), f"{key}: committed locally")
             verify(upstream, key, other, tag)

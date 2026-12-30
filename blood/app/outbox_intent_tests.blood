@@ -75,6 +75,8 @@ test "only committed delete delivery tolerates a missing local bucket" {
         entry.upstream_absent = true
         assert rt_send(rt.upstream, state, entry).is_ok()
         entry.operation = "put"
+        assert rt_send(rt.upstream, state, entry) is .Err(held) && held.code == "RecoveryHeld"
+        entry.version = "recorded"
         assert rt_send(rt.upstream, state, entry) is .Err(e) && e.code == "BucketNotFound"
         std.sync.Shared.release_mutex(move state)
     }
@@ -194,5 +196,48 @@ test "object publication distinguishes idempotent delete, refusal and recovery b
         assert op_reload(mut rt) && rt.outbox.len() == 1 && rt.outbox[0].prepared
         assert rt_finish(mut rt, state, ["1"], .Unchanged)
         assert op_reload(mut rt) && rt.outbox.is_empty()
+    }
+}
+
+test "outbox attempted replacements and deletes reconcile only by HEAD" {
+    for status in [200u16, 404u16, 503u16] {
+        let stub = http.ClientStubConfig.empty().with_default_reply(http.StubReply.Ok { status, body: [] })
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(move stub) } {
+            let rt = offline_fixture()?
+            let local = Store.open_memory()
+            local.create_bucket("bucket")?
+            let _ = local.put_object("bucket", "key", std.bytes.of_str("body"), put_default())?
+            let state = Store.shared(move local)
+            defer std.sync.Shared.release_mutex(move state)
+            let e = std.json.decode<OutboxEntry>(r#"{"id":"1","bucket":"bucket","key":"key","operation":"put","upstream_version":"old","attempted":true}"#)?
+            e.version = rt_local_version(state, "bucket", "key")?
+            for op in ["put", "copy", "multipart_complete", "delete"] {
+                e.operation = op.clone()
+                http.ClientStubCtrl.clear_requests()
+                let result = rt_send(rt.upstream, state, e)
+                if status == 503 { assert result is .Err(err) && !rt_outbox_error_terminal(err) }
+                else if status == 404 && op == "delete" { assert result.is_ok() }
+                else { assert result is .Err(err) && err.code == "RecoveryHeld" }
+                let calls = http.ClientStubCtrl.requests()
+                assert calls.len() == 1 && calls[0].method == http.Method.Head
+            }
+        }
+    }
+}
+
+test "outbox protected requests refuse a same-origin path redirect" {
+    for status in [307u16, 308u16] {
+        let headers = http.ClientHeaders.new()
+        headers.set("Location", "/other/bucket/key")?
+        let stub = http.ClientStubConfig.empty().with_default_reply(http.StubReply.Ok { status, headers, body: [] })
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(move stub) } {
+            let rt = offline_fixture()?
+            for method in [http.Method.Head, http.Method.Put, http.Method.Delete] {
+                http.ClientStubCtrl.clear_requests()
+                let spec = sign_upstream_request(rt.upstream, method, "bucket", "key", [], [])
+                assert upstream_execute(move spec) is .Err(err) && err.code == "InvalidRequest"
+                assert http.ClientStubCtrl.request_count() == 1
+            }
+        }
     }
 }

@@ -9,6 +9,7 @@ pub struct RunthroughRuntime {
     pub policy: str,
     pub outbox_path: str,
     pub outbox_owner: str = "",
+    pub outbox_destination: str = "",
     pub outbox_bytes: Vec<u8>,
     pub outbox: Vec<OutboxEntry>,
     pub outbox_seq: u64,
@@ -220,7 +221,7 @@ priv fn rt_snapshot_rows(rt: RunthroughRuntime, sel: InspectSelection, probe: (u
         })
     }
     snapshot.outbox_entries = rt.outbox.clone()
-    snapshot.outbox_last_error = rt.outbox_last_error.clone()
+    snapshot.outbox_last_error = if op_hold(rt) != "" { op_hold(rt) } else { rt.outbox_last_error.clone() }
     snapshot.watch_last_error = rt.watch_last_error.clone()
     snapshot
 }
@@ -275,7 +276,7 @@ priv fn runthrough_list_page(rt: RunthroughRuntime, bucket: str, opts: ListOptio
     if runthrough_watch_page(rt, bucket, opts) is .Some(watched) {
         return .Ok(rt_merge_pages(move watched, rt_cached_page(rt, bucket, opts, std.time.wall_ns()), opts))
     }
-    if rt.offline { return .Ok(rt_cached_page(rt, bucket, opts, std.time.wall_ns())) }
+    if rt.offline || op_hold(rt) != "" { return .Ok(rt_cached_page(rt, bucket, opts, std.time.wall_ns())) }
     let failure = StoreError { code: "BadGateway", message: "Upstream listing failed or made no progress; retry the listing" }
     // A provider group may contain only deleted children. Request raw keys
     // while a matching tombstone exists and project groups after filtering.

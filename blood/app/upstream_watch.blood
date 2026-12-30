@@ -283,7 +283,7 @@ priv fn rt_watch_find_prefetch(mut rt: RunthroughRuntime) -> Option<WatchJob> {
 }
 
 pub fn runthrough_watch_next(mut rt: RunthroughRuntime, buckets: Vec<str>, now_ns: i64) -> Option<WatchJob> needs { std.sys.Fs } {
-    if !rt.enabled || !rt.watch_enabled || rt.offline {
+    if !rt.enabled || !rt.watch_enabled || rt.offline || op_hold(rt) != "" {
         return Option<WatchJob>.None
     }
     if !UpstreamConfig.configured(rt.upstream) {
@@ -294,6 +294,7 @@ pub fn runthrough_watch_next(mut rt: RunthroughRuntime, buckets: Vec<str>, now_n
 }
 
 priv fn rt_watch_job(mut rt: RunthroughRuntime, now_ns: i64) -> Option<WatchJob> {
+    if op_hold(rt) != "" { return .None }
     let prefetched: Option<WatchJob> = rt_watch_find_prefetch(mut rt)
     match prefetched {
         .Some(job) => return Option<WatchJob>.Some(job),

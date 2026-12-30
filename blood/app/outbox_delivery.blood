@@ -77,7 +77,10 @@ priv fn rt_send(upstream: UpstreamConfig, state: std.sync.Shared<std.sync.Mutex<
     if e.upstream_version == "" && !e.upstream_absent {
         return .Err(StoreError { code: "InvalidRequest", message: "upstream state unknown" })
     }
-    let conflict = StoreError { code: "PreconditionFailed", message: "local version changed before propagation" }
+    let held = StoreError { code: "RecoveryHeld", message: "recovery_held" }
+    let conflict = if e.attempted { held.clone() } else {
+        StoreError { code: "PreconditionFailed", message: "local version changed before propagation" }
+    }
     if e.operation == "delete" {
         // This delete already committed. Removing its local bucket leaves no
         // replacement to protect, but says nothing about upstream success.
@@ -89,34 +92,42 @@ priv fn rt_send(upstream: UpstreamConfig, state: std.sync.Shared<std.sync.Mutex<
             if err.code == "ObjectNotFound" { return .Ok("") }
             return .Err(err)
         }
+        if e.attempted { return .Err(held) }
         if !e.upstream_absent { upstream_delete(upstream, e.bucket, e.key, e.upstream_version)? }
         return .Ok("")
     }
     if e.operation != "put" && e.operation != "copy" && e.operation != "multipart_complete" {
         return .Err(StoreError { code: "InvalidRequest", message: "unsupported outbox operation" })
     }
-    let object = state.with_mutex(|mut local: StoreState| -> Result<ObjectEntry, StoreError> {
+    if e.version == "" { return .Err(held) }
+    let read = state.with_mutex(|mut local: StoreState| -> Result<ObjectEntry, StoreError> {
         get_object(local, e.bucket, e.key)
-    })?
+    })
+    let object = match move read {
+        .Ok(value) => value,
+        .Err(err) => if e.attempted && (err.code == "ObjectNotFound" || err.code == "BucketNotFound") { return .Err(held) } else { return .Err(err) },
+    }
     let version = if object.meta.version_id != "" { object.meta.version_id.clone() } else { object.meta.etag.clone() }
-    if e.version != "" && version != e.version { return .Err(conflict) }
+    if version != e.version { return .Err(conflict) }
     if e.attempted {
         match upstream_head(upstream, e.bucket, e.key) {
             .Ok(remote) => if rt_same_object(remote, object.meta) { return .Ok(remote.etag) },
             .Err(err) => if err.code != "ObjectNotFound" { return .Err(err) },
         }
+        if !e.upstream_absent { return .Err(held) }
     }
     upstream_put(upstream, move object, e.upstream_version, if e.upstream_absent { "*" } else { "" })
 }
 
 priv fn rt_process(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mutex<StoreState>>, id: str, retry: bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client } {
+    if op_hold(rt) != "" { return false }
     let .Some(i) = outbox_find(rt, id) else { return true }
     let e = rt.outbox[i].clone()
     let now = std.time.wall_ns()
     if !rt_outbox_due(e, now) || rt_lease_held(rt, e.claim_owner, e.claim_until, now) { return true }
     if !(upstream_write(rt, e.bucket) is .Propagate) { return true }
     for j in 0..i {
-        if !rt.outbox[j].terminal && rt.outbox[j].bucket == e.bucket && rt.outbox[j].key == e.key { return true }
+        if (!rt.outbox[j].terminal || rt.outbox[j].last_error == "recovery_held") && rt.outbox[j].bucket == e.bucket && rt.outbox[j].key == e.key { return true }
     }
     // Persist the claim and attempted bit before I/O. An interrupted send
     // must reconcile against the remote validators on its next attempt.
@@ -134,7 +145,7 @@ priv fn rt_process(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mu
     let sent = rt_send(rt.upstream, state, e)
     // The Go adapter can append or acknowledge unrelated keys while this
     // request is in flight. Only finish the lease we actually acquired.
-    if !op_reload(mut rt) { return false }
+    if !op_reload(mut rt) || op_hold(rt) != "" { return false }
     let .Some(index) = outbox_find(rt, id) else { return false }
     if rt.outbox[index].claim_owner != owner || rt.outbox[index].claim_token != token { return false }
     // Keep the attempted tombstone retryable until an offline reopen is safe.
@@ -151,8 +162,8 @@ priv fn rt_process(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mu
             rt.outbox_last_error = ""
         },
         .Err(err) => {
-            let terminal = rt_outbox_error_terminal(err)
-            if terminal { let _ = rt_refresh_upstream_state(mut rt, e.bucket, e.key) }
+            let terminal = err.code == "RecoveryHeld" || rt_outbox_error_terminal(err)
+            if terminal && err.code != "RecoveryHeld" { let _ = rt_refresh_upstream_state(mut rt, e.bucket, e.key) }
             rt.outbox[index].claim_owner = ""
             rt.outbox[index].claim_until = ""
             rt.outbox[index].claim_token = 0
@@ -169,7 +180,7 @@ priv fn rt_process(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mu
 }
 
 priv fn runthrough_retry_outbox(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mutex<StoreState>>) -> bool needs { std.sys.Fs, std.sys.Clock, http.Client, std.sys.Process } {
-    if !op_reload(mut rt) || !runthrough_recover_prepared(mut rt, state) { return false }
+    if !op_reload(mut rt) || op_hold(rt) != "" || !runthrough_recover_prepared(mut rt, state) { return false }
     let ids: Vec<str> = []
     let now = std.time.wall_ns()
     for e in rt.outbox {
@@ -177,6 +188,7 @@ priv fn runthrough_retry_outbox(mut rt: RunthroughRuntime, state: std.sync.Share
     }
     let blocked: Set<str> = Set.new()
     let ok = true
+    for e in rt.outbox { if e.last_error == "recovery_held" { ok = false } }
     for id in ids {
         let .Some(i) = outbox_find(rt, id) else { continue }
         let target = rt_provenance_identity(rt.outbox[i].bucket, rt.outbox[i].key)
