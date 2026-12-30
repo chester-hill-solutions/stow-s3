@@ -98,6 +98,5 @@ async function machineMetadata() {
     cpu: cpus()[0]?.model, logicalCpus: cpus().length, memoryBytes: totalmem(), platform: platform(), arch: arch(), osRelease: release(),
     node: process.version, ...source, harnessSha256: harness.digest("hex"), lockfileSha256, filesystemType: fs.type,
     availableDiskBytesAtStart: fs.bavail * fs.bsize, dataRoot: selected.dataRoot ?? tmpdir(), temporaryRoot: root,
-    gc: { GOGC: process.env.GOGC ?? "Go default", GOMEMLIMIT: process.env.GOMEMLIMIT ?? "Go default" },
     transport: "loopback HTTP; SigV4; AWS SDK; no automatic retries; keep-alive", argv: process.argv.slice(2) };
 }
