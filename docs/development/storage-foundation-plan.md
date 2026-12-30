@@ -6,7 +6,7 @@ The [planning index](planning-index.md) records document dispositions, not anoth
 Older plans retain design rationale, anchors and dated receipts; their checklists,
 assignments and “next” instructions no longer schedule work.
 
-**M41–M43 passed locally. W21 remains open.**
+**M44 is in progress. M41–M43 passed locally. W21 remains open.**
 Follow the [post-RC6 actions](#post-rc6-actions) on `post-rc6/zero-go`.
 They set the order for this branch. The earlier RC5 repair assignments and
 Y8 measurements below are historical context. W21 remains the adoption track.
@@ -410,6 +410,7 @@ Performance and release qualification remain separate.
 | M41 | Cache + clients · W04/W16/W19 | **Verified locally.** [Verify selected objects offline](#m41-verify-selected-objects-offline), including partial availability under pressure. |
 | M42 | Embedding + sync · W04/W19 | **Verified locally.** [Synchronize from an embedded Blood application](#m42-synchronize-from-an-embedded-blood-application) with caller-controlled connections. |
 | M43 | Retention + recovery · W03/W04/W16 | **Verified locally.** [Retain and recover selected data](#m43-retain-and-recover-selected-data) under a storage limit. |
+| M44 | Compatibility · W19/W20 | **In progress.** [Carry the HTTP 507 correction locally](#m44-carry-the-http-507-correction-locally) for opt-in builds. |
 
 The engineering manager accepts each milestone against the exact commit and
 records the test inputs, expected and actual outcomes, failures and reviewer.
@@ -971,6 +972,34 @@ job stopped before compilation because the queued snapshot differed
 from the requested tree (`@blob:m43-linux-native`). The passing native
 job used a detached checkout and verified the exact tree before build.
 
+#### M44: carry the HTTP 507 correction locally
+
+[Blood #12981](https://github.com/anomalyco/blood/issues/12981) tracks
+the empty reason phrase. With automatic `Expect: 100-continue`, botocore
+can report a closed connection when the server has already refused an
+empty PUT at quota. The [original comparison](https://github.com/chester-hill-solutions/stow-s3/issues/239#issuecomment-8197397036)
+isolated the phrase. Preserve the refusal and the client's normal request.
+
+**Decision.** Carry the two 507 mappings as a local patch against the
+locked Blood 0.0.26 HTTP source. Build a separate opt-in executable.
+Keep the patch and its upstream identity under version control. Stage
+private inputs, verify the original and patched content, and stop on
+drift or an already applied fix. Keep the shared toolchain, dependency
+cache, default build and release inputs intact. No maintained fork or
+change to the frozen artifacts is required.
+
+**Acceptance.** Compare the ordinary and patched builds with the
+[existing probe](../../conformance/native/empty_put.py). Require one
+SDK-generated empty PUT per attempt on both ordinary and workspace
+listeners. Check success with room, a typed `507 InsufficientStorage`
+at quota, absence of the refused key and immediate replacement and
+readback on the same client. Check that failed patch preparation cannot
+silently produce an unpatched success. Record platform and artifact
+identities. Exercise the original path again without the opt-in.
+
+Remove the patch when a supported pin passes the same tests unmodified.
+Until then, local use and release qualification remain separate decisions.
+
 #### Independent decisions
 
 - **Capacity · W16.** The [RC6 results](https://github.com/chester-hill-solutions/stow-s3/issues/235#issuecomment-8205340552)
@@ -1379,6 +1408,7 @@ own repo; optional public Stow integration does not make Stow its execution owne
 ## 7. Handover items for engineering, enumerated
 
 1. [M43](#m43-retain-and-recover-selected-data) passed local engineering checks.
+   [M44](#m44-carry-the-http-507-correction-locally) is active.
    For subsequent work, attach the failing input or characterization, control,
    result, reviewer and stop decision. Use disposable copies.
    Back out isolated changes on regression; keep the evidence. Restore only a
