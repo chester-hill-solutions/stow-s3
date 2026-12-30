@@ -7,8 +7,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
 // Exercise both explicit SigV4 payload hashes and the unsigned-payload path.
@@ -57,4 +61,55 @@ func TestBloodSignedPublication(t *testing.T) {
 	fields, _ = startTestBlood(t, nil, args...)
 	_, got := bloodSignedRequest(t, fields, bloodS3Request{method: "GET", path: "/bucket/key"})
 	bloodCheck(t, got == original, "reopened wrong bytes")
+}
+
+func TestBloodPartDigestAcrossCompetingCompletions(t *testing.T) {
+	fields, _ := startTestBlood(t, nil, "serve", "--port=0", "--data-dir", t.TempDir(), "--max-bytes", "32")
+	client := s3TestClient(fields["endpoint"], fields["access_key"], fields["secret_key"])
+	ctx := t.Context()
+	bloodClientCreateBucket(t, ctx, client, "bucket")
+	start := func() string {
+		u, err := client.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: aws.String("bucket"), Key: aws.String("object")})
+		bloodMust(t, err, "start upload")
+		return "/bucket/object?uploadId=" + *u.UploadId
+	}
+	first, second := start(), start()
+	upload := func(path, number, body, digest string, want int) string {
+		t.Helper()
+		req := bloodS3Request{method: "PUT", path: path + "&partNumber=" + number, body: body, headers: map[string]string{"Content-MD5": digest}}
+		resp, raw := migrationRequest(t, fields, req, want)
+		if want != 200 {
+			return raw
+		}
+		return "<Part><PartNumber>" + number + "</PartNumber><ETag>" + resp.Header.Get("ETag") + "</ETag></Part>"
+	}
+	const hello = "XUFAKrxLKna5cZ2REBfFkg=="
+	const empty = "1B2M2Y8AsgTpgAmY7PhCfg=="
+	two := upload(first, "2", "", empty, 200)
+	one := upload(first, "1", "hello", hello, 200)
+	upload(second, "1", "", empty, 200)
+	migrationRequest(t, fields, bloodS3Request{method: "DELETE", path: second}, 204)
+	upload(second, "1", "wrong", empty, 404)
+	upload(first, "1", strings.Repeat("x", 33), empty, 507)
+	bloodCheck(t, strings.Contains(upload(first, "0", "wrong", empty, 400), "InvalidArgument"), "invalid part must precede MD5")
+	complete := func(parts string) bloodS3Request {
+		return bloodS3Request{method: "POST", path: first, body: "<CompleteMultipartUpload>" + parts + "</CompleteMultipartUpload>"}
+	}
+	migrationRequest(t, fields, complete(two+one), 400)
+	// Both finishers select only part one. The losing request must see a retired upload.
+	gate := make(chan struct{})
+	var wg sync.WaitGroup
+	var results [2]int
+	for i := range results {
+		wg.Go(func() {
+			<-gate
+			resp, _ := bloodSignedRequest(t, fields, complete(one))
+			results[i] = resp.StatusCode
+		})
+	}
+	close(gate)
+	wg.Wait()
+	bloodCheck(t, results == [2]int{200, 404} || results == [2]int{404, 200}, "completion statuses %v", results)
+	_, got := migrationRequest(t, fields, bloodS3Request{method: "GET", path: "/bucket/object"}, 200)
+	bloodCheck(t, got == "hello", "wrong completed part: %q", got)
 }
