@@ -147,3 +147,161 @@ object. Opening `abcd` while previewing `abc` failed the path assertion.
 After restoration, `blood test --offline -k "mcp preview opens"` passed
 from `blood/`. This resolves the test failure. The TLS and release
 decisions remain unchanged.
+
+## M47: TLS migration qualification
+
+**Keep 0.0.26 pinned.** The disposable 0.0.28 adaptation using
+`tls.Unaudited` matched 0.0.26 on the loopback checks below.
+Both upstream `pkg/tls` READMEs call the pure Blood provider
+early pre-alpha, unaudited and unsuitable for production. This comparison
+covers functional compatibility only. Adoption and release remain separate.
+
+### Reproduce the comparison
+
+Start at `b7bd7ff0561d6352ab6b3810c2c9849ca09bdee8`, tree
+`245d9c1a63d4fda782c8477a0b0b159a4065a31d`. Run `scripts/export-native.sh`
+twice to fresh destinations. Use the isolation and archive checks in
+[Inputs](#inputs). The pinned lock selects Blood
+`5e39bf1df33b6f948a10ad29dc8060682bf0233d`; the candidate selects
+`c3b7430d145ebedb7248e0b92a86780d14c8c211`. The full native export trees
+before builds (`git init`, `git add -f .`, `git write-tree`) are:
+
+- 0.0.26: `79f882ee7fcecfce94ad44bdf02751c5839d99fb`.
+- 0.0.28: `7255ab9a15a12ceead81027f65c79ac72a2753e3`.
+
+Flypast ran on Darwin arm64 (`#26b18274` and `#43475fb3`); testbox
+`job-ird3uu2f` ran on Linux x86-64 (`#9278c48e` and `#de7e0ab5`).
+Both hosts produced the same export trees. The pinned Darwin compiler
+SHA-256 was `24396022cdd65d8bbf61c8f4d4e3e091847107a4add767a15f679929cf5aef7b`;
+the pinned Linux archive SHA-256 was
+`48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6`.
+The 0.0.26 lock SHA-256 was
+`8b43814d2eac1aa468d63501e1d800d150beb9664348bf01566ad042a6b827fc`.
+
+Leave the first export unchanged. In the second, repeat the two
+[source-qualified grants and lock](#reproduce-the-blockers) and the
+[M45 helper digest changes](#scope-of-the-disposable-tls-and-http-checks).
+Change 0.0.26 to 0.0.28 in Pantry's workspace, Fieldbook's package and
+both example runners' version checks. Copy the app's `tls` dependency
+as the first entry in Fieldbook's `deps`. This makes the already locked
+package directly visible. The remaining changes are:
+
+1. Insert `tls.Unaudited` immediately before `http.DnsLookup` in the
+   app and online Fieldbook providers. Retain `ClientFetch` settings.
+2. In `http_server.blood`, replace `tls.TlsServer.from_config` with
+   `tls.Tls.open_server`, change `tls.TlsServer` types to `tls.Server`
+   and add `tls.Tls` to the loader and `TlsShards` requirements.
+   Preserve configuration errors; map other open failures to
+   `TLS provider unavailable`.
+3. In `serve_native`, wrap validation through `serve_shards` in one
+   `provide { tls.Unaudited }` scope. Replace validation and pool-failure
+   closes with `tls.Tls.close_server(move validated)` and
+   `tls.Tls.close_server(move tls_server)` respectively. Retain the move
+   into `run_tls` on success.
+
+### Ownership from source
+
+In `pkg/tls/service.blood` the provider that issues a server handle
+owns its slot. `accept` borrows the handle and returns an independent
+connection. `unaudited.blood` removes the matching slot and releases
+the shared configuration on close. A different scope can abandon a
+foreign handle without releasing its slot. Keep each handle in its
+issuing scope, including across shard tasks.
+
+Both versions validate and close before binding, then reload per shard.
+A failed reload closes the bound listener. Pool failure closes both
+server and listener. After handoff, `pkg/http/server/server.blood`'s
+`bound_server_tls_loop` defers listener and transport cleanup before
+entering the session. `tls_transport.blood` drops peers and closes the
+server (`server.close()` on 0.0.26, provider close on 0.0.28). Stow
+closes and joins the pool. Client failure and shutdown paths in
+`pkg/tls/io/stream.blood` own the wire and, on 0.0.28, consume connection
+handles through `close` or `close_notify`.
+
+### Loopback observations
+
+The local qualification board holds the exact export diff
+(`m47-adaptation`, SHA-256
+`dd79cb11e899a29e3105b67607dfb538f8e98addf25baaceaa1ab730f359b555`).
+Applying it to the pinned index reproduced the candidate tree above.
+For the test copies, use the `instrument`, `probes`, `pool` and `fault`
+blocks in `m47-linux-recipe` (SHA-256
+`e3be7a7ba5c952b0f4b7e5909f4764bfc348d52fe6f2e93bbeaf12f3dff3c685`).
+With `p` the private parent of `v26`, `v28`, `probe26`, `probe28` and
+the pinned Python `env`, the loopback invocation is:
+
+```sh
+board blob get m47-tls-py --out "$p/tls.py"
+echo "d598cac27395a04fd2113270357216443e6a4605ed86e2a723c4174a5beac153  $p/tls.py" | shasum -a 256 -c -
+"$p/env/bin/python" -EsB -u "$p/tls.py" "$p"
+```
+
+The board artifacts are local reproduction aids. The repository
+contains the procedure and hashes only.
+
+Generate fresh one-day P-256 test roots and leaves with OpenSSL inside
+each isolated run. Use a trusted `localhost` leaf, a trusted
+`wrong.invalid` leaf and a `localhost` leaf from the other issuer.
+Keep all sockets on loopback. Both platforms gave the following results
+in diagnostic copies separate from the export trees and SDK controls:
+
+- In a test copy of each client, supply `std.sys.TlsRoots.system_roots`
+  from the local root PEM via `.Pem`. Fieldbook's example normally
+  accepts only HTTP loopback; change its fixture prefix to
+  `https://localhost:`. This exercises real `ClientFetch` with controlled
+  trust. This leaves system root discovery untested. The unchanged
+  Fieldbook example still rejects HTTPS.
+- A Python TLS 1.3 origin saw two Stow run-through GETs and one
+  Fieldbook fill. Each request carried the expected signing prefix.
+  All three returned exactly `map` (200). Fieldbook read it offline.
+  With either bad leaf the clients attempted TLS, returned 502 and
+  sent no HTTP request. Fieldbook's offline read then returned 404.
+  The origin checks the header prefix; signed conformance runs separately.
+- Serve memory storage with two HTTPS shards. An incomplete flag pair,
+  missing certificate or mismatched key failed before readiness. A
+  Python peer rejected the other trust root and the IP address against
+  the DNS-only leaf. The server refused unknown SNI separately.
+  The default boto3 checksum path elicited the existing streaming
+  SigV4 refusal. With `request_checksum_calculation="when_required"`
+  and payload signing, a fixed-length PUT succeeded. Four signed GETs
+  in separate sessions returned exactly `00 74 65 73 74 ff 62 79 74 65 73`.
+  SIGINT returned zero and a new socket could bind and listen on the port.
+- In a 0.0.28 test-only forwarding layer, record successful opens and
+  returned closes around the real server provider. The trace was
+  open/close for validation, two shard opens, then two closes. Forcing
+  the single shard's pool result to `None` produced two open/close pairs
+  and exit 1. **Stow announced readiness before the worker failed.**
+  The signal confirms listener binding only. Counts show calls; they
+  do not measure slot reclamation or prove handle identity. No provider
+  outage, shard reload failure or mid-session reactor error was forced.
+
+### Build and SDK evidence
+
+In each clean export, use the matching `BLOOD`, `BLOOD_OFFLINE=1` and
+separate invocations of `make build`, `make lint`, `make test` and
+`make test-conformance`. Run the Pantry and Fieldbook `check.sh`
+scripts separately. Both versions on each platform passed build, lint
+(with advice), 292/292 Blood tests, 95 native controls, signed
+conformance, 14 ABI fixtures, Pantry (85 core tests) and Fieldbook
+retention. On Darwin, rebuilding both `make build` binaries gave
+matching hashes and the server loopback results above without the
+diagnostic layers. Occupying the port before launch also caused both
+probe binaries to exit before readiness; the candidate recorded just
+the validation open and close.
+
+Run the unchanged `empty_put.py` identified above with the pinned
+Python requirements against `bin/stow-s3`, then the output of
+`make build-local-http507` in the same export. Both stock versions
+raised `ConnectionClosedError` on overflow for plain and workspace
+listeners and left the refused key absent. Both guarded builds returned
+typed 507 on each listener, passed immediate replacement and readback,
+and left the refused key absent. The three helper tests, three SDK
+controls and independent `parity.shipment_check` passed. These are
+separate HTTP checks. Full conformance used upstream HTTP.
+
+| Platform and Blood | Upstream HTTP SHA-256 | Guarded HTTP SHA-256 |
+| --- | --- | --- |
+| Darwin arm64 0.0.26 | `aee59c59249d6df1ec78ebfaa608ff6b9a417e0587ef7e6867f6fcec1463bdd7` | `99c7af63b09adf9b476e9117246cf99f8c60f6e528cb4b6178c708d32a0016ca` |
+| Darwin arm64 0.0.28 | `6d91224aaba358a2459166b0087a8719ededcc2ca03232fc8e7fe466255620d8` | `baf16f9b41e774c7dd83e8573c07f7473c93ffa149789c9bcef34fbc538b8c16` |
+| Linux x86-64 0.0.26 | `9d299d57c2274d34adf97b5567fccb19a300e3eb133642d241881c894fda9223` | `5d2b9214b1b35f306e493a837183118d864575134242c0efb867dc096378ccb1` |
+| Linux x86-64 0.0.28 | `144a78fa172c9159dae6cab727fda8e22fbc985db1e9dad83b87a5729ee903ef` | `fdb7856c9ce149f7a46aab0f2e36cc556858ee95b5743f652dbcbbc255f043b0` |
