@@ -10,6 +10,7 @@ priv struct Budget {
     bucket: str,
     count: u64,
     bytes: u64,
+    entries: Vec<Selection> = [],
 }
 
 priv fn budget_for(args: Vec<str>) -> Option<Budget> {
@@ -29,58 +30,76 @@ priv fn refusal(code: str) -> stow_blood.StoreError {
     stow_blood.StoreError { code: code.clone(), message: code.clone() }
 }
 
-priv fn expected(key: str) -> Result<(u64, str), stow_blood.StoreError> {
-    match key {
-        "map.bin" => .Ok((3, "YL6YYXUPrL+th1glSi92wM/njVRFmjvBh9SbFAH82Og=")),
-        "legend.bin" => .Ok((6, "uikpe2xPhIbLP5L1/wn5PKXhbOsZjZteFZqgykf5QDM=")),
-        _ => .Err(refusal("UnknownSelection")),
+priv fn expected(profile: Budget, key: str) -> Result<Selection, stow_blood.StoreError> {
+    if !profile.entries.is_empty() {
+        for item in profile.entries { if item.key == key { return .Ok(item.clone()) } }
+        return .Err(refusal("UnknownSelection"))
     }
+    let (size, digest) = match key {
+        "map.bin" => (3u64, "YL6YYXUPrL+th1glSi92wM/njVRFmjvBh9SbFAH82Og="),
+        "legend.bin" => (6u64, "uikpe2xPhIbLP5L1/wn5PKXhbOsZjZteFZqgykf5QDM="),
+        _ => return .Err(refusal("UnknownSelection")),
+    }
+    .Ok(Selection { key: key.clone(), size, sha256: move digest, content_type: TYPE,
+        metadata: [stow_blood.MetaPair { key: "edition", value: "atlas-1" }], source: "cache" })
+}
+
+priv fn matches_metadata(item: Selection, pairs: Vec<stow_blood.MetaPair>) -> bool {
+    if pairs.len() != item.metadata.len() { return false }
+    for wanted in item.metadata {
+        let found = for pair in pairs {
+            if pair.key == wanted.key && pair.value == wanted.value { break true }
+        } else { false }
+        if !found { return false }
+    }
+    true
 }
 
 priv fn verified(store: stow_blood.Store, budget: Budget, meta: stow_blood.ObjectMeta) -> Result<Vec<u8>, stow_blood.StoreError> needs { std.sys.Fs } {
-    let (size, digest) = expected(meta.key)?
-    if meta.bucket != budget.bucket || meta.version_id == "" || meta.size != size || meta.content_type != TYPE ||
-        meta.metadata.len() != 1 || meta.metadata[0].key != "edition" || meta.metadata[0].value != "atlas-1" ||
-        meta.checksum_algorithm != "SHA256" || meta.checksum_value != digest { return .Err(refusal("Unverified")) }
-    let bytes = store.verified_window(budget.bucket, meta.key, 0, size)?
-    if bytes.len() != size { return .Err(refusal("Unverified")) }
-    let _ = stow_blood.resolve_put_checksum(false, "SHA256", digest, bytes)?
+    let item = expected(budget, meta.key)?
+    if meta.bucket != budget.bucket || meta.version_id == "" || meta.size != item.size || meta.content_type != item.content_type ||
+        !matches_metadata(item, meta.metadata) || meta.checksum_algorithm != "SHA256" ||
+        meta.checksum_value != item.sha256 { return .Err(refusal("Unverified")) }
+    let bytes = store.verified_window(budget.bucket, meta.key, 0, item.size)?
+    if bytes.len() != item.size { return .Err(refusal("Unverified")) }
+    let _ = stow_blood.resolve_put_checksum(false, "SHA256", item.sha256, bytes)?
     .Ok(move bytes)
 }
 
-priv fn verified_cache(key: str, response: http.Response) -> Result<Vec<u8>, stow_blood.StoreError> {
-    let (size, digest) = expected(key)?
-    if response.status != 200 || response.content_type != TYPE { return .Err(refusal("Unverified")) }
+priv fn verified_cache(budget: Budget, key: str, response: http.Response) -> Result<Vec<u8>, stow_blood.StoreError> {
+    let item = expected(budget, key)?
+    if response.status != 200 || response.content_type != item.content_type { return .Err(refusal("Unverified")) }
     let .Bytes(data) = response.body else { return .Err(refusal("Unverified")) }
-    if data.len() > MAX_FIXTURE { return .Err(refusal("Full")) }
-    let metadata = false
+    if data.len() > (if budget.entries.is_empty() { MAX_FIXTURE } else { 4096u64 }) { return .Err(refusal("Full")) }
+    let pairs: Vec<stow_blood.MetaPair> = []
     let checksum = false
     for line in response.headers.lines() {
         let name = std.text.lower(line)
         if name.starts_with("x-stow-revision:") || name.starts_with("content-range:") { return .Err(refusal("Unverified")) }
         if name.starts_with("x-amz-meta-") {
-            if metadata || line.trim() != "x-amz-meta-edition: atlas-1" { return .Err(refusal("Unverified")) }
-            metadata = true
+            let colon = line.find(":") ?? return .Err(refusal("Unverified"))
+            if colon <= 11 || pairs.len() >= item.metadata.len() { return .Err(refusal("Unverified")) }
+            pairs.push(stow_blood.MetaPair { key: line[11..colon].clone(), value: line[colon + 1..].trim().clone() })
         }
         if name.starts_with("x-amz-checksum-") {
-            if checksum || line.trim() != "x-amz-checksum-sha256: ${digest}" { return .Err(refusal("Unverified")) }
+            if checksum || line.trim() != "x-amz-checksum-sha256: ${item.sha256}" { return .Err(refusal("Unverified")) }
             checksum = true
         }
     }
-    if !metadata || !checksum || data.len() != size { return .Err(refusal("Unverified")) }
-    let _ = stow_blood.resolve_put_checksum(false, "SHA256", digest, data)?
+    if !matches_metadata(item, pairs) || !checksum || data.len() != item.size { return .Err(refusal("Unverified")) }
+    let _ = stow_blood.resolve_put_checksum(false, "SHA256", item.sha256, data)?
     .Ok(data.clone())
 }
 
 priv fn keep(mut store: stow_blood.Store, budget: Budget, key: str, id: str, response: http.Response) -> Result<str, stow_blood.StoreError>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let data = verified_cache(key, response)?
-    let (size, digest) = expected(key)?
+    let data = verified_cache(budget, key, response)?
+    let item = expected(budget, key)?
     let opts = stow_blood.PutOptions.default()
-    opts.content_type = TYPE
-    opts.metadata = [stow_blood.MetaPair { key: "edition", value: "atlas-1" }]
+    opts.content_type = item.content_type.clone()
+    opts.metadata = item.metadata.clone()
     opts.checksum_algorithm = "SHA256"
-    opts.checksum_value = digest.clone()
+    opts.checksum_value = item.sha256.clone()
     opts.guard_present = true
     opts.guard_absent = true
     opts.request_key = id.clone()
@@ -88,7 +107,7 @@ priv fn keep(mut store: stow_blood.Store, budget: Budget, key: str, id: str, res
     let prior = store.replay_save_request(budget.bucket, key, data, opts)?
     if prior.error_code != "" { return .Err(refusal(prior.error_code)) }
     if !prior.found {
-        if store.over_quota(stow_blood.quota_target(budget.bucket, key, .Some(size)), budget.bytes, budget.count)? {
+        if store.over_quota(stow_blood.quota_target(budget.bucket, key, .Some(item.size)), budget.bytes, budget.count)? {
             return .Err(refusal("Full"))
         }
         let _ = store.put_object(budget.bucket, key, data, opts)?
@@ -146,56 +165,63 @@ priv fn inventory(store: stow_blood.Store, budget: Budget) -> Result<Vec<stow_bl
     .Ok(move page.objects)
 }
 
-priv fn retained(args: Vec<str>, budget: Budget, response: http.Response) -> Result<str, stow_blood.StoreError>
+priv fn retained(args: Vec<str>, budget: Budget, response: http.Response) -> Result<Vec<u8>, stow_blood.StoreError>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let catalog = args.len() == 6
+    let custom = !budget.entries.is_empty()
+    let catalog = !custom && args.len() == 6
     if catalog && args[4] == "cache" {
-        return labeled("cache", verified_cache(args[5], response)?)
+        return .Ok(std.bytes.of_str(labeled("cache", verified_cache(budget, args[5], response)?)?))
     }
     let path = "${args[0]}/kept"
-    let initializing = args.len() == 2 && args[1] == "init"
+    let action = if custom { args[3].clone() } else if args.len() == 5 { "capture" } else { args[1].clone() }
+    let initializing = action == "init" && (custom || args.len() == 2)
     let lock = if initializing || budget.bucket == "bucket" { lock_private(path)? }
         else { provide { CatalogFiles } { lock_private(path) }? }
     defer stow_blood.unlock_dir(lock)
     if initializing {
         if stow_blood.store_entry_exists("${path}/state.json")? { return .Err(refusal("AlreadyInitialized")) }
+        if custom {
+            // Under ownership only the lock may exist; never adopt orphaned state.
+            let entries = std.sys.Fs.list_lossless(path) ?? return .Err(refusal("MissingState"))
+            if !entries.invalid.is_empty() || entries.entries.len() != 1 || entries.entries[0].name != ".stow.lock" { return .Err(refusal("NotEmpty")) }
+        }
         let empty = stow_blood.Store.open_filesystem(path)?
         empty.create_bucket(budget.bucket)?
-        return .Ok("ready\n")
+        return .Ok(std.bytes.of_str("ready\n"))
     }
     let store = open_private(path, budget)?
-    let action = args[1]
     if catalog {
-        return labeled("retained", verified_private(store, budget, args[5])?)
+        return .Ok(std.bytes.of_str(labeled("retained", verified_private(store, budget, args[5])?)?))
     }
-    if args.len() == 5 || action == "inspect" || action == "release" {
+    if action == "capture" || action == "inspect" || action == "release" {
         // Do not mutate a set with an unverified sibling.
         let objects = inventory(store, budget)?
-        if args.len() == 5 {
-            let key = if args[3] == "keep-map" { "map.bin" } else { "legend.bin" }
-            return keep(mut store, budget, key, args[4], response)
+        if action == "capture" {
+            let key = if custom { args[4].clone() } else if args[3] == "keep-map" { "map.bin" } else { "legend.bin" }
+            return .Ok(std.bytes.of_str(keep(mut store, budget, key, if custom { args[5] } else { args[4] }, response)?))
         }
-        if args.len() == 2 && action == "inspect" {
-            if budget.bucket != "bucket" { return .Ok("${std.json.encode(objects)}\n") }
-            if objects.is_empty() { return .Ok("empty\n") }
-            return .Ok("${std.json.encode(objects[0])}\n")
+        if (custom || args.len() == 2) && action == "inspect" {
+            if budget.bucket != "bucket" { return .Ok(std.bytes.of_str("${std.json.encode(objects)}\n")) }
+            if objects.is_empty() { return .Ok(std.bytes.of_str("empty\n")) }
+            return .Ok(std.bytes.of_str("${std.json.encode(objects[0])}\n"))
         }
     }
-    if args.len() != 4 { return .Err(refusal("Usage")) }
-    if action == "resolve" { return resolve(store, budget, args[2], args[3]) }
-    let meta = store.head_object(budget.bucket, args[2])?
-    if args[3] != meta.version_id { return .Err(refusal("Stale")) }
+    if !custom && args.len() != 4 { return .Err(refusal("Usage")) }
+    let at: u64 = if custom { 4 } else { 2 }
+    if action == "resolve" { return .Ok(std.bytes.of_str(resolve(store, budget, args[at], args[at + 1])?)) }
+    let meta = store.head_object(budget.bucket, args[at])?
+    if args[at + 1] != meta.version_id { return .Err(refusal("Stale")) }
     let bytes = verified(store, budget, meta)?
-    if action == "read" { return .Ok(std.text.from_utf8(bytes) ?? return .Err(refusal("Unverified"))) }
+    if action == "read" { return .Ok(move bytes) }
     if action != "release" { return .Err(refusal("Usage")) }
     // No public conditional delete. Hold the same exclusive lock through deletion.
     store.delete_object(budget.bucket, meta.key)?
-    .Ok("released\n")
+    .Ok(std.bytes.of_str("released\n"))
 }
 
 priv fn report_kept(args: Vec<str>, budget: Budget, response: http.Response) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     match retained(args, budget, response) {
         .Err(e) => { std.sys.Stdio.eprintln(e.code); 1 },
-        .Ok(text) => { std.sys.Stdio.write_out(std.bytes.of_str(text)) ?? return 13; 0 },
+        .Ok(text) => { std.sys.Stdio.write_out(text) ?? return 13; 0 },
     }
 }

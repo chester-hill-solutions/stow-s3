@@ -2,7 +2,7 @@ namespace fieldbook;
 
 priv const ID: str = "0123456789abcdef0123456789abcdef"
 
-priv fn request(action: str, revision: str, destination: str, operation: Option<str> = .None) -> Option<http.Request> needs { std.sys.Clock } {
+priv fn request(action: str, revision: str, destination: str, operation: Option<str> = .None, object: Option<str> = .None) -> Option<http.Request> needs { std.sys.Clock } {
     let id = operation.clone().unwrap_or(ID.clone())
     let cfg = stow_blood.UpstreamConfig.disabled()
     cfg.endpoint = "https://localhost"
@@ -12,7 +12,8 @@ priv fn request(action: str, revision: str, destination: str, operation: Option<
     let method = http.Method.Get
     let key = "draft"
     let body = ""
-    if action == "too-large" {
+    if object is .Some(name) { key = name.clone() }
+    else if action == "too-large" {
         method = .Put
         for _ in 0..65 { body.push("X") }
     } else if action == "save-B" || action == "save-C" {
@@ -121,8 +122,8 @@ priv fn report(move items: Vec<Item>, code: u8) -> u8 needs { std.sys.Stdio } {
     code
 }
 
-priv fn read_action(key: str) -> str {
-    if key == "map.bin" { "read-map" } else { "read-legend" }
+priv fn object_get(key: str) -> Option<http.Request> needs { std.sys.Clock } {
+    request("get", "", "", .None, .Some(key.clone()))
 }
 
 priv fn open_pair(data: str, cache: str, upstream: stow_blood.UpstreamConfig, selected: str, protected: bool, offline: bool, count: u64)
@@ -135,9 +136,9 @@ priv fn open_pair(data: str, cache: str, upstream: stow_blood.UpstreamConfig, se
         let .Err(missing) = store.head_object("bucket", selected) else { return .Err(5) }
         if missing.code != "ObjectNotFound" { return .Err(5) }
     }
-    if protected {
+    if protected || (count == 2 && ready(cache)) {
         // Runtime open reconciles its limits. Refuse excess before it can evict.
-        let .Ok(existing) = stow_blood.Store.open_filesystem(cache) else { return .Err(7) }
+        let .Ok(existing) = provide { CatalogFiles } { stow_blood.Store.open_filesystem(cache) } else { return .Err(7) }
         let .Ok(false) = existing.over_quota(stow_blood.new_quota_usage(), 4096, count) else { return .Err(7) }
     }
     let .Ok(rt) = stow_blood.RunthroughRuntime.open(upstream, cache, 4096, count, 0, offline, false) else { return .Err(7) }
@@ -149,8 +150,11 @@ priv fn directory_lock(path: str, existing: bool) -> i32 needs { std.sys.Fs } {
     else { stow_blood.lock_dir(path) }
 }
 
-priv fn run(args: Vec<str>, budget: Budget, offline: bool, mut items: Vec<Item>, mut result: SyncReport) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, http.Client } {
+priv fn run(args: Vec<str>, profile: Budget, offline: bool, mut items: Vec<Item>, mut result: SyncReport) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, http.Client } {
+    let budget = profile.clone()
+    let custom = !budget.entries.is_empty()
     let action = args[3]
+    let filling = custom && action == "fixture-fill"
     let upstream = stow_blood.UpstreamConfig.disabled()
     upstream.endpoint = args[1].clone()
     upstream.access_key = if action == "changed" { "different" } else { "origin" }
@@ -168,14 +172,14 @@ priv fn run(args: Vec<str>, budget: Budget, offline: bool, mut items: Vec<Item>,
     // One operation at a time. Budget for a full cold GET before dispatch.
     if http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES > 8_388_608 { return 2 }
     let catalog = action == "catalog"
-    let capturing = budget.bucket != "bucket" && (action == "keep-map" || action == "keep-legend")
+    let capturing = (custom && action == "capture") || (budget.bucket != "bucket" && (action == "keep-map" || action == "keep-legend"))
     let recovering = action == "recover-read" || action == "recover-send"
     let syncing = action == "sync" || recovering
-    let protected = syncing || catalog || capturing || action == "readiness"
+    let protected = custom || syncing || catalog || capturing || action == "readiness"
     let checking = action == "readiness"
-    if checking && (args.len() != 6 || source_at(args, 4) == "invalid" || source_at(args, 5) == "invalid") { return 2 }
-    if catalog && (args.len() != 6 || source_at(args, 4) == "invalid" || expected(args[5]).is_err()) { return 2 }
-    if args.len() == 5 && !lower_hex(args[4], 32) { return 2 }
+    if checking && !custom && (args.len() != 6 || source_at(args, 4) == "invalid" || source_at(args, 5) == "invalid") { return 2 }
+    if catalog && (args.len() != 6 || source_at(args, 4) == "invalid" || expected(budget, args[5]).is_err()) { return 2 }
+    if !custom && args.len() == 5 && !lower_hex(args[4], 32) { return 2 }
     let revision = if args.len() == 5 { args[4].clone() } else { "" }
     if syncing {
         if recovering {
@@ -188,9 +192,11 @@ priv fn run(args: Vec<str>, budget: Budget, offline: bool, mut items: Vec<Item>,
         result.id = args[7].clone()
         result.destination = digest.clone()
     }
-    let op = if !catalog { action.clone() } else { read_action(args[5]) }
-    let pending = if checking || syncing { Option.None<http.Request> } else { request(op, revision, args[2]) }
-    if !checking && !syncing && pending is .None { return 9 }
+    let pending = if checking || syncing || (custom && !capturing && !filling) { Option.None<http.Request> }
+        else if custom { object_get(args[4]) }
+        else if catalog { object_get(args[5]) }
+        else { request(action, revision, args[2]) }
+    if !custom && !checking && !syncing && pending is .None { return 9 }
     let data = "${args[0]}/data"
     let cache = "${args[0]}/cache"
     let fd = directory_lock(data, protected)
@@ -200,16 +206,19 @@ priv fn run(args: Vec<str>, budget: Budget, offline: bool, mut items: Vec<Item>,
     if cache_fd < 0 { return 4 }
     defer stow_blood.unlock_dir(cache_fd)
     let private_path = "${args[0]}/kept"
-    let need_private = checking && (args[4] == "retained" || args[5] == "retained")
+    let need_private = false
+    for item in items { if item.source == "retained" { need_private = true } }
+    if custom && (need_private || (!checking && !filling)) && !bind_profile(mut budget, args[0], digest) { return 6 }
     let private_lock = if need_private {
         let .Ok(lock) = lock_private(private_path) else { return 6 }
         lock
     } else { -1i32 }
     defer stow_blood.unlock_dir(private_lock)
-    let selected = if capturing { if action == "keep-map" { "map.bin" } else { "legend.bin" } }
+    let selected = if custom && args.len() >= 5 { args[4].clone() }
+        else if capturing { if action == "keep-map" { "map.bin" } else { "legend.bin" } }
         else if catalog { args[5].clone() } else { "" }
     let opened = if protected {
-        provide { CatalogFiles } { open_pair(data, cache, upstream, selected, true, true, 2) }
+        provide { CatalogFiles } { open_pair(data, cache, upstream, selected, true, !filling, if custom { 10 } else { 2 }) }
     } else {
         open_pair(data, cache, upstream, selected, false, offline, if action == "pressure" { 1 } else { 2 })
     }
@@ -218,7 +227,14 @@ priv fn run(args: Vec<str>, budget: Budget, offline: bool, mut items: Vec<Item>,
     if !rt.outbox.is_empty() { return 8 }
     if action != "changed" && rt.outbox_destination != "" && rt.outbox_destination != digest { return 8 }
     if protected && rt.outbox_destination != digest { return 8 }
-    if selected != "" && !observed(rt, selected) { return 8 }
+    if !filling && selected != "" && !observed(rt, selected) { return 8 }
+    if custom && !checking && !filling {
+        for item in budget.entries {
+            let .Err(missing) = store.head_object("bucket", item.key) else { return 5 }
+            if missing.code != "ObjectNotFound" || !observed(rt, item.key) { return 8 }
+        }
+        if !capturing { return report_kept(args, budget, http.Response.empty(400)) }
+    }
     if catalog {
         if args[4] == "retained" { return report_kept(args, budget, http.Response.empty(400)) }
     }
@@ -248,7 +264,7 @@ priv fn run(args: Vec<str>, budget: Budget, offline: bool, mut items: Vec<Item>,
             let .Ok(owner) = open_private(private_path, budget) else { return 6 }
             .Some(move owner)
         } else { .None }
-        // Both entries share one period of data, cache and (if selected) private ownership.
+        // All entries share one period of data, cache and (if selected) private ownership.
         for i in 0..items.len() {
             let key = items[i].key.clone()
             let local = state.with_mutex(|mut s: stow_blood.StoreState| -> str {
@@ -265,13 +281,13 @@ priv fn run(args: Vec<str>, budget: Budget, offline: bool, mut items: Vec<Item>,
                 items[i].outcome = if verified_private(owner, budget, key).is_err() { "unverified" } else { "verified" }
                 continue
             }
-            let .Some(get) = request(read_action(key), "", digest) else { return 9 }
+            let .Some(get) = object_get(key) else { return 9 }
             let reply = stow_blood.handle_stow_http(state, creds, config, runtime, mut get)
             items[i].outcome = if reply.status != 200 { "http_${reply.status}" }
-                else if verified_cache(key, reply).is_err() { "unverified" }
+                else if verified_cache(budget, key, reply).is_err() { "unverified" }
                 else { "verified" }
         }
-        if items.len() != 2 { return 2 }
+        if items.is_empty() { return 2 }
         for item in items { if item.outcome != "verified" { return 1 } }
         return 0
     }
@@ -279,7 +295,8 @@ priv fn run(args: Vec<str>, budget: Budget, offline: bool, mut items: Vec<Item>,
     let resp = if capturing {
         provide { CatalogFiles } { stow_blood.handle_stow_http(state, creds, config, runtime, mut req) }
     } else { stow_blood.handle_stow_http(state, creds, config, runtime, mut req) }
-    if catalog || action == "keep-map" || action == "keep-legend" {
+    if filling { return if verified_cache(budget, args[4], resp).is_ok() { 0 } else { 1 } }
+    if capturing || catalog || action == "keep-map" || action == "keep-legend" {
         return report_kept(args, budget, resp)
     }
     let rev = ""
@@ -306,6 +323,24 @@ priv fn run(args: Vec<str>, budget: Budget, offline: bool, mut items: Vec<Item>,
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let raw = std.os.args()
+        if !raw.is_empty() && raw[0] == "--collection" {
+            if raw.len() < 6 || raw.len() > 8 { return 2 }
+            let .Some(profile) = collection(raw[1]) else { return 2 }
+            let args = raw.slice(2, raw.len())
+            let fixture = false
+            if !collection_args(args, profile, fixture) { return 2 }
+            if args[3] == "fixture-fill" {
+                let items: Vec<Item> = []
+                let result = blank()
+                provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), std.tasks.PoolTasks } {
+                    let .Ok(item) = expected(profile, args[4]) else { return 2 }
+                    provide { FixtureLimit(item.size) } {
+                        return run(args, profile, false, mut items, mut result)
+                    }
+                }
+            }
+            return collection_main(args, profile)
+        }
         let .Some(budget) = budget_for(raw) else { return 2 }
         let args = if budget.bucket == "bucket" { move raw } else { raw.slice(3, raw.len()) }
         let checking = args.len() >= 4 && args[3] == "readiness"

@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import retention
 import sync_check
 import recovery_check
+import collection_check
 from budget import profiles
 
 
@@ -25,7 +26,9 @@ class Origin(BaseHTTPRequestHandler):
     def reply(self, code, data=b""):
         self.send_response(code)
         self.send_header("Content-Length", str(len(data)))
-        if code == 200 and self.path in ("/bucket/map.bin", "/bucket/legend.bin"):
+        if code == 200 and self.path in self.server.attributes:
+            collection_check.headers(self, data)
+        elif code == 200 and self.path in ("/bucket/map.bin", "/bucket/legend.bin"):
             retention.headers(self, data)
         else:
             self.send_header("Content-Type", "application/octet-stream")
@@ -77,6 +80,7 @@ def scenario(app, root, upstream, mode):
     route = ["stow-s3-v1", endpoint, "us-east-1", "bucket", "path", "origin"]
     dest = hashlib.sha256(json.dumps(route, separators=(",", ":")).encode()).hexdigest()
     draft = "/bucket/draft"
+    upstream.attributes = {}
     upstream.fault = mode
     upstream.loss = mode in ("loss", "competing")
     upstream.objects = {"/bucket/map.bin": b"map", "/bucket/legend.bin": b"legend", "/bucket/notes.bin": b"never"}
@@ -114,6 +118,8 @@ def scenario(app, root, upstream, mode):
                          code=1, working="unavailable", selected="working")
     c, _ = run("save-C")
     assert c != b and len(c) == 32
+    if mode in collection_check.MODES:
+        return collection_check.check(app, sys.argv[2], root, upstream, endpoint, dest, c, b, run, mode)
     if mode == "keep" or mode in profiles:
         return retention.check(app, root, upstream, endpoint, dest, run, b, c, mode)
     sync_check.check(app, root, upstream, endpoint, dest, c, b, "selected", "not_attempted")
@@ -186,7 +192,7 @@ with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), Origin) 
     worker = Thread(target=upstream.serve_forever)
     worker.start()
     try:
-        for mode in ("lost-select", "lost-send", "race", "competing", "ack", "conflict", "loss", "identities", "keep", *profiles, "type", "metadata", "missing", "checksum", "bytes", "oversized"):
+        for mode in (*collection_check.MODES, "lost-select", "lost-send", "race", "competing", "ack", "conflict", "loss", "identities", "keep", *profiles, "type", "metadata", "missing", "checksum", "bytes", "oversized"):
             scenario(Path(sys.argv[1]).resolve(), Path(tmp) / mode, upstream, mode)
     finally:
         upstream.shutdown()
