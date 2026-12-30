@@ -258,6 +258,13 @@ For a durable store use `Store.open_filesystem(dir)`; every mutating `Store`
 method persists automatically. For the HTTP surface, pass `store.shared()` and
 `Credentials` to the public `stow_blood.StowApp` layer.
 
+For a caller that also needs synchronization, [Fieldbook](../examples/fieldbook/main.blood)
+opens the store and cache together and calls `handle_stow_http` with
+signed requests in process. The application controls when a network
+client is available and when to allow one create-only publication. It
+runs without a local listener. See the [worked example](../docs/development/blood-offline-sync.md#m42--synchronize-from-an-embedded-blood-application)
+for the single-request limit, reply buffering and recovery restrictions.
+
 ## Run-through and prewarm
 
 For online use, build `stow-s3` with `make build`. The separate

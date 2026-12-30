@@ -763,6 +763,11 @@ uses ordinary signed GETs for the keys the application chooses. Before
 relying on them offline, reopen with `--offline` and check each complete
 response against the expected bytes and metadata. If the cache fits one
 object, two successful online reads can still leave only one available.
+
+[Fieldbook](docs/development/blood-offline-sync.md#m42--synchronize-from-an-embedded-blood-application)
+shows a Blood application fetching selected keys and publishing a saved
+revision without running a local server. It handles one signed request
+at a time and keeps subsequent edits local.
 <!-- repo-only:end -->
 ### Working with the network gone
 
