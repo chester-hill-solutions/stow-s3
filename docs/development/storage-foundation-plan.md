@@ -408,6 +408,8 @@ Performance and release qualification remain separate.
 | M39 | Storage + sync · W02–W04/W19/W20 | **Verified locally.** [Publish one selected offline revision](#m39-publish-one-selected-offline-revision) while later edits remain local. |
 | M40 | Storage + sync · W02/W04/W19/W20 | **Verified locally.** [Check one revision](#m40-check-one-revision-from-the-application) for local commit, offline readability and delivery. |
 | M41 | Cache + clients · W04/W16/W19 | [Verify selected objects offline](#m41-verify-selected-objects-offline), including partial availability under pressure. |
+| M42 | Embedding + sync · W04/W19 | **Next.** [Synchronize from an embedded Blood application](#m42-synchronize-from-an-embedded-blood-application) with caller-controlled connections. |
+| M43 | Retention + recovery · W03/W04/W16 | **Queued.** [Retain and recover selected data](#m43-retain-and-recover-selected-data) under a storage limit. |
 
 The engineering manager accepts each milestone against the exact commit and
 records the test inputs, expected and actual outcomes, failures and reviewer.
@@ -848,10 +850,43 @@ an executable recipe if the existing public calls suffice. Require a
 compatibility decision for any new interface. A successful check gives
 no reservation against subsequent eviction. Pinning remains separate.
 
-**Next proposal: M42, embedded synchronization.** Evaluate whether a
-Blood application can use the verified storage and delivery behavior
-directly, with caller-controlled lifetimes and no separate server.
-Keep this proposal separate from M41 acceptance.
+#### M42: synchronize from an embedded Blood application
+
+**Next after M41.** A standalone application owns its data and cache
+directories, chooses when to connect and never starts a local Stow
+listener or helper process. Use a synthetic upstream to observe each
+request. Exercise the public package from a separate consumer, as in
+[M36](post-rc6-zero-go.md#m36-pantry-shopping-lists). Start by testing what
+`Store`, `RunthroughRuntime.open` and `handle_stow_http` already allow.
+Distinguish direct `Store` calls from signed requests handled in process.
+Keep one implementation of authorization, delivery and recovery.
+
+1. Prepare selected keys, close, reopen offline and verify the expected
+   bytes. Save a local draft B at a new key. Reopening online must leave
+   that draft local and send no mutation.
+2. Select B explicitly for a create, save C locally, then send B with
+   fresh authority and consent. After restart, verify B upstream, C
+   locally and separate commit, readability and delivery evidence.
+3. Repeat with a competing create and a lost reply. Preserve both writers'
+   work, report uncertainty honestly and never retry blindly. Reject a
+   changed destination and missing authorization before mutation.
+4. Show who holds the directory locks, limits request and reply bytes,
+   controls network access and releases resources on failure. Test a
+   second owner and reopen after exit. Preserve the existing journal,
+   ABI, local-only defaults and ordinary server behavior.
+
+Require a compatibility decision for any new public API. No background
+scheduler, general overwrite, new disk format or provider qualification.
+
+#### M43: retain and recover selected data
+
+**After M42.** Start with one explicit retention request and a bounded
+store. Establish what survives eviction and restart, how the caller can
+inspect and release a hold, and how insufficient space is reported
+without losing previous holds, local edits or pending delivery evidence.
+Separate recovery of bytes from permission to resume delivery. Define
+the failure and rollback rules before changing persistence. Portable
+delivery authority and key management require separate decisions.
 
 #### Independent decisions
 
