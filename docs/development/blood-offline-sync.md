@@ -1146,3 +1146,92 @@ capture commits separately. The budget covers logical object bodies;
 it neither reserves disk space nor pins cache entries. Receipt history
 and filesystem overhead remain separate. Run `bash examples/fieldbook/check.sh`
 on Blood 0.0.26 for the [budget controls](../../examples/fieldbook/budget.py).
+
+## M52 · Inspect synchronization offline
+
+Use the M42 fixture's original `ROOT`, loopback `ENDPOINT` and route
+digest `DEST`. Record the generation from each save and the ID used
+to select B. Pass C first, then B, then the operation ID:
+
+```sh
+book "$ROOT" "$ENDPOINT" "$DEST" sync draft "$C" "$B" 0123456789abcdef0123456789abcdef
+```
+
+`draft` is the key in `bucket`. The example uses the literal bodies
+`C` and `B`, distinct 32-character lowercase hex generations, and one
+fixed operation ID per disposable pair. A new save of the same bytes
+has a different generation. Check the returned identities against your
+records before using any answer.
+
+For example, after losing a PUT reply, the single JSON line looks like
+this (formatted here with illustrative IDs and destination):
+
+```json
+{
+  "bucket": "bucket",
+  "key": "draft",
+  "destination": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "id": "0123456789abcdef0123456789abcdef",
+  "working": {
+    "scope": "working",
+    "revision": "cccccccccccccccccccccccccccccccc",
+    "commit": "confirmed",
+    "readability": "working",
+    "delivery": "unknown",
+    "sha256": "6b23c0d5f35d1b11f9b683f0b0a617355deb11277d91ae091d399c655b87940d"
+  },
+  "publication": {
+    "scope": "publication",
+    "revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "commit": "confirmed",
+    "readability": "retained",
+    "delivery": "unknown",
+    "sha256": "df7e70e5021544f4834bbee64a9e3789febc4be81470df629cad6ddb03320a5c"
+  },
+  "state": "uncertain"
+}
+```
+
+C is verified locally. B's selection preserves its bytes, but the PUT
+may have taken effect. Stop here; this command never retries or reconciles.
+`state` belongs only to the specified B operation. The two `commit` fields
+concern local saves. An empty `sha256` means no verified body was returned.
+
+| Fixture with C current | B commit | B readability | Operation state | B delivery |
+| --- | --- | --- | --- | --- |
+| Selected, before send | confirmed | retained | selected | not_attempted |
+| Competing create observed before PUT | confirmed | retained | conflict | not_attempted |
+| PUT reply lost | confirmed | retained | uncertain | unknown |
+| Later explicit observation matched | confirmed | unavailable | matched | matched |
+| PUT 200 recorded | confirmed | unavailable | acknowledged | acknowledged |
+| Capture expired, live receipt, cleanup blocked | confirmed | unavailable | unknown | not_attempted¹ |
+| Receipt missing or forgotten | unknown | unknown | unknown | unknown |
+
+¹ The expiry fixture had never attempted the PUT. Only an exact live M40
+receipt supports that answer. Neither expiry nor conflict alone establishes
+whether a PUT was attempted. `matched` cannot identify the writer.
+
+Exit 0 means both inquiries and the operation state were verified, including
+a reported conflict or uncertainty. Exit 1 means incomplete evidence;
+use only the independently established fields. Higher codes indicate a
+refusal or output failure. Treat absent, malformed or truncated output as
+failure. An unknown state supplies no basis to send again.
+
+The [consumer](../../examples/fieldbook/sync.blood) holds the cooperative
+data and cache locks across the signed working and publication M40 checks
+and the signed M39 status check. It uses application credentials, no live
+write consent, a read-only filesystem guard and an empty HTTP stub.
+M39 status can attempt to persist expired-record cleanup. The guard denies
+that write. An inaccessible status leaves `state` unknown; inconsistent
+status content also suppresses the disputed delivery effect. Fieldbook
+never decodes the journal for answers. A different pair cannot establish
+the original selection. Unexpected ordinary outbox entries block inquiry.
+
+Run `bash examples/fieldbook/check.sh` with the M42 prerequisites.
+The [controls](../../examples/fieldbook/sync_check.py) compare the entire
+fixture tree and check zero origin requests across each fresh invocation.
+Only separate synthetic setup actions contact the loopback origin. After
+the dropped reply, an explicitly authorized fixture action observes B
+with one GET and no second PUT. The expiry rows were checked separately
+with a disposable clock override. Nothing here establishes remote freshness,
+delivery of C, ordinary outbox progress, other keys or future availability.
