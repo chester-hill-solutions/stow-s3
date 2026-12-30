@@ -6,6 +6,7 @@ namespace stow_blood;
 pub struct PutPayload {
     priv data: Vec<u8>,
     priv digest: Option<[u8; 32]> = .None,
+    priv part_md5: Option<[u8; 16]> = .None,
 }
 
 pub fn PutPayload.new(move data: Vec<u8>) -> PutPayload { PutPayload { data } }
@@ -20,6 +21,15 @@ pub fn PutPayload.admit<T, E>(bytes: [u8], check: (() -> [u8; 32]) -> Result<(T,
     let (value, keep) = check(|| -> [u8; 32] { payload_digest(bytes, mut digest) })?
     let body = if keep { PutPayload { data: bytes.to_vec(), digest } } else { PutPayload.new([]) }
     .Ok((value, body))
+}
+
+/// Compute only after the Content-MD5 field decodes, or at part installation
+/// if the request had no field. The cached value cannot outlive these bytes.
+pub fn PutPayload.part_digest(mut body: PutPayload) -> [u8; 16] {
+    if body.part_md5 is .Some(digest) { return digest }
+    let digest = std.crypto.md5(body.data)
+    body.part_md5 = .Some(digest)
+    digest
 }
 
 pub fn PutPayload.sha256(mut body: PutPayload) -> [u8; 32] {

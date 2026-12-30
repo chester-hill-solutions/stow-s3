@@ -174,12 +174,17 @@ pub fn get_multipart(s: StoreState, upload_id: str) -> Result<UploadEntry, Store
 }
 
 pub fn upload_part(mut s: StoreState, upload_id: str, part_number: u64, move data: Vec<u8>) -> Result<PartEntry, StoreError> needs { std.sys.Clock } {
+    upload_part_payload(mut s, upload_id, part_number, PutPayload.new(move data))
+}
+
+pub fn upload_part_payload(mut s: StoreState, upload_id: str, part_number: u64, move body: PutPayload) -> Result<PartEntry, StoreError> needs { std.sys.Clock } {
     check_mutable(s)?
     if part_number < 1u64 || part_number > 10000u64 {
         return Result<PartEntry, StoreError>.Err(StoreError { code: "InvalidPart", message: "invalid multipart part" })
     }
     let (bi, ui) = upload_location(s, upload_id)?
-    let etag: str = etag_for(data)
+    let etag = etag_from_md5(body.part_digest())
+    let data = PutPayload.into_vec(move body)
     let size: u64 = data.len()
     let last_modified: str = now_rfc3339()
     let existing: Option<u64> = for i in 0..s.buckets[bi].uploads[ui].parts.len() {

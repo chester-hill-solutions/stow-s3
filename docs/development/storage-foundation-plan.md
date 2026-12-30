@@ -432,6 +432,13 @@ speed. No measurement, hosted run, provider access or publication is scheduled.
    sync. Stop on extra unbounded refusal work, stale digest reuse or changed
    outcomes. A multipart improvement cannot explain a single-object workload.
 
+**M32 local result.** Across 82 signed operations per tree, an accepted
+UploadPart with Content-MD5 now hashes the immutable payload once for MD5
+instead of twice under the same mutex. Headerless parts and ordinary PUT
+still hash once. Refusal order was unchanged. Fixed fixtures matched all
+130 v3 snapshots and 75 intents including setup. Counts and scope:
+`@blob:m32-work` on the transition board. No rate claim.
+
 #### M33: verify the selected offline set
 
 Use a locally created in-scope bucket, two selected keys with trusted digests

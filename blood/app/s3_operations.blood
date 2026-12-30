@@ -125,9 +125,10 @@ priv fn op_copy_object(mut s: StoreState, info: S3Request) -> LocalResult needs 
 
 priv fn op_upload_part(mut s: StoreState, move info: S3Request) -> http.Response needs { std.sys.Clock, std.sys.Fs } {
     let resource = resource_of(info.bucket, info.key)
-    if check_content_md5(info.content_md5, info.body.view_of(), resource) is .Some(resp) { return resp }
-    if check_part_checksum(info.checksum_algorithm, info.checksum_value, info.body.view_of(), resource) is .Some(resp) { return resp }
-    match upload_part(mut s, info.route.upload_id, info.route.part_number, PutPayload.into_vec(move info.body)) {
+    let body = move info.body
+    if check_md5_digest(info.content_md5, resource, || -> [u8; 16] { body.part_digest() }) is .Some(resp) { return resp }
+    if check_part_checksum(info.checksum_algorithm, info.checksum_value, body.view_of(), resource) is .Some(resp) { return resp }
+    match upload_part_payload(mut s, info.route.upload_id, info.route.part_number, move body) {
         .Ok(part) => {
             match persist_or_error(mut s) {
                 .Some(err_resp) => err_resp,
