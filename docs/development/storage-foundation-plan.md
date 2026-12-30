@@ -6,7 +6,7 @@ The [planning index](planning-index.md) records document dispositions, not anoth
 Older plans retain design rationale, anchors and dated receipts; their checklists,
 assignments and “next” instructions no longer schedule work.
 
-**M38 native retry safety is in progress on the Go-free branch. W21 remains open.**
+**M38 native retry safety passed locally on the Go-free branch. W21 remains open.**
 Follow the [post-RC6 actions](#post-rc6-actions) on `post-rc6/zero-go`.
 They set the order for this branch. The earlier RC5 repair assignments and
 Y8 measurements below are historical context. W21 remains the adoption track.
@@ -347,7 +347,7 @@ only backlog; the milestones below decompose those IDs without a second queue.
 | W01 | **Complete, 2026-09-29.** ADR 0010 §§4–5 visibly retain the qualified Store seam; [shared admission contract](../storage-admission-contract.md) defines trusted namespace/resource/scope, comparison, effect/reason and capability semantics. Public conditional adapter compatibility tests passed locally. The target identity/policy model is not a shipping namespace/ACL API; remaining legacy authority gaps stay in W04/W20. | Existing source/ADRs | S0-2, S1-7, S1-10 |
 | W02 | **Partial; native object saves and W26 workspace editing shipped.** Reuse managed observations, generation/content/metadata checks, bounded request receipts and reopen resolution; see [object contract](../contracts/object-mcp-contract.md) and [workspace contract](../contracts/workspace-editing-contract.md). Qualify additional wrappers/custom stores, declared coordination and two real consumers; do not reimplement the native editor. **Deferred receipt lifecycle:** the native filesystem object-save profile's current 1,024-record / 8 MiB bounds fail closed. Before extending them, decide archive owner/durability/access/budgets/marker growth versus an explicit replay horizon with permanent refusal. The [retirement proposal](../design/receipt-retirement-proposal.md) approves neither option; unknown evidence never means no effect, and current generation must remain retained. | W01 | S1-10 |
 | W03 | **Partially landed:** persisted recovery dependency holds now exist at both levels. The registry holds checkpoints and refuses cleanup/capture that would strand them, on a checksummed journal with an identity marker, so a missing or unreadable journal blocks deletion rather than forgetting the dependency. Object-level holds exist on the native filesystem store: a consumer pins the bytes it read, and put, guarded save, delete and batch delete are refused until the owner releases, across a close and reopen. An unreadable hold journal refuses mutation for the same reason the registry's does. Admission reserves transition bookkeeping before publication and withdraws the reservation when the effect fails, so a failed write cannot leave a store permanently unable to admit; payload and recovery budgets are accounted separately and the reserve is excluded from payload growth. Focused store, capacity and SDK tests, the resume conformance suite and full standards passed locally, and the landed paths then ran green on ubuntu-latest (Build, Conformance, Test, Lint, Ratcheted standards, and the TypeScript corpus lanes). Still open: registry-level expiry races, adapter disk-full behaviour, protected profiles, and any physical-headroom claim. | W01 | S1-4, S1-9 |
-| W04 | **Partial overall; W04.A qualified for native direct CLI capture, 2026-11-14.** Core resource/multipart/copy/list/batch, capture and background gates remain implemented. The existing local-admin `capturePrincipal` rereads a persisted policy per capture admission; Source tests (`conformance/bloodapp/blood_workspace_locks_test.go`) prove same-principal allow-to-deny revision, typed missing/damaged/expired errors and no new checkpoint. Source [`c18892504f9ac1385a571242cef007bbeb98e9e3`](https://github.com/chester-hill-solutions/stow-s3/commit/c18892504f9ac1385a571242cef007bbeb98e9e3) also repairs one reproduced W04.B bypass: mode regressions (`conformance/bloodapp/blood_workspace_locks_test.go`) verify explicit refusal of `--policy` with keyed capture/replay/resolve, no metadata disclosure or state change, and preserved unscoped receipt behavior. Published v0.4.0 still ignores that flag combination; the correction is included in v0.4.1. [Profile limits](../storage-admission-contract.md#threading-a-principal-into-the-out-of-session-capture): local `authority.All()`/LocalNamespace, no cached revision at admission, no cancellation of already admitted captures. Disk lookup is outside the runtime mutex and does not qualify a cheap/nonblocking embedded-host Source. Existing runtime reach/Source and outbox revocation tests remain gates. Runtime-host identity/freshness, policy-aware receipt APIs and protected/encrypted/Railway/Workers profiles remain open under W04/W05/W18. Preserve nil/unscoped compatibility and `EnvironmentPromote`; further W04.B changes require a reproducer. | W01 | S0-2, S1-7 |
+| W04 | [M38](#m38-keep-retries-on-the-original-destination) verified native destination and retry checks locally. **Partial overall; W04.A qualified for native direct CLI capture, 2026-11-14.** Core resource/multipart/copy/list/batch, capture and background gates remain implemented. The existing local-admin `capturePrincipal` rereads a persisted policy per capture admission; Source tests (`conformance/bloodapp/blood_workspace_locks_test.go`) prove same-principal allow-to-deny revision, typed missing/damaged/expired errors and no new checkpoint. Source [`c18892504f9ac1385a571242cef007bbeb98e9e3`](https://github.com/chester-hill-solutions/stow-s3/commit/c18892504f9ac1385a571242cef007bbeb98e9e3) also repairs one reproduced W04.B bypass: mode regressions (`conformance/bloodapp/blood_workspace_locks_test.go`) verify explicit refusal of `--policy` with keyed capture/replay/resolve, no metadata disclosure or state change, and preserved unscoped receipt behavior. Published v0.4.0 still ignores that flag combination; the correction is included in v0.4.1. [Profile limits](../storage-admission-contract.md#threading-a-principal-into-the-out-of-session-capture): local `authority.All()`/LocalNamespace, no cached revision at admission, no cancellation of already admitted captures. Disk lookup is outside the runtime mutex and does not qualify a cheap/nonblocking embedded-host Source. Existing runtime reach/Source and outbox revocation tests remain gates. Runtime-host identity/freshness, policy-aware receipt APIs and protected/encrypted/Railway/Workers profiles remain open under W04/W05/W18. Preserve nil/unscoped compatibility and `EnvironmentPromote`; further W04.B changes require a reproducer. | W01 | S0-2, S1-7 |
 | W05 | **Partial prerequisite; scoped artifact contract remains planned.** Workspace capture authorization and external authorized capture exist. Extend explicit scoped export/restore/diff and versioned completeness only where current checkpoint contracts do not cover them. Prove forbidden/full refusal, destination authorization, metadata disclosure and preservation outside scope. Existing checkpoint reads are not universal protected historical-version access; refuse unsupported deltas. | W04 | S1-2, S1-7 |
 | W06 | **Historical qualification for the bounded same-store Go SDK profile.** W06.A covered download restart and upload conformance; [PR #140](https://github.com/chester-hill-solutions/stow-s3/pull/140) records initial integration. **W06.B/C implemented and measured, 2026-11-14:** source `f8c0b2c5893a37ea97117614394fc53c261b80e0`, failure tests refused corrupt/truncated prefix and progress without GET/mutation and recovered after a 64 KiB interrupted range. The [Railway report](../benchmarks/2026-11-14-resumable-transfers/README.md) records 24 fresh-process upload/download samples across four profiles, exact bytes/digests, allocations/RSS/disk and zero acknowledged-part or verified-prefix resend. Memory remains volatile; retained restarts apply to filesystem/runtimefs/workspace. These small-fixture costs do not qualify large media, a live provider, signed-link expiry or physical second-host use. Product APIs are unchanged; caller acceptance is W19/W21 and portable unfinished payloads remain W12. | Existing multipart/range | S0-4, S1-5, S4-1 |
 | W07 | Implement bounded encrypted native persistence and independent namespace key lifecycle across retained/staging paths. Prove tamper/wrong-key refusal, range/validators, crash publication, interrupted rotation, emergency revocation and explicit plaintext boundaries. | W03, W04 | S1-8 |
@@ -398,7 +398,7 @@ Performance and release qualification remain separate.
 | M34 | Sync + recovery · W02–W04/W20 | **Complete locally.** [Signed restart checks](#m34-prove-restart-and-conflict-behavior) distinguish local-only edits, conditional delivery and terminal conflicts. |
 | M35 | Clients + product · W04/W19/W20 | **Accepted locally.** [Existing workflows](blood-offline-sync.md) have limits. Publishing only one chosen revision requires a separate opt-in capability. |
 | M36 | Embedding + consumer owner · W02/W03/W21 | **Verified locally.** [Pantry](post-rc6-zero-go.md#m36-pantry-shopping-lists) uses the direct Blood Store. External adoption remains open. |
-| M38 | Sync + recovery · W02–W04/W20 | Bind native recovery to a destination and stop ambiguous resends. [Compatibility decision](#m38-keep-retries-on-the-original-destination). |
+| M38 | Sync + recovery · W02–W04/W20 | **Verified locally.** Bind native recovery to a destination and stop ambiguous resends. [Compatibility decision](#m38-keep-retries-on-the-original-destination). |
 
 The engineering manager accepts each milestone against the exact commit and
 records the test inputs, expected and actual outcomes, failures and reviewer.
@@ -625,6 +625,25 @@ write. Browser hosts still control remote mapping; their project and file
 tests characterize the risk. Keep sync paused if the original mapping or
 authority is uncertain. The [M35 requirements](blood-offline-sync.md#requirements-for-strict-publication)
 for publishing local-only edits remain separate.
+
+**Local acceptance.** `df8d3458` introduced schema 5 and `recovery_held`.
+`725286ce` corrected the check for a contradictory active version behind
+an older journal's prepared or terminal entries. See the [operator procedure](blood-offline-sync.md#stopped-store-migration)
+at `30820669`, updated with `bind-outbox` help at `154f0b8a`. The command
+checks the journal backup. The operator must verify the complete stopped
+pair. A changed access key ID or bucket filter holds the entire journal;
+there is no rebind. Signed upstream requests refuse all 307/308 redirects.
+
+Linux x86_64 and macOS arm64 verified that a changed route received no
+recovery requests, restoring the original route reconciled B by HEAD, and
+metadata conflicts survived without a second mutation. The pre-M38 reader
+refused schema 5 on macOS. Linux passed 280 Blood tests, 95 native controls,
+28 shell cases and 14 ABI fixtures. Both platforms checked the CLI against
+20 documents at `704fb505`. Two independent reviewers cleared the recovery
+and pairing corrections. Evidence: `@blob:m38-linux`, `@blob:m38-darwin`,
+`@blob:m38-help` and `@blob:m38-review`. Browser behavior is unchanged.
+[Public guide corrections](blood-offline-sync.md#qualification-and-release-notes)
+and live provider qualification remain open before release.
 
 #### Independent decisions
 
@@ -1028,7 +1047,7 @@ own repo; optional public Stow integration does not make Stow its execution owne
 
 ## 7. Handover items for engineering, enumerated
 
-1. [M36](post-rc6-zero-go.md#m36-pantry-shopping-lists) passed local engineering checks.
+1. [M38](#m38-keep-retries-on-the-original-destination) passed local engineering checks.
    For subsequent work, attach the failing input or characterization, control,
    result, reviewer and stop decision. Use disposable copies.
    Back out isolated changes on regression; keep the evidence. Restore only a
