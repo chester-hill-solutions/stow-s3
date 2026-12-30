@@ -739,6 +739,14 @@ completed scan window.
 The [outbox guide](docs/guides/outbox.md) explains
 conditional propagation, bounded retries, terminal conflicts and lost replies.
 
+<!-- repo-only:start -->
+**Post-RC6 branch:** [M38](docs/development/storage-foundation-plan.md#m38-keep-retries-on-the-original-destination)
+changes the native outbox format and retry rules described above. Preserve
+a stopped backup before upgrading. A changed destination or unbound legacy
+journal can block delivery. After an ambiguous replacement or deletion,
+check both copies before deciding how to proceed. A local save can succeed
+while delivery remains unresolved.
+<!-- repo-only:end -->
 ### Working with the network gone
 
 Explicit offline mode makes no upstream requests. Reads use retained local or

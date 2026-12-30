@@ -42,7 +42,7 @@ Everything below is implemented in Blood, under `namespace stow_blood`:
 | `app/runthrough.blood` | Runtime setup, status and merged listings. |
 | `app/cache_index.blood`, `app/cache_read.blood` | Rebuild and evict the durable index, revalidate retained objects and check local ownership before serving bytes or metadata. |
 | `app/outbox_intent.blood`, `app/outbox_delivery.blood` | Record upstream baselines and prepared writes, recover local publication, claim work and reconcile retries in per-key order. |
-| `app/outbox_proto.blood` | Framed protobuf schema-4 outbox journal codec (Go-compatible) with durable provenance, ownership checks, coordinated reloads and legacy JSON migration. |
+| `app/outbox_proto.blood` | Versioned outbox journal codec, provenance, ownership checks, coordinated reloads and legacy decoding. |
 | `app/prewarm.blood` | `stow-s3 prewarm`: exact-key list parsing (comma/file/comment/dedupe/pattern refusal), online fetch into the cache through the run-through runtime, offline cache reporting, and JSON result summary. |
 | `app/mcp.blood` | `stow-s3 mcp` object profile: newline-delimited JSON-RPC 2.0 on stdio or streamable HTTP with the five bounded object tools (`stow_object_read_for_save`, `stow_object_save`, `stow_object_resolve_save`, `stow_object_release_observation`, `stow_object_capabilities`), guarded saves, request-key replay/resolve, observation tokens and the read-only browser resource. |
 | `app/mcp_workspace.blood`, `app/mcp_workspace_files.blood`, `app/mcp_workspace_pages.blood`, `app/mcp_workspace_handoff.blood` | `stow-s3 mcp` workspace profile: inspect, checkpoints, file resources/editing with binary MIME/blob content, 64-entry/5-minute observation tokens, bounded paged directory observations, handoff export/adopt, browser resource, reader/session/checkpoint locks, recovery-hold enforcement and request-key receipts. |
@@ -283,13 +283,21 @@ this from upstream metadata alone. See the [run-through guide](../docs/guides/ru
 Live writes require the filesystem backend and explicit consent. For an
 authorized PUT, copy, multipart completion or deletion, Stow prepares an
 intent in `<cache-dir>/outbox.json`, commits locally and binds the intent to
-the resulting version. The journal uses the Go schema-4 framed protobuf
-format and reads legacy JSON. Retries read the authoritative local bytes,
-check the version and use the recorded upstream condition. Parts and aborts
-stay local. An interrupted send is reconciled against remote validators.
-A conditional conflict is terminal. If a response says to verify the outcome
-before retrying, inspect the local object and `/_stow/inspect` first. The
-[durable outbox guide](../docs/guides/outbox.md) describes manual retry and discard.
+the resulting version. Parts and aborts stay local. Under the
+[M38 decision](../docs/development/storage-foundation-plan.md#m38-keep-retries-on-the-original-destination),
+the native journal binds pending work and upstream observations to the
+configured destination. A legacy journal can need offline binding even
+when its queue is empty. Stop writers and preserve both data and cache
+directories before upgrading. Never downgrade in place.
+
+On a lost reply, recovery checks the local version and observes the
+original destination. For a replacement it compares ETag, effective
+content type, metadata and any requested checksum. For a delete it checks
+for absence. If the requested state cannot be confirmed, a content ETag
+alone cannot safely authorize a second replacement or deletion. Inspect
+the local object, `/_stow/inspect` and the original destination before
+intervening. The [outbox guide](../docs/guides/outbox.md) describes
+operator permissions.
 
 ## Workspaces and MCP
 

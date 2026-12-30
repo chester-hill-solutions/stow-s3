@@ -6,7 +6,7 @@ The [planning index](planning-index.md) records document dispositions, not anoth
 Older plans retain design rationale, anchors and dated receipts; their checklists,
 assignments and “next” instructions no longer schedule work.
 
-**M36 engineering checks passed locally on the Go-free branch. W21 remains open.**
+**M38 native retry safety is in progress on the Go-free branch. W21 remains open.**
 Follow the [post-RC6 actions](#post-rc6-actions) on `post-rc6/zero-go`.
 They set the order for this branch. The earlier RC5 repair assignments and
 Y8 measurements below are historical context. W21 remains the adoption track.
@@ -398,6 +398,7 @@ Performance and release qualification remain separate.
 | M34 | Sync + recovery · W02–W04/W20 | **Complete locally.** [Signed restart checks](#m34-prove-restart-and-conflict-behavior) distinguish local-only edits, conditional delivery and terminal conflicts. |
 | M35 | Clients + product · W04/W19/W20 | **Accepted locally.** [Existing workflows](blood-offline-sync.md) have limits. Publishing only one chosen revision requires a separate opt-in capability. |
 | M36 | Embedding + consumer owner · W02/W03/W21 | **Verified locally.** [Pantry](post-rc6-zero-go.md#m36-pantry-shopping-lists) uses the direct Blood Store. External adoption remains open. |
+| M38 | Sync + recovery · W02–W04/W20 | Bind native recovery to a destination and stop ambiguous resends. [Compatibility decision](#m38-keep-retries-on-the-original-destination). |
 
 The engineering manager accepts each milestone against the exact commit and
 records the test inputs, expected and actual outcomes, failures and reviewer.
@@ -501,6 +502,9 @@ for limits and `@blob:m33-offline` for coverage.
 
 #### M34: prove restart and conflict behavior
 
+The table records the M34 profile. [M38](#m38-keep-retries-on-the-original-destination)
+changes when a replacement may be resent after an interruption.
+
 Use the [durable outbox](../guides/outbox.md) and a scripted upstream that
 records conditional requests. Disable client retries for fault cases. Isolate
 each row in a fresh store. Save the local version, upstream validator, intent
@@ -583,6 +587,44 @@ passed guarded saves, quotas, owner exclusion and lost-reply recovery.
 See the [consumer inventory](post-rc6-zero-go.md#m36-pantry-shopping-lists)
 and `@blob:m36-verification`. W21 adoption remains open. No public surface,
 storage format or default changed.
+
+#### M38: keep retries on the original destination
+
+**Decision for `post-rc6/zero-go`.** In [the native cases](../../conformance/native/recovery_boundaries.py)
+at `b94c3aaa`, a lost reply followed by an endpoint change sent B to two
+destinations. A retry overwrote a competing metadata edit made after the
+initial PUT. This happened after both a lost success reply and a 503. The latter
+also happened when A and B had different bytes. The unchanged ETag belonged
+to A before and after the competing edit. See `@blob:m38-checkpoint`.
+
+- Bind native intents and recorded upstream conditions to the configured
+  destination. A different route must neither receive the write nor supply
+  evidence of success. Check automatic and manual recovery, prepared work,
+  redirects and return to the original target. Retain local bytes and
+  journal evidence. Scope, authorization and consent remain independent.
+- Reconcile attempted replacements and deletes by reading the original
+  destination. A matching object or confirmed deletion can resolve the
+  requested state. Retry transient read failures with backoff. If a content
+  ETag is the only protection and the state differs, stop and preserve both
+  copies for review. This gives up automatic replacement after some 503s,
+  including a failed first attempt that left A untouched. Create-only
+  retries retain atomic `If-None-Match: *`. Check same-key ordering,
+  unrelated progress, local version guards and offline behavior.
+- Version the native journal. Earlier readers must refuse the new format.
+  Even an empty queue can retain upstream observations. Never assign those
+  to the current target on open. Require an explicit offline operation on
+  a stopped, backed-up store to bind a reviewed legacy journal to the
+  operator-confirmed original destination. Refuse changed input and rebinding.
+  Preserve conditions, prepared and pending work and unresolved outcomes.
+  Binding authorizes no delivery. Roll back only from the untouched stopped
+  backup with the matching executable.
+
+**Limits.** A configured route cannot identify an account remapped behind
+it. A separate HEAD cannot guard against metadata changes during the first
+write. Browser hosts still control remote mapping; their project and file
+tests characterize the risk. Keep sync paused if the original mapping or
+authority is uncertain. The [M35 requirements](blood-offline-sync.md#requirements-for-strict-publication)
+for publishing local-only edits remain separate.
 
 #### Independent decisions
 

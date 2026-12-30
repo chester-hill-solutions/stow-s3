@@ -70,7 +70,19 @@ The one mechanism that authorizes stow to mutate a live upstream, given separate
 
 ### Write Outbox
 
-A durable, per-key ordered record of upstream propagation intents. A prepared write-ahead entry is reconciled against the immutable committed local object version before propagation; file-backed workers coordinate attempts with expiring per-entry claims and a filesystem lock. An already-attempted entry is reconciled against upstream before it is re-propagated, so a confirmed ETag, content-type, metadata and requested-checksum match can acknowledge a lost reply without another mutation. Transient failures retry with bounded backoff; conflicts and unknown upstream baselines stop propagation. Retry/discard actions require the admin token, including on loopback. Outbox files carry a schema version: newer files are rejected, unversioned files migrate, and all writers sharing a file must run the same revision.
+A durable, per-key ordered record of upstream propagation intents. A prepared
+entry records the planned write before local commit. An attempted entry
+may already have affected the destination. Workers coordinate through
+expiring claims and a filesystem lock. Manual retry and discard require an
+admin token, including on loopback.
+
+For [post-RC6 native recovery](docs/development/storage-foundation-plan.md#m38-keep-retries-on-the-original-destination),
+**destination binding** associates the journal's writes and upstream
+observations with one configured route. It grants no authority.
+**Reconciliation** checks the requested state there without repeating a
+mutation. A retry can repeat this check while a resend remains unsafe.
+Keep unresolved work for review. All writers sharing a journal must use a
+compatible revision.
 
 ### Persisted Backend
 

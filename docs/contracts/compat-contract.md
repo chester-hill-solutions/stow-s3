@@ -73,6 +73,22 @@ Recovery may need another conditional attempt if it cannot confirm the result.
 Outbox files have schema versions. Newer schemas fail at open; unversioned files migrate.
 Retry and discard routes always require the admin token, including on loopback.
 
+<!-- repo-only:start -->
+**Post-RC6 native recovery (M38).** On the transition branch this rule
+takes precedence over the general retry and concurrent-write descriptions
+below. A retry may reconcile an attempted write only against its recorded
+destination. Do not send, rebase or acknowledge from a changed target.
+An unresolved replacement or deletion protected only by a content ETag
+requires review before another mutation. Reconciliation reads may retry;
+a create-only retry must retain its original `If-None-Match: *`.
+A matching state cannot identify the writer. A content ETag can survive
+a competing metadata edit, including before the first send.
+
+A legacy journal with work or upstream observations requires explicit
+offline binding to the operator-verified original destination. Normal
+open and consent cannot supply the missing identity. See the
+[compatibility decision](../development/storage-foundation-plan.md#m38-keep-retries-on-the-original-destination).
+<!-- repo-only:end -->
 ### 0.5 Conditional operations and checksums
 
 The SDK profile includes atomic `If-None-Match: *` and `If-Match` conditional PUTs, conditional GET/HEAD validators, Content-MD5, CRC32, CRC32C, CRC64NVME, SHA-1, and SHA-256. Unknown checksum algorithms return an error.
