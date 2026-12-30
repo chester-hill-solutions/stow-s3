@@ -6,7 +6,7 @@ The [planning index](planning-index.md) records document dispositions, not anoth
 Older plans retain design rationale, anchors and dated receipts; their checklists,
 assignments and “next” instructions no longer schedule work.
 
-**M50–M53 passed locally in Fieldbook. Blood remains pinned to 0.0.26. W21 remains open.**
+**M54 is in progress. M55–M57 follow in order. Blood remains pinned to 0.0.26. W21 remains open.**
 Follow the [post-RC6 actions](#post-rc6-actions) on `post-rc6/zero-go`.
 They set the order for this branch. The earlier RC5 repair assignments and
 Y8 measurements below are historical context. W21 remains the adoption track.
@@ -420,6 +420,11 @@ Performance and release qualification remain separate.
 | M51 | Retention · W03/W04 | **Verified locally.** [Protect selected copies within a budget](#m51-protect-selected-copies-within-a-budget) across eviction and restart. |
 | M52 | Sync visibility · W04/W19 | **Verified locally.** [Explain synchronization offline](#m52-explain-synchronization-offline) for saved revisions and their operations. |
 | M53 | Recovery · W04/W19 | **Verified locally.** [Recover interrupted work deliberately](#m53-recover-interrupted-work-deliberately) after reopening. |
+| M54 | Offline collections · W03/W04 | **In progress.** [Accept caller-defined collections](#m54-accept-caller-defined-collections) and verify them against independent expectations. |
+| M55 | Embedding · W02/W04 | **Queued.** [Expose reusable Blood operations](#m55-expose-reusable-blood-operations) with explicit authority and limits. |
+| M56 | Application · W04/W19 | **Queued.** [Use offline collections in Pantry](#m56-use-offline-collections-in-pantry) with Cookbook content. |
+| M57 | Durability · W03/W16 | **Queued.** [Qualify interrupted writes and restart](#m57-qualify-interrupted-writes-and-restart) on both native hosts. |
+| M58 | Capacity · W16 | **Parked.** [Railway measurements](#independent-decisions) require fresh authorization and budget. |
 
 The engineering manager accepts each milestone against the exact commit and
 records the test inputs, expected and actual outcomes, failures and reviewer.
@@ -1376,6 +1381,73 @@ remained held through the recovery GET and conditional PUT. See
 `@blob:m53-review`. These results cover lost replies and cooperative
 owners. They do not cover failure inside a durable write.
 
+#### M54: accept caller-defined collections
+
+Start at `060a4629`. Fieldbook verifies the map and legend, but an
+application cannot substitute a recipe or image without editing the
+program. Let the caller specify a bounded nonempty selection, trusted
+lengths, SHA-256 digests, types, full user metadata and explicit sources.
+Accept independent object and byte budgets. Define supported keys,
+limits and refusal behavior. Reject duplicate or ambiguous selections
+before writes. Keep the original profiles usable.
+
+Exercise at least three tracked Cookbook Markdown files and a binary
+case. Check all requested entries under cooperative ownership, report
+each outcome and fail the aggregate if any cannot be verified. Prove
+capture, inspection, exact read and release, eviction and restart,
+independent capacity failures, lost replies and stale release after
+an identical replacement. Refuse damaged or mismatched evidence,
+contention, changed routes, local overrides and pending deletions.
+Preserve working edits and publication evidence. Offline operations
+must make no origin requests. Keep the example independent of the
+future engine interface until the call sites establish what is needed.
+
+#### M55: expose reusable Blood operations
+
+Review the M54 call sites against [ADR 0003](../adr/0003-embedded-runtime.md).
+Move shared verification and retention logic to its narrowest existing
+owner. Expose typed operations for readiness, retention, synchronization
+evidence and deliberate recovery. Keep catalog inputs, commands, display
+and product policy with the caller. Preserve the distinction between
+direct Store access and signed publication authority. An offline caller
+must not acquire a network dependency or permission to send.
+
+Prove the public boundary from a separate consumer. Exercise invalid
+inputs, quota refusal, ownership, stale generations and unknown outcomes.
+Keep ABI 1, the durable formats, existing grants and toolchain intact.
+Review the interface before expanding it. Replace superseded example
+logic when the shared implementation lands.
+
+#### M56: use offline collections in Pantry
+
+Build on the [Pantry shopping list](../../examples/cookbook/pantry/README.md)
+and existing Cookbook Markdown. Select a meal, verify the chosen editions,
+work offline, make a guarded edit and reopen before shopping. Compare
+the resulting checklist with the intended recipe editions. Exercise
+stale edits, missing or damaged recipe data and a lost save reply.
+Preserve the existing local commands, receipt semantics and network-free
+package. This in-repository consumer does not close W21 or W22.
+
+#### M57: qualify interrupted writes and restart
+
+Reuse the Pantry process-loss test and native publication, outbox and
+editor controls. Distinguish termination during a write from interruption
+between commands and from lost output after commitment. Exercise bounded
+space and write failures with isolated faults. Never exhaust a host
+volume. Distinguish injected errors from actual filesystem observations.
+Reopen, verify bytes and generations, resolve receipts and show that
+no acknowledged save was lost, no replacement was deleted and no
+uncertain work dispatched automatically. Preserve failed evidence.
+Review any change to persistence or locking separately.
+
+The standing Engineering Manager owns implementation, Luna review,
+integration and native verification. The Chief of Staff reviews each
+milestone before the next starts. Include Fieldbook and M49 launcher
+regressions in repeatable local checks without coupling the independent
+Build, Lint, Test and Conformance gates. Use Blood 0.0.26 on macOS arm64
+and Linux x86_64. Keep release selectors, hosted runs, public website
+and provider operations outside this work.
+
 #### Independent decisions
 
 - **Capacity · W16.** The [RC6 results](https://github.com/chester-hill-solutions/stow-s3/issues/235#issuecomment-8205340552)
@@ -1791,7 +1863,8 @@ own repo; optional public Stow integration does not make Stow its execution owne
    [M50](#m50-check-required-objects-together) passed locally.
    [M51](#m51-protect-selected-copies-within-a-budget) passed locally.
    [M52](#m52-explain-synchronization-offline) passed locally.
-   [M53](#m53-recover-interrupted-work-deliberately) passed locally. The approved Fieldbook queue is complete.
+   [M53](#m53-recover-interrupted-work-deliberately) passed locally.
+   [M54](#m54-accept-caller-defined-collections) is active. M55–M57 follow.
    For subsequent work, attach the failing input or characterization, control,
    result, reviewer and stop decision. Use disposable copies.
    Back out isolated changes on regression; keep the evidence. Restore only a
