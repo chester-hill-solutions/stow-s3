@@ -6,7 +6,7 @@ The [planning index](planning-index.md) records document dispositions, not anoth
 Older plans retain design rationale, anchors and dated receipts; their checklists,
 assignments and “next” instructions no longer schedule work.
 
-**M47 is in progress. M48 follows. The Blood upgrade remains deferred. W21 remains open.**
+**M49 is in progress. M47 retained 0.0.26. M48 passed locally. The Blood upgrade remains deferred. W21 remains open.**
 Follow the [post-RC6 actions](#post-rc6-actions) on `post-rc6/zero-go`.
 They set the order for this branch. The earlier RC5 repair assignments and
 Y8 measurements below are historical context. W21 remains the adoption track.
@@ -353,7 +353,7 @@ only backlog; the milestones below decompose those IDs without a second queue.
 | W01 | **Complete, 2026-09-29.** ADR 0010 §§4–5 visibly retain the qualified Store seam; [shared admission contract](../storage-admission-contract.md) defines trusted namespace/resource/scope, comparison, effect/reason and capability semantics. Public conditional adapter compatibility tests passed locally. The target identity/policy model is not a shipping namespace/ACL API; remaining legacy authority gaps stay in W04/W20. | Existing source/ADRs | S0-2, S1-7, S1-10 |
 | W02 | [M39](#m39-publish-one-selected-offline-revision) verified signed, create-only publication of one selected generation on the native filesystem listener. **Partial; native object saves and W26 workspace editing shipped.** Reuse managed observations, generation/content/metadata checks, bounded request receipts and reopen resolution; see [object contract](../contracts/object-mcp-contract.md) and [workspace contract](../contracts/workspace-editing-contract.md). Qualify additional wrappers/custom stores, declared coordination and two real consumers; do not reimplement the native editor. **Deferred receipt lifecycle:** the native filesystem object-save profile's current 1,024-record / 8 MiB bounds fail closed. Before extending them, decide archive owner/durability/access/budgets/marker growth versus an explicit replay horizon with permanent refusal. The [retirement proposal](../design/receipt-retirement-proposal.md) approves neither option; unknown evidence never means no effect, and current generation must remain retained. | W01 | S1-10 |
 | W03 | **Partial.** [M43](#m43-retain-and-recover-selected-data) verified a single application-managed copy in a private Blood Store. The existing [workspace journal reader](../../blood/app/workspace_holds.blood) checks checkpoint holds. The [cache eviction pause](../../blood/app/cache_index.blood) lasts only within the running process. **Historical evidence before Go retirement:** the registry held checkpoints and refused cleanup/capture that would strand them, on a checksummed journal with an identity marker, so a missing or unreadable journal blocks deletion rather than forgetting the dependency. The retired [Go object API](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af036/pkg/stow/object_recovery.go) let consumers pin the bytes they read. The filesystem store refused put, guarded save, delete and batch delete until release, even across reopen. An unreadable hold journal refuses mutation for the same reason the registry's does. Admission reserves transition bookkeeping before publication and withdraws the reservation when the effect fails, so a failed write cannot leave a store permanently unable to admit; payload and recovery budgets are accounted separately and the reserve is excluded from payload growth. Focused store, capacity and SDK tests, the resume conformance suite and full standards passed locally, and the landed paths then ran green on ubuntu-latest (Build, Conformance, Test, Lint, Ratcheted standards, and the TypeScript corpus lanes). Still open: registry-level expiry races, adapter disk-full behaviour, protected profiles, and any physical-headroom claim. | W01 | S1-4, S1-9 |
-| W04 | [M41](#m41-verify-selected-objects-offline) and [M42](#m42-synchronize-from-an-embedded-blood-application) verified signed reads and embedded publication on dedicated native stores. [M40](#m40-check-one-revision-from-the-application) verified signed revision status without upstream traffic. [M38](#m38-keep-retries-on-the-original-destination) verified native destination and retry checks locally. **Partial overall; W04.A qualified for native direct CLI capture, 2026-11-14.** Core resource/multipart/copy/list/batch, capture and background gates remain implemented. The existing local-admin `capturePrincipal` rereads a persisted policy per capture admission; Source tests (`conformance/bloodapp/blood_workspace_locks_test.go`) prove same-principal allow-to-deny revision, typed missing/damaged/expired errors and no new checkpoint. Source [`c18892504f9ac1385a571242cef007bbeb98e9e3`](https://github.com/chester-hill-solutions/stow-s3/commit/c18892504f9ac1385a571242cef007bbeb98e9e3) also repairs one reproduced W04.B bypass: mode regressions (`conformance/bloodapp/blood_workspace_locks_test.go`) verify explicit refusal of `--policy` with keyed capture/replay/resolve, no metadata disclosure or state change, and preserved unscoped receipt behavior. Published v0.4.0 still ignores that flag combination; the correction is included in v0.4.1. [Profile limits](../storage-admission-contract.md#threading-a-principal-into-the-out-of-session-capture): local `authority.All()`/LocalNamespace, no cached revision at admission, no cancellation of already admitted captures. Disk lookup is outside the runtime mutex and does not qualify a cheap/nonblocking embedded-host Source. Existing runtime reach/Source and outbox revocation tests remain gates. Runtime-host identity/freshness, policy-aware receipt APIs and protected/encrypted/Railway/Workers profiles remain open under W04/W05/W18. Preserve nil/unscoped compatibility and `EnvironmentPromote`; further W04.B changes require a reproducer. | W01 | S0-2, S1-7 |
+| W04 | [M48](#m48-verify-a-fieldbook-read-and-identify-its-source) verified caller-selected offline reads. [M41](#m41-verify-selected-objects-offline) and [M42](#m42-synchronize-from-an-embedded-blood-application) verified signed reads and embedded publication on dedicated native stores. [M40](#m40-check-one-revision-from-the-application) verified signed revision status without upstream traffic. [M38](#m38-keep-retries-on-the-original-destination) verified native destination and retry checks locally. **Partial overall; W04.A qualified for native direct CLI capture, 2026-11-14.** Core resource/multipart/copy/list/batch, capture and background gates remain implemented. The existing local-admin `capturePrincipal` rereads a persisted policy per capture admission; Source tests (`conformance/bloodapp/blood_workspace_locks_test.go`) prove same-principal allow-to-deny revision, typed missing/damaged/expired errors and no new checkpoint. Source [`c18892504f9ac1385a571242cef007bbeb98e9e3`](https://github.com/chester-hill-solutions/stow-s3/commit/c18892504f9ac1385a571242cef007bbeb98e9e3) also repairs one reproduced W04.B bypass: mode regressions (`conformance/bloodapp/blood_workspace_locks_test.go`) verify explicit refusal of `--policy` with keyed capture/replay/resolve, no metadata disclosure or state change, and preserved unscoped receipt behavior. Published v0.4.0 still ignores that flag combination; the correction is included in v0.4.1. [Profile limits](../storage-admission-contract.md#threading-a-principal-into-the-out-of-session-capture): local `authority.All()`/LocalNamespace, no cached revision at admission, no cancellation of already admitted captures. Disk lookup is outside the runtime mutex and does not qualify a cheap/nonblocking embedded-host Source. Existing runtime reach/Source and outbox revocation tests remain gates. Runtime-host identity/freshness, policy-aware receipt APIs and protected/encrypted/Railway/Workers profiles remain open under W04/W05/W18. Preserve nil/unscoped compatibility and `EnvironmentPromote`; further W04.B changes require a reproducer. | W01 | S0-2, S1-7 |
 | W05 | **Partial prerequisite; scoped artifact contract remains planned.** Workspace capture authorization and external authorized capture exist. Extend explicit scoped export/restore/diff and versioned completeness only where current checkpoint contracts do not cover them. Prove forbidden/full refusal, destination authorization, metadata disclosure and preservation outside scope. Existing checkpoint reads are not universal protected historical-version access; refuse unsupported deltas. | W04 | S1-2, S1-7 |
 | W06 | **Historical qualification for the bounded same-store Go SDK profile.** W06.A covered download restart and upload conformance; [PR #140](https://github.com/chester-hill-solutions/stow-s3/pull/140) records initial integration. **W06.B/C implemented and measured, 2026-11-14:** source `f8c0b2c5893a37ea97117614394fc53c261b80e0`, failure tests refused corrupt/truncated prefix and progress without GET/mutation and recovered after a 64 KiB interrupted range. The [Railway report](../benchmarks/2026-11-14-resumable-transfers/README.md) records 24 fresh-process upload/download samples across four profiles, exact bytes/digests, allocations/RSS/disk and zero acknowledged-part or verified-prefix resend. Memory remains volatile; retained restarts apply to filesystem/runtimefs/workspace. These small-fixture costs do not qualify large media, a live provider, signed-link expiry or physical second-host use. Product APIs are unchanged; caller acceptance is W19/W21 and portable unfinished payloads remain W12. | Existing multipart/range | S0-4, S1-5, S4-1 |
 | W07 | Implement bounded encrypted native persistence and independent namespace key lifecycle across retained/staging paths. Prove tamper/wrong-key refusal, range/validators, crash publication, interrupted rotation, emergency revocation and explicit plaintext boundaries. | W03, W04 | S1-8 |
@@ -369,7 +369,7 @@ only backlog; the milestones below decompose those IDs without a second queue.
 | W17 | Run an early Workers shared-core/execution/persistence spike with synthetic data. Select a minimal adapter topology and supported operations; reject unsupported native assumptions before building a deployment promise. | W01; existing WASM/browser mechanisms | S4-4 |
 | W18 | Qualify protected native, Railway and Workers profiles separately. Prove warm denial, outage/freshness, key/policy expiry/rotation, restart/redeploy, persistence and resource bounds. Initial edge profile is read-only; write propagation needs separate qualified behavior. | W04, W07, W16; W17 for Workers; W08/W11 only if advertised | S4-4 |
 | W19 | **Partial; published-binary direct Luna profile qualified, 2026-11-14.** [Receipt and method](../history/implementation/2026-11-14-interrupted-cross-host.md) prove a model-written progress save, an actual midturn interruption with post-interrupt status, confirmed owner/bridge shutdown, explicit save-receipt recovery, checkpoint export and sender deletion, then fresh-context continuation on a separate native Linux cloud host. Both macOS ARM64 and Linux amd64 use verified public v0.4.1 binaries; no local QEMU substitute. This direct `gpt-6-luna`/medium official-SDK profile does not qualify Aboiteau, other callers, OS isolation or protected tenancy. Earlier OpenCode/Free Router outcomes remain unchanged. | Existing baseline; explicit model/host profile | S3-1–S3-3, S4-1 |
-| W20 | **Stable: v0.4.4. Blood: [RC6 on hold](#post-rc6-actions) pending a supported HTTP 507 fix and requalification.** [M44](#m44-carry-the-http-507-correction-locally) passed on two hosts as a separate local build. [M45](#m45-qualify-blood-0028-separately) deferred 0.0.28. [M46](#m46-measure-mcp-preview-body-opens-independently-of-descriptor-numbers) resolved the preview test failure. TLS migration remains open. The [release notes](../releases/v0.4.4.md) document the adapter fixes. The [release record](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4) provides four native archives and checksums. npm serves **0.4.4** with [anonymous verification](npm-publishing.md#published-044) of all five packages. Python is source-only. Automated npm and PyPI publication remain disabled. Fresh AWS, R2 and custom provider qualification and registry trust are separate work. Preserve legacy-format diagnostics, reproducible artifacts and scoped provider exceptions. | Applicable feature evidence, W16, required Linux/provider checks | S2-1–S2-5 |
+| W20 | **Stable: v0.4.4. Blood: [RC6 on hold](#post-rc6-actions) pending a supported HTTP 507 fix and requalification.** [M44](#m44-carry-the-http-507-correction-locally) passed on two hosts as a separate local build. [M45](#m45-qualify-blood-0028-separately) deferred 0.0.28. [M46](#m46-measure-mcp-preview-body-opens-independently-of-descriptor-numbers) resolved the preview test failure. [M47](#m47-qualify-tls-client-and-server-migration) verified loopback compatibility only and retained 0.0.26. The [release notes](../releases/v0.4.4.md) document the adapter fixes. The [release record](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4) provides four native archives and checksums. npm serves **0.4.4** with [anonymous verification](npm-publishing.md#published-044) of all five packages. Python is source-only. Automated npm and PyPI publication remain disabled. Fresh AWS, R2 and custom provider qualification and registry trust are separate work. Preserve legacy-format diagnostics, reproducible artifacts and scoped provider exceptions. | Applicable feature evidence, W16, required Linux/provider checks | S2-1–S2-5 |
 | W21 | **Application consumer pilot remaining; direct caller acceptance qualified.** The [interrupted direct Luna host](../history/implementation/2026-11-14-interrupted-cross-host.md) closes the bounded alternate caller profile, not Aboiteau application adoption. Reuse Aboiteau B2 native-amd64 and C2 R2 receipts; its current Dockerfile/source patch and smoke digest do not select the current published native artifact (v0.4.4). Next qualify an explicit public-artifact pin in the actual consumer/controller before claiming its newer-version acceptance. Preserve failed QEMU runs. cococlips/pg_backup remain source-fit S3 transfer candidates after demonstrated access/ownership. No new Stow runner/client SDK. | W06; supported artifact/profile | S4-1 |
 | W22 | Run independent repeat-use study and decide deepen/narrow/rework. Two teams each complete at least three genuine save/reopen/review events over two weeks and retain use; measure setup/recovery effort, correctness and costs against actual alternatives. Research/outreach requires its own actual evidence/authorization. | Usable supported workflow; W19/W21 evidence | S4-2, S4-3 |
 | W23 | **Released v0.4.0 native profile.** Opt-in live workspace overview, bounded complete direct-child observations, regular-file resources, shared read leases and exclusive registered-removal guard. [Contract](../contracts/workspace-resources-contract.md) and [dated qualification](../reviews/2026-11-11-workspace-resources.md). Maintain platform regressions; host/second-host/protected claims remain separate. | Existing workspace/MCP baseline; W04 for protected claims | Workspace access extension, 2026-11-11 |
@@ -413,8 +413,9 @@ Performance and release qualification remain separate.
 | M44 | Compatibility · W19/W20 | **Verified locally.** [Carry the HTTP 507 correction locally](#m44-carry-the-http-507-correction-locally) for opt-in builds. |
 | M45 | Compatibility · W19/W20 | **Adoption deferred.** [Qualify Blood 0.0.28 separately](#m45-qualify-blood-0028-separately) before changing any pin. |
 | M46 | MCP + storage · W19/W20 | **Verified locally.** [Measured preview body opens](#m46-measure-mcp-preview-body-opens-independently-of-descriptor-numbers) without assuming increasing descriptors. |
-| M47 | TLS · W19/W20 | **In progress.** [Qualify the TLS migration](#m47-qualify-tls-client-and-server-migration) in disposable exports. |
-| M48 | Offline reads · W04/W19 | **Queued.** [Verify a Fieldbook read and identify its source](#m48-verify-a-fieldbook-read-and-identify-its-source) after cache eviction. |
+| M47 | TLS · W19/W20 | **Adoption deferred.** [Qualify the TLS migration](#m47-qualify-tls-client-and-server-migration) in disposable exports. |
+| M48 | Offline reads · W04/W19 | **Verified locally.** [Verify a Fieldbook read and identify its source](#m48-verify-a-fieldbook-read-and-identify-its-source) after cache eviction. |
+| M49 | Launcher · W16/W20 | **In progress.** [Report readiness after worker startup](#m49-report-readiness-after-worker-startup). |
 
 The engineering manager accepts each milestone against the exact commit and
 records the test inputs, expected and actual outcomes, failures and reviewer.
@@ -1136,6 +1137,25 @@ Leave unsupported cases open. The upstream warning about `tls.Unaudited`
 still applies after a successful loopback test. Provider adoption, a
 toolchain upgrade and release qualification each need a separate decision.
 
+**Decision: keep 0.0.26.** The [M47 comparison](blood-v28-qualification.md#m47-tls-migration-qualification)
+at `329ee5fc` found the same explicit warning against production use
+of the pure Blood TLS provider on both versions. The diagnostic 0.0.28
+adaptation passed the tested functional cases. Neither the pin nor the
+provider changed. On both hosts and versions, build, lint with advice,
+292 Blood tests, 95 native controls, 14 ABI fixtures, signed conformance,
+Pantry and Fieldbook passed. Stock HTTP still lost the quota refusal.
+The guarded binaries passed the separate 507 checks on both listeners.
+
+Controlled trust roots and a diagnostic HTTPS Fieldbook client exercised
+trusted transfers and rejection of untrusted issuers and wrong hostnames.
+The shipped example still accepts only loopback HTTP. Server checks
+covered invalid startup, signed transfers, shutdown and port reuse.
+System trust discovery and internal slot reclamation remain unverified.
+Forced pool failure on the adapted build balanced provider calls but
+exposed a premature readiness message. See M49. Evidence: `@blob:m47-darwin`,
+`@blob:m47-linux`, `@blob:m47-linux-extra`, `@blob:m47-adaptation`
+and `@blob:m47-final-review`.
+
 #### M48: verify a Fieldbook read and identify its source
 
 A caller needs the trusted map or legend offline. The map can be absent
@@ -1162,6 +1182,38 @@ replacement has identical bytes.
 The standing Engineering Manager and Luna own the example, guide and
 verification. This scope adds no engine API, cache pin, automatic sync
 or delivery claim. The website repair remains parked under M44.
+
+**Verified locally.** [Fieldbook catalog reads](blood-offline-sync.md#m48--read-a-catalog-fixture-from-one-explicit-source)
+at `3f634a11` and guide `26c8b1db` require `cache` or `retained`.
+Eviction and pending deletion produce the same `404 NoSuchKey`. Never
+switch sources on that response. The explicit private read after cache
+eviction returned the verified map and left the next cache read a miss.
+Catalog reads require the original live pair. M43 exact-generation
+recovery is still available independently of that pair.
+
+Both native hosts passed the Fieldbook scenarios, focused check and
+lint with Blood 0.0.26. The checks found no upstream calls or changes
+to the fixture tree during catalog reads. Local overrides, pending
+deletion, contention, damage and wrong destinations prevented reads.
+The working draft and selected publication survived. The additional
+whole-workspace check in the staged example reported 65 imported-app
+refusals, reproduced unchanged on the pre-M48 macOS baseline. See
+`@blob:m48-darwin`, `@blob:m48-linux` and `@blob:m48-review`.
+
+#### M49: report readiness after worker startup
+
+Reproduce M47's early announcement on pinned Blood 0.0.26. A launcher
+must not receive credentials or a success record if a required worker
+pool or shard TLS configuration fails during startup. Account for both
+ordinary and workspace listeners and identify which paths share startup.
+
+Preserve the descriptor and legacy formats. Verify a single successful
+announcement and signed requests, failure on a later shard, broken
+readiness output, shutdown and port reuse. Require cleanup on partial
+startup and no serving before startup succeeds. Keep the current
+admission limits, protocol, bind fallback and parent supervision.
+The Engineering Manager and Luna own native changes and verification.
+Review any wider lifecycle or lock changes before implementation.
 
 #### Independent decisions
 
@@ -1572,8 +1624,9 @@ own repo; optional public Stow integration does not make Stow its execution owne
 
 1. [M45](#m45-qualify-blood-0028-separately) retained the current toolchain.
    [M46](#m46-measure-mcp-preview-body-opens-independently-of-descriptor-numbers) passed on both toolchains.
-   [M47](#m47-qualify-tls-client-and-server-migration) is active.
-   [M48](#m48-verify-a-fieldbook-read-and-identify-its-source) follows.
+   [M47](#m47-qualify-tls-client-and-server-migration) retained 0.0.26.
+   [M48](#m48-verify-a-fieldbook-read-and-identify-its-source) passed locally.
+   [M49](#m49-report-readiness-after-worker-startup) is active.
    For subsequent work, attach the failing input or characterization, control,
    result, reviewer and stop decision. Use disposable copies.
    Back out isolated changes on regression; keep the evidence. Restore only a
