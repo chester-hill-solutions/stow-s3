@@ -1418,6 +1418,32 @@ Keep ABI 1, the durable formats, existing grants and toolchain intact.
 Review the interface before expanding it. Replace superseded example
 logic when the shared implementation lands.
 
+**Interface review.** Fieldbook supplies independently trusted object
+attributes and signed offline GET replies. Pantry saves `text/markdown`
+through `Store.put_object` without a stored SHA-256 header and reads
+a specific local edition. Both need a complete body checked against
+independent expectations. Pantry also needs to reject a superseded
+generation even when the replacement has identical bytes.
+
+- Put representation checks, aggregate readiness and bounded private
+  retention in `stow_core`. Use the existing Store, quota projections,
+  save request receipts and owned reads. Recompute the digest over the
+  full body. Keep the required wire checksum check on Fieldbook's path.
+  A trusted local file can have an independent digest without a stored
+  checksum header. Do not infer the expected digest from the bytes being
+  checked. Validate typed inputs even when no CLI parser ran.
+- Keep HTTP response handling and signed operation evidence in `stow_app`.
+  Require the caller's actual identities and expectations. Treat missing
+  or contradictory replies conservatively. Read-only inquiry, recovery
+  of retained bytes and permission to send are separate decisions.
+  No credentials, endpoint, draft content or automatic retry belong in
+  the shared interface.
+- Leave selection syntax, presentation, trusted catalog custody and
+  offline policy with the application. Document who owns each lock and
+  buffer. Do not split verification and deletion across ownership periods.
+  Preserve the interpretation of existing retained profiles. Test a
+  core-only consumer without granting HTTP or network capabilities.
+
 #### M56: use offline collections in Pantry
 
 Build on the [Pantry shopping list](../../examples/cookbook/pantry/README.md)
