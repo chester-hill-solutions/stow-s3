@@ -361,3 +361,249 @@ retry-after-503, DELETE and conflict claims, the run-through guide's
 redirect policy and the general retry wording in the public contract.
 Qualify browser mapping and metadata limits separately. This branch
 decision does not change published guides or qualify a provider.
+
+## M39 · Publish one selected offline revision
+
+**Create a new remote key from local B while keeping C local.** The native
+filesystem listener can hold one selected generation. Save B offline, select
+it **online while B is still current**, wait for the durable receipt, then
+save C locally. Reopen and request delivery explicitly. Reconnecting, asking
+for status, reading the selection and retrying the ordinary outbox never
+send the selection. The server cannot recover an unselected B after C wins.
+
+**Protect the cache directory and its backups as object data.** Schema 6
+stores the selected contents and metadata in `<cache-dir>/outbox.json`.
+Base64 and integrity digests provide no encryption. Restrict access to the
+data/cache pair, temporary copies, snapshots and backups. Keep credentials,
+ready messages, object contents and signed requests out of logs. Expiry
+ends API access to the copy and permission to send. It cannot guarantee
+physical erasure. The [protected cache profile](../adr/0016-scoped-access-encrypted-cache.md)
+requires separate qualification.
+
+### Before opting in
+
+1. Verify the original data/cache pair, upstream account, final route, key
+   namespace and signing identity. An operator must trust the mapping behind
+   the endpoint and the origin's enforcement of atomic conditional creation.
+   A route fingerprint cannot detect a remapped tenant. Stop on uncertainty.
+2. Stop the store and verify a complete backup of the pair and matching
+   executable **before the first selection**. Follow the M38 stopped-store
+   procedure above for unbound legacy journals. Binding selects nothing.
+3. Start a writable filesystem `stow-s3 serve --mode run-through` listener
+   with the original configuration. Separate application SigV4 credentials
+   from upstream credentials. Use the listener's current application
+   credentials on every reopen. The native listener has one application
+   authority for all users. Only grant that authority to callers
+   trusted for the whole pair. No admin token substitutes for it.
+4. Keep live writes disabled while editing. Use `--offline` for disconnected
+   saves. To select, reopen online with upstream read permission; no live
+   write consent is needed. To send, reopen online with independent consent
+   (`STOW_POLICY=mirrorWrites` and `STOW_ALLOW_LIVE_WRITES=true`) and suitable upstream read and create
+   permissions. This also enables ordinary propagation: do not save C in
+   that session. Use offline or local-only mode for C.
+
+### Signed application requests
+
+A successful local single-object PUT or full local GET/HEAD on the filesystem
+run-through listener returns `x-stow-revision`. Treat its 32 lowercase hex
+digits as opaque. It is a generation, independent of the content ETag and
+S3 versioning. Use the PUT receipt to name that save. A later read identifies
+the current generation only. A missing header cannot establish a selection.
+A fresh identical save changes the generation. Do not resave B to publish it.
+
+Use path-style `POST /bucket/key` on the same listener. Use canonical URI
+encoding and no empty or dot path segments. Supply **exactly** one query
+below in the order shown. Substitute a random 32-lowercase-hex `ID`, the
+revision `REV` and the 64-lowercase-hex M38 destination digest `DEST`. The
+digest uses the effective upstream configuration above, including the bucket
+filter and access key ID. Provision the reviewed digest to the application
+without giving it upstream secrets.
+
+```text
+?stow-publish=select&id=ID&revision=REV&destination=DEST
+?stow-publish=status&id=ID
+?stow-publish=read&id=ID
+?stow-publish=send&id=ID
+?stow-publish=cancel&id=ID
+```
+
+Sign with SigV4 header authentication for service `s3` and the local signing
+region. Sign the host, `x-amz-date` and `x-amz-content-sha256` (SHA-256 of
+zero bytes). Send an empty body. Use a fresh signature for every call. No
+presigned POST, unsigned payload, duplicate controls, S3 operation markers,
+other methods, workspace, local-mode or read-only listener. No SDK change.
+
+Persist the request ID, key, expected revision and destination before
+selection. Under the runtime and store publication locks the server checks
+the generation again, verifies bytes and reserves the capture durably. A
+stale selection, existing same-key outbox intent, occupied slot, unsupported
+checksum or over-budget record is refused. While the capture is retained,
+ordinary propagated changes to that key are blocked. Local-only edits can
+proceed. Unrelated keys retain their own outbox behavior.
+
+`select` and each active `send` require a bounded signed GET at the original
+destination. Only a typed 404 with the native `Error` document containing
+`NoSuchKey`, a message and the exact resource qualifies. Generic cache
+absence, missing bucket, redirects, ambiguous responses, oversized reads
+and authorization failures give no permission to write. An occupied key
+cannot be selected. Before each PUT the server checks the existing
+create-only condition again. A race is decided by `If-None-Match: *` on
+the PUT itself. The condition never switches to a replacement or a fresh
+validator. An intervening create followed by delete may be invisible.
+
+### Results, uncertainty and retention
+
+HTTP 200 returns a receipt for the named operation; check **both** `state`
+and `effect`. `read` instead returns the retained body, type, user metadata,
+checksum when recorded and the selected revision. Check these before
+accepting the copy. `status` and `read` make no upstream requests.
+
+| State | What the caller can conclude |
+| --- | --- |
+| `selected` | B is reserved. A local save of C can now proceed. |
+| `uncertain` | A PUT may have taken effect. Repeat only explicit `send` for this ID after `retry_after_ns`, if still authorized. |
+| `acknowledged` | The conditional PUT received a successful upstream reply. |
+| `matched` | After an attempt, a complete read matched B. The writer is unknown. No second PUT was needed. |
+| `conflict` | The key was occupied or the condition failed. Preserve both copies. Read B before cancellation or expiry. |
+| `held` | A deterministic delivery error stopped further sends. Inspect independently. |
+| `cancelled` or `expired` | No future dispatch or retained-copy read. Earlier effects can remain unknown. |
+
+`effect` is `not_attempted`, `unknown`, `matched` or `acknowledged`. The
+server durably records possible dispatch **before** issuing a PUT. A crash
+between those steps can leave `unknown` even if no packet left the process.
+The runtime mutex covers admission, I/O and result publication. Cancellation
+that wins prevents dispatch. Otherwise it waits for the admitted operation;
+it cannot retract an upstream effect. The pair stays exclusively owned
+through dispatch. The deadline bars a new attempt; it cannot stop a request
+already in flight. A lost upstream reply requires a complete signed read on
+the next eligible send. Only confirmed absence allows another guarded PUT.
+
+`sha256` covers B's bytes. The `representation` digest also lets a caller
+compare an independent observation after reclamation. Hash the UTF-8 compact
+JSON string array of the body digest, effective content type, checksum
+algorithm and base64 value (empty strings when absent), followed by alternating
+lowercase `x-amz-meta-…` header names and values in stored metadata-key order.
+Use the [native encoding](../../blood/app/publish_record.blood) and compare
+the exact fields. An observed match for B says nothing about C.
+
+After a lost caller response or HTTP 500 durability failure, use `status`
+first. Repeating an identical `select` returns its retained receipt; different
+input under that ID conflicts. Never reuse an ID, even after reclamation.
+HTTP 404 on lookup means unknown outcome. HTTP 410 on `read` means released.
+A 409 can indicate a stale version, held route, quota or backoff. Check
+the reason and receipt. A 502 during verification cannot prove absence.
+Resolve authority failures before proceeding. Compare local and remote
+copies independently. Starting over requires a deliberate new operation
+against verified absence. No automatic merge, replacement or rebase.
+
+- One slot per pair for at most 24 hours from capture, including offline
+  downtime. Maximum 1 MiB of bytes and 16,384 bytes of encoded metadata.
+  The schema-6 extension is bounded to 1,700,000 bytes. These are logical
+  limits; allow space for durable replacement and the ordinary journal.
+- Reserve a receipt at selection. Up to 64 records including the active
+  one, at most 4,096 encoded bytes each, with 128 bytes reserved for state
+  changes at admission. Full capacity refuses a new selection.
+- Acknowledgement, match or cancellation releases the slot. Conflict and
+  held copies remain readable until cancellation or the original deadline.
+  `expires_ns` and `retry_after_ns` are decimal Unix nanoseconds. A trusted
+  system clock is required. Reclamation runs on an eligible reopen, publication
+  request or ordinary propagation prepare. No background timer runs while
+  stopped. Attempt evidence and digests remain for up to seven days after
+  release, including when downtime crossed the deadline. No terminal receipt
+  contains object bytes, user metadata or credentials.
+- First durable selection writes `STOWOUT6` with the existing outbox fields
+  and a checksummed publication record in field 9. Schema 6 persists even
+  when empty. Ordinary schema-5 stores stay on schema 5 until opt-in.
+  M38 readers refuse schema 6. Never downgrade in place. Restore the
+  verified pre-upgrade pair with its matching executable and reconcile
+  newer local and remote work separately. A changed pair or destination
+  cannot be used to transfer the reservation.
+
+### Reproduce the application workflow
+
+From the checkout root, build with `make build`. Use Python 3.12 with the
+existing pinned `conformance/native/parity-requirements.txt` environment.
+Save the following as a temporary Python file and run it from the checkout
+root. The fixture starts disposable loopback listeners, handles readiness
+privately and stops each listener before reopening. The application uses
+ordinary signed object calls and a signed HTTP POST. Only the final session
+enables synthetic live writes. Keep the temporary file outside the checkout.
+
+```python
+import hashlib, json, secrets, sys, tempfile
+from http.client import HTTPConnection
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from botocore.auth import SigV4Auth
+from botocore.awsrequest import AWSRequest
+from botocore.credentials import Credentials
+
+sys.path.insert(0, "conformance/native")
+from native_process import server
+from readback import pair_server
+from stores import s3_client
+
+binary = Path("bin/stow-s3").resolve()
+target = dict(Bucket="bucket", Key="map.bin")
+operation = secrets.token_hex(16)  # persist before selection in a real app
+
+
+def control(ready, action, extra=""):
+    path = f"/bucket/map.bin?stow-publish={action}&id={operation}{extra}"
+    request = AWSRequest(method="POST", url=ready["endpoint"] + path, data=b"",
+                         headers={"x-amz-content-sha256": hashlib.sha256(b"").hexdigest()})
+    creds = Credentials(ready["access_key"], ready["secret_key"])
+    SigV4Auth(creds, "s3", "us-east-1").add_auth(request)
+    url = urlsplit(ready["endpoint"])
+    assert url.scheme == "http" and url.hostname == "127.0.0.1"
+    conn = HTTPConnection(url.hostname, url.port, timeout=10)
+    try:
+        conn.request("POST", path, body=b"", headers=dict(request.headers))
+        with conn.getresponse() as response:
+            if response.status != 200:
+                raise RuntimeError(f"{action}: HTTP {response.status}")
+            return response.read() if action == "read" else json.load(response)
+    finally:
+        conn.close()
+
+
+def verify(client, letter):
+    reply = client.get_object(**target)
+    assert reply["Body"].read() == letter.encode()
+    assert reply["Metadata"] == {"revision": letter}
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    args = ["serve", "--host=127.0.0.1", "--port=0", "--data-dir", root / "origin"]
+    with server(binary, args) as (origin, _), s3_client(origin) as remote:
+        remote.create_bucket(Bucket="bucket")
+        route = ["stow-s3-v1", origin["endpoint"], "us-east-1", "bucket", "path", origin["access_key"]]
+        dest = hashlib.sha256(json.dumps(route, separators=(",", ":")).encode()).hexdigest()
+        with pair_server(binary, origin, root, flags=("--offline",)) as (ready, _), s3_client(ready) as local:
+            local.create_bucket(Bucket="bucket")
+            put = local.put_object(**target, Body=b"B", Metadata={"revision": "B"})
+            rev = put["ResponseMetadata"]["HTTPHeaders"]["x-stow-revision"]
+        with pair_server(binary, origin, root) as (ready, _):
+            selected = control(ready, "select", f"&revision={rev}&destination={dest}")
+            assert selected["state"] == "selected" and selected["revision"] == rev
+            assert selected["sha256"] == hashlib.sha256(b"B").hexdigest()
+        with pair_server(binary, origin, root, flags=("--offline",)) as (ready, _), s3_client(ready) as local:
+            local.put_object(**target, Body=b"C", Metadata={"revision": "C"})
+            assert control(ready, "read") == b"B"
+        with pair_server(binary, origin, root, mirror=True) as (ready, _), s3_client(ready) as local:
+            assert control(ready, "status") == selected
+            result = control(ready, "send")
+            assert result["state"] == "acknowledged"
+            verify(local, "C")
+            verify(remote, "B")
+            print("PASS: acknowledged B; working copy C")
+```
+
+[Selected publication](../../conformance/native/selected_publication.py) adds
+lost replies and competing metadata. [Admission controls](../../conformance/native/publication_controls.py)
+cover malformed requests, denial, contention, expiry and restart. These
+tests qualify native loopback only. Other providers, browser history,
+general version selection, multipart publication and metadata-safe
+replacement remain outside this profile.
