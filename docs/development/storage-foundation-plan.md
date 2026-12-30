@@ -6,7 +6,7 @@ The [planning index](planning-index.md) records document dispositions, not anoth
 Older plans retain design rationale, anchors and dated receipts; their checklists,
 assignments and “next” instructions no longer schedule work.
 
-**M39 native create-only publication is in progress. M38 passed locally. W21 remains open.**
+**M39 native create-only publication passed locally. W21 remains open.**
 Follow the [post-RC6 actions](#post-rc6-actions) on `post-rc6/zero-go`.
 They set the order for this branch. The earlier RC5 repair assignments and
 Y8 measurements below are historical context. W21 remains the adoption track.
@@ -345,7 +345,7 @@ only backlog; the milestones below decompose those IDs without a second queue.
 | ID | Slice and completion evidence | Depends on | Legacy trace |
 | --- | --- | --- | --- |
 | W01 | **Complete, 2026-09-29.** ADR 0010 §§4–5 visibly retain the qualified Store seam; [shared admission contract](../storage-admission-contract.md) defines trusted namespace/resource/scope, comparison, effect/reason and capability semantics. Public conditional adapter compatibility tests passed locally. The target identity/policy model is not a shipping namespace/ACL API; remaining legacy authority gaps stay in W04/W20. | Existing source/ADRs | S0-2, S1-7, S1-10 |
-| W02 | **Partial; native object saves and W26 workspace editing shipped.** Reuse managed observations, generation/content/metadata checks, bounded request receipts and reopen resolution; see [object contract](../contracts/object-mcp-contract.md) and [workspace contract](../contracts/workspace-editing-contract.md). Qualify additional wrappers/custom stores, declared coordination and two real consumers; do not reimplement the native editor. **Deferred receipt lifecycle:** the native filesystem object-save profile's current 1,024-record / 8 MiB bounds fail closed. Before extending them, decide archive owner/durability/access/budgets/marker growth versus an explicit replay horizon with permanent refusal. The [retirement proposal](../design/receipt-retirement-proposal.md) approves neither option; unknown evidence never means no effect, and current generation must remain retained. | W01 | S1-10 |
+| W02 | [M39](#m39-publish-one-selected-offline-revision) verified signed, create-only publication of one selected generation on the native filesystem listener. **Partial; native object saves and W26 workspace editing shipped.** Reuse managed observations, generation/content/metadata checks, bounded request receipts and reopen resolution; see [object contract](../contracts/object-mcp-contract.md) and [workspace contract](../contracts/workspace-editing-contract.md). Qualify additional wrappers/custom stores, declared coordination and two real consumers; do not reimplement the native editor. **Deferred receipt lifecycle:** the native filesystem object-save profile's current 1,024-record / 8 MiB bounds fail closed. Before extending them, decide archive owner/durability/access/budgets/marker growth versus an explicit replay horizon with permanent refusal. The [retirement proposal](../design/receipt-retirement-proposal.md) approves neither option; unknown evidence never means no effect, and current generation must remain retained. | W01 | S1-10 |
 | W03 | **Partially landed:** persisted recovery dependency holds now exist at both levels. The registry holds checkpoints and refuses cleanup/capture that would strand them, on a checksummed journal with an identity marker, so a missing or unreadable journal blocks deletion rather than forgetting the dependency. Object-level holds exist on the native filesystem store: a consumer pins the bytes it read, and put, guarded save, delete and batch delete are refused until the owner releases, across a close and reopen. An unreadable hold journal refuses mutation for the same reason the registry's does. Admission reserves transition bookkeeping before publication and withdraws the reservation when the effect fails, so a failed write cannot leave a store permanently unable to admit; payload and recovery budgets are accounted separately and the reserve is excluded from payload growth. Focused store, capacity and SDK tests, the resume conformance suite and full standards passed locally, and the landed paths then ran green on ubuntu-latest (Build, Conformance, Test, Lint, Ratcheted standards, and the TypeScript corpus lanes). Still open: registry-level expiry races, adapter disk-full behaviour, protected profiles, and any physical-headroom claim. | W01 | S1-4, S1-9 |
 | W04 | [M38](#m38-keep-retries-on-the-original-destination) verified native destination and retry checks locally. **Partial overall; W04.A qualified for native direct CLI capture, 2026-11-14.** Core resource/multipart/copy/list/batch, capture and background gates remain implemented. The existing local-admin `capturePrincipal` rereads a persisted policy per capture admission; Source tests (`conformance/bloodapp/blood_workspace_locks_test.go`) prove same-principal allow-to-deny revision, typed missing/damaged/expired errors and no new checkpoint. Source [`c18892504f9ac1385a571242cef007bbeb98e9e3`](https://github.com/chester-hill-solutions/stow-s3/commit/c18892504f9ac1385a571242cef007bbeb98e9e3) also repairs one reproduced W04.B bypass: mode regressions (`conformance/bloodapp/blood_workspace_locks_test.go`) verify explicit refusal of `--policy` with keyed capture/replay/resolve, no metadata disclosure or state change, and preserved unscoped receipt behavior. Published v0.4.0 still ignores that flag combination; the correction is included in v0.4.1. [Profile limits](../storage-admission-contract.md#threading-a-principal-into-the-out-of-session-capture): local `authority.All()`/LocalNamespace, no cached revision at admission, no cancellation of already admitted captures. Disk lookup is outside the runtime mutex and does not qualify a cheap/nonblocking embedded-host Source. Existing runtime reach/Source and outbox revocation tests remain gates. Runtime-host identity/freshness, policy-aware receipt APIs and protected/encrypted/Railway/Workers profiles remain open under W04/W05/W18. Preserve nil/unscoped compatibility and `EnvironmentPromote`; further W04.B changes require a reproducer. | W01 | S0-2, S1-7 |
 | W05 | **Partial prerequisite; scoped artifact contract remains planned.** Workspace capture authorization and external authorized capture exist. Extend explicit scoped export/restore/diff and versioned completeness only where current checkpoint contracts do not cover them. Prove forbidden/full refusal, destination authorization, metadata disclosure and preservation outside scope. Existing checkpoint reads are not universal protected historical-version access; refuse unsupported deltas. | W04 | S1-2, S1-7 |
@@ -399,7 +399,7 @@ Performance and release qualification remain separate.
 | M35 | Clients + product · W04/W19/W20 | **Accepted locally.** [Existing workflows](blood-offline-sync.md) have limits. Publishing only one chosen revision requires a separate opt-in capability. |
 | M36 | Embedding + consumer owner · W02/W03/W21 | **Verified locally.** [Pantry](post-rc6-zero-go.md#m36-pantry-shopping-lists) uses the direct Blood Store. External adoption remains open. |
 | M38 | Sync + recovery · W02–W04/W20 | **Verified locally.** Bind native recovery to a destination and stop ambiguous resends. [Compatibility decision](#m38-keep-retries-on-the-original-destination). |
-| M39 | Storage + sync · W02–W04/W19/W20 | [Publish one selected offline revision](#m39-publish-one-selected-offline-revision) while later edits remain local. |
+| M39 | Storage + sync · W02–W04/W19/W20 | **Verified locally.** [Publish one selected offline revision](#m39-publish-one-selected-offline-revision) while later edits remain local. |
 
 The engineering manager accepts each milestone against the exact commit and
 records the test inputs, expected and actual outcomes, failures and reviewer.
@@ -719,6 +719,40 @@ payload intact. A matching receipt for B says nothing about delivery of C.
   on conflict. Missing evidence cannot establish failure.
 - Keep ordinary offline writes local. Test existing callers and old readers
   and document recovery and rollback before accepting new persistent state.
+
+**Local acceptance.** `5eb5554d` added selective publication. Use the
+[signed workflow](blood-offline-sync.md#signed-application-requests):
+save B offline, select it online while current so the origin can confirm
+absence, wait for the receipt, then save C locally. Send B explicitly.
+The native loopback origin received B once. After a lost success reply,
+a complete read recovered a match with unknown authorship. In a separate
+race with a competing writer, the caller could retrieve B, the working
+store held C and the origin kept the competitor's metadata.
+
+`02c95c1c` charged downloads to the shared server allowance and limited
+acknowledgement to HTTP 200. A direct capacity refusal returned 503
+without losing the selection. Existing HTTP/TLS checks cover release of
+the allowance. An injected 202 left B readable and the effect unknown
+after restart. Cancellation before dispatch prevented the write. Once
+admitted, the send can finish before cancellation returns.
+
+macOS arm64 at `02c95c1c` and Linux x86_64 at `15a0c180` differed only in
+two documentation files. Both passed build, lint, test and conformance:
+291 Blood tests (38 cached on macOS), 95 native controls, 28 shell cases
+and 14 ABI fixtures each. The previous reader refused active and
+receipt-only schema-6 journals. On macOS the [caller example](blood-offline-sync.md#reproduce-the-application-workflow)
+and both payload limits passed again at `15a0c180`. Two independent Luna
+reviewers cleared the implementation; one also reviewed the corrections.
+Evidence: `@blob:m39-darwin`, `@blob:m39-linux`, `@blob:m39-reader`,
+`@blob:m39-caller-final`, `@blob:m39-review` and `@blob:m39-correction-review`.
+
+This qualifies the native filesystem listener with a single trusted
+application authority and a stable route to a synthetic native origin.
+The cache journal can contain unencrypted object data. Existing remote
+keys, selection while disconnected, other providers and browser hosts
+remain outside this guarantee. The next proposed step is to let a caller
+distinguish current offline availability, local commit and delivery for
+an exact revision without administrative access.
 
 #### Independent decisions
 
@@ -1122,7 +1156,7 @@ own repo; optional public Stow integration does not make Stow its execution owne
 
 ## 7. Handover items for engineering, enumerated
 
-1. [M38](#m38-keep-retries-on-the-original-destination) passed local engineering checks.
+1. [M39](#m39-publish-one-selected-offline-revision) passed local engineering checks.
    For subsequent work, attach the failing input or characterization, control,
    result, reviewer and stop decision. Use disposable copies.
    Back out isolated changes on regression; keep the evidence. Restore only a
