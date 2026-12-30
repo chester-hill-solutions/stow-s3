@@ -170,7 +170,7 @@ def _binding_matrix(binary, origin, root, old=None):
     """Exercise real files without a recovery-capable writer during conversion."""
     root.mkdir(parents=True)
     key = "held"
-    version, _ = _seed_local(binary, origin, root, key, b"local")
+    _seed_local(binary, origin, root, key, b"local")
     path = root / "cache/outbox.json"
     backup = root / "journal.backup"
     calls = []
@@ -256,9 +256,15 @@ def _mixed(binary, origin, root):
                    STOW_ACCESS_KEY_ID=origin["access_key"], STOW_SECRET_ACCESS_KEY=origin["secret_key"])
         args = [binary, "bind-outbox", root / "data", root / "cache", backup]
         entry["version"] = "different-store"
-        path.write_text(json.dumps(data))
-        shutil.copyfile(path, backup)
-        require(subprocess.run(args, env=env, capture_output=True, timeout=10).returncode != 0, "wrong local version")
+        # A newer inactive record cannot hide contradictory version evidence.
+        for newer in (prepared, terminal):
+            original_key = newer["key"]
+            newer["key"] = key
+            path.write_text(json.dumps(data))
+            shutil.copyfile(path, backup)
+            refused = subprocess.run(args, env=env, capture_output=True, timeout=10)
+            require(refused.returncode != 0 and b"contradicts" in refused.stderr, "wrong local version")
+            newer["key"] = original_key
         del entry["version"]
         path.write_text(json.dumps(data))
         shutil.copyfile(path, backup)
@@ -268,6 +274,8 @@ def _mixed(binary, origin, root):
         token = subprocess.check_output(args, env=env, timeout=10).strip()
         subprocess.check_output([*args, token], env=env, timeout=10)
         require(path.read_bytes().endswith(backup.read_bytes()), "bind changed reviewed records")
+        with local_pair(binary, pair, root, mirror=True, flags=("--offline",)) as client:
+            require(admin(client)["outbox_prepared"][0]["id"] == "two", "offline recovery consumed legacy prepare")
         for _ in range(2):
             with local_pair(binary, pair, root, mirror=True) as client:
                 entries = {e["id"]: e for e in admin(client)["outbox_entries"]}
