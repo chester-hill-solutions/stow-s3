@@ -151,7 +151,7 @@ priv fn next_cli_flag(args: Vec<str>, mut i: u64) -> CliFlag fails { cli.Usage }
 }
 
 priv fn print_help() needs { std.sys.Stdio } {
-    print_out("usage: stow-s3 <command> [flags]\n\ncommands:\n  serve       start the S3-compatible server\n  doctor      report whether this machine can run a stow-s3 session\n  migrate     copy a stopped 0.4.4 filesystem store into a new directory\n  mcp         expose scoped storage tools over stdio and HTTP\n  prewarm     fetch exact keys into the read-through cache\n  workspace   manage workspaces, checkpoints, archives and handoffs\n  ui          browse workspaces or a local bucket in Stow Explorer\n  site        serve the built marketing site for local preview\n\n")
+    print_out("usage: stow-s3 <command> [flags]\n\ncommands:\n  serve       start the S3-compatible server\n  doctor      report whether this machine can run a stow-s3 session\n  migrate     copy a stopped 0.4.4 filesystem store into a new directory\n  bind-outbox bind a stopped legacy outbox to its reviewed destination once\n  mcp         expose scoped storage tools over stdio and HTTP\n  prewarm     fetch exact keys into the read-through cache\n  workspace   manage workspaces, checkpoints, archives and handoffs\n  ui          browse workspaces or a local bucket in Stow Explorer\n  site        serve the built marketing site for local preview\n\n")
     print_out("serve flags: [--port N] [--data-dir DIR] [--backend blood|filesystem|memory] [--memory]\n")
     print_out("       [--access-key KEY] [--secret-key SECRET] [--region REGION] [--ready-fd N]\n")
     print_out("       [--tls-cert FILE --tls-key FILE] [--admin-token TOKEN] [--cors-origin ORIGIN]...\n")

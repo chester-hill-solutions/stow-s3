@@ -80,9 +80,11 @@ priv fn op_bind_locked(args: Vec<str>, path: str, pair: Vec<str>, target: str) -
     .Ok("bound")
 }
 
+priv const BIND_OUTBOX_USAGE: str = "usage: stow-s3 bind-outbox /data /cache /journal-backup [review-fingerprint]\nUse the stopped original data/cache pair and a verified separate backup of outbox.json.\nReview the legacy journal and configured destination first. Repeat with the exact review fingerprint to bind once.\nNo network access or live-write consent. This updates the journal in place; migrate copies a 0.4.4 store.\n"
+
 priv fn op_bind(args: Vec<str>) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     if (args.len() != 4 && args.len() != 5) || !args[1].starts_with("/") || !args[2].starts_with("/") || !args[3].starts_with("/") {
-        return .Err("usage: bind-outbox /data /cache /journal-backup [review-fingerprint]")
+        return .Err(BIND_OUTBOX_USAGE)
     }
     let config = upstream_from_env()
     if !UpstreamConfig.configured(config) || upstream_virtual_hosted() is .None || upstream_config_error(config) != "" {
@@ -107,6 +109,7 @@ priv fn op_bind(args: Vec<str>) -> Result<str, str> needs { std.sys.Fs, std.sys.
 }
 
 priv fn run_bind_outbox(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if args.len() == 2 && (args[1] == "--help" || args[1] == "-h") { print_out(BIND_OUTBOX_USAGE); return 0 }
     match op_bind(args) {
         .Ok(value) => { std.sys.Stdio.write_out("${value}\n") ?? return 1; 0 },
         .Err(reason) => { std.sys.Stdio.eprintln("bind-outbox: ${reason}"); 1 },

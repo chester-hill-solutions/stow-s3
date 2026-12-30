@@ -289,11 +289,28 @@ def _mixed(binary, origin, root):
         print("PASS legacy prepared and unversioned held; terminal retained; no sends")
 
 
+def check_binding_help(binary, root):
+    def help_text(*args):
+        return subprocess.check_output([binary.resolve(), *args], cwd=root, timeout=10, text=True,
+                                       env=dict(child_env(), HOME=str(root), STOW_ALLOW_LIVE_WRITES="true"))
+
+    require("bind-outbox" in help_text("--help"), "top-level help omits binding")
+    for flag in ("-h", "--help"):
+        usage = help_text("bind-outbox", flag)
+        require(all(part in usage for part in ("usage: stow-s3 bind-outbox", "stopped original",
+                                               "verified separate backup", "review fingerprint",
+                                               "No network", "consent")) and "--from" not in usage, usage)
+        require("--from COPY --to NEW" in help_text("migrate", flag), "migrate usage changed")
+    require(not any(root.iterdir()), "help created local state")
+    print("PASS top-level, bind-outbox and migrate help; no local state")
+
+
 def check_legacy(binary, root: Path):
     """Test offline legacy destination binding and guarded reopen behavior."""
     require(isinstance(root, Path), "root must be a fresh Path")
     require(not root.exists() or not any(root.iterdir()), "root must be fresh or empty")
     root.mkdir(parents=True, exist_ok=True)
+    check_binding_help(binary, root)
     args = ["serve", "--host=127.0.0.1", "--port=0", "--backend=memory",
             "--data-dir", root / "origin"]
 

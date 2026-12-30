@@ -235,10 +235,22 @@ Use the effective configuration, including the exact endpoint prefix, port
 and scheme. Addressing is `path` or `virtual`. Bucket and key still belong
 to each intent and observation. The digest includes the access key ID;
 the journal stores no raw credentials in the binding. Secret and session
-token renewal do not replace the binding. A changed key ID requires the
-original configuration to resume. Signed upstream requests refuse 307/308
-redirects even within one origin. Neither a route digest nor authorization
-identifies a tenant remapped under unchanged settings.
+token renewal under the same ID leave the binding intact. Rotating the key
+ID or changing the bucket filter, including widening or narrowing it, puts
+the whole journal on hold. This applies even to keys still in scope.
+All signed upstream requests refuse every 307 and 308, including reads,
+listings and same-origin redirects. Configure the final route before first
+use. Neither a route digest nor authorization identifies a tenant remapped
+under unchanged settings.
+
+**Retired signing ID:** there is no automatic recovery or supported rebind
+to a replacement ID. Keep the original pair and backups intact, inspect
+offline, and have an authorized operator independently compare the original
+destination with the local work. If the original configuration cannot be
+used legitimately, leave that queue held. After manual reconciliation,
+any chosen new publication must be a separate, deliberately authorized save
+from a fresh store with its own cache and verified baseline. Never transplant
+the old journal, reuse its conditions or reactivate revoked credentials.
 
 Inspect `/_stow/inspect` on the original data/cache pair. Keep the server
 offline while investigating. Inspect the origin independently using trusted
@@ -272,6 +284,8 @@ separate HEAD cannot make an ETag cover metadata. An offline edit is never
 an instruction to publish on reconnect.
 
 ### Stopped-store migration
+
+`stow-s3 bind-outbox --help` (or `-h`) shows usage without opening a store.
 
 1. Stop **all** users of the data and cache directories. Keep the matching
    executable and a verified, untouched backup of both complete directories
