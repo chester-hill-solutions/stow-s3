@@ -757,6 +757,12 @@ never publishes a selection.
 lets an application check local commit and offline readability for a
 specific revision. Include the original publication ID and destination
 to check delivery too. The inquiry makes no upstream requests.
+
+[Selective caching](docs/development/storage-foundation-plan.md#m41-verify-selected-objects-offline)
+uses ordinary signed GETs for the keys the application chooses. Before
+relying on them offline, reopen with `--offline` and check each complete
+response against the expected bytes and metadata. If the cache fits one
+object, two successful online reads can still leave only one available.
 <!-- repo-only:end -->
 ### Working with the network gone
 

@@ -131,6 +131,20 @@ the journal or extend retention to answer it.
   resolved. A revision-only check always reports `unknown` for delivery.
 
 See the [status examples](../development/storage-foundation-plan.md#m40-check-one-revision-from-the-application).
+
+**Selective caching (M41).** Applications can request exact keys on a
+native filesystem run-through listener without listing the bucket.
+The host must keep the data and cache pair tied to the intended
+destination, enforce access and disable background fetching for this
+workflow. An application signature alone cannot attest to those settings.
+
+Verify each complete offline GET against a trusted record kept outside
+the cache. A local edit can take precedence. A miss, denial, malformed
+response or mismatch leaves the expected representation unverified.
+A match establishes readability at the time of that request. It gives
+no guarantee of future availability, upstream freshness, local commit
+or delivery. Cache reads can expire entries. See the
+[application test](../development/storage-foundation-plan.md#m41-verify-selected-objects-offline).
 <!-- repo-only:end -->
 ### 0.5 Conditional operations and checksums
 
