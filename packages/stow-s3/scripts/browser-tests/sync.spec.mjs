@@ -15,6 +15,57 @@ test("selected stages publish through the host transport and cached reads stay o
   expect((await remoteStats(request, key)).writes).toBe(1);
 });
 
+for (const applied of [false, true]) {
+  test(`single writer reselects retained B before retry, lost ${applied ? "reply" : "request"}`, async ({ page, context, request }) => {
+    await openHarness(page);
+    const key = testKey();
+    const url = `/api/object?key=${encodeURIComponent(key)}`;
+    await invoke(page, "save", key, "A");
+    const { remoteETag } = await invoke(page, "sync", key);
+    expect(remoteETag).toBeTruthy();
+    await context.setOffline(true);
+    const b = await invoke(page, "save", key, "B");
+    expect(b.status).toMatchObject({ pending: true, hasUncertainWrite: false, remoteETag });
+    await context.setOffline(false);
+    await reloadHarness(page);
+    expect(await invoke(page, "read", key)).toMatchObject({ text: "B", version: b.version });
+    expect((await remoteStats(request, key)).writes).toBe(1);
+
+    const puts = [];
+    await page.route("**/api/object?*", async (route) => {
+      const req = route.request();
+      if (req.method() !== "PUT") return route.continue();
+      puts.push([new URL(req.url()).searchParams.get("key"), req.postData(), req.headers()["if-match"],
+        req.headers()["if-none-match"], req.headers()["x-stow-save-id"]]);
+      if (puts.length > 1) return route.continue();
+      if (applied) expect((await route.fetch()).status()).toBe(200);
+      await route.abort("connectionreset");
+    });
+    expect((await invoke(page, "sync", key)).error).toBe("transport_error");
+    const c = await invoke(page, "save", key, "C");
+    await reloadHarness(page);
+    expect(await invoke(page, "status", key)).toMatchObject({
+      currentVersionId: c.version.id, pending: true, hasUncertainWrite: true, remoteETag,
+    });
+    expect(puts).toHaveLength(1);
+    expect(await (await request.get(url)).text()).toBe(applied ? "B" : "A");
+
+    // Only safe with one editor and a fixed authorized target. Verify the
+    // selection before sync, then restore C without publishing it.
+    expect(await invoke(page, "undo", key)).toMatchObject({ text: "B", version: b.version });
+    expect(await invoke(page, "sync", key)).toMatchObject({
+      currentVersionId: b.version.id, pending: false, hasUncertainWrite: false,
+    });
+    expect(await invoke(page, "redo", key)).toMatchObject({ text: "C", version: c.version, status: { pending: true } });
+    const remote = await request.get(url);
+    expect(await remote.text()).toBe("B");
+    const id = remote.headers()["x-stow-save-id"];
+    expect(id).toBeTruthy();
+    expect(puts).toEqual(Array(applied ? 1 : 2).fill([key, "B", remoteETag, undefined, id]));
+    expect((await remoteStats(request, key)).writes).toBe(2);
+  });
+}
+
 test("a lost response after remote commit reconciles across page reload without another write", async ({ page, request }) => {
   await openHarness(page); const key = testKey();
   await invoke(page, "save", key, "committed remotely");
