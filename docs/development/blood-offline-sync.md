@@ -133,7 +133,7 @@ was already uploaded. Check authority and consent before the first chunk.
 ### Recovery limits
 
 Keep endpoint, account, bucket and namespace fixed while recovery is possible.
-With the same A at another authorized target, a native restart sent B to a
+Before M38, with A at another authorized target, a native restart sent B to a
 second endpoint. Changing the browser host's prefix mapping let explicit
 sync send the same save ID elsewhere. Reopening native storage offline or
 with live writes disabled preserved a pending attempt without contacting
@@ -149,7 +149,7 @@ The following claims need qualification before publication:
   upstream changes. That holds only for changes the write condition detects.
   [ADR 0010](../adr/0010-an-enforcement-site-or-not-a-permission.md)
   describes the limits of content ETags.
-  In a native probe a competing metadata change kept the ETag. Recovery
+  In a pre-M38 native probe a competing metadata change kept the ETag. Recovery
   detected the mismatch, then its original condition still allowed a resend
   to overwrite that metadata. A prior HEAD cannot close this race. Avoid
   concurrent metadata writers where the validator covers only bytes.
@@ -215,3 +215,135 @@ a durable receipt.
 destination state? How long may offline grants and retained edits outlive
 connectivity? What evidence should remain available after an operation
 expires?
+
+## M38 · Native recovery and one-time binding
+
+The [branch decision](storage-foundation-plan.md#m38-keep-retries-on-the-original-destination)
+supersedes the historical M34 retry and M35 native retargeting results above.
+`b94c3aaa` captures the unsafe behavior. The browser tests still characterize
+that behavior: a host can remap a file or project even when the SDK retains
+the save ID and guard. Keep browser sync paused if the host cannot verify
+the original mapping before the first transfer.
+
+### Reading the native result
+
+The native journal at `<cache-dir>/outbox.json` uses `STOWOUT5`, a four-byte
+little-endian payload length and protobuf schema 5. Field 7 holds the lowercase
+SHA-256 of the compact JSON string array
+`["stow-s3-v1", endpoint, region, bucketFilter, addressing, accessKeyId]`.
+Use the effective configuration, including the exact endpoint prefix, port
+and scheme. Addressing is `path` or `virtual`. Bucket and key still belong
+to each intent and observation. The digest includes the access key ID;
+the journal stores no raw credentials in the binding. Secret and session
+token renewal do not replace the binding. A changed key ID requires the
+original configuration to resume. Signed upstream requests refuse 307/308
+redirects even within one origin. Neither a route digest nor authorization
+identifies a tenant remapped under unchanged settings.
+
+Inspect `/_stow/inspect` on the original data/cache pair. Keep the server
+offline while investigating. Inspect the origin independently using trusted
+read access. Restrict inspection to trusted operators.
+
+| Signal | Action |
+| --- | --- |
+| `last_upstream_error: destination_mismatch` | Stop. Verify the original endpoint, namespace, account, region, addressing, bucket filter and signing ID. Restore those settings to resume. Never bind a second time. |
+| `last_upstream_error: destination_unbound` | Preserve all files. Review the stopped legacy journal as described below, even if the queue is empty. |
+| `terminal: true`, `last_error: recovery_held` | Compare local and remote bytes, type, metadata and checksums. Automatic and authenticated retry cannot resend this entry. The key stays blocked. Preserve both copies before any decision. |
+| Pending with a future `next_attempt` | A transient observation can retry with bounded backoff. Inspect again. `attempts` counts processing failures, including reads; it does not count remote mutations. |
+
+For a reviewed hold, keep the original store if still uncertain. If the
+operator explicitly retires that intent, use the existing admin-token
+protected `POST /_stow/outbox/discard?id=…` on the matching pair. Inspect
+all later same-key work first: removing the obstruction can let that work
+run when live writes resume. Discard cannot undo a write or confirm its
+outcome. A later online save is a separate decision with its own risks.
+Never delete a journal or swap in an empty cache to get past a hold.
+
+After the attempted flag is durable, a replacement PUT, copy or multipart
+completion can reconcile a matching local version and observed destination
+state. DELETE can reconcile observed absence. These observations establish
+neither authorship nor noncommit. A mismatch under a content ETag stops
+the operation without a second mutation or a new baseline. This includes
+a 503 that left A unchanged, even when B has different bytes. A transient
+HEAD failure allows another HEAD. A create against confirmed absence keeps
+`If-None-Match: *` on retry. Deterministic first-attempt failures, including
+412, remain inspectable. The first send still has a metadata race: a
+separate HEAD cannot make an ETag cover metadata. An offline edit is never
+an instruction to publish on reconnect.
+
+### Stopped-store migration
+
+1. Stop **all** users of the data and cache directories. Keep the matching
+   executable and a verified, untouched backup of both complete directories
+   on storage suitable for restoring their original filesystem identities.
+   Include the journal, object bodies, store state and recovery files.
+   Preserve the original installation until rollback has been qualified.
+   The command checks only the independent journal copy byte for byte.
+2. As the trusted filesystem owner, verify the original pairing from
+   deployment records. Legacy journals contain no historical pair or account
+   ID. A contradictory newest active local version or delete prevents binding.
+   A provenance-only journal cannot prove its own origin. Stop if you cannot
+   establish the original pair and destination, or if evidence is damaged.
+3. In a clean local environment set the original `STOW_ENDPOINT`,
+   `STOW_REGION`, `STOW_BUCKET` (unset for unrestricted scope),
+   `STOW_UPSTREAM_ADDRESSING`, `STOW_ACCESS_KEY_ID` and credentials.
+   Avoid inherited S3/AWS fallbacks. Keep live consent off. Use absolute paths.
+   Run the review separately, with a regular, independent copy of the journal:
+
+   ```sh
+   stow-s3 bind-outbox /original/data /original/cache /backup/cache/outbox.json
+   ```
+
+   Check the journal and destination digests and counts on stderr. Compare
+   the journal digest against the backup and verify every destination field
+   before accepting the 64-character review fingerprint on stdout. The
+   fingerprint covers both paths and directory identities, the data snapshot,
+   original journal and backup stamps, journal bytes and destination.
+   Never pipe review into confirmation.
+4. Only after that review, supply the exact fingerprint as the last argument:
+
+   ```sh
+   stow-s3 bind-outbox /original/data /original/cache /backup/cache/outbox.json REVIEW_FINGERPRINT
+   ```
+
+   Both calls take exclusive locks. They do not open the Store for recovery,
+   start a listener, contact the upstream or grant delivery consent. This is
+   separate from `migrate`. Confirmation durably replaces just the journal.
+   Field 8 initially contains the exact old JSON (schemas 0–3) or framed
+   schema-4 bytes. The next journal write encodes the decoded records under
+   schema 5. Keep the independent backup. Missing journals and valid empty
+   legacy journals without observations need no binding; zero-length files
+   are corrupt.
+5. Reopen **offline** with the same pair and configuration. Review pending,
+   prepared and terminal entries before independently restoring scope,
+   authorization and live consent. Binding leaves the original conditions,
+   counters, flags and unknowns intact. A versionless active write cannot
+   substitute current bytes. When eligible after binding, legacy prepares
+   become review holds instead of inferring a commit from current data.
+   Normal schema-5 prepares retain the existing publication recovery path.
+
+If the process stops during replacement or the final reply is lost, retain
+both copies and inspect offline. If still unbound, repeat review against the
+untouched backup. A bound journal refuses another confirmation. On damage
+or ambiguity stop and preserve evidence. Earlier readers reject schema 5.
+Never downgrade in place. Rollback requires the stopped pre-upgrade pair
+and matching executable; preserve and reconcile any newer local or remote
+work separately before enabling delivery.
+
+### Qualification and release notes
+
+[Reconnect](../../conformance/native/reconnect.py) and
+[ordering](../../conformance/native/outbox_order.py) replace M34's expected
+503 replacement resend with a held entry and an unchanged origin.
+[Recovery boundaries](../../conformance/native/recovery_boundaries.py)
+retain the two-origin and same-ETag competitors, a transient HEAD failure,
+a scripted first DELETE 412 and both DELETE reconciliation outcomes.
+[Legacy cases](../../conformance/native/outbox_legacy.py) cover explicit
+binding, interruptions and preservation. Historical receipts remain
+`@blob:m34-recovery` and `@blob:m38-checkpoint`.
+
+Before release, correct the public outbox guide's schema-4 conversion,
+retry-after-503, DELETE and conflict claims, the run-through guide's
+redirect policy and the general retry wording in the public contract.
+Qualify browser mapping and metadata limits separately. This branch
+decision does not change published guides or qualify a provider.
