@@ -146,6 +146,28 @@ async function legacyRows(directory, profile) {
   return { nativeSamples, agent, embedded };
 }
 
+function validateWindow(window, seconds) {
+  assert.equal(window.measuredSeconds, seconds);
+  assert.equal(window.failed, 0);
+  assert.equal(window.dropped, 0);
+  assert.ok(Array.isArray(window.perSecond) && window.perSecond.length > 0);
+  const totals = { offered: 0, dropped: 0, failed: 0, successful: 0 };
+  let previous = -1;
+  for (const bucket of window.perSecond) {
+    // runLoad omits idle seconds and counts completions only through the deadline.
+    assert.ok(Number.isInteger(bucket.second) && bucket.second > previous && bucket.second < seconds);
+    previous = bucket.second;
+    for (const key of Object.keys(totals)) {
+      assert.ok(Number.isSafeInteger(bucket[key]) && bucket[key] >= 0, key);
+      totals[key] += bucket[key];
+    }
+  }
+  assert.deepEqual(totals, { offered: window.offered, dropped: window.dropped, failed: window.failed,
+    successful: window.windowSuccessful });
+  assert.equal(window.successful, window.offered); // Includes drain; failures and drops are forbidden.
+  assert.ok(window.windowSuccessful > 0 && window.windowSuccessful <= window.successful);
+}
+
 export async function analyze(directory) {
   const read = name => json(join(directory, name));
   const [run, profile, suite, summary] = await Promise.all(["run.json", "profile.json", "s3/suite.json", "s3/summary.json"].map(read));
@@ -186,17 +208,15 @@ export async function analyze(directory) {
     const { samples, ...stats } = raw.resources;
     const { perSecond, ...load } = raw.load;
     assert.deepEqual(indexed, { ...raw, load, resources: stats, rawFile: indexed.rawFile });
-    for (const window of profile.warmupSeconds ? [raw.warmup, load] : [load]) {
-      assert.equal(window.failed, 0);
-      assert.equal(window.dropped, 0);
-    }
-    if (!profile.warmupSeconds) assert.equal(raw.warmup, null);
-    positive(load.successful);
+    validateWindow(raw.load, profile.durationSeconds);
+    if (profile.warmupSeconds) validateWindow(raw.warmup, profile.warmupSeconds);
+    else assert.equal(raw.warmup, null);
     assert.equal(raw.verification.complete, true);
     assert.equal(raw.verification.verifiedObjects, profile.retainedObjects + (raw.scenario.workload === "put" ? raw.scenario.concurrency : 0));
     assert.equal(raw.verification.algorithm, "SHA-256");
     assert.deepEqual(raw.verification.unknownOutcomeKeys, []);
     assert.equal(raw.leftovers.count, 0);
+    assert.equal(raw.leftovers.truncated, false);
     assert.equal(raw.resources.diskHeadroomMaintained, true);
     assert.ok(raw.resources.minimumSampledDiskAvailableBytes >= suite.config.minFreeDiskBytes);
     positive(raw.startupMs);

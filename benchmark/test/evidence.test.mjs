@@ -52,19 +52,27 @@ async function fixture(t, profileName, version) {
       for (const cpu of ["","-4"]) lines.push(`BenchmarkComparison/${name}/${op}/${size}B${cpu} 1 2 ns/op 3 MB/s 4 B/op 5 allocs/op\n`.repeat(3));
     await save("embedded.txt", lines.join("") + "PASS\n");
   }
+  function window(measuredSeconds) {
+    const windowSuccessful = Math.ceil(measuredSeconds);
+    const perSecond = Array.from({ length: windowSuccessful }, (_, second) =>
+      ({ second, offered: second === 0 ? 2 : 1, successful: 1, dropped: 0, failed: 0 }));
+    return { measuredSeconds, perSecond, offered: windowSuccessful + 1, successful: windowSuccessful + 1,
+      windowSuccessful, failed: 0, dropped: 0, drainMs: 1, filesPerSecond: windowSuccessful / measuredSeconds };
+  }
   const cgroup = { cpuStat: "nr_periods 1\nnr_throttled 0\nthrottled_usec 0" };
   const sample = { cgroup, generatorCgroup: cgroup, diskAvailableBytes: config.minFreeDiskBytes };
   for (const s of scenarios(config)) for (const implementation of targets) for (let repetition = 1; repetition <= config.repetitions; repetition++) {
     const rawFile = `${implementation}-${s.workload}-${s.bytes}-c${s.concurrency}-r${s.rate}-${repetition}.json`;
+    const { perSecond, ...load } = window(config.durationSeconds);
     const raw = { scenario: { ...s, implementation, backend: implementation.endsWith("-memory") ? "memory" : "filesystem" },
       repetition, startupMs: 1, firstWriteMs: 2, firstWriteBytes: 4096, firstWriteVerified: true,
-      warmup: config.warmupSeconds ? { failed: 0, dropped: 0 } : null,
-      load: { failed: 0, dropped: 0, successful: 1, filesPerSecond: 1, responseLatencyMs: { p99: 1 }, serviceLatencyMs: { p99: 1 } },
-      verification: { verifiedObjects: config.retainedObjects + (s.workload === "put" ? s.concurrency : 0), complete: true, algorithm: "SHA-256", unknownOutcomeKeys: [] }, leftovers: { count: 0 },
+      warmup: config.warmupSeconds ? window(config.warmupSeconds) : null,
+      load: { ...load, responseLatencyMs: { p99: 1 }, serviceLatencyMs: { p99: 1 } },
+      verification: { verifiedObjects: config.retainedObjects + (s.workload === "put" ? s.concurrency : 0), complete: true, algorithm: "SHA-256", unknownOutcomeKeys: [] }, leftovers: { count: 0, truncated: false },
       measurements: { operations: Object.fromEntries((s.workload === "quarantine" ? ["put","get","verdict","delete"] : [s.workload]).map(op => [op, { failed: 0, requestsPerSecond: 1 }])) },
       resources: { intervalSeconds: 1, serverAverageCpuPercent: 1, serverPeakSampledRssBytes: 100, serverHighWaterRssBytes: 100,
         generatorCpuSeconds: 1, generatorEventLoopDelayMs: { max: 1 }, minimumSampledDiskAvailableBytes: config.minFreeDiskBytes, diskHeadroomMaintained: true } };
-    await save(`s3/${rawFile}`, { ...raw, resources: { ...raw.resources, samples: [sample, sample] } });
+    await save(`s3/${rawFile}`, { ...raw, load: { ...raw.load, perSecond }, resources: { ...raw.resources, samples: [sample, sample] } });
     results.push({ ...raw, rawFile });
   }
   run.s3 = { complete: true, runs: results.length, acceptable: true };
@@ -108,7 +116,13 @@ for (const version of [1, 2]) test(`offline comparison v${version} requires comp
   await reject("s3/summary.json", s => s.rows.pop());
   await reject("node-agent.json", n => { n.results[1] = n.results[0]; });
   const first = suite.results[0];
-  for (const mutate of [r => r.load.failed++, r => r.warmup.dropped++, r => r.leftovers.count++,
+  for (const mutate of [r => delete r.load.perSecond, r => r.load.perSecond = [], r => r.load.perSecond[1].second = 0,
+    ...["offered", "dropped", "failed", "successful"].map(key => r => r.load.perSecond[0][key]++)]) {
+    await reject(`s3/${first.rawFile}`, mutate);
+  }
+  for (const mutate of [r => delete r.leftovers.truncated, r => r.leftovers.truncated = true,
+    r => delete r.warmup.perSecond, r => r.load.successful++, r => r.load.windowSuccessful++,
+    r => r.load.failed++, r => r.warmup.dropped++, r => r.leftovers.count++,
     r => delete r.firstWriteVerified, r => delete r.verification.complete, r => delete r.resources.diskHeadroomMaintained]) {
     const file = `s3/${first.rawFile}`, original = await read(file), copy = structuredClone(original);
     mutate(copy);
