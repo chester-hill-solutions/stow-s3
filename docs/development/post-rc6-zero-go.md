@@ -1,5 +1,70 @@
 # Retiring Go after RC6
 
+## M37 checkout cut: `3710ba80485412a50d070edadaea808b73594474`
+
+Tree `b922d1463855f969943943138865ffa298451cff` contains 1,751 tracked paths.
+All 828 Go files present at `4035e391` are gone (718 in the first cut, 110
+in this one). The recursive check found zero Go sources, modules, sums, work
+files or toolchain pins. It includes the former nested SDK module.
+`scripts/export-native.sh --checkout` checks the Git index and rejects a Go
+compiler or formatter on PATH. The export has a separate artifact check.
+Neither the checkout gates nor the build extract an earlier compiler or tree.
+
+`cb9e5b55` retains the last mixed tests. The embedding implementation is at
+`fe9af03627fe56d262c64b3631e30fc400f6355b`. The adapter, callback, runtime,
+examples, fixture bridge, Go vet, formatting, race, quality and statement
+coverage jobs retired with their implementations. Historical coverage figures
+below apply only to those revisions. The TypeScript parser and baseline history,
+file-size, generated output and client checks remain. Linux CI runs native
+ThreadSanitizer separately. No new embedding implementation is planned.
+
+| Shipping behavior | Passing case and failure control |
+| --- | --- |
+| Signed multipart and quotas | A valid part survives failed digest, size, upload and order checks. Concurrent completion returns one success and one missing upload. |
+| Workspace policy | Resume preserves the persisted grant. Signed reads and listing succeed, writes fail without publication, and an unsupported policy version cannot resume. |
+| Selective offline reads | Check body digests and metadata after restart at capacities two and one. Reject invalid credentials, mask pending deletes and remove stale bytes after a paginated watch, with zero offline origin calls. |
+| Recovery, admission and concurrency | C ABI and lifecycle fixtures reopen state, exercise process death and editor recovery, and check reservation, drain and shared download limits. |
+| Migration and rollback | Three contract checks, six admission checks and 21 migration/destination checks form an independent floor. Require authenticated readers, individual receipts and the precise Darwin filename waiver. |
+| Provider consent | Loopback mirror and readback exercise conditional operations. Profile, HTTPS and disposable consent checks reject invalid requests. Live writes fail closed; dry runs emit no verified receipt. |
+
+### Verification and remaining limits
+
+On Darwin arm64, the actual checkout at `3710ba80` passed separate
+`make build`, `make lint`, `make test` and `make test-conformance` runs
+with Go unavailable and uv offline. Results: 278 Blood tests (34 cached),
+95 native controls, 28 provider cases, 14 built-archive ABI probes plus
+the lifecycle revision fixture, and 16 signed protocol checks across both
+binaries. The separate SDK corpus passed all 220 case/backend/binary
+combinations using cached dependencies. All 250 tooling and benchmark
+controls passed, along with the TypeScript history and size ratchets,
+12 API pages, 451 Markdown files and the ADR index.
+
+Follow-up `6c1d59fdfa4e656a468626955aa7e0f262037adf` (tree
+`e863e79f9600b360c74768447d6e4394c0573641`) moves the synthetic origin
+into the probe's temporary directory. The initial run left a local fixture;
+all three keys and SHA-256 digests matched the test before cleanup. Both
+capacity checks and watched removal passed again without creating a store
+in the checkout. This was the only code change after the four gates.
+
+The earlier Linux export (`87d6e7b4`) passed its selected probes. It cannot
+qualify this tree. The final Linux **checkout** run is pending. Use a checkout
+of the commit above with Python 3.12, uv, Bun, Node, clang, lld and pinned
+Blood, and run `scripts/check-native-ci.sh`. Build, Lint, Test and Conformance
+also have independent CI jobs.
+
+Publication is blocked. The 30-selector manifest is validated, but actual
+archive qualification requires the checksum-pinned v0.4.4 and 0.5.0-rc.4
+readers. No claim of complete equivalence to every retired mixed scenario,
+live provider qualification, hosted CI or four-platform installation is made.
+The legacy comparison image and disk and resume probes require historical
+source; current selection fails before measurement. Historical evidence stays
+in Git. Website and external consumer migration are separate work.
+
+## Historical transition notes
+
+The following notes describe earlier revisions and their then-current gates.
+Use the [native conformance guide](../../conformance/CONFORMANCE.md) for current commands.
+
 Base: `fe9af03627fe56d262c64b3631e30fc400f6355b`. Keep that revision and its
 historical readers available. The engineering manager owns the transition on
 `post-rc6/zero-go`. The release owner controls RC6 and the eventual retirement
@@ -30,10 +95,7 @@ quality, state-machine, size and history checks remain required.
 The remaining 110 Go files are 85 conformance sources, 19 storage and
 historical test files, and six analysis-tool sources. Mixed checks run in
 a disposable module with the frozen implementations from `fe9af036` and
-the current C library, tests and tools. Use a full checkout and the existing
-Make targets; prefix direct mixed commands with `scripts/with-frozen-bridge.sh`.
-This fixture is temporary. The module dependencies are still required by
-these checks. Direct SDK imports from this checkout are unsupported.
+the current C library, tests and tools. The temporary fixture and its module dependencies were removed in the checkout cut. Direct SDK imports from this checkout are unsupported.
 
 Darwin arm64, `8f56b0c5`: the clean export passed build, check, lint,
 278 Blood tests, 15 ABI fixtures, 16 signed protocol checks across ordinary
