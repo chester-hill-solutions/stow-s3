@@ -14,6 +14,7 @@ from threading import Thread
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import retention
 import sync_check
+import recovery_check
 from budget import profiles
 
 
@@ -60,6 +61,8 @@ class Origin(BaseHTTPRequestHandler):
         if self.path != "/bucket/draft" or self.headers.get("If-None-Match") != "*":
             return self.reply(403)
         body = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.server.fault == "race":
+            self.server.objects[self.path] = b"other"
         if self.path in self.server.objects:
             return self.reply(412)
         self.server.objects[self.path] = body
@@ -75,7 +78,7 @@ def scenario(app, root, upstream, mode):
     dest = hashlib.sha256(json.dumps(route, separators=(",", ":")).encode()).hexdigest()
     draft = "/bucket/draft"
     upstream.fault = mode
-    upstream.loss = mode == "loss"
+    upstream.loss = mode in ("loss", "competing")
     upstream.objects = {"/bucket/map.bin": b"map", "/bucket/legend.bin": b"legend", "/bucket/notes.bin": b"never"}
     upstream.calls = []
 
@@ -102,7 +105,10 @@ def scenario(app, root, upstream, mode):
     b, _ = run("save-B")
     assert len(b) == 32
     assert run("online") == (b, "B")
-    assert json.loads(run("select", b, calls=[("GET", draft)])[1])["state"] == "selected"
+    if mode == "lost-select":
+        recovery_check.lost_select(app, root, upstream, endpoint, dest, b)
+    else:
+        assert json.loads(run("select", b, calls=[("GET", draft)])[1])["state"] == "selected"
     if mode == "identities":
         sync_check.check(app, root, upstream, endpoint, dest, "1" * 32, b, "selected", "not_attempted",
                          code=1, working="unavailable", selected="working")
@@ -111,8 +117,8 @@ def scenario(app, root, upstream, mode):
     if mode == "keep" or mode in profiles:
         return retention.check(app, root, upstream, endpoint, dest, run, b, c, mode)
     sync_check.check(app, root, upstream, endpoint, dest, c, b, "selected", "not_attempted")
-    if mode == "identities":
-        return sync_check.controls(app, root, upstream, endpoint, dest, c, b, run)
+    if mode in ("lost-select", "lost-send", "race", "identities"):
+        return recovery_check.recovery(app, root, upstream, endpoint, dest, c, b, run, mode)
     journal = root / "cache/outbox.json"
     before = journal.read_bytes()
     run("denied", code=403)
@@ -123,8 +129,12 @@ def scenario(app, root, upstream, mode):
         upstream.objects[draft] = b"other"
     traffic = [("GET", draft)] + ([] if mode == "conflict" else [("PUT", draft)])
     sent = json.loads(run("send", calls=traffic)[1])
+    if mode == "competing":
+        assert sent["state"] == "uncertain" and upstream.objects[draft] == b"B"
+        return recovery_check.recovery(app, root, upstream, endpoint, dest, c, b, run, mode, sent)
     assert sent["revision"] == b and sent["sha256"] == hashlib.sha256(b"B").hexdigest()
     assert sent["state"] == {"ack": "acknowledged", "conflict": "conflict", "loss": "uncertain"}[mode]
+    sync_check.after_send(app, root, upstream, endpoint, dest, c, b, sent)
     assert run("online") == (c, "C")
     assert run("current") == (c, "C")
     assert upstream.objects[draft] == (b"other" if mode == "conflict" else b"B")
@@ -143,7 +153,8 @@ def scenario(app, root, upstream, mode):
         assert (status["commit"], status["revision"], status["readability"], status["delivery"]) == (
             "confirmed", rev, source, delivery)
 
-    sync_check.after_send(app, root, upstream, endpoint, dest, c, b, sent, run)
+    if mode in ("conflict", "loss"):
+        recovery_check.recovery(app, root, upstream, endpoint, dest, c, b, run, mode, sent)
 
     # The application also refuses a directory already leased by another owner.
     def refuse(code, *args):
@@ -175,7 +186,7 @@ with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), Origin) 
     worker = Thread(target=upstream.serve_forever)
     worker.start()
     try:
-        for mode in ("ack", "conflict", "loss", "identities", "keep", *profiles, "type", "metadata", "missing", "checksum", "bytes", "oversized"):
+        for mode in ("lost-select", "lost-send", "race", "competing", "ack", "conflict", "loss", "identities", "keep", *profiles, "type", "metadata", "missing", "checksum", "bytes", "oversized"):
             scenario(Path(sys.argv[1]).resolve(), Path(tmp) / mode, upstream, mode)
     finally:
         upstream.shutdown()

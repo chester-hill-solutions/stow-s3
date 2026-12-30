@@ -90,6 +90,9 @@ priv fn operation_state(text: str, result: SyncReport) -> Option<str> needs { st
     let b = result.publication
     if std.json.encode(p) != text || p.id != result.id || p.revision != b.revision || p.effect != b.delivery ||
         !lower_hex(p.representation, 64) || p.sha256 != std.enc.hex_str(std.crypto.sha256("B")) { return .None }
+    // M39's public representation contract, fixed by Fieldbook's save-B.
+    let fields: Vec<str> = [p.sha256.clone(), TYPE, "", ""]
+    if p.representation != std.enc.hex_str(std.crypto.sha256(std.json.encode(fields))) { return .None }
     let expiry = std.num.parse_i64(p.expires_ns) ?? return .None
     let retry = std.num.parse_i64(p.retry_after_ns) ?? return .None
     if expiry <= 0 || retry < 0 || "${expiry}" != p.expires_ns || "${retry}" != p.retry_after_ns { return .None }

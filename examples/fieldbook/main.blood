@@ -29,7 +29,7 @@ priv fn request(action: str, revision: str, destination: str, operation: Option<
             query.push(("id", id.clone()))
             query.push(("destination", destination.clone()))
         }
-    } else if action == "status" {
+    } else if (action == "status" || action == "read") && operation.is_some() {
         method = .Post
         query.push(("stow-publish", action.clone()))
         query.push(("id", id.clone()))
@@ -169,7 +169,8 @@ priv fn run(args: Vec<str>, budget: Budget, offline: bool, mut items: Vec<Item>,
     if http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES > 8_388_608 { return 2 }
     let catalog = action == "catalog"
     let capturing = budget.bucket != "bucket" && (action == "keep-map" || action == "keep-legend")
-    let syncing = action == "sync"
+    let recovering = action == "recover-read" || action == "recover-send"
+    let syncing = action == "sync" || recovering
     let protected = syncing || catalog || capturing || action == "readiness"
     let checking = action == "readiness"
     if checking && (args.len() != 6 || source_at(args, 4) == "invalid" || source_at(args, 5) == "invalid") { return 2 }
@@ -177,7 +178,10 @@ priv fn run(args: Vec<str>, budget: Budget, offline: bool, mut items: Vec<Item>,
     if args.len() == 5 && !lower_hex(args[4], 32) { return 2 }
     let revision = if args.len() == 5 { args[4].clone() } else { "" }
     if syncing {
-        if args.len() != 8 || args[4] != "draft" || !lower_hex(args[5], 32) || !lower_hex(args[6], 32) ||
+        if recovering {
+            if args[8] != std.enc.hex_str(std.crypto.sha256("B")) { return 2 }
+        } else if args.len() != 8 { return 2 }
+        if args[4] != "draft" || !lower_hex(args[5], 32) || !lower_hex(args[6], 32) ||
             !lower_hex(args[7], 32) || args[5] == args[6] { return 2 }
         result.working.revision = args[5].clone()
         result.publication.revision = args[6].clone()
@@ -237,6 +241,7 @@ priv fn run(args: Vec<str>, budget: Budget, offline: bool, mut items: Vec<Item>,
     config.max_bytes = 4096
     config.max_objects = 4
     let creds = stow_blood.Credentials { access_key: "reader", secret_key: "app-secret", signing_region: "us-east-1" }
+    if recovering { return recover(args, state, creds, config, runtime, mut result) }
     if syncing { return inquire(state, creds, config, runtime, mut result) }
     if checking {
         let kept: Option<stow_blood.Store> = if need_private {
@@ -306,6 +311,17 @@ pub fn main() -> u8 {
         let checking = args.len() >= 4 && args[3] == "readiness"
         let items: Vec<Item> = []
         let result = blank()
+        if args.len() >= 4 && (args[3] == "recover-read" || args[3] == "recover-send") {
+            if budget.bucket != "bucket" || !recovery_args(args) { return 2 }
+            if args[3] == "recover-read" {
+                provide { CatalogFiles, http.Client.Stub(http.ClientStubConfig.empty()) } {
+                    return run(args, budget, true, mut items, mut result)
+                }
+            }
+            provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), std.tasks.PoolTasks } {
+                return run(args, budget, true, mut items, mut result)
+            }
+        }
         if args.len() >= 4 && args[3] == "sync" {
             if budget.bucket != "bucket" { return sync_line(result, 2) }
             provide { CatalogFiles, http.Client.Stub(http.ClientStubConfig.empty()) } {
@@ -336,7 +352,7 @@ pub fn main() -> u8 {
         if action == "status" { return 2 }
         let keeping = action == "keep-map" || action == "keep-legend"
         if keeping && args.len() != 5 { return 2 }
-        if action == "catalog" {
+        if action == "catalog" || (action == "publication" && budget.bucket == "bucket") {
             provide { CatalogFiles, http.Client.Stub(http.ClientStubConfig.empty()) } { return run(args, budget, true, mut items, mut result) }
         }
         if budget.bucket != "bucket" && !keeping { return 2 }
@@ -347,7 +363,7 @@ pub fn main() -> u8 {
                 return code
             }
         }
-        if action == "pressure" || action == "too-large" || action.starts_with("read-") || action.starts_with("save-") || action == "working" || action == "publication" || action == "current" {
+        if action == "pressure" || action == "too-large" || action.starts_with("read-") || action.starts_with("save-") || action == "working" || action == "current" {
             provide { http.Client.Stub(http.ClientStubConfig.empty()) } { run(args, budget, true, mut items, mut result) }
         } else {
             provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), std.tasks.PoolTasks } { run(args, budget, false, mut items, mut result) }

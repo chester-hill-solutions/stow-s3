@@ -3,7 +3,6 @@ import fcntl
 import hashlib
 import json
 import shutil
-import time
 
 from retention import offline
 
@@ -97,21 +96,12 @@ def controls(app, root, upstream, endpoint, dest, c, b, run):
     missing(current, another, code=1)
     check(app, root, upstream, endpoint, dest, current, b, "selected", "not_attempted")
     print("PASS sync exact identity, same-byte generations, locks, route, journal, pair and ordinary outbox")
+    return current, another
 
 
-def after_send(app, root, upstream, endpoint, dest, c, b, sent, run):
+def after_send(app, root, upstream, endpoint, dest, c, b, sent):
     args = app, root, upstream, endpoint, dest, c, b
     state = sent["state"]
     effect = {"uncertain": "unknown", "conflict": "not_attempted", "acknowledged": "acknowledged"}[state]
     check(*args, state, effect, selected="unavailable" if state == "acknowledged" else "retained")
     print("PASS sync", state, effect)
-    if state == "uncertain":
-        # Explicit online fixture preparation, after the recorded retry delay.
-        delay = int(sent["retry_after_ns"]) - time.time_ns()
-        assert delay <= 2_000_000_000
-        if delay > 0:
-            time.sleep(delay / 1e9)
-        reply = json.loads(run("send", calls=[("GET", "/bucket/draft")])[1])
-        assert reply["state"] == "matched" and reply["revision"] == b
-        check(*args, "matched", "matched", selected="unavailable")
-        print("PASS sync matched after separately authorized observation, no second PUT")
