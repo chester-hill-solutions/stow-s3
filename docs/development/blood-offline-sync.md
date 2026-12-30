@@ -716,3 +716,85 @@ snapshot and, when requested, journal. Oversized evidence can yield
 state and never refreshes, repairs, prunes, binds, probes the destination
 or dispatches work. The ordinary listener's startup recovery and independently
 authorized activities still run. No format change is required.
+
+## M41 · Verify selected objects offline
+
+Use this recipe when the application controls the native filesystem
+run-through listener and has an independent record of the expected
+objects. It uses ordinary path-style SigV4 `GetObject` requests with
+application credentials. No admin token, write consent, publication ID
+or new status API is needed.
+
+From the checkout root, run `make build`, then use the same pinned Python
+3.12 environment as the M39 example:
+
+```sh
+python -B conformance/native/selective_cache.py
+```
+
+The [executable example](../../conformance/native/selective_cache.py)
+creates disposable loopback stores. Its setup writes three synthetic
+objects directly to the origin and creates the local bucket. The proxy
+then admits only the two selected signed GETs. The example stops each
+listener before reopening the same pair. The conformance suite also runs
+fault and local-edit controls separately, including a deliberately refused
+synthetic DELETE.
+
+### What the caller does
+
+1. Keep a trusted selection outside the cache. Here it contains `bucket`,
+   `map.bin` and `legend.bin`, reference bytes, their lengths and SHA-256,
+   `application/octet-stream`, the complete `fixture` metadata and the
+   base64 SHA-256 checksum. Do not learn the expected values from the
+   responses being checked. In production protect the selection and the
+   launch configuration from substitution.
+2. Use an authorized local bucket and a fresh, dedicated pair of distinct
+   `--data-dir` and `--cache-dir` directories for this destination. Record
+   both paths and the M38 destination digest before preparation. The
+   example fixes region, bucket and path addressing and binds the endpoint
+   and upstream signing ID. Compare that record with the intended launch
+   before reopening. Refuse a changed route or pair. Never reuse an old
+   cache for a new account. Matching names alone cannot detect directories
+   replaced behind the application.
+3. Start `serve --mode=run-through` with read-through caching, no upstream
+   watch, prefetch or live writes, and `--cache-max-objects=2`. Request
+   `map.bin`, then `legend.bin`, one full GET each. No listing, prefix
+   expansion, range or HEAD is necessary. Stop on a failed preparation.
+   M33 operator prewarm is optional; neither warm counts nor successful
+   online reads establish offline survival.
+4. Stop the listener. Reopen with the same configuration plus `--offline`.
+   Use the new listener's application credentials. For **each** selected key
+   call `client.get_object(Bucket="bucket", Key=key, ChecksumMode="ENABLED")`.
+   Require HTTP 200, consume and close the complete stream, check actual
+   length and `ContentLength`, compare bytes and SHA-256 with the trusted
+   record, and check `ContentType`, `Metadata` and `ChecksumSHA256`.
+   The fixture requires that checksum. For objects without a stored checksum
+   still verify the full digest. A local `x-stow-revision` identifies a
+   working save: report it separately and preserve it. Never overwrite it
+   to force a cache hit.
+5. Report results by key. HTTP 404 means the caller cannot open that key
+   here; a pending deletion can also cause this. Denial, damaged data,
+   incomplete reads and mismatches do not qualify. Keep them distinct
+   from verified results. Never retry through an online listener or send
+   pending work to make verification pass.
+
+| Object budget | `map.bin` offline | `legend.bin` offline |
+| --- | --- | --- |
+| 2 | verified | verified |
+| 1 | HTTP 404 | verified |
+| 2 with expired entries | HTTP 404 | HTTP 404 |
+
+Both preparations fetched exactly `GET /bucket/map.bin` and
+`GET /bucket/legend.bin`. Neither requested `notes.bin`. Offline checks
+made zero origin requests. This order produced the survivors shown;
+always check every key again. Normal cache reads can expire entries.
+A verified result gives no pin, local commit, delivery receipt or proof
+that the origin is still current.
+
+**Trust boundary.** GET cannot attest to a separately managed listener's
+destination or offline mode. In the baseline probe, changing the upstream
+signing ID still allowed cached reads. Even an online revalidation HEAD
+denied with 403 could return cached bytes to the local reader. Use fresh
+stores for preparation and enforce local authorization independently.
+If policy requires fresh remote authorization, or the application cannot
+establish the listener configuration, refuse this workflow.
