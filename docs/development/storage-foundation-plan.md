@@ -6,7 +6,7 @@ The [planning index](planning-index.md) records document dispositions, not anoth
 Older plans retain design rationale, anchors and dated receipts; their checklists,
 assignments and “next” instructions no longer schedule work.
 
-**M34 sync recovery passed locally on the Go-free branch. M35 has not started.**
+**M35 accepted locally on the Go-free branch. M36 has not started.**
 Follow the [post-RC6 actions](#post-rc6-actions) on `post-rc6/zero-go`.
 They set the order for this branch. The earlier RC5 repair assignments and
 Y8 measurements below are historical context. W21 remains the adoption track.
@@ -396,7 +396,7 @@ Performance and release qualification remain separate.
 | M33 | Cache · W04/W16 | Prove selective offline availability under restart and eviction. Identify what can be promised for an exact version. |
 | M37 | Engineering manager + release engineering · W16/W20 | **Complete.** [Removed all 828 Go files](#m37-remove-go-from-the-working-tree). Linux and macOS passed without Go. |
 | M34 | Sync + recovery · W02–W04/W20 | **Complete locally.** [Signed restart checks](#m34-prove-restart-and-conflict-behavior) distinguish local-only edits, conditional delivery and terminal conflicts. |
-| M35 | Clients + product · W04/W19/W20 | Compare actual browser and native outcomes. Decide whether explicit publication of an offline edit needs an API or a documented workflow. |
+| M35 | Clients + product · W04/W19/W20 | **Accepted locally.** [Existing workflows](blood-offline-sync.md) have limits. Publishing only one chosen revision requires a separate opt-in capability. |
 | M36 | Embedding + consumer owner · W02/W03/W21 | Prove a named application can use the selected native surface. Record unsupported capabilities. |
 
 The engineering manager accepts each milestone against the exact commit and
@@ -552,6 +552,14 @@ observation. Never convert old local writes into pending uploads on upgrade.
 Review the capability, compatibility and migration decision before changing
 a route, SDK, journal or default. If existing calls suffice, ship a tested
 recipe instead. Reuse the same delivery and recovery logic.
+
+**M35 decision.** At `8fa364ea`, Linux x86_64 and macOS arm64 verified
+the [narrow workflows](blood-offline-sync.md). A native PUT is a new save.
+Browser sync can also publish a newer edit after recovery. Neither interface
+promises “publish only B” or pins the destination across reconfiguration.
+A content ETag can miss competing metadata changes. No silent promotion on
+reconnect or upgrade. Strict publication requires a separate opt-in capability;
+no interface changed. See `@blob:m35-verification` for evidence and limits.
 
 #### M36–M37: qualify embedding and retire Go
 
@@ -970,7 +978,7 @@ own repo; optional public Stow integration does not make Stow its execution owne
 
 ## 7. Handover items for engineering, enumerated
 
-1. [M34](#m34-prove-restart-and-conflict-behavior) is complete locally.
+1. [M35](#m35-decide-how-an-offline-edit-can-be-published) is accepted locally.
    For subsequent work, attach the failing input or characterization, control,
    result, reviewer and stop decision. Use disposable copies.
    Back out isolated changes on regression; keep the evidence. Restore only a
