@@ -1,0 +1,131 @@
+/// Fieldbook's private one-object Store. The trusted catalog lives outside it.
+namespace fieldbook;
+
+priv const TYPE: str = "application/octet-stream"
+priv const LIMIT: u64 = 6
+
+priv fn refusal(code: str) -> stow_blood.StoreError {
+    stow_blood.StoreError { code: code.clone(), message: code.clone() }
+}
+
+priv fn expected(key: str) -> Result<(u64, str), stow_blood.StoreError> {
+    match key {
+        "map.bin" => .Ok((3, "YL6YYXUPrL+th1glSi92wM/njVRFmjvBh9SbFAH82Og=")),
+        "legend.bin" => .Ok((6, "uikpe2xPhIbLP5L1/wn5PKXhbOsZjZteFZqgykf5QDM=")),
+        _ => .Err(refusal("UnknownSelection")),
+    }
+}
+
+priv fn verified(store: stow_blood.Store, meta: stow_blood.ObjectMeta) -> Result<Vec<u8>, stow_blood.StoreError> needs { std.sys.Fs } {
+    let (size, digest) = expected(meta.key)?
+    if meta.bucket != "bucket" || meta.version_id == "" || meta.size != size || meta.content_type != TYPE ||
+        meta.metadata.len() != 1 || meta.metadata[0].key != "edition" || meta.metadata[0].value != "atlas-1" ||
+        meta.checksum_algorithm != "SHA256" || meta.checksum_value != digest { return .Err(refusal("Unverified")) }
+    let bytes = store.verified_window("bucket", meta.key, 0, size)?
+    if bytes.len() != size { return .Err(refusal("Unverified")) }
+    let _ = stow_blood.resolve_put_checksum(false, "SHA256", digest, bytes)?
+    .Ok(move bytes)
+}
+
+priv fn keep(mut store: stow_blood.Store, key: str, id: str, response: http.Response) -> Result<str, stow_blood.StoreError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let (size, digest) = expected(key)?
+    if response.status != 200 || response.content_type != TYPE { return .Err(refusal("Unverified")) }
+    let .Bytes(data) = response.body else { return .Err(refusal("Unverified")) }
+    if data.len() > LIMIT { return .Err(refusal("Full")) }
+    let metadata = false
+    let checksum = false
+    for line in response.headers.lines() {
+        let name = std.text.lower(line)
+        if name.starts_with("x-stow-revision:") || name.starts_with("content-range:") { return .Err(refusal("Unverified")) }
+        if name.starts_with("x-amz-meta-") {
+            if metadata || line.trim() != "x-amz-meta-edition: atlas-1" { return .Err(refusal("Unverified")) }
+            metadata = true
+        }
+        if name.starts_with("x-amz-checksum-") {
+            if checksum || line.trim() != "x-amz-checksum-sha256: ${digest}" { return .Err(refusal("Unverified")) }
+            checksum = true
+        }
+    }
+    if !metadata || !checksum || data.len() != size { return .Err(refusal("Unverified")) }
+    let opts = stow_blood.PutOptions.default()
+    opts.content_type = TYPE
+    opts.metadata = [stow_blood.MetaPair { key: "edition", value: "atlas-1" }]
+    opts.checksum_algorithm = "SHA256"
+    opts.checksum_value = digest.clone()
+    opts.guard_present = true
+    opts.guard_absent = true
+    opts.request_key = id.clone()
+    // A receipt alone never proves current availability or recreates a released copy.
+    let prior = store.replay_save_request("bucket", key, data, opts)?
+    if prior.error_code != "" { return .Err(refusal(prior.error_code)) }
+    if !prior.found {
+        if store.over_quota(stow_blood.quota_target("bucket", key, .Some(size)), LIMIT, 1)? {
+            return .Err(refusal("Full"))
+        }
+        let _ = store.put_object("bucket", key, data, opts)?
+    }
+    resolve(store, key, id)
+}
+
+priv fn resolve(store: stow_blood.Store, key: str, id: str) -> Result<str, stow_blood.StoreError> needs { std.sys.Fs } {
+    let receipt = store.resolve_save_request("bucket", key, id)?
+    if receipt.outcome != "committed" || !receipt.has_meta { return .Err(refusal("Unknown")) }
+    let meta = store.head_object("bucket", key)?
+    if receipt.meta.version_id != meta.version_id { return .Err(refusal("Stale")) }
+    let _ = verified(store, meta)?
+    .Ok("${meta.version_id}\n")
+}
+
+priv fn retained(args: Vec<str>, response: http.Response) -> Result<str, stow_blood.StoreError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let path = "${args[0]}/kept"
+    let dir = std.sys.Fs.lstat(path) ?? return .Err(refusal("PrivateDirectoryRequired"))
+    if !(dir.kind is .Dir) || dir.mode & 0o077 != 0 { return .Err(refusal("PrivateDirectoryRequired")) }
+    let lock = stow_blood.lock_dir(path)
+    if lock < 0 { return .Err(refusal("Busy")) }
+    defer stow_blood.unlock_dir(lock)
+    let action = args[1]
+    if action != "init" {
+        let state = std.sys.Fs.lstat("${path}/state.json") ?? return .Err(refusal("MissingState"))
+        if !(state.kind is .File) { return .Err(refusal("MissingState")) }
+    }
+    let store = stow_blood.Store.open_filesystem(path)?
+    if args.len() == 2 && action == "init" {
+        if !store.list_buckets()?.is_empty() { return .Err(refusal("AlreadyInitialized")) }
+        store.create_bucket("bucket")?
+        return .Ok("ready\n")
+    }
+    if store.over_quota(stow_blood.new_quota_usage(), LIMIT, 1)? { return .Err(refusal("OverBudget")) }
+    if args.len() == 5 {
+        let key = if args[3] == "keep-map" { "map.bin" } else { "legend.bin" }
+        return keep(mut store, key, args[4], response)
+    }
+    if args.len() == 2 && action == "inspect" {
+        let page = store.list_objects("bucket", stow_blood.ListOptions {
+            prefix: "", delimiter: "", continuation_token: "", max_keys: 1, start_after: "",
+        })?
+        if page.is_truncated { return .Err(refusal("OverBudget")) }
+        if page.objects.is_empty() { return .Ok("empty\n") }
+        let meta = page.objects[0]
+        let _ = verified(store, meta)?
+        return .Ok("${std.json.encode(meta)}\n")
+    }
+    if args.len() != 4 { return .Err(refusal("Usage")) }
+    if action == "resolve" { return resolve(store, args[2], args[3]) }
+    let meta = store.head_object("bucket", args[2])?
+    if args[3] != meta.version_id { return .Err(refusal("Stale")) }
+    let bytes = verified(store, meta)?
+    if action == "read" { return .Ok(std.text.from_utf8(bytes) ?? return .Err(refusal("Unverified"))) }
+    if action != "release" { return .Err(refusal("Usage")) }
+    // No public conditional delete. Hold the same exclusive lock through deletion.
+    store.delete_object("bucket", meta.key)?
+    .Ok("released\n")
+}
+
+priv fn report_kept(args: Vec<str>, response: http.Response) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    match retained(args, response) {
+        .Err(e) => { std.sys.Stdio.eprintln(e.code); 1 },
+        .Ok(text) => { std.sys.Stdio.write_out(std.bytes.of_str(text)) ?? return 13; 0 },
+    }
+}

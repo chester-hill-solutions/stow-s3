@@ -10,6 +10,11 @@ from pathlib import Path
 from threading import Thread
 
 
+# The isolated runner omits the script directory from sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import retention
+
+
 class Origin(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -17,7 +22,10 @@ class Origin(BaseHTTPRequestHandler):
     def reply(self, code, data=b""):
         self.send_response(code)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Content-Type", "application/octet-stream")
+        if code == 200 and self.path in ("/bucket/map.bin", "/bucket/legend.bin"):
+            retention.headers(self, data)
+        else:
+            self.send_header("Content-Type", "application/octet-stream")
         if code == 200:
             self.send_header("ETag", '"' + hashlib.sha256(data).hexdigest() + '"')
         self.end_headers()
@@ -64,6 +72,7 @@ def scenario(app, root, upstream, mode):
     route = ["stow-s3-v1", endpoint, "us-east-1", "bucket", "path", "origin"]
     dest = hashlib.sha256(json.dumps(route, separators=(",", ":")).encode()).hexdigest()
     draft = "/bucket/draft"
+    upstream.fault = mode
     upstream.loss = mode == "loss"
     upstream.objects = {"/bucket/map.bin": b"map", "/bucket/legend.bin": b"legend", "/bucket/notes.bin": b"never"}
     upstream.calls = []
@@ -78,6 +87,11 @@ def scenario(app, root, upstream, mode):
         assert int(status) == code, (action, status, body)
         return revision, body
 
+    if mode in ("type", "metadata", "missing", "checksum", "bytes", "oversized"):
+        if mode in ("bytes", "oversized"):
+            upstream.objects["/bucket/map.bin"] = b"bad" if mode == "bytes" else b"toolong"
+        return retention.reject(app, root, upstream, endpoint, dest, run)
+
     for key in ("map", "legend"):
         assert run("fill-" + key, calls=[("GET", "/bucket/" + key + ".bin")])[1] == key
     for key in ("map", "legend"):
@@ -88,6 +102,8 @@ def scenario(app, root, upstream, mode):
     assert json.loads(run("select", b, calls=[("GET", draft)])[1])["state"] == "selected"
     c, _ = run("save-C")
     assert c != b and len(c) == 32
+    if mode == "keep":
+        return retention.check(app, root, upstream, endpoint, dest, run, b, c)
     journal = root / "cache/outbox.json"
     before = journal.read_bytes()
     run("denied", code=403)
@@ -148,7 +164,7 @@ with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), Origin) 
     worker = Thread(target=upstream.serve_forever)
     worker.start()
     try:
-        for mode in ("ack", "conflict", "loss"):
+        for mode in ("ack", "conflict", "loss", "keep", "type", "metadata", "missing", "checksum", "bytes", "oversized"):
             scenario(Path(sys.argv[1]).resolve(), Path(tmp) / mode, upstream, mode)
     finally:
         upstream.shutdown()
