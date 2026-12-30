@@ -933,6 +933,34 @@ identical replacement intact. Test lost replies and unreadable data.
 A caller-managed copy uses its own logical budget; this profile cannot
 reserve physical disk space or pin entries inside the read-through cache.
 
+**Application evidence.** `dcf27622` adds the [Fieldbook retention
+example](../../examples/fieldbook/kept.blood). The [reproduction and
+rollback guide](blood-offline-sync.md#m43--keep-one-verified-copy-outside-the-cache)
+at `b4a81366` covers its third Store, cooperative ownership and one-object,
+six-byte logical limit. The same pressure that evicted the cached map
+left its verified private copy readable. A second keep was refused until
+release. Lost keep replies resolved by save ID and current generation.
+After a lost release reply, inspection showed the slot was empty. An old
+release could not remove an identical replacement. Damaged bodies, wrong
+metadata and a busy Store produced no successful release.
+
+An independent macOS test fetched the fixtures from a native Stow
+loopback origin, then stopped that origin and moved both live directories
+out of reach. The caller read the map, resolved the original save and
+released that generation using only the private Store. After restoring
+the original directories, the working snapshot and outbox were byte
+identical. C remained current and B remained selected without a send.
+See `@blob:m43-native-interop`.
+
+The original cache-pressure control, failed attempts and independent
+Luna review are recorded in `@blob:m43-cache-pressure`,
+`@blob:m43-first-attempts` and `@blob:m43-review`. Review added checks
+for missing and publicly accessible directories. No runtime, API, journal
+or format changed. The application can stop using the private Store
+without rewriting the live pair. Preserve it separately if its bytes are
+still needed. General cache pinning, automatic expiry, physical headroom,
+backups and portable delivery authority remain open.
+
 #### Independent decisions
 
 - **Capacity · W16.** The [RC6 results](https://github.com/chester-hill-solutions/stow-s3/issues/235#issuecomment-8205340552)
