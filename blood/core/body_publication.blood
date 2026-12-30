@@ -124,13 +124,21 @@ priv fn ensure_store_directory(path: str, parent: str) -> Result<(), StoreError>
     .Ok(())
 }
 
+priv fn pending_capacity_error() -> StoreError {
+    fail_code("CapacityExceeded", "too many pending body files or bytes for one publication")
+}
+
 priv fn body_plan(s: StoreState, proof: Option<VersionDigest>) -> Result<BodyPlan, StoreError> needs { std.sys.Fs } {
     if s.store_id == "" { return .Err(publication_error()) }
+    // Size errors anywhere in the input take precedence over capacity.
+    // Once full, validate remaining payloads without retaining or hashing them.
+    let excess = false
     let incoming: Vec<IncomingBody> = []
     for bucket in s.buckets {
         for obj in bucket.objects {
             if obj.data.is_empty() { continue }
             if obj.data.len() != obj.meta.size { return .Err(publication_error()) }
+            if incoming.len() == MAX_BODY_RECORDS { excess = true; continue }
             incoming.push(IncomingBody {
                 name: StorageName { raw: body_name(bucket.name, obj.meta.key) }, identity: "",
                 digest: publication_digest(obj, proof), size: obj.meta.size,
@@ -138,15 +146,18 @@ priv fn body_plan(s: StoreState, proof: Option<VersionDigest>) -> Result<BodyPla
         }
         for upload in bucket.uploads {
             for part in upload.parts {
+                if !part.data.is_empty() && part.size != part.data.len() { return .Err(publication_error()) }
+                if excess { continue }
                 let name = part_name(upload.upload_id, part.part_number)
                 if !incoming_part(s, name, part) { continue }
-                if part.size != part.data.len() { return .Err(publication_error()) }
+                if incoming.len() == MAX_BODY_RECORDS { excess = true; continue }
                 incoming.push(IncomingBody {
                     name: StorageName { raw: name, part: .Some((upload.upload_id.clone(), part.part_number)) }, identity: "", size: part.size, digest: std.enc.hex_str(std.crypto.sha256(part.data)),
                 })
             }
         }
     }
+    if excess { return .Err(pending_capacity_error()) }
     // A descriptor removed from a live upload is a replacement. Remember
     // its folder for validation, but never journal or budget a phantom file.
     let descriptors = Set.new<str>()
@@ -154,14 +165,17 @@ priv fn body_plan(s: StoreState, proof: Option<VersionDigest>) -> Result<BodyPla
     for file in s.retiring {
         if file.name.part is .Some((id, _)) && descriptor_only(file.size, file.owner, file.digest) {
             let _ = descriptors.insert(id.clone())
-        } else { retiring.push(file.clone()) }
+            continue
+        }
+        if retiring.len() == MAX_BODY_RECORDS - incoming.len() { return .Err(pending_capacity_error()) }
+        retiring.push(file.clone())
     }
     let plan = BodyPlan {
         store_id: s.store_id.clone(), before: "", workspace: "", bodies: "",
         parts: "", folders: [], retiring, incoming,
     }
     if pending_bytes(plan).is_none() {
-        return .Err(fail_code("CapacityExceeded", "too many pending body files or bytes for one publication"))
+        return .Err(pending_capacity_error())
     }
     if plan.incoming.is_empty() && plan.retiring.is_empty() && s.retired_uploads.is_empty() { return .Ok(move plan) }
     if s.persisted == "" { return .Err(publication_error()) }

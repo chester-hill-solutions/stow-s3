@@ -686,6 +686,22 @@ the scan across mixed operations, including overflow and recovery. See
 `@blob:m30-quota` for the signed loopback and native checks. The remaining
 filesystem write path still constructs a complete snapshot on every commit.
 
+### M31: bound body discovery on refusal
+
+Keep discovery separate from snapshot construction. In `body_plan`, each
+incoming append checks the existing 10,002-record ceiling before hashing
+or storing that entry. An excess entry sets a flag; later resident size
+errors still take precedence over `CapacityExceeded`. Empty parts without
+owner entries still count. Descriptor-only retirements remain exempt.
+
+The plan clones real retirements only into the remaining slots. This bounds
+the number of retained records, not vector capacity or total process memory.
+The store's existing retirement list and the set of distinct descriptor
+upload IDs can still grow independently. The 16 GiB peak and 8 MiB encoded
+intent checks, reservation order, M29 positions and v3 encoding are unchanged.
+See `@blob:m31-refusal` for boundary, recovery and compatibility checks.
+This is a refusal-safety change; no throughput claim.
+
 ### What a consumer can rely on so far
 
 | Need | Demonstrated on disposable data | Remaining gap |
