@@ -128,3 +128,22 @@ The fifth updated guard is the lock digest above. Applying the patch
 without TLS edits still stops at the missing provider. A comparison of
 SDK outcomes must hold the TLS edits constant and run the unchanged
 `conformance/native/empty_put.py` against each binary.
+
+## M46 follow-up: direct MCP preview opens
+
+At `4f2527e7` the [preview test](../../blood/app/mcp_tests.blood)
+seeds all three objects before dispatch. A [test-only filesystem
+layer](../../blood/app/mcp_preview_tests.blood) checks every `Fs.open`
+path during `resources/read` and counts successful opens of the selected
+body. The three- and four-byte previews each opened it once; five bytes
+exceeded the four-byte limit and opened nothing. The test checks the
+exact replies, empty observations and absence of an observation token.
+
+On Darwin arm64 and Linux x86-64, Blood 0.0.26 and 0.0.28 each passed
+292/292 tests. The 0.0.28 exports used only the manifest and lock changes
+above. In each run, disposable extra `get_object` calls before the body-size check
+produced `2 != 1` at both allowed sizes and `1 != 0` for the oversized
+object. Opening `abcd` while previewing `abc` failed the path assertion.
+After restoration, `blood test --offline -k "mcp preview opens"` passed
+from `blood/`. This resolves the test failure. The TLS and release
+decisions remain unchanged.
