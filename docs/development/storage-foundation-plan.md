@@ -6,7 +6,7 @@ The [planning index](planning-index.md) records document dispositions, not anoth
 Older plans retain design rationale, anchors and dated receipts; their checklists,
 assignments and “next” instructions no longer schedule work.
 
-**M40 revision status passed locally. W21 remains open.**
+**M41 selective caching is in progress. M40 passed locally. W21 remains open.**
 Follow the [post-RC6 actions](#post-rc6-actions) on `post-rc6/zero-go`.
 They set the order for this branch. The earlier RC5 repair assignments and
 Y8 measurements below are historical context. W21 remains the adoption track.
@@ -407,6 +407,7 @@ Performance and release qualification remain separate.
 | M38 | Sync + recovery · W02–W04/W20 | **Verified locally.** Bind native recovery to a destination and stop ambiguous resends. [Compatibility decision](#m38-keep-retries-on-the-original-destination). |
 | M39 | Storage + sync · W02–W04/W19/W20 | **Verified locally.** [Publish one selected offline revision](#m39-publish-one-selected-offline-revision) while later edits remain local. |
 | M40 | Storage + sync · W02/W04/W19/W20 | **Verified locally.** [Check one revision](#m40-check-one-revision-from-the-application) for local commit, offline readability and delivery. |
+| M41 | Cache + clients · W04/W16/W19 | [Verify selected objects offline](#m41-verify-selected-objects-offline), including partial availability under pressure. |
 
 The engineering manager accepts each milestone against the exact commit and
 records the test inputs, expected and actual outcomes, failures and reviewer.
@@ -823,6 +824,34 @@ readability unknown. A 404 for a publication cannot establish failure.
 Retry a busy 503 with a fresh signature. The existing `--read-only`
 listener refuses this POST. Cache-only copies and other hosts remain
 outside the scope. No new persistence format or upstream access is needed.
+
+#### M41: verify selected objects offline
+
+**Application test.** Choose `map.bin` and `legend.bin` in one authorized
+bucket without listing it or fetching `notes.bin`. Keep a trusted record
+of each expected representation outside the cache. Prepare only those
+keys, stop the listener and reopen offline. Show the result for each
+selection with ordinary application credentials. Verify the complete
+body, length, SHA-256, content type, metadata and supported checksum.
+Compare the actual requests with the selection. Offline verification
+must issue zero upstream requests.
+
+Repeat with room for only one object. Account for the surviving copy
+and the miss even if both online fetches succeeded. Also cover expiry,
+damage, changed destination, denied scope, a newer local edit and a
+pending delete. Preserve local edits and deletion decisions. A cached
+copy cannot establish a local save, remote freshness or delivery.
+
+Start with the [M33 controls](#m33-verify-the-selected-offline-set) and
+the [M40 caller](#m40-check-one-revision-from-the-application). Prefer
+an executable recipe if the existing public calls suffice. Require a
+compatibility decision for any new interface. A successful check gives
+no reservation against subsequent eviction. Pinning remains separate.
+
+**Next proposal: M42, embedded synchronization.** Evaluate whether a
+Blood application can use the verified storage and delivery behavior
+directly, with caller-controlled lifetimes and no separate server.
+Keep this proposal separate from M41 acceptance.
 
 #### Independent decisions
 
