@@ -565,6 +565,7 @@ Intel (Rosetta) passed eight and 18 with one approved waiver. Each rejected
 Go. Packaging copies Go sources as data. Lint runs `make lint` (static
 library and pinned vet), then downloads, builds and test-compiles
 `benchmark/go` against the local SDK. All four required jobs stay independent.
+This nested benchmark compile was later removed by M25; the note is historical.
 
 **Milestone 12.** The archive verifier requires ordered RUN, executable
 SHA-256 and completion count, then PASS for registry (17 verbs), workspace
@@ -582,7 +583,7 @@ from Blood. The reverse dependency is Go → Blood static library through
 
 | Root | What keeps it live |
 | --- | --- |
-| `pkg/stow` | Storage dogfood, start-small recipe, `conformance/bloodapp`, FUSE and the separate `benchmark/go` module's tests (local root replacement). The SDK imports embedded/runtime, S3, storage, policy, capacity and persistence. |
+| `pkg/stow` | Storage dogfood, start-small recipe, `conformance/bloodapp` and FUSE. The separate `benchmark/go` consumer was removed by M25. The SDK imports embedded/runtime, S3, storage, policy, capacity and persistence. |
 | `internal` | S3 → auth, authority, capacity, runthrough, runtime, storage and version. Runtime → policy and Blood storage. Filesystem and workspace use atomic files; capacity uses workspace. Adapter bridge connects `pkg/stow/persistence` to storage. |
 | `conformance` | Both Go test trees import internal packages. Corpus uses adapter bridge and S3; both suites share `internal/listingwalk` under conformance. Resume tests import `examples/resumable-transfer`. Release, live, race, platform and mixed-backend jobs still compile Go. |
 | `tools/{quality,state-machines,api-reference}` | Node checks execute these Go programs for mixed trees. `packages/stow-s3/go.mod` is a discovery boundary protecting `node_modules`, with no SDK Go sources. Keep it while root Go discovery runs. |
@@ -591,7 +592,10 @@ from Blood. The reverse dependency is Go → Blood static library through
 directories, `conformance/bloodapp`, `conformance/internal/listingwalk`,
 `examples/resumable-transfer`, `examples/stow-recipes/go/start-small` and
 `pkg/stow` including persistence. Retire them with their callers or replacements.
-Handle `benchmark/go` separately. In mixed trees retain the shared corpus,
+M25 removed the entire `benchmark/go` subtree, its nine Go-host comparison/agent
+rows, `BenchmarkManagedSave`, private `TestMemoryOwnership` and the nested CI
+compile. The removal was frozen at
+`944cb731dbfaeae38a334bb0747dd3a9b7abdd8d`. In mixed trees retain the shared corpus,
 native runners, scripts, documentation, signature fixtures, protobuf schemas
 and C ABI fixtures/headers. Retire root module files and pins last. No whole
 tree is cleared for deletion by this comparison.
@@ -668,8 +672,14 @@ M21 removed the optional root Go API timing and allocation experiment.
 The last complete source is `f3087ef944485b3a2b29131239692f6f6e262947`;
 see [historical reproduction](performance-testing.md#historical-embedded-go-measurements).
 Neither native profile supplies equivalent in-process Go measurements.
-The separate `benchmark/go` module, its Go build and correctness checks,
-and historical evidence remain intact.
+M25 also removed the separate `benchmark/go` module and its Go build/checks.
+Keep historical inputs intact: legacy `run.version: 1` evidence requires its
+exact prior Go evidence. Current `run.version: 2` plus
+`build.evidenceVersion: 2` uses S3 and Node/WASM evidence, or S3-only for a
+regression. The analyzer keeps its legacy report confined to legacy inputs;
+offline `publish.mjs` remains a v2 S3-only export and requires complete matching
+comparison evidence. No current result may masquerade as legacy. Root Go stages,
+MinIO, first-write coverage, smoke checks and historical notes are unchanged.
 
 ### Outstanding clearance gates
 

@@ -129,7 +129,10 @@ test("default benchmark image builds the Blood application without the removed G
   assert.match(dockerfile, /COPY blood \.\/blood/);
   assert.match(dockerfile, /blood build stow_cabi --emit staticlib/);
   assert.match(dockerfile, /blood build stow_blood\.main/);
-  assert.doesNotMatch(dockerfile, /cmd\/stow-s3/);
+  assert.doesNotMatch(dockerfile, /cmd\/stow-s3|benchmark\/go|embedded\.test|benchmark-go\.sum/);
+  assert.match(dockerfile, /go build -o \/out\/pprof cmd\/pprof/);
+  assert.match(dockerfile, /cmp .*record\.pb\.go/);
+  assert.match(dockerfile, /go build .* -o \/out\/minio/);
 });
 
 test("resume transfer packaging includes the SDK conformance fixture and consumer example", async t => {

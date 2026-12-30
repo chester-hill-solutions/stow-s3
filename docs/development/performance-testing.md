@@ -141,8 +141,13 @@ repetitions at 2s; the manual workflow used three at 300ms. Preserve
 `embedded.txt` and `embedded-metadata.json` together. To reproduce an older
 result, use the revision and settings recorded with that result.
 
-The separate `benchmark/go` comparison module and its `embedded.test`
-binary remain in use.
+M25 removed the separate `benchmark/go` module and `embedded.test` binary from
+the active harness. Legacy `run.version: 1` evidence remains readable only with
+its exact Go evidence; current `run.version: 2` / `build.evidenceVersion: 2`
+evidence contains S3 and Node/WASM results (S3 only for regression runs).
+The analyzer emits the legacy Go report only when the input is legacy. The
+frozen last source for the removal is
+`944cb731dbfaeae38a334bb0747dd3a9b7abdd8d`.
 
 ## Understand the metrics
 

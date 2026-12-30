@@ -2,13 +2,19 @@ import {readFile,writeFile} from "node:fs/promises";
 import {join,resolve} from "node:path";
 import assert from "node:assert/strict";
 
+import { analyze } from "./analyze.mjs";
+
 const directory=resolve(process.argv[2]), destination=resolve(process.argv[3]);
-const read=async name=>JSON.parse(await readFile(join(directory,name),"utf8"));
-const [run,analysis,suite,summary,profile]=await Promise.all([read("run.json"),read("analysis.json"),read("s3/suite.json"),read("s3/summary.json"),read("profile.json")]);
-assert.equal(run.complete,true);assert.equal(run.s3.acceptable,true);assert.equal(analysis.complete,true);assert.equal(analysis.sameBuild,true);
-assert.equal(profile.label.includes("smoke"),false,"smoke results cannot be published as a comparison");
-assert.equal(analysis.nativeSamples,profile.embedded.expectedSamples);
-assert.equal(analysis.agent.length,18);assert.equal(analysis.nodeAgent.length,6);assert.equal(analysis.serverAgent.length,profile.targets.length);
+const {run,analysis,suite,summary,profile}=await analyze(directory);
+assert.equal(run.profileName,"comparison");
+const {checkedAt,evidenceVersion,runId,...saved}=JSON.parse(await readFile(join(directory,"analysis.json"),"utf8"));
+assert.ok(Number.isFinite(Date.parse(checkedAt)));
+if (run.version !== 1 || evidenceVersion !== undefined || runId !== undefined) {
+  assert.equal(evidenceVersion,run.version);
+  assert.equal(runId,run.runId);
+}
+assert.deepEqual(saved,analysis,"analysis must match the complete raw evidence");
+assert.equal(analysis.nodeAgent.length,6);assert.equal(analysis.serverAgent.length,profile.targets.length);
 assert.equal(analysis.s3Runs,profile.targets.length*profile.workloads.length*profile.repetitions);
 for(const row of summary.rows) {
   assert.equal(row.repetitions,3);assert.equal(row.failedFiles,0);assert.equal(row.droppedFiles,0);

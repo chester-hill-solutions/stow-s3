@@ -19,7 +19,7 @@ test("planning checks versions and native builds need no Go setup", () => {
   for (const job of [plan, build]) assert.doesNotMatch(job, /actions\/setup-go|\.go-version/);
 });
 
-test("CI keeps independent checks and compiles the benchmark module after pinned lint", () => {
+test("CI keeps independent checks and pins the root Go toolchain for lint", () => {
   const ci = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
   const jobs = ci.split(/^  (?=[\w-]+:$)/m);
   const targets = { Build: "build", Lint: "lint", Test: "test-race", Conformance: "test-conformance" };
@@ -35,8 +35,8 @@ test("CI keeps independent checks and compiles the benchmark module after pinned
   assert.match(native, /setup-blood.*setup-node.*setup-python.*setup-bun.*setup-uv.*- run: scripts\/check-native-ci\.sh\n/s);
   assert.doesNotMatch(build, /setup-go|\.go-version|blood-build|benchmark\/go|\bgo\s/);
   assert.match(build, /setup-blood.*run: make build\n.*setup-node.*run: make test-benchmark\n/s);
-  assert.match(lint, /setup-go.*go-version-file: \.go-version.*setup-blood.*run: make lint\n.*working-directory: benchmark\/go\n        run: \|\n/s);
-  assert.ok(lint.includes("          go mod download\n          go build ./...\n          go test -run '^$' ./...\n"));
+  assert.match(lint, /setup-go.*go-version-file: \.go-version.*setup-blood.*run: make lint\n/s);
+  assert.doesNotMatch(ci, /benchmark\/go|benchmark module|benchmark-go\.sum/);
 });
 
 function condition(block) {

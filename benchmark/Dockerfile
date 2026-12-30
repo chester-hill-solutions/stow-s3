@@ -14,12 +14,8 @@ RUN cd blood && blood pkg fetch && mkdir -p target && blood build stow_cabi --em
 COPY internal ./internal
 COPY --chmod=0755 scripts/check-native-abi.sh ./scripts/
 COPY pkg ./pkg
-COPY benchmark/go ./benchmark/go
-RUN mkdir -p /out /tmp/benchmark-go-cache && chmod 1777 /tmp/benchmark-go-cache && su nobody -s /bin/sh -c 'CGO_ENABLED=1 GOCACHE=/tmp/benchmark-go-cache GOPATH=/go GOTOOLCHAIN=local /usr/local/go/bin/go test -race ./internal/storage/... ./internal/runtime/... ./pkg/stow/...'
+RUN mkdir -p /out /tmp/go-test-cache && chmod 1777 /tmp/go-test-cache && su nobody -s /bin/sh -c 'CGO_ENABLED=1 GOCACHE=/tmp/go-test-cache GOPATH=/go GOTOOLCHAIN=local /usr/local/go/bin/go test -race ./internal/storage/... ./internal/runtime/... ./pkg/stow/...'
 RUN cd blood && blood build stow_blood.main --release --opt z --lto full -o /out/stow-s3
-RUN cd benchmark/go && go mod download && CGO_ENABLED=1 go test -race ./... && CGO_ENABLED=1 go test -run '^$' -bench 'BenchmarkComparison/.*/.*/4096B$' -benchtime=1x -count=1 -cpu=1,2 .
-RUN cd benchmark/go && CGO_ENABLED=1 go test -run '^$' -bench '^BenchmarkAgentStartup$' -benchtime=2x -count=1 -cpu=1 .
-RUN cd benchmark/go && CGO_ENABLED=1 go test -c -o /out/embedded.test . && cp go.sum /out/benchmark-go.sum
 
 FROM native AS profiling
 RUN go build -o /out/pprof cmd/pprof
@@ -44,8 +40,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 ENV JAVA_HOME=/opt/java/openjdk PATH=/opt/java/openjdk/bin:$PATH
 COPY --from=java /opt/java/openjdk /opt/java/openjdk
 COPY --from=native /out/stow-s3 /app/bin/stow-s3
-COPY --from=native /out/embedded.test /app/bin/embedded.test
-COPY --from=native /out/benchmark-go.sum /app/generated/benchmark-go.sum
 COPY --from=profiling /out/pprof /app/bin/pprof
 COPY --from=profiling /out/fs.test /app/bin/fs.test
 COPY --from=profiling /out/runtime.test /app/bin/runtime.test

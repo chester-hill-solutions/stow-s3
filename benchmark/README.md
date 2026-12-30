@@ -15,7 +15,7 @@ credentials to source files; these path exclusions are not a secret scanner.
 | Service | Role | Resource ceiling |
 |---|---|---|
 | benchmark-target | Runs one S3 implementation at a time on the same data volume | 2 vCPU, 2 GiB RAM |
-| benchmark-runner | Runs embedded comparisons, generates S3 load and saves evidence | 4 vCPU, 4 GiB RAM |
+| benchmark-runner | Runs Node/WASM comparisons, generates S3 load and saves evidence | 4 vCPU, 4 GiB RAM |
 
 Both services use one replica in US East.
 The controls require a random shared `BENCH_CONTROL_TOKEN`.
@@ -23,15 +23,12 @@ They have no public domains.
 
 ## Compared implementations
 
-- Embedded: Stow memory/filesystem, Afero memory/filesystem, SQLite memory/filesystem, owned Go byte buffers,
-  temporary files, and files published with rename and file/directory sync.
+- Embedded: Stow's Node/WASM path, owned Node byte buffers and built-in Node SQLite.
 - S3: Stow memory/filesystem, S3Proxy memory/filesystem, MinIO and RustFS single-directory storage.
   The benchmark image builds the Stow server from `blood/` with the pinned Blood 0.0.26 compiler.
 
 These compare local storage workflows. They do not establish parity in distributed
 durability or object-management features.
-The temporary-file and Afero filesystem baselines do not make the same publication
-or sync guarantees as Stow. Keep those rows separate when interpreting write rates.
 
 Every measured read checks SHA-256 and length.
 Writes reuse bounded worker keys and change a sequence prefix.
@@ -96,17 +93,23 @@ After an interrupted job, stop the target through its authenticated `/stop` rout
 
 ## Profiles and evidence
 
-- [Smoke profile](profiles/smoke.json): checks all S3 implementations and embedded baselines.
+- [Smoke profile](profiles/smoke.json): checks all S3 implementations and Node/WASM baselines.
 - [Comparison profile](profiles/comparison.json): three 20-second S3 repetitions with 1 MiB files and four workers.
 - [Storage regression profile](profiles/regression.json): repeats the Stow cases after a storage change using the same S3 windows.
-- `run.json` records the overall status and embedded command.
-- `embedded.txt` contains native Go throughput and allocation results.
+- `run.json` records the overall status and evidence format. Current receipts use
+  `version: 2` and `build.evidenceVersion: 2`; legacy `version: 1` receipts retain
+  their original Go evidence and are never promoted to current evidence.
+- Current comparison evidence contains Node/WASM startup and first-write results;
+  regression evidence contains S3 results only. Historical Go evidence is not a
+  current comparison input.
 - `s3/report.md`, `s3/summary.json` and `s3/suite.json` describe the S3 comparison.
 - Raw scenario JSON files include latency, queue, scheduler, CPU, disk and resource samples.
 
 After downloading a complete job, run `node benchmark/analyze.mjs <job-directory>`.
-It validates case counts, integrity, failures, disk reserve and matching build identities,
-then writes `analysis.json` with native medians, allocations and per-run resource checks.
+It validates the evidence format, case counts, integrity, failures, disk reserve
+and matching build identities, then writes `analysis.json` and per-run resource
+checks. It emits the legacy Go report only for legacy-format inputs; current
+inputs cannot acquire legacy rows or reports.
 This analysis is small and does not build binaries or images. The current
 competitor and website-preview batch runs analysis and all tests on Railway.
 
@@ -114,19 +117,11 @@ The target is restarted for each repetition.
 Readiness requires a successful authenticated S3 list-buckets request, including storage and credential initialization.
 Target order rotates across repetitions.
 Compilers and dependencies are installed during image build, outside measurement windows.
-Embedded benchmarks run before S3 load, on the runner's ephemeral filesystem.
+Node/WASM startup runs before S3 load on the runner.
 S3 filesystem benchmarks use the target's persistent volume.
 Those storage classes and CPU ceilings differ; compare implementations within each lane.
 
 ## Agent startup and first write
-
-`agent.txt` records fresh embedded stores inside a running Go host. Each sample
-uses an empty prepared directory. Startup includes opening the store and its
-namespace/schema; first write includes that startup and the first PUT. Payload
-generation, directory provisioning, read verification and cleanup are outside
-the measured span. Both 4 KiB and 1 MiB writes are SHA-256 and length verified.
-The Go benchmark's calibration sample is omitted from the raw latency samples.
-The comparison profile keeps 20 samples per implementation and payload size.
 
 `node-agent.json` records fresh Node processes using the public Stow WASM entry
 point, owned Node byte buffers and built-in Node SQLite. The parent clock starts
@@ -136,7 +131,7 @@ imports, WASM loading/compilation where used, and namespace/schema setup. Read
 verification and cleanup follow the write acknowledgement. Process peak RSS is
 recorded through verification. The comparison keeps ten processes per case and
 rotates implementation order. These Node process measurements have their own
-chart; Go instance startup and S3 server startup use different boundaries.
+chart; S3 server startup uses a different boundary.
 
 Each S3 case starts a fresh server and empty data directory. Startup ends after
 an authenticated list-buckets succeeds, with 10 ms readiness polls. First-write
@@ -147,12 +142,8 @@ binaries already present; image pulls, deployments, client-host startup and cold
 OS caches are unmeasured. Embedded instance startup and server process startup
 belong in separate charts.
 
-SQLite uses [go-sqlite3 1.14.52](https://github.com/mattn/go-sqlite3/releases/tag/v1.14.52),
-four pooled connections and an adapter lock for consistent owned reads and
-serialized mutations. Disk uses WAL and `synchronous=FULL`; memory uses a shared
-in-memory database. This measures blob operations, with SQL querying unmeasured.
-Go heap allocation counters exclude SQLite's C allocations and do not measure
-total or retained memory. Node and S3 process RSS have separate charts.
+The embedded baseline uses built-in Node SQLite for blob operations; SQL query
+performance is not measured. Node and S3 process RSS have separate charts.
 Native Stow writes include its required ETag hashing, metadata and admission
 work. Raw adapters do not reproduce those features; these are product/path
 cost comparisons, not measurements of identical guarantees or algorithms.
@@ -206,8 +197,8 @@ Do not run performance measurements locally.
 
 ## Verification
 
-The Railway Docker build runs the embedded Go race tests, one-iteration native cases
-at CPU settings 1 and 2, and the four control/configuration tests before deployment.
+The default image checks the root storage, runtime and SDK packages under the Go race detector,
+runs the control tests and checks Node startup.
 The smoke profile then exercises every deployed implementation.
 No local Docker or Go build is needed for this workflow.
 The small control tests can also run locally:
@@ -245,7 +236,7 @@ checks the source-payload hash before changing files or running gates.
 Agent-storage product charts compare the measured S3-shaped stores: Stow,
 MinIO, S3Proxy and RustFS. Filesystem and memory results are separate. Startup
 and first-write charts use fresh S3 server processes with the same timing
-boundaries. SQLite, Afero, raw files and Go/Node buffers remain internal
+boundaries. Node SQLite and byte buffers remain internal
 engineering baselines; they are not equivalent S3 blob-store competitors.
 
 `publish.mjs` exports only S3 peer results for the website. The full diagnostic
