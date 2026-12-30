@@ -62,6 +62,13 @@ endef
 test-blood-processes:
 	$(call check_processes,bin/stow-blood)
 
+# Resolve and exercise the real shell gate even without an application override.
+.PHONY: test-live-provider
+test test-race test-blood test-conformance: test-live-provider
+test-live-provider:
+	@proof=$$(python3 -ISB conformance/native/live_provider.py) && \
+		printf '%s\n' "$$proof" && test "$$proof" = "PASS live-provider shell cases: 28"
+
 # Runs the Blood checks and tests, the storage contract, the S3 conformance
 # corpus and the black-box tests against the standalone Blood application.
 test-blood test-conformance test test-race: export STOW_CONTRACT_BINARY := $(CURDIR)/bin/stow-blood

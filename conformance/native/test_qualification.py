@@ -40,6 +40,27 @@ class QualificationTests(unittest.TestCase):
             with self.subTest(extra=extra), self.assertRaises(ValueError):
                 verify_safety([*lines, extra])
 
+    def test_provider_gate_is_unconditional_and_requires_complete_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shim = root / "python3"
+            shim.write_text("""#!/bin/sh
+[ "$2" = conformance/native/live_provider.py ] || exit 1
+echo "$RECEIPT"
+exit "$STATUS"
+""")
+            shim.chmod(0o700)
+            proof = "PASS live-provider shell cases: 28"
+            for receipt, status in ((proof, 0), ("", 0), (proof, 1), (proof[:-1] + "7", 0), ("SKIP", 0)):
+                run = subprocess.run(["make", "-f", str(ROOT / "Makefile"), "-o", "blood-build", "-o", "blood-app",
+                                      "PINNED_GO=true", "test", "test-race"], cwd=root, capture_output=True,
+                                     env=dict(PATH=f"{root}:/usr/bin:/bin", RECEIPT=receipt, STATUS=str(status)))
+                self.assertEqual(run.returncode == 0, receipt == proof and status == 0, run)
+            self.assertIn("\nmake test-live-provider ", (ROOT / "scripts/check-native-ci.sh").read_text())
+            for target in ("test", "test-race", "test-blood", "test-conformance", "test-all", "standards"):
+                plan = subprocess.check_output(["make", "-n", "PINNED_GO=true", target], cwd=ROOT, text=True)
+                self.assertEqual(plan.count("conformance/native/live_provider.py"), 1, target)
+
     def test_make_process_overrides_and_exact_proof(self):
         from identity import digest
 
@@ -70,7 +91,7 @@ esac
             env = dict(PATH=f"{root}:/usr/bin:/bin", PYTHON=sys.executable, SELECTED=str(binary))
             for target in ("test", "test-race"):
                 cmd = ["make", "-f", str(ROOT / "Makefile"), "-o", "blood-build", "-o", "blood-app",
-                       "PINNED_GO=true", target]
+                       "-o", "test-live-provider", "PINNED_GO=true", target]
                 for receipt in (proof, proof.replace("safety:", "safety including expiry:")):
                     result = subprocess.run([*cmd, "STOW_TEST_READER_EXPIRY=1"], cwd=root, capture_output=True,
                                             env=dict(env, STOW_BLOOD_APP=str(binary), RECEIPT=receipt, STATUS="0"),
