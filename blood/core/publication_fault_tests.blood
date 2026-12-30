@@ -216,3 +216,29 @@ test "metadata commit permits missing parts and rejects a non-directory" {
         assert std.sys.Fs.read_text("data/parts")? == "foreign"
     }
 }
+
+test "a single v2 migration confirms every inline body before a delete-only commit" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("data")?
+        let legacy = std.json.decode<PersistState>(legacy_snapshot())?
+        let second = legacy.buckets[0].objects[0].clone()
+        second.meta.key = "second"
+        legacy.buckets[0].objects.push(move second)
+        std.sys.write_text(state_path("data"), std.json.encode(legacy))?
+        let s = load_state("filesystem", "data")?
+        assert s.buckets[0].objects.len() == 2
+        for obj in s.buckets[0].objects { assert std.bytes.eq(obj.data, "first") }
+        persist_state(mut s)?
+        assert std.json.decode<PersistState>(s.persisted)?.version == 3
+        assert s.buckets[0].owners.len() == 2
+        for obj in s.buckets[0].objects { assert obj.data.is_empty() }
+        delete_object(mut s, "bucket", "key")?
+        let plan = body_plan(s, .None)?
+        assert plan.retiring.len() == 1 && plan.incoming.is_empty()
+        assert snapshot_document(s, plan, "")?.staged.is_empty()
+        persist_state(mut s)?
+        let reopened = load_state("filesystem", "data")?
+        assert get_object(reopened, "bucket", "key").is_err()
+        assert std.bytes.eq(get_object(reopened, "bucket", "second")?.data, "first")
+    }
+}

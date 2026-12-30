@@ -139,8 +139,9 @@ test "a full journal reserves one displacement slot and resumes an interrupted m
         let plan = body_plan(s, .None)?
         assert plan.retiring.len() == 5 && pending_bytes(plan) == .Some(11)
         let publication = reserve_bodies(s.dir, mut plan)?
-        let document = snapshot_document(s, plan, move publication)?
-        std.sys.Fs.write_durable(state_path(s.dir), std.json.encode(document), .Stable)?
+        let snapshot = snapshot_document(s, plan, move publication)?
+        assert snapshot.staged.is_empty()
+        std.sys.Fs.write_durable(state_path(s.dir), std.json.encode(snapshot.document), .Stable)?
         let installed = Set.new<str>()
         assert retire_body(s.dir, plan.retiring[0], installed)
         assert !store_entry_exists(held_path(s.dir))?
@@ -309,5 +310,47 @@ test "journal storage names retain their string encoding and reject noncanonical
     }
     for raw in ["", "${id}.0", "${id}.01", "${id}.10001", "${id}/1", "${id}.x", "${id}..", "0123456789abcdef0123456789abcdeé.1"] {
         assert (try std.json.decode<StorageName>(std.json.encode(raw))).is_err()
+    }
+}
+
+test "snapshot finalization follows only staged positions across buckets and part replacements" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let (s, id) = upload_fixture(std.bytes.of_str("kept"))?
+        let object_stamp = snapshot_stamp(body_path(s.dir, "bucket", "key"))
+        let part_stamp = snapshot_stamp(part_path(s.dir, id, 1))
+        create_bucket(mut s, "other")?
+        let _ = put_object(mut s, "other", "empty", [], PutOptions.default())?
+        let _ = upload_part(mut s, id, 9, [1u8])?
+        persist_state(mut s)?
+        let _ = put_object(mut s, "other", "key", [2u8], PutOptions.default())?
+        let _ = upload_part(mut s, id, 9, [])?
+        let _ = upload_part(mut s, id, 3, [3u8])?
+        let plan = body_plan(s, .None)?
+        let publication = reserve_bodies(s.dir, mut plan)?
+        let snapshot = snapshot_document(s, plan, move publication)?
+        assert snapshot.staged.len() == 3 && plan.retiring.len() == 1
+        assert snapshot.staged[0] is .Part { bi: 0, ui: 0, pi: 1 }
+        assert snapshot.staged[1] is .Part { bi: 0, ui: 0, pi: 2 }
+        assert snapshot.staged[2] is .Object { bi: 1, oi: 1 }
+        assert finish_bodies(s.dir, plan, false)
+        assert !s.part_owners.contains(part_name(id, 9)) && !s.buckets[1].owners.contains("key")
+        persist_state(mut s)?
+        assert s.buckets[1].objects[1].data.is_empty() && s.buckets[0].uploads[0].parts[2].data.is_empty()
+        assert s.buckets[1].owners.contains("key") && !s.buckets[1].owners.contains("empty")
+        assert s.part_owners.contains(part_name(id, 9)) && s.part_owners.contains(part_name(id, 3))
+        assert s.buckets[0].owners.get_view("key") is .Some(original) && original.owner == object_stamp
+        assert s.part_owners.get_view(part_name(id, 1)) is .Some(kept) && kept.owner == part_stamp
+        assert s.part_owners.get_view(part_name(id, 9)) is .Some(empty) && empty.digest == snapshot_digest("")
+        assert snapshot_stamp(body_path(s.dir, "bucket", "key")) == object_stamp
+        assert snapshot_stamp(part_path(s.dir, id, 1)) == part_stamp
+        assert snapshot_document(s, body_plan(s, .None)?, "")?.staged.is_empty()
+        delete_object(mut s, "other", "empty")?
+        persist_state(mut s)?
+        let reopened = load_state("filesystem", s.dir)?
+        assert std.bytes.eq(get_object(reopened, "other", "key")?.data, [2u8])
+        assert std.bytes.eq(get_object(reopened, "bucket", "key")?.data, "first")
+        assert std.bytes.eq(read_part_body(s.dir, id, 1, 4)?, "kept")
+        assert read_part_body(s.dir, id, 9, 0)?.is_empty()
+        assert std.bytes.eq(read_part_body(s.dir, id, 3, 1)?, [3u8])
     }
 }

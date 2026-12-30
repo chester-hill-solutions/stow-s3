@@ -97,18 +97,32 @@ priv fn persist_locked(mut s: StoreState, proof: Option<VersionDigest>) -> Resul
     saved
 }
 
+/// Positions in the snapshot and live vectors coincide until finish_snapshot:
+/// publication holds the lock and never reorders rows. Only document is encoded.
+@derive(Copy)
+priv enum StagedRow {
+    Object { bi: u64, oi: u64 },
+    Part { bi: u64, ui: u64, pi: u64 },
+}
+
+priv struct Snapshot {
+    document: PersistState,
+    staged: Vec<StagedRow>,
+}
+
 /// Build metadata from borrowed state. Only the bodies named in this
 /// publication acquire new ownership stamps. A rollback restores both maps.
-priv fn snapshot_bucket(s: StoreState, bucket: BucketEntry, plan: BodyPlan, mut index: u64) -> Result<PersistBucket, StoreError> needs { std.sys.Fs } {
+priv fn snapshot_bucket(s: StoreState, bi: u64, plan: BodyPlan, mut staged: Vec<StagedRow>) -> Result<PersistBucket, StoreError> needs { std.sys.Fs } {
+    let bucket: view BucketEntry = s.buckets[bi]
     let objects: Vec<PersistObject> = []
     for obj in bucket.objects {
         let proof = std.SecureMap.get_cloned_str(bucket.owners, obj.meta.key) ?? BodyProof {}
         let staged_sha256 = ""
         if !obj.data.is_empty() {
-            let file = plan.incoming[index]
+            let file: view IncomingBody = plan.incoming[staged.len()]
             proof.owner = fill_stage(s.dir, file, obj.data)?
             staged_sha256 = file.digest.clone()
-            index += 1
+            staged.push(.Object { bi, oi: objects.len() })
         }
         objects.push(PersistObject { meta: clone_meta(obj.meta), data: "", staged_sha256, file_owner: proof.owner, body_sha256: proof.digest })
     }
@@ -120,10 +134,10 @@ priv fn snapshot_bucket(s: StoreState, bucket: BucketEntry, plan: BodyPlan, mut 
             let proof = std.SecureMap.get_cloned_str(s.part_owners, name) ?? BodyProof {}
             let staged_sha256 = ""
             if incoming_part(s, name, part) {
-                let file = plan.incoming[index]
+                let file: view IncomingBody = plan.incoming[staged.len()]
                 proof.owner = fill_stage(s.dir, file, part.data)?
                 staged_sha256 = file.digest.clone()
-                index += 1
+                staged.push(.Part { bi, ui: uploads.len(), pi: parts.len() })
             }
             parts.push(PersistPart {
                 part_number: part.part_number, etag: part.etag.clone(), size: part.size,
@@ -141,33 +155,31 @@ priv fn snapshot_bucket(s: StoreState, bucket: BucketEntry, plan: BodyPlan, mut 
     .Ok(PersistBucket { name: bucket.name.clone(), created: bucket.created.clone(), objects, uploads })
 }
 
-priv fn snapshot_document(s: StoreState, plan: BodyPlan, move publication: str) -> Result<PersistState, StoreError> needs { std.sys.Fs } {
-    let index: u64 = 0
+priv fn snapshot_document(s: StoreState, plan: BodyPlan, move publication: str) -> Result<Snapshot, StoreError> needs { std.sys.Fs } {
+    let staged = Vec.with_capacity<StagedRow>(plan.incoming.len())
     let buckets: Vec<PersistBucket> = []
-    for bucket in s.buckets { buckets.push(snapshot_bucket(s, bucket, plan, mut index)?) }
-    if index != plan.incoming.len() { return .Err(publication_error()) }
+    for bi in 0..s.buckets.len() { buckets.push(snapshot_bucket(s, bi, plan, mut staged)?) }
+    if staged.len() != plan.incoming.len() { return .Err(publication_error()) }
     let saves: Vec<PersistSave> = []
     for save in s.saves { saves.push(persist_save(save)) }
-    .Ok(PersistState { version: 3, store_id: s.store_id.clone(), buckets, saves, retired_uploads: [], publication })
+    let document = PersistState { version: 3, store_id: s.store_id.clone(), buckets, saves, retired_uploads: [], publication }
+    .Ok(Snapshot { document, staged })
 }
 
-priv fn finish_snapshot(mut s: StoreState, document: PersistState) {
-    for bi in 0..s.buckets.len() {
-        let bucket: view PersistBucket = document.buckets[bi]
-        for oi in 0..bucket.objects.len() {
-            let row: view PersistObject = bucket.objects[oi]
-            if row.staged_sha256 == "" { continue }
-            s.buckets[bi].owners.insert(row.meta.key.clone(), stored_proof(row.file_owner, row.staged_sha256, row.body_sha256))
-            s.buckets[bi].objects[oi].data = []
-        }
-        for ui in 0..bucket.uploads.len() {
-            let upload: view PersistUpload = bucket.uploads[ui]
-            for pi in 0..upload.parts.len() {
+priv fn finish_snapshot(mut s: StoreState, snapshot: Snapshot) {
+    for change in snapshot.staged {
+        match change {
+            .Object { bi, oi } => {
+                let row: view PersistObject = snapshot.document.buckets[bi].objects[oi]
+                s.buckets[bi].owners.insert(row.meta.key.clone(), stored_proof(row.file_owner, row.staged_sha256, row.body_sha256))
+                s.buckets[bi].objects[oi].data = []
+            },
+            .Part { bi, ui, pi } => {
+                let upload: view PersistUpload = snapshot.document.buckets[bi].uploads[ui]
                 let row: view PersistPart = upload.parts[pi]
-                if row.staged_sha256 == "" { continue }
                 s.part_owners.insert(part_name(upload.upload_id, row.part_number), stored_proof(row.file_owner, row.staged_sha256, row.body_sha256))
                 s.buckets[bi].uploads[ui].parts[pi].data = []
-            }
+            },
         }
     }
     s.confirmed_saves = s.saves.len()
@@ -229,11 +241,11 @@ priv fn replace_snapshot(mut s: StoreState, move text: str, journaled: bool) -> 
 
 priv fn persist_files(mut s: StoreState, mut plan: BodyPlan) -> Result<(), StoreError> needs { std.sys.Fs } {
     let publication = reserve_bodies(s.dir, mut plan)?
-    let document = snapshot_document(s, plan, move publication)?
+    let snapshot = snapshot_document(s, plan, move publication)?
     if !plan.incoming.is_empty() && !sync_store_dir(stage_dir(s.dir)) { return .Err(publication_error()) }
-    replace_snapshot(mut s, std.json.encode(document), plan.before != "")?
+    replace_snapshot(mut s, std.json.encode(snapshot.document), plan.before != "")?
     s.reopen_required = true
     if !finish_bodies(s.dir, plan, true) { return .Err(reopen_error()) }
-    finish_snapshot(mut s, document)
+    finish_snapshot(mut s, snapshot)
     .Ok(())
 }

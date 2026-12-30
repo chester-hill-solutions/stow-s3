@@ -138,7 +138,7 @@ test "committed descriptors must identify the exact journal input before any old
             let _ = put_object(mut s, "bucket", "key", std.bytes.of_str("newer"), PutOptions.default())?
             let plan = body_plan(s, .None)?
             let publication = reserve_bodies(s.dir, mut plan)?
-            let doc = snapshot_document(s, plan, move publication)?
+            let doc = snapshot_document(s, plan, move publication)?.document
             let row = doc.buckets[0].objects[0].clone()
             if damage == "size" { row.meta.size += 1 }
             if damage == "sha256" { row.staged_sha256 = snapshot_digest("wrong") }

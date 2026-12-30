@@ -66,7 +66,7 @@ pub fn migration_inventory(s: StoreState, mut entries: Map<str, str>) {
 pub fn seal_migration(s: StoreState, mut entries: Map<str, str>) -> Result<str, StoreError> needs { std.sys.Fs } {
     let plan = body_plan(s, .None)?
     if plan.before != "" || !plan.incoming.is_empty() || !plan.retiring.is_empty() { return .Err(migration_changed()) }
-    let text = std.json.encode(snapshot_document(s, plan, "")?)
+    let text = std.json.encode(snapshot_document(s, plan, "")?.document)
     for (name, data) in [(".stow-publication.lock", ""), (".stow-owner", STORE_OWNER_MARKER), ("buckets", BLOOD_STORE_GUARD)] {
         let owner = migration_file(std.path.join(s.dir, name), data)?
         entries.insert(name.clone(), move owner)

@@ -633,7 +633,7 @@ These counts cannot establish whether other projects use the API.
 | Adapters, callbacks and Git | No downstream caller identified. Keep directory adapter conformance, per-decision policy and Git prepare/restore until replaced or explicitly discontinued. Native prepare refuses nonempty repositories (`blood_registry_admission_test.go:144–186`). |
 | Mixed fixtures and examples | Retain Go/native journal replay, locks, registry admission, cleanup, portable and historical checkpoint checks. Keep the site-linked memory recipe until its public example is replaced or withdrawn. |
 
-**Proposed next cut: storage dogfood** (`.github/workflows/ci.yml:201`).
+**Deferred by M29: storage dogfood** (`.github/workflows/ci.yml:201`).
 It is the only example exercising durable guarded saves. Reuse
 `conformance/native/guarded.py` and the Go replay and publication tests.
 First preserve the two one-entry pages, independent verification output,
@@ -645,6 +645,27 @@ standalone report have a replacement or explicit disposition. Removing
 roughly 20–50 lines for focused checks if existing fixtures suffice. Review
 the 132-statement coverage entry separately. No API or gate removal follows
 from this inventory.
+
+### M29: filesystem snapshot finalization
+
+The owner approved discontinuing public Go embedding after RC6, retaining
+the frozen compatibility snapshot. Prioritize the shipping Blood engine
+before removing callers. The [consumer bridge](#consumer-bridge) still needs
+migration or an agreed pin lifetime. Keep the current SDK tests, examples
+and CI gates through this work.
+
+In `blood/core/snapshot.blood`, successful staging records the corresponding
+object or part position while building the v3 document. Those positions
+remain stable under the publication lock. After durable replacement and
+body installation, `finish_snapshot` visits one row per staged body: three
+of six rows in the mixed fixture, both inline bodies on v2 migration, zero
+on a delete with no incoming bodies. Empty parts can require staging even
+when their byte count is zero. No indices enter the journal or snapshot.
+
+This removes one traversal. Planning, building and encoding the owned
+metadata document still visit the store. Keep the derived encoder and
+its byte representation; a borrowed replacement needs separate evidence.
+See `@blob:m29-snapshot` for correctness checks. No timing claim.
 
 ### What a consumer can rely on so far
 
