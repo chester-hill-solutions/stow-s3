@@ -1,0 +1,100 @@
+namespace stow_blood;
+
+/// Exercise the decoder with signed selectors in wire order and non-fixture
+/// identities; use the actual producers for revision and operation replies.
+priv fn evidence_request(query: Vec<(str, str)>) -> Result<http.Request, StoreError> needs { std.sys.Clock } {
+    let cfg = pub_observe_config()
+    cfg.endpoint = "https://localhost"
+    let method = if query.is_empty() { http.Method.Get } else { http.Method.Post }
+    let spec = sign_upstream_request(cfg, method, "notes", "trip.md", query, [])
+    let path = "/notes/trip.md"
+    let target = path.clone()
+    for i in 0..query.len() {
+        target.push(if i == 0 { "?" } else { "&" })
+        target.push("${query[i].0}=${query[i].1}")
+    }
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("${http.method_name(method)} ${target} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n")
+    for h in spec.headers { rx.push_str("${h.0}: ${h.1}\r\n") }
+    rx.push_str("\r\n")
+    let scan: u64 = 0
+    let .Whole { req: wire } = http.next_request(rx.view_of(), mut scan, 4096) else { return .Err(offline_refusal()) }
+    let req = http.Request.from_wire(wire, move rx)
+    let creds = Credentials { access_key: cfg.access_key.clone(), secret_key: cfg.secret_key.clone(), signing_region: cfg.signing_region.clone() }
+    if decode_s3(req, creds, .AllowVirtualHost, "", path).is_err() { return .Err(offline_refusal()) }
+    .Ok(move req)
+}
+
+test "signed offline replies bind revisions route digest metadata and retained bytes" {
+    provide { RevisionClock(1) } {
+        let data = std.bytes.of_str("route")
+        let digest = sha256_hex(data)
+        let book = pub_fixture(pub_observe_config(), 1)
+        let p = book.receipts[0].clone()
+        p.sha256 = digest.clone()
+        let o = OfflineObject { bucket: "notes", key: "trip.md", size: 5, content_type: "text/markdown",
+            metadata: [MetaPair { key: "zone", value: "west" }], checksum: .Sha256,
+            sha256: std.enc.base64_str(std.crypto.sha256(data), .Standard) }
+        let meta = empty_meta()
+        meta.content_type = o.content_type.clone()
+        meta.metadata = o.metadata.clone()
+        meta.checksum_algorithm = "SHA256"
+        meta.checksum_value = o.sha256.clone()
+        meta.etag = etag_for(data)
+        p.representation = pub_representation(meta, digest)
+        let get = evidence_request([])?
+        let cached = meta_headers(200, data.clone(), meta, false, true)
+        assert std.bytes.eq(verified_cache_get(o, get, cached)?, data)
+        assert verified_cache_get(o, get, meta_headers(200, data.clone(), meta, false, false)).is_err()
+        let different = o.clone()
+        different.key = "another"
+        assert verified_cache_get(different, get, cached).is_err()
+        let intent = SyncIntent { publication: OfflineEdition { object: o.clone(), version: p.revision.clone() },
+            id: p.id.clone(), destination: book.destination.clone(), working_revision: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            working_sha256: wp_sha256_str("edited") }
+        let working = evidence_request([("stow-revision", "status"), ("revision", intent.working_revision.clone())])?
+        let selected = evidence_request([("stow-revision", "status"), ("revision", p.revision.clone()),
+            ("id", p.id.clone()), ("destination", book.destination.clone())])?
+        let status = evidence_request([("stow-publish", "status"), ("id", p.id.clone())])?
+        let read = evidence_request([("stow-publish", "read"), ("id", p.id.clone())])?
+        let send = evidence_request([("stow-publish", "send"), ("id", p.id.clone())])?
+        let info = test_request(.GetObject, "notes", "trip.md")
+        info.publish_revision = intent.working_revision.clone()
+        let current = revision_reply(info, RevisionEvidence { commit: "confirmed", readability: "working", digest: intent.working_sha256.clone() })
+        info.publish_revision = p.revision.clone()
+        info.publish_id = p.id.clone()
+        let capture = revision_reply(info, RevisionEvidence { commit: "confirmed", readability: "retained", digest: digest.clone() })
+        let partial = observe_revisions(intent, working, current, selected, capture)?
+        let retained = meta_headers(200, data.clone(), meta, false, true).with_header("x-stow-revision", p.revision)
+        assert partial.recover_bytes(read, retained).is_err()
+        let evidence = partial.clone().with_status(status, pub_reply(p))
+        assert evidence.complete() && evidence.report().state == "uncertain"
+        assert std.bytes.eq(evidence.recover_bytes(read, retained)?, data)
+        assert evidence.recover_bytes(send, retained).is_err()
+        assert evidence.recover_bytes(read, cached).is_err()
+        assert !evidence.confirms_send(status, pub_reply(p))
+        assert !evidence.confirms_send(send, http.Response.empty(503))
+        let wrong = intent.clone()
+        wrong.destination = wp_sha256_str("elsewhere")
+        assert !observe_revisions(wrong, working, current, selected, capture)?.with_status(status, pub_reply(p)).complete()
+        wrong = intent.clone()
+        wrong.working_sha256 = digest.clone()
+        assert !observe_revisions(wrong, working, current, selected, capture)?.with_status(status, pub_reply(p)).complete()
+        wrong = intent.clone()
+        wrong.publication.object.metadata = []
+        assert !observe_revisions(wrong, working, current, selected, capture)?.with_status(status, pub_reply(p)).complete()
+        let missing = partial.clone().with_status(status, http.Response.empty(503))
+        assert missing.report().publication.commit == "confirmed" && !missing.complete()
+        assert missing.recover_bytes(read, retained).is_err()
+        let unknown = observe_revisions(intent, working, http.Response.empty(403), selected, capture)?.with_status(status, pub_reply(p))
+        assert unknown.report().state == "uncertain" && unknown.report().working.commit == "unknown"
+        assert !unknown.complete() && unknown.recover_bytes(read, retained).is_err()
+        assert !partial.clone().with_status(read, pub_reply(p)).complete()
+        assert !partial.clone().with_status(status, json_response(200, "{}\n")).complete()
+        p.sha256 = wp_sha256_str("substitute")
+        assert !partial.with_status(status, pub_reply(p)).complete()
+        provide { RevisionClock(PUB_DAY + 1) } {
+            assert !evidence.complete() && evidence.recover_bytes(read, retained).is_err()
+        }
+    }
+}

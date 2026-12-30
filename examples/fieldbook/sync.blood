@@ -1,38 +1,4 @@
-/// Three signed local inquiries. No publication journal or maintenance API.
 namespace fieldbook;
-
-@derive(std.Json)
-priv struct Evidence {
-    scope: str,
-    revision: str,
-    commit: str = "unknown",
-    readability: str = "unknown",
-    delivery: str = "unknown",
-    sha256: str = "",
-}
-
-@derive(std.Json)
-priv struct SyncReport {
-    bucket: str = "bucket",
-    key: str = "draft",
-    destination: str = "",
-    id: str = "",
-    working: Evidence,
-    publication: Evidence,
-    state: str = "unknown",
-}
-
-@derive(std.Json)
-priv struct Operation {
-    id: str,
-    state: str,
-    effect: str,
-    revision: str,
-    representation: str,
-    sha256: str,
-    expires_ns: str,
-    retry_after_ns: str,
-}
 
 priv fn lower_hex(text: str, size: u64) -> bool {
     if text.len() != size { return false }
@@ -43,100 +9,39 @@ priv fn lower_hex(text: str, size: u64) -> bool {
     true
 }
 
-priv fn blank() -> SyncReport {
-    SyncReport { working: Evidence { scope: "working", revision: "" },
-        publication: Evidence { scope: "publication", revision: "" } }
+priv fn blank() -> stow_blood.SyncReport {
+    stow_blood.SyncReport { bucket: "bucket", key: "draft", working: stow_blood.SyncRevision { scope: "working", revision: "" },
+        publication: stow_blood.SyncRevision { scope: "publication", revision: "" } }
 }
 
-priv fn sync_line(result: SyncReport, code: u8) -> u8 needs { std.sys.Stdio } {
+priv fn sync_line(result: stow_blood.SyncReport, code: u8) -> u8 needs { std.sys.Stdio } {
     let line = std.json.encode(result)
     std.sys.Stdio.write_out(std.bytes.of_str("${line}\n")) ?? return 13
     code
 }
 
-priv fn inquiry_body(reply: http.Response) -> Option<str> {
-    if reply.status != 200 || reply.content_type != "application/json" { return .None }
-    let .Text(text) = reply.body else { return .None }
-    if text.len() > 1024 || !text.ends_with("\n") { return .None }
-    .Some(text[0..text.len() - 1].clone())
-}
-
-// Match the pinned embedded producer exactly. Reject duplicate, missing and
-// extra fields, including a digest attached to an unreadable generation.
-priv fn revision_answer(reply: http.Response, wanted: Evidence) -> Option<Evidence> {
-    let text = inquiry_body(reply) ?? return .None
-    let e = std.json.decode<Evidence>(text) ?? return .None
-    if e.scope != wanted.scope || e.revision != wanted.revision { return .None }
-    let canonical = std.json.encode(e)
-    if e.sha256 == "" {
-        if e.readability != "unavailable" && e.readability != "unknown" { return .None }
-        if canonical != "${text[0..text.len() - 1]},\"sha256\":\"\"}" { return .None }
-    } else {
-        if text != canonical || e.commit != "confirmed" { return .None }
-        let working = e.scope == "working"
-        if e.readability != "working" && (working || e.readability != "retained") { return .None }
-        if e.sha256 != std.enc.hex_str(std.crypto.sha256(if working { "C" } else { "B" })) { return .None }
-    }
-    if e.scope == "working" {
-        if e.delivery != "unknown" || (e.commit != "confirmed" && e.commit != "unknown") ||
-            (e.commit == "confirmed" && e.readability == "unavailable") { return .None }
-    } else if e.commit != "confirmed" || (e.delivery != "unknown" && e.delivery != "not_attempted" &&
-        e.delivery != "acknowledged" && e.delivery != "matched") { return .None }
-    .Some(move e)
-}
-
-priv fn operation_state(text: str, result: SyncReport) -> Option<str> needs { std.sys.Clock } {
-    let p = std.json.decode<Operation>(text) ?? return .None
-    let b = result.publication
-    if std.json.encode(p) != text || p.id != result.id || p.revision != b.revision || p.effect != b.delivery ||
-        !lower_hex(p.representation, 64) || p.sha256 != std.enc.hex_str(std.crypto.sha256("B")) { return .None }
-    // M39's public representation contract, fixed by Fieldbook's save-B.
-    let fields: Vec<str> = [p.sha256.clone(), TYPE, "", ""]
-    if p.representation != std.enc.hex_str(std.crypto.sha256(std.json.encode(fields))) { return .None }
-    let expiry = std.num.parse_i64(p.expires_ns) ?? return .None
-    let retry = std.num.parse_i64(p.retry_after_ns) ?? return .None
-    if expiry <= 0 || retry < 0 || "${expiry}" != p.expires_ns || "${retry}" != p.retry_after_ns { return .None }
-    let now = std.time.wall_ns()
-    let valid = match p.state {
-        "selected" => p.effect == "not_attempted",
-        "uncertain" => p.effect == "unknown",
-        "conflict" => p.effect == "not_attempted" || p.effect == "unknown",
-        "held" => p.effect == "unknown",
-        "cancelled" => p.effect == "not_attempted" || p.effect == "unknown",
-        "expired" => now >= expiry && (p.effect == "not_attempted" || p.effect == "unknown"),
-        "acknowledged" => p.effect == "acknowledged",
-        "matched" => p.effect == "matched",
-        _ => false,
-    }
-    if !valid { return .None }
-    let active = p.state == "selected" || p.state == "uncertain" || p.state == "conflict" || p.state == "held"
-    if active {
-        if now >= expiry || b.sha256 != p.sha256 { return .None }
-    } else if b.readability != "unavailable" && b.readability != "working" { return .None }
-    .Some(p.state.clone())
-}
-
 priv fn inquire(state: std.sync.Shared<std.sync.Mutex<stow_blood.StoreState>>, creds: stow_blood.Credentials,
     config: stow_blood.StowAppConfig, runtime: std.sync.Shared<std.sync.Mutex<stow_blood.RunthroughRuntime>>,
-    mut result: SyncReport) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.sys.Process } {
-    let .Some(c) = request("working", result.working.revision, result.destination) else { return 9 }
-    let .Some(b) = request("publication", result.publication.revision, result.destination, .Some(result.id.clone())) else { return 9 }
-    let .Some(op) = request("status", "", result.destination, .Some(result.id.clone())) else { return 9 }
+    mut result: stow_blood.SyncReport) -> Option<stow_blood.SyncObservation>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.sys.Process } {
+    let draft = stow_blood.OfflineObject { bucket: result.bucket.clone(), key: result.key.clone(),
+        content_type: TYPE, size: 1, metadata: [], checksum: .Absent,
+        sha256: std.enc.base64_str(std.crypto.sha256("B"), .Standard) }
+    let intent = stow_blood.SyncIntent {
+        publication: stow_blood.OfflineEdition { object: draft, version: result.publication.revision.clone() },
+        working_revision: result.working.revision.clone(), working_sha256: std.enc.hex_str(std.crypto.sha256("C")),
+        id: result.id.clone(), destination: result.destination.clone() }
+    let c = request("working", result.working.revision, result.destination) ?? return .None
+    let b = request("publication", result.publication.revision, result.destination, .Some(result.id.clone())) ?? return .None
     let current = stow_blood.handle_stow_http(state, creds, config, runtime, mut c)
-    if revision_answer(current, result.working) is .Some(answer) { result.working = move answer }
     let selected = stow_blood.handle_stow_http(state, creds, config, runtime, mut b)
-    let .Some(evidence) = revision_answer(selected, result.publication) else { return 1 }
-    if evidence.readability == "working" && result.working.commit == "confirmed" { return 1 }
-    result.publication = move evidence
-    // M39 status may try to prune. CatalogFiles denies persistence. A failed
-    // status does not erase independently established M40 revision evidence.
+    let .Ok(observation) = stow_blood.observe_revisions(intent, c, current, b, selected) else { return .None }
+    result = observation.report()
+    if result.publication.commit != "confirmed" { return .None }
+    // Status maintenance cannot persist through the caller's CatalogFiles guard.
+    let op = request("status", "", result.destination, .Some(result.id.clone())) ?? return .None
     let status = stow_blood.handle_stow_http(state, creds, config, runtime, mut op)
-    if status.status != 200 { return 1 }
-    let text = inquiry_body(status) ?? ""
-    let .Some(value) = operation_state(text, result) else {
-        result.publication.delivery = "unknown"
-        return 1
-    }
-    result.state = move value
-    if result.working.readability == "working" { 0 } else { 1 }
+    let answer = observation.with_status(op, status)
+    result = answer.report()
+    if answer.complete() { .Some(move answer) } else { .None }
 }

@@ -39,9 +39,7 @@ priv fn valid_selection(item: Selection) -> bool {
             !token(pair.value, " ._+-", 96, true) || pair.value != pair.value.trim() { return false }
         previous = pair.key.clone()
     }
-    if item.sha256.len() != 44 { return false }
-    let decoded = std.enc.base64_decode_vec(std.bytes.of_str(item.sha256), .Standard) ?? return false
-    decoded.len() == 32 && std.enc.base64_str(decoded, .Standard) == item.sha256
+    object_for(item, "bucket").validate().is_ok()
 }
 
 priv fn collection(text: str) -> Option<Budget> {

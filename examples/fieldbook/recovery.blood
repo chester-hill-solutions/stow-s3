@@ -7,39 +7,18 @@ priv fn recovery_args(args: Vec<str>) -> bool {
         (args[9] == "selected" || args[9] == "uncertain")
 }
 
-// The synthetic save-B has no user metadata or optional checksum headers.
-priv fn retained_draft(reply: http.Response, result: SyncReport) -> bool {
-    if reply.status != 200 || reply.content_type != TYPE || reply.headers.len() > 2048 { return false }
-    let .Bytes(bytes) = reply.body else { return false }
-    if bytes.len() != 1 || std.enc.hex_str(std.crypto.sha256(bytes)) != result.publication.sha256 { return false }
-    let revision = false
-    let etag = false
-    for line in reply.headers.lines() {
-        let name = std.text.lower(line)
-        if name.starts_with("x-stow-revision:") {
-            if revision || line.trim() != "x-stow-revision: ${result.publication.revision}" { return false }
-            revision = true
-        } else if name.starts_with("etag:") {
-            if etag || line.trim() != "ETag: ${stow_blood.etag_for(bytes)}" { return false }
-            etag = true
-        } else if name.starts_with("x-amz-") || name.starts_with("content-") { return false }
-    }
-    revision && etag
-}
-
 priv fn recover(args: Vec<str>, state: std.sync.Shared<std.sync.Mutex<stow_blood.StoreState>>,
     creds: stow_blood.Credentials, config: stow_blood.StowAppConfig,
-    runtime: std.sync.Shared<std.sync.Mutex<stow_blood.RunthroughRuntime>>, mut result: SyncReport)
+    runtime: std.sync.Shared<std.sync.Mutex<stow_blood.RunthroughRuntime>>, mut result: stow_blood.SyncReport)
     -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client, std.sys.Process } {
     let sending = args[3] == "recover-send"
     let copy = provide { CatalogFiles, http.Client.Stub(http.ClientStubConfig.empty()) } {
-        if inquire(state, creds, config, runtime, mut result) != 0 ||
-            result.publication.readability != "retained" || result.publication.sha256 != args[8] ||
-            (sending && result.state != args[9]) { return 1 }
+        let .Some(observation) = inquire(state, creds, config, runtime, mut result) else { return 1 }
+        if result.publication.sha256 != args[8] || (sending && result.state != args[9]) { return 1 }
         let .Some(read) = request("read", "", result.destination, .Some(result.id.clone())) else { return 9 }
         let reply = stow_blood.handle_stow_http(state, creds, config, runtime, mut read)
-        if http.ClientStubCtrl.request_count() != 0 || !retained_draft(reply, result) { return 1 }
-        let .Bytes(data) = move reply.body else { return 1 }
+        if http.ClientStubCtrl.request_count() != 0 { return 1 }
+        let .Ok(data) = observation.recover_bytes(read, reply) else { return 1 }
         move data
     }
     if !sending {
@@ -59,7 +38,6 @@ priv fn recover(args: Vec<str>, state: std.sync.Shared<std.sync.Mutex<stow_blood
         rt.allow_live_writes = false
         rt.offline = true
     })
-    let text = inquiry_body(reply) ?? return 1
     // Never reuse a pre-send answer if any post-send inquiry fails.
     let after = blank()
     after.id = result.id.clone()
@@ -67,9 +45,8 @@ priv fn recover(args: Vec<str>, state: std.sync.Shared<std.sync.Mutex<stow_blood
     after.working.revision = result.working.revision.clone()
     after.publication.revision = result.publication.revision.clone()
     provide { CatalogFiles, http.Client.Stub(http.ClientStubConfig.empty()) } {
-        if inquire(state, creds, config, runtime, mut after) != 0 || http.ClientStubCtrl.request_count() != 0 { return 1 }
+        let .Some(fresh) = inquire(state, creds, config, runtime, mut after) else { return 1 }
+        if http.ClientStubCtrl.request_count() != 0 || !fresh.confirms_send(send, reply) { return 1 }
     }
-    let .Some(outcome) = operation_state(text, after) else { return 1 }
-    if outcome != after.state { return 1 }
-    sync_line(after, if outcome == "acknowledged" || outcome == "matched" { 0 } else { 1 })
+    sync_line(after, if after.state == "acknowledged" || after.state == "matched" { 0 } else { 1 })
 }

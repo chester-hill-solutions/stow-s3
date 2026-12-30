@@ -26,3 +26,26 @@ cd "$stage"
 sed 's/let fixture = false/let fixture = true/' "$here/main.blood" >consumer/main.blood
 "$compiler" build fieldbook.main --offline -o "$stage/fill"
 python3 -I -B "$here/check.py" "$stage/book" "$stage/fill"
+# Prove the public Store surface without linking the app or granting Net.
+(
+  mkdir "$stage/local-demo" "$stage/local-demo/consumer"
+  cp -R "$stage/core" "$stage/local-demo/core"
+  cp "$here/local.blood" "$stage/local-demo/consumer/"
+  cd "$stage/local-demo"
+  cat >workspace.blood <<'BLOOD'
+Workspace { toolchain: "0.0.26", members: ["core", "consumer"] }
+BLOOD
+  cat >consumer/package.blood <<'BLOOD'
+Package {
+    name: "edition_demo"
+    entry: "edition_demo.main"
+    caps: [.Clock, .Fs, .Random]
+    deps: [Dep { name: "stow_core", caps: [.Clock, .Fs, .Random] }]
+}
+BLOOD
+  "$compiler" check consumer/local.blood
+  "$compiler" lint consumer/local.blood
+  "$compiler" build edition_demo.main --offline -o "$stage/local-book"
+  "$stage/local-book"
+  echo "PASS core-only Markdown edition, independent digest and stale replacement"
+)
