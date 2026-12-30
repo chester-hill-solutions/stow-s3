@@ -6,7 +6,7 @@ The [planning index](planning-index.md) records document dispositions, not anoth
 Older plans retain design rationale, anchors and dated receipts; their checklists,
 assignments and “next” instructions no longer schedule work.
 
-**Current priority: improve the Blood engine and prove one offline workflow.**
+**Current priority: remove Go from the post-RC6 checkout (M37).**
 Follow the [post-RC6 actions](#post-rc6-actions) on `post-rc6/zero-go`.
 They set the order for this branch. The earlier RC5 repair assignments and
 Y8 measurements below are historical context. W21 remains the adoption track.
@@ -15,10 +15,10 @@ Y8 measurements below are historical context. W21 remains the adoption track.
 a GitHub-only prerelease. Keep RC6 frozen at `fe9af036`. The
 [release decision](https://github.com/chester-hill-solutions/stow-s3/issues/239#issuecomment-8205341147)
 requires a supported Blood HTTP 507 fix and fresh artifact qualification.
-Preserve Go embedding for existing releases and the frozen compatibility
-snapshot. The [post-RC6 transition](post-rc6-zero-go.md#consumer-bridge)
-targets retirement of public Go embedding after consumer and verification
-gates close. Keep the application, CLI, server and MCP in Blood.
+Use `fe9af036` as the final Go compatibility snapshot. End public Go
+embedding on this branch. No consumer migration, replacement SDK or new
+release is required to retire Go here. Preserve existing releases and
+every guarantee of the shipping Blood application.
 
 **Release baseline:** [v0.4.4](../releases/v0.4.4.md) is the current native and Go
 release. It fixes IndexedDB pagination and byte identity and applies S3 source
@@ -141,14 +141,14 @@ shared editing, presence, harness observation and controls; no RT work is schedu
 | Concern | Reuse boundary |
 | --- | --- |
 | Publication cost at `6c18b3ba` | [PUT and part handlers](../../blood/app/s3_operations.blood) lines 126–168, [prepared digest](../../blood/core/put_payload.blood) 75–96, [discovery](../../blood/core/body_publication.blood) 131–180 and [snapshot](../../blood/core/snapshot.blood) 115–166, 242–250. See the [research and platform limits](blood-durable-publication.md). |
-| Availability and delivery at `6c18b3ba` | Extend [cache admission tests](../../blood/app/cache_admission_tests.blood) 258–294, 450–458, [intent tests](../../blood/app/outbox_intent_tests.blood) 24–63, 83–140 and [restart conformance](../../conformance/bloodapp/blood_outbox_safety_test.go) 104–125, 171–218, 316–367. Compare [browser sync](../../packages/stow-s3/scripts/browser-tests/sync.spec.mjs) 4–68 and [project recovery](../../packages/stow-s3/scripts/browser-tests/project.spec.mjs) 191–224. |
-| Blood publication and embedding | [Filesystem publication](../../blood/core/filesystem.blood), [C ABI](../../blood/cabi/abi.blood), [Go adapter](../../internal/storage/blood/blood.go) and [native black-box tests](../../conformance/bloodapp/). Go supplies compatibility fixtures and embedding support. |
+| Availability and delivery at `6c18b3ba` | Extend [cache admission tests](../../blood/app/cache_admission_tests.blood) 258–294, 450–458, [intent tests](../../blood/app/outbox_intent_tests.blood) 24–63, 83–140 and restart cases from `6c18b3ba:conformance/bloodapp/blood_outbox_safety_test.go` 104–125, 171–218, 316–367. Compare [browser sync](../../packages/stow-s3/scripts/browser-tests/sync.spec.mjs) 4–68 and [project recovery](../../packages/stow-s3/scripts/browser-tests/project.spec.mjs) 191–224. |
+| Blood publication and embedding | [Filesystem publication](../../blood/core/filesystem.blood), [C ABI](../../blood/cabi/abi.blood), [native black-box tests](../../conformance/native/) and [direct Store](../../blood/core/api.blood). |
 | Blood workspace and host lifetimes | [File-save barrier](../../blood/app/workspace_file_save_barrier.blood), [checkpoint resources](../../blood/app/mcp_workspace_checkpoint_resources.blood), [host storage](../../blood/wasm/host_store.blood) and [bridge](../../packages/stow-s3/src/wasm-bridge.ts). |
-| Identity, grants, write conditions | [policy reach tests](../../internal/runtime/policy_reach_test.go), [per-call Source tests](../../internal/runtime/policy_source_test.go), [outbox funnel](../../internal/runthrough/outbox_adapter.go), [authority](../../internal/authority/authority.go), [runtime operations](../../internal/runtime/objects.go), [public options](../../pkg/stow/types.go), [custom-store declaration](../../pkg/stow/store.go), [workspace writes](../../internal/storage/workspace/objects.go). |
-| Capture, lifecycle and receipts | [capture request/resolve](../../pkg/stow/checkpoint_request.go), [registry admission](../../internal/storage/workspace/admission.go), [registry policy/deletion](../../pkg/stow/registry_policy.go), existing capture/cleanup locks and atomic publication. |
-| Portable data and Git | [archive](../../pkg/stow/checkpoint_archive.go), [handoff](../../pkg/stow/handoff.go), existing checkpoint import/restore/diff and Git provenance paths. Do not copy raw .stow or create another registry. |
-| Transfer | [consumer-owned resume example](../../examples/resumable-transfer/download.go), [SDK upload restart tests](../../conformance/resume_upload_test.go), [filesystem multipart](../../internal/storage/fs/fs_multipart.go), [workspace multipart](../../internal/storage/workspace/multipart.go), [S3 multipart](../../internal/s3api/handlers_multipart.go) and existing range/conditional GET handlers. |
-| Origin/cache and pending writes | [cache read](../../internal/runthrough/cache_read.go), [cache policy](../../internal/runthrough/cache_policy.go), [write policy](../../internal/runthrough/writepolicy.go), durable outbox claims/retry and transport policy. Reuse mechanisms only where semantics match; webhook POST is not an S3 mutation. |
+| Identity, grants, write conditions | [Workspace policy](../../blood/app/workspace_policy.blood), [outbox routing](../../blood/app/outbox_intent.blood) and [conditional delivery](../../blood/app/outbox_delivery.blood). |
+| Capture, lifecycle and receipts | [Checkpoint admission](../../blood/app/checkpoint_admission_tests.blood), [writer](../../blood/app/checkpoint_writer.blood) and [recovery](../../blood/core/body_recovery.blood). |
+| Portable data and Git | [Checkpoint transfer](../../blood/app/workspace_checkpoint_transfer.blood). Preserve supported import/restore behavior. Do not copy raw .stow or create another registry. |
+| Transfer | [Multipart implementation](../../blood/core/multipart.blood) and [signed transfer cases](../../conformance/native/multipart.py). |
+| Origin/cache and pending writes | [Cache reads](../../blood/app/cache_read.blood), [admission](../../blood/app/cache_admission_tests.blood) and [mirror readback](../../conformance/native/readback.py). A webhook POST has different semantics from an S3 mutation. |
 | API surfaces | MCP (`blood/app/mcp_workspace.blood`), existing native CLI/workspace commands, [WASM bridge](../../blood/wasm/wasm.blood), [embedded wrapper](../../packages/stow-s3/src/embedded.ts), [persistent wrapper](../../packages/stow-s3/src/persistent-embedded.ts), Python/TypeScript lifecycle wrappers. Keep wrappers thin. |
 | Qualification | Shared [conformance](../../conformance/CONFORMANCE.md), [coverage map](../history/assessments/compatibility-coverage-2026-09-29.md), existing release/provider/script checks, portable workload benchmarks and OpenCode fixtures. Extend uncovered cases rather than copying test suites. |
 
@@ -349,7 +349,7 @@ only backlog; the milestones below decompose those IDs without a second queue.
 | W03 | **Partially landed:** persisted recovery dependency holds now exist at both levels. The registry holds checkpoints and refuses cleanup/capture that would strand them, on a checksummed journal with an identity marker, so a missing or unreadable journal blocks deletion rather than forgetting the dependency. Object-level holds exist on the native filesystem store: a consumer pins the bytes it read, and put, guarded save, delete and batch delete are refused until the owner releases, across a close and reopen. An unreadable hold journal refuses mutation for the same reason the registry's does. Admission reserves transition bookkeeping before publication and withdraws the reservation when the effect fails, so a failed write cannot leave a store permanently unable to admit; payload and recovery budgets are accounted separately and the reserve is excluded from payload growth. Focused store, capacity and SDK tests, the resume conformance suite and full standards passed locally, and the landed paths then ran green on ubuntu-latest (Build, Conformance, Test, Lint, Ratcheted standards, and the TypeScript corpus lanes). Still open: registry-level expiry races, adapter disk-full behaviour, protected profiles, and any physical-headroom claim. | W01 | S1-4, S1-9 |
 | W04 | **Partial overall; W04.A qualified for native direct CLI capture, 2026-11-14.** Core resource/multipart/copy/list/batch, capture and background gates remain implemented. The existing local-admin `capturePrincipal` rereads a persisted policy per capture admission; Source tests (`conformance/bloodapp/blood_workspace_locks_test.go`) prove same-principal allow-to-deny revision, typed missing/damaged/expired errors and no new checkpoint. Source [`c18892504f9ac1385a571242cef007bbeb98e9e3`](https://github.com/chester-hill-solutions/stow-s3/commit/c18892504f9ac1385a571242cef007bbeb98e9e3) also repairs one reproduced W04.B bypass: mode regressions (`conformance/bloodapp/blood_workspace_locks_test.go`) verify explicit refusal of `--policy` with keyed capture/replay/resolve, no metadata disclosure or state change, and preserved unscoped receipt behavior. Published v0.4.0 still ignores that flag combination; the correction is included in v0.4.1. [Profile limits](../storage-admission-contract.md#threading-a-principal-into-the-out-of-session-capture): local `authority.All()`/LocalNamespace, no cached revision at admission, no cancellation of already admitted captures. Disk lookup is outside the runtime mutex and does not qualify a cheap/nonblocking embedded-host Source. Existing runtime reach/Source and outbox revocation tests remain gates. Runtime-host identity/freshness, policy-aware receipt APIs and protected/encrypted/Railway/Workers profiles remain open under W04/W05/W18. Preserve nil/unscoped compatibility and `EnvironmentPromote`; further W04.B changes require a reproducer. | W01 | S0-2, S1-7 |
 | W05 | **Partial prerequisite; scoped artifact contract remains planned.** Workspace capture authorization and external authorized capture exist. Extend explicit scoped export/restore/diff and versioned completeness only where current checkpoint contracts do not cover them. Prove forbidden/full refusal, destination authorization, metadata disclosure and preservation outside scope. Existing checkpoint reads are not universal protected historical-version access; refuse unsupported deltas. | W04 | S1-2, S1-7 |
-| W06 | **Qualified for the bounded same-store SDK profile.** W06.A [download restart](../../conformance/resume_download_test.go) and existing [upload conformance](../../conformance/resume_upload_test.go) remain regression gates; [PR #140](https://github.com/chester-hill-solutions/stow-s3/pull/140) records initial integration. **W06.B/C implemented and measured, 2026-11-14:** source `f8c0b2c5893a37ea97117614394fc53c261b80e0`, [failure tests](../../conformance/resume_download_failure_test.go) refuse corrupt/truncated prefix and progress without GET/mutation and recover after a 64 KiB interrupted range. The [Railway report](../benchmarks/2026-11-14-resumable-transfers/README.md) records 24 fresh-process upload/download samples across four profiles, exact bytes/digests, allocations/RSS/disk and zero acknowledged-part or verified-prefix resend. Memory remains volatile; retained restarts apply to filesystem/runtimefs/workspace. These small-fixture costs do not qualify large media, a live provider, signed-link expiry or physical second-host use. Product APIs are unchanged; caller acceptance is W19/W21 and portable unfinished payloads remain W12. | Existing multipart/range | S0-4, S1-5, S4-1 |
+| W06 | **Historical qualification for the bounded same-store Go SDK profile.** W06.A covered download restart and upload conformance; [PR #140](https://github.com/chester-hill-solutions/stow-s3/pull/140) records initial integration. **W06.B/C implemented and measured, 2026-11-14:** source `f8c0b2c5893a37ea97117614394fc53c261b80e0`, failure tests refused corrupt/truncated prefix and progress without GET/mutation and recovered after a 64 KiB interrupted range. The [Railway report](../benchmarks/2026-11-14-resumable-transfers/README.md) records 24 fresh-process upload/download samples across four profiles, exact bytes/digests, allocations/RSS/disk and zero acknowledged-part or verified-prefix resend. Memory remains volatile; retained restarts apply to filesystem/runtimefs/workspace. These small-fixture costs do not qualify large media, a live provider, signed-link expiry or physical second-host use. Product APIs are unchanged; caller acceptance is W19/W21 and portable unfinished payloads remain W12. | Existing multipart/range | S0-4, S1-5, S4-1 |
 | W07 | Implement bounded encrypted native persistence and independent namespace key lifecycle across retained/staging paths. Prove tamper/wrong-key refusal, range/validators, crash publication, interrupted rotation, emergency revocation and explicit plaintext boundaries. | W03, W04 | S1-8 |
 | W08 | Implement content reconciliation, durable baseline/journal, parent matching, bounded replay/acks and explicit observation lifetime. Define the primary generated Protobuf envelope/ProtoJSON compatibility now. Prove external/managed edits, missed hints, gaps, overlap, restart and concurrent observers without duplicating the store. | W03, W04 | S1-6 |
 | W09 | Publish immutable ready versions with holds, guarded declared-input checks and separate consumer acceptance/release state. Prove changed inputs preserve drafts, strict atomic-coverage refusal, snapshot/omitted modes, multi-consumer delayed fetch, lost/out-of-order receipts and revocation. | W02, W03, W05, W08 | S1-6, S1-10 |
@@ -384,28 +384,59 @@ loopback fixtures and the public surfaces first. Record any step that requires
 operator access.
 
 The milestones below split the existing W items for `post-rc6/zero-go`.
-They are planned work from `6c18b3ba`. The engineering manager owns integration
-and assigns a different reviewer for each change. Start M32 first. Cache and
-Clients can prepare fixtures in parallel; integrate the engine baseline before
-changing delivery behavior. Performance and release qualification have separate
-gates and do not block local correctness work.
+**M37 takes precedence over M34–M36.** Finish reporting M32 and M33
+at their original revisions. Pause the sync work below during removal.
+The engineering manager owns integration and independent review.
+Performance and release qualification remain separate.
 
 | Order | Owner and scope | Deliverable and decision |
 | --- | --- | --- |
 | M32 | Storage + Multipart · W03/W06/W16 | Count work per mutation. Select one safe reduction or close with evidence that the candidate does no duplicate work. |
 | M33 | Cache · W04/W16 | Prove selective offline availability under restart and eviction. Identify what can be promised for an exact version. |
+| M37 | Engineering manager + release engineering · W16/W20 | [Remove Go](#m37-remove-go-from-the-working-tree) and verify the checkout without its toolchain. |
 | M34 | Sync + recovery · W02–W04/W20 | Use the M33 fixture to distinguish local-only edits from conditional delivery. Capture both copies and the recovery decision at every interruption. |
 | M35 | Clients + product · W04/W19/W20 | Compare actual browser and native outcomes. Decide whether explicit publication of an offline edit needs an API or a documented workflow. |
-| M36 | Embedding + consumer owner · W02/W03/W21 | Prove a named application can use the selected native surface. Record unsupported capabilities and remaining Go dependencies. |
-| M37 | Release engineering · W16/W20 | Retire a Go subsystem only after its callers and checks have a verified disposition. Repeat until a Go-free checkout can pass the retained gates. |
+| M36 | Embedding + consumer owner · W02/W03/W21 | Prove a named application can use the selected native surface. Record unsupported capabilities. |
 
 The engineering manager accepts each milestone against the exact commit and
 records the test inputs, expected and actual outcomes, failures and reviewer.
 For native changes require Linux and macOS builds, Blood tests/check/lint,
-ABI, signed protocol and relevant fault and reopen checks. Include the mixed
-Go and browser suites for affected interfaces. Reuse passing fixtures; add
+ABI, signed protocol and relevant fault and reopen checks. Include the client and
+browser suites for affected interfaces. Reuse passing fixtures; add
 only missing cases. A failed safety check blocks the change regardless of
 speed. No measurement, hosted run, provider access or publication is scheduled.
+
+#### M37: remove Go from the working tree
+
+The product decision is to discontinue Go embedding. At `7db14fdb`, 498 of
+828 Go files were tests. The shipping server, CLI and MCP already use Blood.
+The old embedding SDK, its private runtime and its development tools account
+for work that a native consumer should never have to install or run.
+
+1. **Remove the implementation and its callers together.** Retire `pkg/stow`,
+   its private Go implementations, Go examples, adapter interfaces, callback
+   APIs, and tests and coverage rows exclusive to deleted packages. Retire the
+   Go entry point in [ADR 0003](../adr/0003-embedded-runtime.md) through the
+   decision process. Keep its requirements for explicit capabilities and safe
+   failure. Do not port features solely for Go compatibility. Existing Go
+   consumers must use historical source or migrate. The [FUSE bridge](post-rc6-zero-go.md#consumer-bridge)
+   was tested and remains unapplied; its consumer is outside this checkout.
+2. **Preserve checks for shipped behavior.** Start with [native conformance](../../conformance/native/),
+   Blood tests, C ABI fixtures and existing client suites. Identify the
+   assertion, passing case and failure control before replacing a shared check.
+   Keep signed protocol, recovery, migration, quotas, policy, concurrency,
+   provider consent, release selectors and rollback enforceable. Preserve
+   coverage requirements for surviving code. Retain historical readers and
+   benchmark evidence. Report any unverified behavior and block affected
+   qualification. No new Go code, including tests.
+3. **Prove removal in the actual checkout.** Require zero tracked Go source,
+   module files and toolchain pins, and no Go setup or calls in supported
+   build, test, CI, documentation generation or packaging paths. Run independent
+   Build, Lint, Test and Conformance checks with Go unavailable on Linux and
+   macOS. A filtered export alone cannot pass this gate. Record the revision,
+   file counts, retired checks and remaining risks in the [transition record](post-rc6-zero-go.md).
+   Four-platform installed-package and hosted qualification remain separate
+   release gates. Historical release records stay intact.
 
 #### M32: account for engine work
 
@@ -458,10 +489,11 @@ and read authorization independent. Record cache bytes, object count and
 journal growth separately. Report availability at verification time; a durable
 pin would need capacity reservation, release and expiry rules.
 
-**M33 local fixture.** [Selected offline reads](../../conformance/bloodapp/blood_cache_expiry_test.go)
-compare signed full GETs with trusted digests after prewarm and restart.
-[Watch removal](../../conformance/bloodapp/blood_watch_failure_test.go)
-interleaves a fill and a confirmed removal with a paginated scan.
+**M33 local fixture.** At `7db14fdb`, the selected offline reads in
+`conformance/bloodapp/blood_cache_expiry_test.go` compare signed full GETs
+with trusted digests after prewarm and restart. The companion
+`blood_watch_failure_test.go` interleaves a fill and a confirmed removal
+with a paginated scan.
 Reuse the selection and its observed survivors for M34. This proves
 point-in-time availability only. See [research](blood-offline-sync.md)
 for limits and `@blob:m33-offline` for coverage.
@@ -520,21 +552,10 @@ recipe instead. Reuse the same delivery and recovery logic.
    cleanup. Record which operations need the configured HTTP adapter. Qualify
    in-process use, network sync and [application adoption](#next-milestone-supported-continuation)
    separately. A fixture alone cannot close W21.
-2. Reconcile [ADR 0003](../adr/0003-embedded-runtime.md) and the
-   [consumer inventory](post-rc6-zero-go.md#m28-go-embedding-boundary-at-7c64f0a3)
-   before removing public Go symbols. The FUSE pin was tested but remains
-   unapplied. Require migration or an agreed pin lifetime. Give adapters,
-   policy callbacks, shared capacity, recovery holds, Git inputs and examples
-   a replacement with evidence or an explicit retirement decision.
-3. Compare paired failures and passes under the [cutover gates](post-rc6-zero-go.md#outstanding-clearance-gates).
-   Preserve independent Build, Lint, Test, Conformance and Native Linux jobs,
-   race checks, coverage floors, provider safeguards and historical readers.
-   Use the [API guard](../../scripts/api-reference.test.mjs) lines 50–65 and
-   [workflow assertions](../../scripts/release-workflow.test.mjs) 22–39.
-   Remove retired callers first, module and toolchain pins last. Verify the
-   [filtered export](../../scripts/export-native.sh) lines 11–23, then the
-   actual checkout without Go. Require four-platform installed consumers,
-   migration selectors and shipment checks before claiming distribution parity.
+2. Record the required capabilities and any adoption gaps in the
+   [consumer inventory](post-rc6-zero-go.md#m28-go-embedding-boundary-at-7c64f0a3).
+   The [M37 decision](#m37-remove-go-from-the-working-tree) stands independently
+   of this application pilot.
 
 #### Independent decisions
 
@@ -841,24 +862,13 @@ profile, done-when and stop condition; an unknown host/caller is a missing evide
 input, not a reason to invent infrastructure. Update this queue with resulting
 revision-bound receipts. Planning review is not an implementation receipt.
 
-**Ownership boundaries:** W06 test maintenance owns
-`conformance/resume_download_test.go` and required instrumentation in
-`conformance/resume_harness_test.go`; W06.B maintenance stays under that owner. Existing
-`examples/resumable-transfer/download.go` is a reuse boundary, changed only after a
-failing reproducer. Run `go test ./conformance -run TestResume -count=1` and
-`go test ./examples/resumable-transfer -count=1`; integrated acceptance adds
-`go test ./conformance/... -count=1` and affected races. W04.A maintenance owns the native
-CLI source/mode regression tests and existing constructor; it must not build a
-second policy engine. Run focused CLI tests with `Policy|CapturePrincipal|Checkpoint`
-and affected races across `./conformance/bloodapp`, `./internal/runtime`,
-`./internal/runthrough` and `./pkg/stow`. Point the CLI tests at the candidate Blood executable.
-Include `Policy|Capture|Checkpoint|Source|Revocation`.
-Core `TestEveryOperationReachesThePolicy`, per-decision Source and outbox-revocation
-cases remain shared gates, with full CI at the committed revision. A new embedded
-host Source/freshness wrapper or policy-aware receipt API needs its own supported
-profile/contract before dispatch. W04.B requires a demonstrated missed path before
-file ownership is assigned. W06.A commands are regression/CI gates; PR #140 records
-that slice's results. Neither qualification closes physical second-host acceptance.
+**Ownership boundaries:** W06.A/B receipts describe the historical transfer
+example and Go SDK. PR #140 records the original slice. W04.A owns CLI
+source and mode checks against the candidate Blood executable. Keep policy
+enforcement, capture, revocation and outbox checks for supported interfaces.
+A new embedded host or policy-aware receipt API needs its own profile before
+dispatch. W04.B requires a demonstrated missed path before assigning files.
+Neither qualification closes physical second-host acceptance.
 
 **Later dependency order:** W03/W04 qualification gates stronger W05 retention/scope;
 W07/W08 lead into W09–W11, and owned recovery sections W12 precede W13 activation.
@@ -917,7 +927,7 @@ persistence.
 
 - Select and document the supported profile and scenario traceability. Required checks
   cannot silently skip. Preserve pinned SDKs, explicit unsupported operations and formats.
-- At the actual release revision pass Go/unit/race, all applicable local conformance,
+- At the actual release revision pass native unit and concurrency tests, all applicable local conformance,
   language/WASM/caller tests, raw auth/protocol/run-through/outbox checks, standards and
   reproducible artifacts. Today's planning change performs only document validation.
 - Preflight and verify exact artifacts before publication; handle partial retries by
@@ -949,8 +959,9 @@ own repo; optional public Stow integration does not make Stow its execution owne
 
 ## 7. Handover items for engineering, enumerated
 
-1. For [post-RC6 actions](#post-rc6-actions), start with M32's before/after
-   work counts and the M33 fixture. Attach the failing input or characterization,
+1. Start with [M37](#m37-remove-go-from-the-working-tree). Report remaining
+   Go files and toolchain requirements separately from native coverage gaps.
+   Attach the failing input or characterization,
    control, candidate result, reviewer and stop decision. Use disposable copies.
    Back out isolated changes on regression; keep the evidence. Restore only a
    stopped, untouched backup with its matching binary. Reconcile subsequent edits
