@@ -303,10 +303,10 @@ operator permissions.
 
 [M39](../docs/development/storage-foundation-plan.md#m39-publish-one-selected-offline-revision)
 adds opt-in create-only publication to the native run-through listener.
-Select the current local generation before replacing it. Wait for durable
-selection or resolve a missing reply by the original request ID. Keep
-later edits local. Send the retained revision explicitly. A conflicting
-remote object remains untouched.
+Save offline, then select the current generation **online** so the server
+can verify remote absence. Wait for durable selection or resolve a missing
+reply by the original request ID. Keep later edits local. Send the retained
+revision explicitly. A conflicting remote object remains untouched.
 
 Selection can put a complete copy of the object and its metadata in
 `<cache-dir>/outbox.json`. Protect the cache directory and its backups
@@ -316,9 +316,11 @@ and reads of the selection. Files and backups can still contain the data.
 
 First selection moves the journal to schema 6. Keep a stopped backup of
 the data and cache directories with their executable before opting in.
-The previous executable cannot reopen that journal. See the
-[recovery guide](../docs/development/blood-offline-sync.md) for operational
-limits.
+The previous executable cannot reopen that journal. Schema 6 also requires
+the original directory identities. Copying both directories to a new
+location cannot restore a run-through session, even after delivery.
+Keep independent copies of later edits you need for recovery. See the
+[signed workflow](../docs/development/blood-offline-sync.md#before-opting-in).
 
 ## Workspaces and MCP
 

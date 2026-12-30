@@ -657,10 +657,10 @@ The operator owns the stable account mapping behind the configured route.
 Keep SDKs, browser sync, direct Store and ABI 1 unchanged.
 
 Reserve one payload up to 1 MiB per data/cache pair for at most 24 hours.
-Bound metadata and recovery records separately. Keep at most 64 terminal
-receipts for up to seven days. Refuse excess work before capture. These are
-product limits for the first implementation. They make no throughput or
-physical disk-space guarantee.
+Bound metadata and recovery records separately. Reserve one of 64 receipt
+slots at selection. Keep results for up to seven days after release.
+Refuse excess work before capture. These limits make no throughput
+or physical disk-space guarantee.
 
 The reservation ends at expiry. Block new sends and retained-copy reads
 then, even if the listener was stopped when the deadline passed. Keep
@@ -677,6 +677,20 @@ durable selection upgrades the journal to schema 6. Retain that format
 after payload release. Older readers must refuse it. Never downgrade in
 place. Restore only the verified pre-upgrade pair and reconcile subsequent
 work separately. M38 binding still applies to unbound legacy journals.
+
+**Recovery boundary.** Schema 6 binds the store ID and the filesystem
+identities of both directories. A file copy to new directories cannot
+resume publication, even with only receipts left. Keep the original pair
+and export important local revisions while they are readable. A portable
+restore with continuing delivery authority requires a separate decision.
+
+On macOS arm64, `d48a8077` refused byte-identical copies of the active and
+receipt-only pairs without changing their journals. An offline restore of
+the stopped schema-5 backup with `c5809f8e` recovered B. The original
+schema-6 pair reopened with C and the receipt for B. The loopback origin
+still held B. See `@blob:m39-caller-restore`. At both zero bytes and
+1 MiB the signed caller recovered a lost success by observation, kept C
+local and preserved competing metadata (`@blob:m39-caller-bounds`).
 
 **Acceptance test.** The application saves B locally while disconnected.
 It names that revision in a separate publication request, then saves C
