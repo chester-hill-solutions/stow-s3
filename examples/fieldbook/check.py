@@ -13,6 +13,7 @@ from threading import Thread
 # The isolated runner omits the script directory from sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import retention
+from budget import profiles
 
 
 class Origin(BaseHTTPRequestHandler):
@@ -92,7 +93,8 @@ def scenario(app, root, upstream, mode):
             upstream.objects["/bucket/map.bin"] = b"bad" if mode == "bytes" else b"toolong"
         return retention.reject(app, root, upstream, endpoint, dest, run)
 
-    for key in ("map", "legend"):
+    fill_order = ("legend", "map") if mode == "reverse" else ("map", "legend")
+    for key in fill_order:
         assert run("fill-" + key, calls=[("GET", "/bucket/" + key + ".bin")])[1] == key
     for key in ("map", "legend"):
         assert run("read-" + key)[1] == key
@@ -102,8 +104,8 @@ def scenario(app, root, upstream, mode):
     assert json.loads(run("select", b, calls=[("GET", draft)])[1])["state"] == "selected"
     c, _ = run("save-C")
     assert c != b and len(c) == 32
-    if mode == "keep":
-        return retention.check(app, root, upstream, endpoint, dest, run, b, c)
+    if mode == "keep" or mode in profiles:
+        return retention.check(app, root, upstream, endpoint, dest, run, b, c, mode)
     journal = root / "cache/outbox.json"
     before = journal.read_bytes()
     run("denied", code=403)
@@ -164,7 +166,7 @@ with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), Origin) 
     worker = Thread(target=upstream.serve_forever)
     worker.start()
     try:
-        for mode in ("ack", "conflict", "loss", "keep", "type", "metadata", "missing", "checksum", "bytes", "oversized"):
+        for mode in ("ack", "conflict", "loss", "keep", *profiles, "type", "metadata", "missing", "checksum", "bytes", "oversized"):
             scenario(Path(sys.argv[1]).resolve(), Path(tmp) / mode, upstream, mode)
     finally:
         upstream.shutdown()

@@ -120,7 +120,31 @@ priv fn read_action(key: str) -> str {
     if key == "map.bin" { "read-map" } else { "read-legend" }
 }
 
-priv fn run(args: Vec<str>, offline: bool, mut items: Vec<Item>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, http.Client } {
+priv fn open_pair(data: str, cache: str, upstream: stow_blood.UpstreamConfig, selected: str, protected: bool, offline: bool, count: u64)
+    -> Result<(stow_blood.Store, stow_blood.RunthroughRuntime), u8>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    if protected && (!ready(data) || !ready(cache)) { return .Err(5) }
+    let .Ok(store) = stow_blood.Store.open_filesystem(data) else { return .Err(5) }
+    let .Ok(false) = store.over_quota(stow_blood.new_quota_usage(), 4096, 4) else { return .Err(5) }
+    if selected != "" {
+        let .Err(missing) = store.head_object("bucket", selected) else { return .Err(5) }
+        if missing.code != "ObjectNotFound" { return .Err(5) }
+    }
+    if protected {
+        // Runtime open reconciles its limits. Refuse excess before it can evict.
+        let .Ok(existing) = stow_blood.Store.open_filesystem(cache) else { return .Err(7) }
+        let .Ok(false) = existing.over_quota(stow_blood.new_quota_usage(), 4096, count) else { return .Err(7) }
+    }
+    let .Ok(rt) = stow_blood.RunthroughRuntime.open(upstream, cache, 4096, count, 0, offline, false) else { return .Err(7) }
+    .Ok((move store, move rt))
+}
+
+priv fn directory_lock(path: str, existing: bool) -> i32 needs { std.sys.Fs } {
+    if existing { provide { CatalogFiles } { stow_blood.lock_dir(path) } }
+    else { stow_blood.lock_dir(path) }
+}
+
+priv fn run(args: Vec<str>, budget: Budget, offline: bool, mut items: Vec<Item>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, http.Client } {
     let action = args[3]
     let upstream = stow_blood.UpstreamConfig.disabled()
     upstream.endpoint = args[1].clone()
@@ -139,6 +163,8 @@ priv fn run(args: Vec<str>, offline: bool, mut items: Vec<Item>) -> u8 needs { s
     // One operation at a time. Budget for a full cold GET before dispatch.
     if http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES > 8_388_608 { return 2 }
     let catalog = action == "catalog"
+    let capturing = budget.bucket != "bucket" && (action == "keep-map" || action == "keep-legend")
+    let protected = catalog || capturing || action == "readiness"
     let checking = action == "readiness"
     if checking && (args.len() != 6 || source_at(args, 4) == "invalid" || source_at(args, 5) == "invalid") { return 2 }
     if catalog && (args.len() != 6 || source_at(args, 4) == "invalid" || expected(args[5]).is_err()) { return 2 }
@@ -153,10 +179,10 @@ priv fn run(args: Vec<str>, offline: bool, mut items: Vec<Item>) -> u8 needs { s
     if !checking && pending is .None { return 9 }
     let data = "${args[0]}/data"
     let cache = "${args[0]}/cache"
-    let fd = stow_blood.lock_dir(data)
+    let fd = directory_lock(data, protected)
     if fd < 0 { return 3 }
     defer stow_blood.unlock_dir(fd)
-    let cache_fd = stow_blood.lock_dir(cache)
+    let cache_fd = directory_lock(cache, protected)
     if cache_fd < 0 { return 4 }
     defer stow_blood.unlock_dir(cache_fd)
     let private_path = "${args[0]}/kept"
@@ -166,28 +192,28 @@ priv fn run(args: Vec<str>, offline: bool, mut items: Vec<Item>) -> u8 needs { s
         lock
     } else { -1i32 }
     defer stow_blood.unlock_dir(private_lock)
-    if (catalog || checking) && (!ready(data) || !ready(cache)) { return 5 }
-    let .Ok(store) = stow_blood.Store.open_filesystem(data) else { return 5 }
-    let .Ok(false) = store.over_quota(stow_blood.new_quota_usage(), 4096, 4) else { return 5 }
-    if catalog {
-        let .Err(missing) = store.head_object("bucket", args[5]) else { return 5 }
-        if missing.code != "ObjectNotFound" { return 5 }
+    let selected = if capturing { if action == "keep-map" { "map.bin" } else { "legend.bin" } }
+        else if catalog { args[5].clone() } else { "" }
+    let opened = if protected {
+        provide { CatalogFiles } { open_pair(data, cache, upstream, selected, true, true, 2) }
+    } else {
+        open_pair(data, cache, upstream, selected, false, offline, if action == "pressure" { 1 } else { 2 })
     }
-    if catalog || checking {
-        // Runtime open reconciles its limits. Refuse excess before it can evict.
-        let .Ok(existing) = stow_blood.Store.open_filesystem(cache) else { return 7 }
-        let .Ok(false) = existing.over_quota(stow_blood.new_quota_usage(), 4096, 2) else { return 7 }
-    }
-    let .Ok(rt) = stow_blood.RunthroughRuntime.open(upstream, cache, 4096, if action == "pressure" { 1 } else { 2 }, 0, offline, false) else { return 7 }
+    let (store, rt) = match move opened { .Ok(pair) => move pair, .Err(code) => return code }
     // This dedicated pair never creates ordinary propagation intents.
     if !rt.outbox.is_empty() { return 8 }
     if action != "changed" && rt.outbox_destination != "" && rt.outbox_destination != digest { return 8 }
-    if (catalog || checking) && rt.outbox_destination != digest { return 8 }
+    if protected && rt.outbox_destination != digest { return 8 }
+    if selected != "" && !observed(rt, selected) { return 8 }
     if catalog {
-        if !observed(rt, args[5]) { return 8 }
-        if args[4] == "retained" { return report_kept(args, http.Response.empty(400)) }
+        if args[4] == "retained" { return report_kept(args, budget, http.Response.empty(400)) }
     }
-    if action == "fill-map" && store.create_bucket("bucket").is_err() { return 6 }
+    // Either online fixture may be the first one prepared.
+    if action == "fill-map" || action == "fill-legend" {
+        if store.head_bucket("bucket") is .Err(e) {
+            if e.code != "BucketNotFound" || store.create_bucket("bucket").is_err() { return 6 }
+        }
+    }
     let state = stow_blood.Store.shared(move store)
     defer std.sync.Shared.release_mutex<stow_blood.StoreState>(move state)
     // Two negative controls grant consent while withholding other requirements.
@@ -203,9 +229,7 @@ priv fn run(args: Vec<str>, offline: bool, mut items: Vec<Item>) -> u8 needs { s
     let creds = stow_blood.Credentials { access_key: "reader", secret_key: "app-secret", signing_region: "us-east-1" }
     if checking {
         let kept: Option<stow_blood.Store> = if need_private {
-            if !ready(private_path) { return 6 }
-            let .Ok(owner) = stow_blood.Store.open_filesystem(private_path) else { return 6 }
-            let .Ok(false) = owner.over_quota(stow_blood.new_quota_usage(), LIMIT, 1) else { return 6 }
+            let .Ok(owner) = open_private(private_path, budget) else { return 6 }
             .Some(move owner)
         } else { .None }
         // Both entries share one period of data, cache and (if selected) private ownership.
@@ -222,7 +246,7 @@ priv fn run(args: Vec<str>, offline: bool, mut items: Vec<Item>) -> u8 needs { s
             if !known { items[i].outcome = "unobserved"; continue }
             if items[i].source == "retained" {
                 let .Some(owner) = kept else { return 6 }
-                items[i].outcome = if verified_private(owner, key).is_err() { "unverified" } else { "verified" }
+                items[i].outcome = if verified_private(owner, budget, key).is_err() { "unverified" } else { "verified" }
                 continue
             }
             let .Some(get) = request(read_action(key), "", digest) else { return 9 }
@@ -236,9 +260,11 @@ priv fn run(args: Vec<str>, offline: bool, mut items: Vec<Item>) -> u8 needs { s
         return 0
     }
     let .Some(req) = move pending else { return 9 }
-    let resp = stow_blood.handle_stow_http(state, creds, config, runtime, mut req)
+    let resp = if capturing {
+        provide { CatalogFiles } { stow_blood.handle_stow_http(state, creds, config, runtime, mut req) }
+    } else { stow_blood.handle_stow_http(state, creds, config, runtime, mut req) }
     if catalog || action == "keep-map" || action == "keep-legend" {
-        return report_kept(args, resp)
+        return report_kept(args, budget, resp)
     }
     let rev = ""
     let header = "x-stow-revision: "
@@ -263,12 +289,14 @@ priv fn run(args: Vec<str>, offline: bool, mut items: Vec<Item>) -> u8 needs { s
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        let args = std.os.args()
+        let raw = std.os.args()
+        let .Some(budget) = budget_for(raw) else { return 2 }
+        let args = if budget.bucket == "bucket" { move raw } else { raw.slice(3, raw.len()) }
         let checking = args.len() >= 4 && args[3] == "readiness"
         if !checking && args.len() >= 2 && (args[1] == "init" || args[1] == "inspect" || args[1] == "read" ||
             args[1] == "resolve" || args[1] == "release") {
             if args.len() != 2 && args.len() != 4 { return 2 }
-            return report_kept(args, http.Response.empty(400))
+            return report_kept(args, budget, http.Response.empty(400))
         }
         if args.len() < 4 { return 2 }
         let action = args[3]
@@ -279,7 +307,7 @@ pub fn main() -> u8 {
                 items.push(Item { key: key.clone(), source, outcome: "unchecked" })
             }
             provide { CatalogFiles, http.Client.Stub(http.ClientStubConfig.empty()) } {
-                let code = run(args, true, mut items)
+                let code = run(args, budget, true, mut items)
                 if http.ClientStubCtrl.request_count() != 0 { return report(move items, 9) }
                 return report(move items, code)
             }
@@ -288,12 +316,20 @@ pub fn main() -> u8 {
         let keeping = action == "keep-map" || action == "keep-legend"
         if keeping && args.len() != 5 { return 2 }
         if action == "catalog" {
-            provide { CatalogFiles, http.Client.Stub(http.ClientStubConfig.empty()) } { return run(args, true, mut items) }
+            provide { CatalogFiles, http.Client.Stub(http.ClientStubConfig.empty()) } { return run(args, budget, true, mut items) }
         }
-        if keeping || action == "pressure" || action == "too-large" || action.starts_with("read-") || action.starts_with("save-") || action == "working" || action == "publication" || action == "current" {
-            provide { http.Client.Stub(http.ClientStubConfig.empty()) } { run(args, true, mut items) }
+        if budget.bucket != "bucket" && !keeping { return 2 }
+        if keeping {
+            provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+                let code = run(args, budget, true, mut items)
+                if http.ClientStubCtrl.request_count() != 0 { return 9 }
+                return code
+            }
+        }
+        if action == "pressure" || action == "too-large" || action.starts_with("read-") || action.starts_with("save-") || action == "working" || action == "publication" || action == "current" {
+            provide { http.Client.Stub(http.ClientStubConfig.empty()) } { run(args, budget, true, mut items) }
         } else {
-            provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), std.tasks.PoolTasks } { run(args, false, mut items) }
+            provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), std.tasks.PoolTasks } { run(args, budget, false, mut items) }
         }
     }
 }

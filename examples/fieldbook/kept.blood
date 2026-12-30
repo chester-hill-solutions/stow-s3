@@ -1,8 +1,29 @@
-/// Fieldbook's private one-object Store. The trusted catalog lives outside it.
+/// Fieldbook's bounded private Store. The trusted catalog lives outside it.
 namespace fieldbook;
 
 priv const TYPE: str = "application/octet-stream"
-priv const LIMIT: u64 = 6
+priv const MAX_FIXTURE: u64 = 6
+
+// The sole private bucket identifies the initialized profile, even when empty.
+// The source catalog always addresses the original upstream bucket.
+priv struct Budget {
+    bucket: str,
+    count: u64,
+    bytes: u64,
+}
+
+priv fn budget_for(args: Vec<str>) -> Option<Budget> {
+    if args.is_empty() || args[0] != "--keep-budget" {
+        return .Some(Budget { bucket: "bucket", count: 1, bytes: MAX_FIXTURE })
+    }
+    if args.len() < 5 || args.len() > 9 { return .None }
+    let count = std.num.parse_u64(args[1]) ?? return .None
+    let bytes = std.num.parse_u64(args[2]) ?? return .None
+    if count < 1 || count > 2 || bytes < 1 || bytes > 9 || args[1] != "${count}" || args[2] != "${bytes}" {
+        return .None
+    }
+    .Some(Budget { bucket: "fieldbook-${count}-${bytes}", count, bytes })
+}
 
 priv fn refusal(code: str) -> stow_blood.StoreError {
     stow_blood.StoreError { code: code.clone(), message: code.clone() }
@@ -16,12 +37,12 @@ priv fn expected(key: str) -> Result<(u64, str), stow_blood.StoreError> {
     }
 }
 
-priv fn verified(store: stow_blood.Store, meta: stow_blood.ObjectMeta) -> Result<Vec<u8>, stow_blood.StoreError> needs { std.sys.Fs } {
+priv fn verified(store: stow_blood.Store, budget: Budget, meta: stow_blood.ObjectMeta) -> Result<Vec<u8>, stow_blood.StoreError> needs { std.sys.Fs } {
     let (size, digest) = expected(meta.key)?
-    if meta.bucket != "bucket" || meta.version_id == "" || meta.size != size || meta.content_type != TYPE ||
+    if meta.bucket != budget.bucket || meta.version_id == "" || meta.size != size || meta.content_type != TYPE ||
         meta.metadata.len() != 1 || meta.metadata[0].key != "edition" || meta.metadata[0].value != "atlas-1" ||
         meta.checksum_algorithm != "SHA256" || meta.checksum_value != digest { return .Err(refusal("Unverified")) }
-    let bytes = store.verified_window("bucket", meta.key, 0, size)?
+    let bytes = store.verified_window(budget.bucket, meta.key, 0, size)?
     if bytes.len() != size { return .Err(refusal("Unverified")) }
     let _ = stow_blood.resolve_put_checksum(false, "SHA256", digest, bytes)?
     .Ok(move bytes)
@@ -31,7 +52,7 @@ priv fn verified_cache(key: str, response: http.Response) -> Result<Vec<u8>, sto
     let (size, digest) = expected(key)?
     if response.status != 200 || response.content_type != TYPE { return .Err(refusal("Unverified")) }
     let .Bytes(data) = response.body else { return .Err(refusal("Unverified")) }
-    if data.len() > LIMIT { return .Err(refusal("Full")) }
+    if data.len() > MAX_FIXTURE { return .Err(refusal("Full")) }
     let metadata = false
     let checksum = false
     for line in response.headers.lines() {
@@ -51,7 +72,7 @@ priv fn verified_cache(key: str, response: http.Response) -> Result<Vec<u8>, sto
     .Ok(data.clone())
 }
 
-priv fn keep(mut store: stow_blood.Store, key: str, id: str, response: http.Response) -> Result<str, stow_blood.StoreError>
+priv fn keep(mut store: stow_blood.Store, budget: Budget, key: str, id: str, response: http.Response) -> Result<str, stow_blood.StoreError>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let data = verified_cache(key, response)?
     let (size, digest) = expected(key)?
@@ -64,23 +85,23 @@ priv fn keep(mut store: stow_blood.Store, key: str, id: str, response: http.Resp
     opts.guard_absent = true
     opts.request_key = id.clone()
     // A receipt alone never proves current availability or recreates a released copy.
-    let prior = store.replay_save_request("bucket", key, data, opts)?
+    let prior = store.replay_save_request(budget.bucket, key, data, opts)?
     if prior.error_code != "" { return .Err(refusal(prior.error_code)) }
     if !prior.found {
-        if store.over_quota(stow_blood.quota_target("bucket", key, .Some(size)), LIMIT, 1)? {
+        if store.over_quota(stow_blood.quota_target(budget.bucket, key, .Some(size)), budget.bytes, budget.count)? {
             return .Err(refusal("Full"))
         }
-        let _ = store.put_object("bucket", key, data, opts)?
+        let _ = store.put_object(budget.bucket, key, data, opts)?
     }
-    resolve(store, key, id)
+    resolve(store, budget, key, id)
 }
 
-priv fn resolve(store: stow_blood.Store, key: str, id: str) -> Result<str, stow_blood.StoreError> needs { std.sys.Fs } {
-    let receipt = store.resolve_save_request("bucket", key, id)?
+priv fn resolve(store: stow_blood.Store, budget: Budget, key: str, id: str) -> Result<str, stow_blood.StoreError> needs { std.sys.Fs } {
+    let receipt = store.resolve_save_request(budget.bucket, key, id)?
     if receipt.outcome != "committed" || !receipt.has_meta { return .Err(refusal("Unknown")) }
-    let meta = store.head_object("bucket", key)?
+    let meta = store.head_object(budget.bucket, key)?
     if receipt.meta.version_id != meta.version_id { return .Err(refusal("Stale")) }
-    let _ = verified(store, meta)?
+    let _ = verified(store, budget, meta)?
     .Ok("${meta.version_id}\n")
 }
 
@@ -97,65 +118,83 @@ priv fn lock_private(path: str) -> Result<i32, stow_blood.StoreError> needs { st
     .Ok(lock)
 }
 
-priv fn verified_private(store: stow_blood.Store, key: str) -> Result<Vec<u8>, stow_blood.StoreError> needs { std.sys.Fs } {
-    let meta = store.head_object("bucket", key)?
+priv fn verified_private(store: stow_blood.Store, budget: Budget, key: str) -> Result<Vec<u8>, stow_blood.StoreError> needs { std.sys.Fs } {
+    let meta = store.head_object(budget.bucket, key)?
     if meta.key != key { return .Err(refusal("Unverified")) }
-    verified(store, meta)
+    verified(store, budget, meta)
 }
 
-priv fn retained(args: Vec<str>, response: http.Response) -> Result<str, stow_blood.StoreError>
+priv fn open_private(path: str, budget: Budget) -> Result<stow_blood.Store, stow_blood.StoreError>
+    needs { std.sys.Fs, std.sys.Random } {
+    if !ready(path) { return .Err(refusal("MissingState")) }
+    let store = provide { CatalogFiles } { stow_blood.Store.open_filesystem(path) }?
+    let buckets = store.list_buckets()?
+    if buckets.len() != 1 || buckets[0].0 != budget.bucket { return .Err(refusal("WrongProfile")) }
+    if store.over_quota(stow_blood.new_quota_usage(), budget.bytes, budget.count)? {
+        return .Err(refusal("OverBudget"))
+    }
+    .Ok(move store)
+}
+
+priv fn inventory(store: stow_blood.Store, budget: Budget) -> Result<Vec<stow_blood.ObjectMeta>, stow_blood.StoreError>
+    needs { std.sys.Fs } {
+    let page = store.list_objects(budget.bucket, stow_blood.ListOptions {
+        prefix: "", delimiter: "", continuation_token: "", max_keys: budget.count, start_after: "",
+    })?
+    if page.is_truncated { return .Err(refusal("OverBudget")) }
+    for meta in page.objects { let _ = verified(store, budget, meta)? }
+    .Ok(move page.objects)
+}
+
+priv fn retained(args: Vec<str>, budget: Budget, response: http.Response) -> Result<str, stow_blood.StoreError>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let catalog = args.len() == 6
     if catalog && args[4] == "cache" {
         return labeled("cache", verified_cache(args[5], response)?)
     }
     let path = "${args[0]}/kept"
-    let lock = lock_private(path)?
+    let initializing = args.len() == 2 && args[1] == "init"
+    let lock = if initializing || budget.bucket == "bucket" { lock_private(path)? }
+        else { provide { CatalogFiles } { lock_private(path) }? }
     defer stow_blood.unlock_dir(lock)
-    if catalog && !ready(path) { return .Err(refusal("MissingState")) }
-    let action = args[1]
-    if action != "init" {
-        let state = std.sys.Fs.lstat("${path}/state.json") ?? return .Err(refusal("MissingState"))
-        if !(state.kind is .File) { return .Err(refusal("MissingState")) }
-    }
-    let store = stow_blood.Store.open_filesystem(path)?
-    if args.len() == 2 && action == "init" {
-        if !store.list_buckets()?.is_empty() { return .Err(refusal("AlreadyInitialized")) }
-        store.create_bucket("bucket")?
+    if initializing {
+        if stow_blood.store_entry_exists("${path}/state.json")? { return .Err(refusal("AlreadyInitialized")) }
+        let empty = stow_blood.Store.open_filesystem(path)?
+        empty.create_bucket(budget.bucket)?
         return .Ok("ready\n")
     }
-    if store.over_quota(stow_blood.new_quota_usage(), LIMIT, 1)? { return .Err(refusal("OverBudget")) }
+    let store = open_private(path, budget)?
+    let action = args[1]
     if catalog {
-        return labeled("retained", verified_private(store, args[5])?)
+        return labeled("retained", verified_private(store, budget, args[5])?)
     }
-    if args.len() == 5 {
-        let key = if args[3] == "keep-map" { "map.bin" } else { "legend.bin" }
-        return keep(mut store, key, args[4], response)
-    }
-    if args.len() == 2 && action == "inspect" {
-        let page = store.list_objects("bucket", stow_blood.ListOptions {
-            prefix: "", delimiter: "", continuation_token: "", max_keys: 1, start_after: "",
-        })?
-        if page.is_truncated { return .Err(refusal("OverBudget")) }
-        if page.objects.is_empty() { return .Ok("empty\n") }
-        let meta = page.objects[0]
-        let _ = verified(store, meta)?
-        return .Ok("${std.json.encode(meta)}\n")
+    if args.len() == 5 || action == "inspect" || action == "release" {
+        // Do not mutate a set with an unverified sibling.
+        let objects = inventory(store, budget)?
+        if args.len() == 5 {
+            let key = if args[3] == "keep-map" { "map.bin" } else { "legend.bin" }
+            return keep(mut store, budget, key, args[4], response)
+        }
+        if args.len() == 2 && action == "inspect" {
+            if budget.bucket != "bucket" { return .Ok("${std.json.encode(objects)}\n") }
+            if objects.is_empty() { return .Ok("empty\n") }
+            return .Ok("${std.json.encode(objects[0])}\n")
+        }
     }
     if args.len() != 4 { return .Err(refusal("Usage")) }
-    if action == "resolve" { return resolve(store, args[2], args[3]) }
-    let meta = store.head_object("bucket", args[2])?
+    if action == "resolve" { return resolve(store, budget, args[2], args[3]) }
+    let meta = store.head_object(budget.bucket, args[2])?
     if args[3] != meta.version_id { return .Err(refusal("Stale")) }
-    let bytes = verified(store, meta)?
+    let bytes = verified(store, budget, meta)?
     if action == "read" { return .Ok(std.text.from_utf8(bytes) ?? return .Err(refusal("Unverified"))) }
     if action != "release" { return .Err(refusal("Usage")) }
     // No public conditional delete. Hold the same exclusive lock through deletion.
-    store.delete_object("bucket", meta.key)?
+    store.delete_object(budget.bucket, meta.key)?
     .Ok("released\n")
 }
 
-priv fn report_kept(args: Vec<str>, response: http.Response) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    match retained(args, response) {
+priv fn report_kept(args: Vec<str>, budget: Budget, response: http.Response) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    match retained(args, budget, response) {
         .Err(e) => { std.sys.Stdio.eprintln(e.code); 1 },
         .Ok(text) => { std.sys.Stdio.write_out(std.bytes.of_str(text)) ?? return 13; 0 },
     }

@@ -16,24 +16,25 @@ def headers(handler, data):
         handler.send_header("x-amz-checksum-sha256", base64.b64encode(digest).decode())
 
 
-def offline(app, root, upstream, endpoint, dest, *args):
-    def files():
-        tree = {}
-        for path in (root, *root.rglob("*")):
-            info = path.lstat()
-            data = os.readlink(path) if path.is_symlink() else path.read_bytes() if path.is_file() else None
-            tree[path] = info.st_ino, info.st_mode, info.st_mtime_ns, data
-        return tree
+def files(root):
+    tree = {}
+    for path in (root, *root.rglob("*")):
+        info = path.lstat()
+        data = os.readlink(path) if path.is_symlink() else path.read_bytes() if path.is_file() else None
+        tree[path] = info.st_ino, info.st_mode, info.st_mtime_ns, data
+    return tree
 
-    before = files()
-    result = subprocess.run([app, root, endpoint, dest, *args],
+
+def offline(app, root, upstream, endpoint, dest, *args, profile=()):
+    before = files(root)
+    result = subprocess.run([app, *profile, root, endpoint, dest, *args],
                             capture_output=True, timeout=15)
-    assert not upstream.calls and files() == before, (args, upstream.calls)
+    assert not upstream.calls and files(root) == before, (args, upstream.calls)
     return result
 
 
-def catalog(app, root, upstream, endpoint, dest, source, key, expected=None, *, code=None):
-    result = offline(app, root, upstream, endpoint, dest, "catalog", source, key)
+def catalog(app, root, upstream, endpoint, dest, source, key, expected=None, *, code=None, profile=()):
+    result = offline(app, root, upstream, endpoint, dest, "catalog", source, key, profile=profile)
     if expected is None:
         assert result.returncode > 0 and not result.stdout, result
         if code is not None:
@@ -43,7 +44,9 @@ def catalog(app, root, upstream, endpoint, dest, source, key, expected=None, *, 
         assert result.stdout == f"{source}|{expected}\n".encode(), result
 
 
-def check(app, root, upstream, endpoint, dest, run, b, c):
+def check(app, root, upstream, endpoint, dest, run, b, c, mode="keep"):
+    from budget import profiles, check_budget
+    profile = profiles.get(mode, ())
     kept = root / "kept"
     journal = root / "cache/outbox.json"
     snapshot = root / "data/state.json"
@@ -51,17 +54,18 @@ def check(app, root, upstream, endpoint, dest, run, b, c):
     first, second, other = ("1" * 32, "2" * 32, "3" * 32)
     key = "map.bin"
 
-    def invoke(*args, error=None, lose=False):
+    def invoke(*args, error=None, lose=False, using=profile, code=1, route=(endpoint, dest)):
+        live = files(root / "data"), files(root / "cache")
         if args[0].startswith("keep-"):
-            args = (endpoint, dest, *args)
+            args = (*route, *args)
         with open(os.devnull, "rb") as blocked:
-            result = subprocess.run([app, root, *args], stdout=blocked if lose else subprocess.PIPE,
+            result = subprocess.run([app, *using, root, *args], stdout=blocked if lose else subprocess.PIPE,
                                     stderr=subprocess.PIPE, timeout=15)
-        assert not upstream.calls and before == (journal.read_bytes(), snapshot.read_bytes()), args
+        assert not upstream.calls and live == (files(root / "data"), files(root / "cache")), args
         if lose:
             assert result.returncode == 13, result
         elif error:
-            assert result.returncode == 1 and not result.stdout, result
+            assert result.returncode == code and not result.stdout, result
             assert error == "*" or result.stderr.decode().strip() == error, result
         else:
             assert result.returncode == 0 and not result.stderr, result
@@ -85,13 +89,13 @@ def check(app, root, upstream, endpoint, dest, run, b, c):
         assert before == (journal.read_bytes(), snapshot.read_bytes())
 
     def read(source, selected=key, expected=None, **options):
-        catalog(app, root, upstream, endpoint, dest, source, selected, expected, **options)
+        catalog(app, root, upstream, endpoint, dest, source, selected, expected, profile=profile, **options)
 
     both = ("verified", "verified")
     blocked = ("unchecked", "unchecked")
 
-    def check_set(*sources, outcomes=both, route=(endpoint, dest), code=None):
-        result = offline(app, root, upstream, *route, "readiness", *sources)
+    def check_set(*sources, outcomes=both, route=(endpoint, dest), code=None, using=profile):
+        result = offline(app, root, upstream, *route, "readiness", *sources, profile=using)
         selected = [s if s in ("cache", "retained") else "invalid" for s in sources]
         selected.extend(["missing"] * (2 - len(selected)))
         items = [{"key": name, "source": source, "outcome": outcome}
@@ -99,6 +103,12 @@ def check(app, root, upstream, endpoint, dest, run, b, c):
         assert result.returncode == (int(outcomes != both) if code is None else code), result
         assert not result.stderr and result.stdout.count(b"\n") == 1 and result.stdout.endswith(b"\n"), result
         assert json.loads(result.stdout) == {"ready": outcomes == both, "items": items}, result
+
+    other_endpoint = "http://127.0.0.1:1"
+    route = ["stow-s3-v1", other_endpoint, "us-east-1", "bucket", "path", "origin"]
+    other_dest = hashlib.sha256(json.dumps(route, separators=(",", ":")).encode()).hexdigest()
+    if profile:
+        return check_budget(mode, root, invoke, read, check_set, unchanged, run, files, (other_endpoint, other_dest))
 
     check_set("cache", "cache")
     for invalid in ((), ("cache",), ("auto", "cache"), ("cache", "map.bin"), ("cache", "cache", "extra")):
@@ -109,9 +119,6 @@ def check(app, root, upstream, endpoint, dest, run, b, c):
     read("retained")
     read("auto", code=2)
     read("cache", "notes.bin", code=2)
-    other_endpoint = "http://127.0.0.1:1"
-    route = ["stow-s3-v1", other_endpoint, "us-east-1", "bucket", "path", "origin"]
-    other_dest = hashlib.sha256(json.dumps(route, separators=(",", ":")).encode()).hexdigest()
     check_set("cache", "cache", route=(endpoint, "0" * 64), outcomes=blocked, code=2)
     check_set("cache", "cache", route=(other_endpoint, other_dest), outcomes=blocked, code=8)
     for invalid_endpoint in ("http://invalid", "inspect"):
@@ -132,7 +139,10 @@ def check(app, root, upstream, endpoint, dest, run, b, c):
     kept.chmod(0o700)
     assert invoke("init") == "ready"
     assert invoke("inspect") == "empty"
+    invoke("inspect", using=profiles["pair"], error="WrongProfile")
+    invoke("keep-map", first, using=profiles["pair"], error="WrongProfile")
     invoke("keep-map", first, lose=True)
+    invoke("keep-legend", other, using=profiles["pair"], error="WrongProfile")
     old = invoke("resolve", key, first)
     assert len(old) == 32 and old == invoke("keep-map", first)
     original = inspect()
