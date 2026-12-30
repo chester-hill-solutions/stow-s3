@@ -6,7 +6,7 @@ The [planning index](planning-index.md) records document dispositions, not anoth
 Older plans retain design rationale, anchors and dated receipts; their checklists,
 assignments and “next” instructions no longer schedule work.
 
-**M46 is in progress. M45 deferred the Blood upgrade. W21 remains open.**
+**M46 passed locally. The Blood upgrade remains deferred. W21 remains open.**
 Follow the [post-RC6 actions](#post-rc6-actions) on `post-rc6/zero-go`.
 They set the order for this branch. The earlier RC5 repair assignments and
 Y8 measurements below are historical context. W21 remains the adoption track.
@@ -369,7 +369,7 @@ only backlog; the milestones below decompose those IDs without a second queue.
 | W17 | Run an early Workers shared-core/execution/persistence spike with synthetic data. Select a minimal adapter topology and supported operations; reject unsupported native assumptions before building a deployment promise. | W01; existing WASM/browser mechanisms | S4-4 |
 | W18 | Qualify protected native, Railway and Workers profiles separately. Prove warm denial, outage/freshness, key/policy expiry/rotation, restart/redeploy, persistence and resource bounds. Initial edge profile is read-only; write propagation needs separate qualified behavior. | W04, W07, W16; W17 for Workers; W08/W11 only if advertised | S4-4 |
 | W19 | **Partial; published-binary direct Luna profile qualified, 2026-11-14.** [Receipt and method](../history/implementation/2026-11-14-interrupted-cross-host.md) prove a model-written progress save, an actual midturn interruption with post-interrupt status, confirmed owner/bridge shutdown, explicit save-receipt recovery, checkpoint export and sender deletion, then fresh-context continuation on a separate native Linux cloud host. Both macOS ARM64 and Linux amd64 use verified public v0.4.1 binaries; no local QEMU substitute. This direct `gpt-6-luna`/medium official-SDK profile does not qualify Aboiteau, other callers, OS isolation or protected tenancy. Earlier OpenCode/Free Router outcomes remain unchanged. | Existing baseline; explicit model/host profile | S3-1–S3-3, S4-1 |
-| W20 | **Stable: v0.4.4. Blood: [RC6 on hold](#post-rc6-actions) pending a supported HTTP 507 fix and requalification.** [M44](#m44-carry-the-http-507-correction-locally) passed on two hosts as a separate local build. [M45](#m45-qualify-blood-0028-separately) deferred 0.0.28 after TLS and test incompatibilities. The [release notes](../releases/v0.4.4.md) document the adapter fixes. The [release record](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4) provides four native archives and checksums. npm serves **0.4.4** with [anonymous verification](npm-publishing.md#published-044) of all five packages. Python is source-only. Automated npm and PyPI publication remain disabled. Fresh AWS, R2 and custom provider qualification and registry trust are separate work. Preserve legacy-format diagnostics, reproducible artifacts and scoped provider exceptions. | Applicable feature evidence, W16, required Linux/provider checks | S2-1–S2-5 |
+| W20 | **Stable: v0.4.4. Blood: [RC6 on hold](#post-rc6-actions) pending a supported HTTP 507 fix and requalification.** [M44](#m44-carry-the-http-507-correction-locally) passed on two hosts as a separate local build. [M45](#m45-qualify-blood-0028-separately) deferred 0.0.28. [M46](#m46-measure-mcp-preview-body-opens-independently-of-descriptor-numbers) resolved the preview test failure. TLS migration remains open. The [release notes](../releases/v0.4.4.md) document the adapter fixes. The [release record](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4) provides four native archives and checksums. npm serves **0.4.4** with [anonymous verification](npm-publishing.md#published-044) of all five packages. Python is source-only. Automated npm and PyPI publication remain disabled. Fresh AWS, R2 and custom provider qualification and registry trust are separate work. Preserve legacy-format diagnostics, reproducible artifacts and scoped provider exceptions. | Applicable feature evidence, W16, required Linux/provider checks | S2-1–S2-5 |
 | W21 | **Application consumer pilot remaining; direct caller acceptance qualified.** The [interrupted direct Luna host](../history/implementation/2026-11-14-interrupted-cross-host.md) closes the bounded alternate caller profile, not Aboiteau application adoption. Reuse Aboiteau B2 native-amd64 and C2 R2 receipts; its current Dockerfile/source patch and smoke digest do not select the current published native artifact (v0.4.4). Next qualify an explicit public-artifact pin in the actual consumer/controller before claiming its newer-version acceptance. Preserve failed QEMU runs. cococlips/pg_backup remain source-fit S3 transfer candidates after demonstrated access/ownership. No new Stow runner/client SDK. | W06; supported artifact/profile | S4-1 |
 | W22 | Run independent repeat-use study and decide deepen/narrow/rework. Two teams each complete at least three genuine save/reopen/review events over two weeks and retain use; measure setup/recovery effort, correctness and costs against actual alternatives. Research/outreach requires its own actual evidence/authorization. | Usable supported workflow; W19/W21 evidence | S4-2, S4-3 |
 | W23 | **Released v0.4.0 native profile.** Opt-in live workspace overview, bounded complete direct-child observations, regular-file resources, shared read leases and exclusive registered-removal guard. [Contract](../contracts/workspace-resources-contract.md) and [dated qualification](../reviews/2026-11-11-workspace-resources.md). Maintain platform regressions; host/second-host/protected claims remain separate. | Existing workspace/MCP baseline; W04 for protected claims | Workspace access extension, 2026-11-11 |
@@ -412,7 +412,7 @@ Performance and release qualification remain separate.
 | M43 | Retention + recovery · W03/W04/W16 | **Verified locally.** [Retain and recover selected data](#m43-retain-and-recover-selected-data) under a storage limit. |
 | M44 | Compatibility · W19/W20 | **Verified locally.** [Carry the HTTP 507 correction locally](#m44-carry-the-http-507-correction-locally) for opt-in builds. |
 | M45 | Compatibility · W19/W20 | **Adoption deferred.** [Qualify Blood 0.0.28 separately](#m45-qualify-blood-0028-separately) before changing any pin. |
-| M46 | MCP + storage · W19/W20 | **In progress.** [Verify preview body opens](#m46-measure-mcp-preview-body-opens-independently-of-descriptor-numbers) without assuming increasing descriptors. |
+| M46 | MCP + storage · W19/W20 | **Verified locally.** [Measured preview body opens](#m46-measure-mcp-preview-body-opens-independently-of-descriptor-numbers) without assuming increasing descriptors. |
 
 The engineering manager accepts each milestone against the exact commit and
 records the test inputs, expected and actual outcomes, failures and reviewer.
@@ -1093,17 +1093,22 @@ No public TLS or production-readiness claim follows from these tests.
 
 #### M46: measure MCP preview body opens independently of descriptor numbers
 
-`MemFs` can reuse a descriptor after close. Subtracting the numbers of
-two markers can report minus one even after a body was opened. The
-[preview test](../../blood/app/mcp_tests.blood) needs direct evidence
-of which body opens occurred. Preserve the four-byte limit: open only
-the selected body once for three and four bytes and no body for five.
-Check the original replies and absence of retained observations.
+`MemFs` can reuse a descriptor after close. The old marker calculation
+could report minus one after a successful open (`@blob:m46-baseline`).
+At `4f2527e7` the [preview test](../../blood/app/mcp_tests.blood) checks
+the path of every `Fs.open` during `resources/read` and counts successful
+opens. With a four-byte limit, three and four bytes each opened only the
+selected body once. Five bytes opened nothing. Exact replies matched
+and no observation or token was retained.
 
-Require a disposable control that detects an extra in-limit open and
-an oversized open. Exercise the replacement on both compiler versions
-on macOS and Linux without changing the pinned compiler or shipping
-behavior. Keep M45's TLS and release decisions separate.
+**Verified locally.** [Results and controls](blood-v28-qualification.md#m46-follow-up-direct-mcp-preview-opens)
+at `f420fdef`: all 292 tests ran and passed on macOS arm64 and Linux
+x86_64 with both Blood 0.0.26 and disposable 0.0.28 exports. All four
+runs detected duplicate opens at each permitted size, an oversized
+open and an open of the wrong body. The restored preview test passed
+each time (`@blob:m46-darwin`, `@blob:m46-linux`). Luna independently
+reviewed the test and found no blocker (`@blob:m46-review`). Only tests
+and documentation changed. Keep 0.0.26 pinned pending TLS qualification.
 
 #### Independent decisions
 
@@ -1513,7 +1518,7 @@ own repo; optional public Stow integration does not make Stow its execution owne
 ## 7. Handover items for engineering, enumerated
 
 1. [M45](#m45-qualify-blood-0028-separately) retained the current toolchain.
-   [M46](#m46-measure-mcp-preview-body-opens-independently-of-descriptor-numbers) is active.
+   [M46](#m46-measure-mcp-preview-body-opens-independently-of-descriptor-numbers) passed on both toolchains.
    For subsequent work, attach the failing input or characterization, control,
    result, reviewer and stop decision. Use disposable copies.
    Back out isolated changes on regression; keep the evidence. Restore only a
