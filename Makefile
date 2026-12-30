@@ -92,6 +92,13 @@ test-race: test-live-provider
 test-loopback: build test-live-provider
 	$(call native_checks,loopback)
 
+# Local only: use the ordinary binary and the same isolated parity environment.
+.PHONY: test-restart
+test-restart: build
+	BLOOD="$(BLOOD)" bash examples/cookbook/pantry/check.sh
+	BLOOD="$(BLOOD)" bash examples/fieldbook/check.sh
+	$(call native_checks,restart)
+
 test-conformance: build blood-build blood-app-plain test-live-provider
 	BLOOD="$(BLOOD)" scripts/check-native-abi.sh --built
 	$(call native_checks,conformance)

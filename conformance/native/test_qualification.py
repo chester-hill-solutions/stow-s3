@@ -22,12 +22,13 @@ class QualificationTests(unittest.TestCase):
     def test_retired_selectors_fail_before_running_native_probes(self):
         for name in ("STOW_CONFORMANCE_BACKEND", "STOW_CONFORMANCE_RUNTIME_BACKEND",
                      "STOW_CONFORMANCE_EXTERNAL", "STOW_CONTRACT_BINARY", "STOW_BLOOD_APP"):
-            with self.subTest(name=name):
-                result = subprocess.run([sys.executable, "-EsB", ROOT / "conformance/native/suite.py", "conformance"],
-                                        env={"PATH": os.environ["PATH"], name: "unsupported"},
-                                        capture_output=True, text=True, timeout=10)
-                self.assertEqual(result.returncode, 2)
-                self.assertIn(f"unsupported selector: {name}", result.stderr)
+            for gate in ("conformance", "restart"):
+                with self.subTest(name=name, gate=gate):
+                    result = subprocess.run([sys.executable, "-EsB", ROOT / "conformance/native/suite.py", gate],
+                                            env={"PATH": os.environ["PATH"], name: "unsupported"},
+                                            capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn(f"unsupported selector: {name}", result.stderr)
 
     def test_all_safety_selectors_are_wired(self):
         audit = (ROOT / "docs/development/m4-qualification.md").read_text()

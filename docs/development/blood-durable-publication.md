@@ -119,3 +119,62 @@ Keep both platforms as separate verification targets.
    Separate queue wait, lock occupancy and publication operations. Stop if
    reduced work cannot be demonstrated. Any rate claim needs independent
    qualification including drops, variability and drain accounting.
+
+## Local interrupted-write and restart checks
+
+From a clean native checkout on macOS arm64 or Linux x86-64, use Blood
+0.0.26, its locked packages, the native build tools, `uv`, Python 3.12
+and the cached, hash-pinned parity requirements. With `blood` on PATH:
+
+```sh
+export BLOOD="$(command -v blood)"
+(cd blood && "$BLOOD" pkg fetch)
+BLOOD_OFFLINE=1 UV_OFFLINE=1 make test-restart
+```
+
+The target builds the ordinary executable and runs [Pantry](../../examples/cookbook/pantry/check.sh),
+[Fieldbook](../../examples/fieldbook/check.sh), native loopback checks,
+[editor interruption](../../conformance/native/editor_kill.py) and
+[M49 startup](../../conformance/native/startup.py). It uses the existing
+isolated Python environment setup. Run `make build`, `make lint`, `make test`
+and `make test-conformance` independently. No live origin is needed.
+
+### What the observations establish
+
+- **During a guarded PUT on disk.** The [Pantry driver](../../examples/cookbook/pantry/interruption.py)
+  compiles a disposable writer. Inside `persist_files` it reports the
+  attempted generation through a FIFO and waits on a parent-held gate.
+  The parent confirms contention and kills the child with `SIGKILL`.
+  Before snapshot replacement, the journal and staged body exist but the
+  old snapshot still owns the decision. The original generation survives;
+  the missing edit receipt yields `unknown`. After successful snapshot
+  replacement and before body installation, the snapshot names the journal.
+  Reopening completes installation and resolves the exact edit as committed.
+  Both cases use changed and identical bytes. Two rounds with the ordinary
+  executable check prior receipts, versions, bodies and the ordered list.
+  A separate same-byte inode substitution must block recovery twice and
+  preserve the foreign file and pending evidence.
+- **After commitment.** Pantry also stops a writer after PUT returns,
+  before its reply. An unmodified executable gets an unwritable stdout
+  in a separate case. Resolve the original request with its original bytes
+  and guard. A missing response alone says nothing about commitment.
+- **Simulated storage faults.** [SimDisk tests](../../blood/core/publication_fault_tests.blood)
+  cut around modeled filesystem operations. A public keyed edit also runs
+  with 64 settings each for space, short writes and I/O errors, with and
+  without a simulated crash before recovery. Some settings miss the write;
+  each fault family must produce both failures and successes. Recovery
+  checks the acknowledged receipt and accepts only the exact old version
+  without an edit receipt or the exact new version with its receipt. An
+  acknowledged edit must survive. A further simulated crash separates the
+  two verification opens in the fault runs.
+- **Other processes.** The editor harness limits file size in its child
+  only, kills the process and checks prepared, ambiguous and committed
+  saves. This exercises file-size errors, not volume exhaustion. Fieldbook
+  restarts between commands after a lost upstream reply. It checks current
+  C and retained B offline, refuses stale or missing consent and counts
+  origin calls. Only an explicit later decision permits reconciliation.
+  Native publication and outbox probes use disposable loopback origins.
+
+Process termination leaves the kernel running. These checks establish
+recovery on the tested filesystems and in the simulator. They do not
+establish physical power-loss behaviour or device cache guarantees.

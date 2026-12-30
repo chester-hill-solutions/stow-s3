@@ -58,11 +58,11 @@ def workspace_policy(binary):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("gate", choices=("unit", "conformance", "loopback", "race"))
+    parser.add_argument("gate", choices=("unit", "conformance", "loopback", "race", "restart"))
     gate = parser.parse_args().gate
     retired = ["STOW_CONFORMANCE_BACKEND", "STOW_CONFORMANCE_RUNTIME_BACKEND",
                "STOW_CONFORMANCE_EXTERNAL", "STOW_CONTRACT_BINARY"]
-    if gate == "conformance":
+    if gate in ("conformance", "restart"):
         retired.append("STOW_BLOOD_APP")
     for name in retired:
         if os.environ.get(name):
@@ -99,6 +99,10 @@ def main():
         with tempfile.TemporaryDirectory() as directory:
             case(candidate, Path(directory))
         print("PASS", case.__name__, flush=True)
+    if gate == "restart":
+        import editor_kill
+        editor_kill.check(candidate)
+        probe("startup.py", candidate)
     if gate == "conformance":
         from lifecycle import check_processes
         from multipart import competing_completions
