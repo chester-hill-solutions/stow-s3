@@ -265,6 +265,15 @@ client is available and when to allow one create-only publication. It
 runs without a local listener. See the [worked example](../docs/development/blood-offline-sync.md#m42--synchronize-from-an-embedded-blood-application)
 for the single-request limit, reply buffering and recovery restrictions.
 
+Fieldbook also demonstrates [retaining one copy](../docs/development/blood-offline-sync.md#m43--keep-one-verified-copy-outside-the-cache)
+in a separate filesystem Store. The caller verifies the bytes and
+metadata against a trusted catalog and saves the new generation ID.
+Use that ID for later reads and release, even if the same bytes appear
+again. All writers must cooperate with the directory lock: the caller
+holds it across verification and deletion. The example limits retained
+payload to one object and six bytes. Receipts and filesystem overhead
+use additional space. Keeping a copy grants no publication rights.
+
 ## Run-through and prewarm
 
 For online use, build `stow-s3` with `make build`. The separate

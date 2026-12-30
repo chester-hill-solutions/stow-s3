@@ -768,6 +768,11 @@ object, two successful online reads can still leave only one available.
 shows a Blood application fetching selected keys and publishing a saved
 revision without running a local server. It handles one signed request
 at a time and keeps subsequent edits local.
+
+To keep a copy through cache eviction, Fieldbook saves one verified
+object in a [separate private Store](docs/development/blood-offline-sync.md#m43--keep-one-verified-copy-outside-the-cache).
+The example refuses a second selection until the caller releases the
+first. Its six-byte limit fits the two sample files individually.
 <!-- repo-only:end -->
 ### Working with the network gone
 

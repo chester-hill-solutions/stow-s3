@@ -60,6 +60,14 @@ The operational mode, and local-only is what stow runs unless something asks for
 
 Isolated local copy of upstream-derived objects populated on cache miss. On cache hit, it can be revalidated against upstream via ETag/Last-Modified before serving. Transient upstream failures may serve stale cached data; local-only writes are never evicted merely because upstream lacks the key. Separate caches may enforce byte and object-count limits with oldest-access eviction and an optional TTL.
 
+### Application-retained copy
+
+An independent copy an application saves in its own Store for use after
+[cache eviction](docs/development/blood-offline-sync.md#m43--keep-one-verified-copy-outside-the-cache).
+It has its own generation, budget and release decision. Releasing it
+leaves the working object and any selected publication alone. A
+publication's retained payload follows its own expiry and delivery rules.
+
 ### Mirror-Writes Policy
 
 An explicit run-through policy that asks for read-through behavior combined with propagation of supported local mutations to upstream. It is a routing choice, not a consent: propagation additionally requires live-write consent, so a run-through configuration carrying this policy still keeps every write local unless the consent is given. It emits a startup warning and records failed propagation in a durable per-key outbox. See ADR 0005.
