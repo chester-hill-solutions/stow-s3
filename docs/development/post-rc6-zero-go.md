@@ -622,12 +622,15 @@ through both interfaces is outside this evidence.
 ### Provider safety
 
 The provider harness accepts a binary path only. Each scenario starts a
-disposable loopback origin and fresh local storage. A client's `If-None-Match: *`
-guards the **local** object. A cold mirror may observe an occupied upstream
-key and choose its current ETag as the baseline for a remote replacement.
-That is unsafe for a create-only provider test.
+disposable loopback origin and fresh local storage. Frozen RC6 can turn a
+create-only PUT into a replacement using an upstream ETag. The current
+source check in `conformance/native/ci.py` calls `check_mirror_create`
+separately: it checks the 412 and exact journal on cold and warmed keys,
+local conflicts, unknown baselines, the conditional wire request, a writer
+racing that request, and successful and conflicting retries after reopen.
+See the [run-through guide](../guides/run-through.md) for older pending entries.
 
-The synthetic writer first probes with upstream writes disabled. Only a
+The archive-compatible synthetic writer first probes with upstream writes disabled. Only a
 `404 NoSuchKey` permits further checks. It stops the probe and verifies that
 the private v4 outbox contains exactly one absent record for this bucket and
 key, with no unknown flag, ETag or pending intent. It checks again before

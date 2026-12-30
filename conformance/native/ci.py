@@ -11,6 +11,8 @@ import tsan
 from identity import ROOT, check, digest, read
 from native_process import child_env
 from parity import confirm_inputs, safety_check, stage, terminate
+from qualification import in_store
+from readback import check_mirror_create
 from receipts import verify
 
 
@@ -31,6 +33,8 @@ def main():
     expected = {path: digest(read(path)) for path in (candidate, plain)}
     confirm_inputs(expected)
     env = child_env()
+    in_store(check_mirror_create, candidate)
+    print("PASS mirror create-only PUT and retry", flush=True)
     verify_corpus(stage([ROOT / "scripts/check-native-parity.sh", "--corpus"], env, 600))
     python = [sys.executable, "-B"]
     lines = stage([*python, lifecycle.__file__], env, 180)

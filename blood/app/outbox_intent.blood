@@ -183,10 +183,10 @@ priv fn journal_error() -> StoreError {
 
 /// Recovery binds a prepared intent to the next local version. A legacy
 /// unversioned send also reads whatever bytes are current on retry.
-priv fn rt_admit_targets(rt: RunthroughRuntime, bucket: str, targets: Vec<str>, local_only: bool) -> Result<(), StoreError> {
+priv fn rt_admit_targets(rt: RunthroughRuntime, bucket: str, targets: Vec<str>, fence_unbound: bool) -> Result<(), StoreError> {
     for e in rt.outbox {
         if e.bucket != bucket { continue }
-        let unbound = local_only && !e.terminal && e.version == "" && e.operation != "delete"
+        let unbound = fence_unbound && !e.terminal && e.version == "" && e.operation != "delete"
         if (e.prepared || unbound) && targets.contains(e.key) {
             return .Err(StoreError { code: "OperationAborted", message: "a previous write is still unresolved for this key" })
         }
@@ -196,9 +196,9 @@ priv fn rt_admit_targets(rt: RunthroughRuntime, bucket: str, targets: Vec<str>, 
 
 /// Prepare the whole batch before changing the local store. The runtime mutex
 /// serializes publication and retry; the store mutex is never held over HTTP.
-priv fn rt_prepare(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mutex<StoreState>>, operation: str, bucket: str, targets: Vec<str>, source: S3Copy) -> Result<Vec<str>, StoreError> needs { std.sys.Fs, std.sys.Clock, http.Client } {
+priv fn rt_prepare(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mutex<StoreState>>, operation: str, bucket: str, targets: Vec<str>, source: S3Copy, create_only: bool) -> Result<Vec<str>, StoreError> needs { std.sys.Fs, std.sys.Clock, http.Client } {
     if !op_reload(mut rt) { return .Err(journal_error()) }
-    rt_admit_targets(rt, bucket, targets, false)?
+    rt_admit_targets(rt, bucket, targets, create_only)?
     let keys: Set<str> = Set.new()
     let prior: Vec<(str, str)> = []
     for key in targets {
@@ -212,6 +212,12 @@ priv fn rt_prepare(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mu
     for target in prior {
         let key = target.0
         let baseline = rt_record_upstream_state(mut rt, bucket, key)
+        // Only a single PutObject can be create-only. Persist a discovered
+        // validator without authorizing its use as a replacement condition.
+        if create_only && !baseline.2 && baseline.0 != "" {
+            if !outbox_persist(mut rt) { return .Err(journal_error()) }
+            return .Err(StoreError { code: "PreconditionFailed", message: "precondition failed" })
+        }
         rt.outbox_seq += 1
         rt.outbox_next_token += 1
         let id = "outbox-${rt.outbox_seq}"

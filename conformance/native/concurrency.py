@@ -35,7 +35,7 @@ def _require_loopback(endpoint: str) -> None:
 
 
 @contextmanager
-def loopback_proxy(origin: str, permit=None) -> Iterator[tuple[str, Event, Event]]:
+def loopback_proxy(origin: str, permit=None, *, refusal=403) -> Iterator[tuple[str, Event, Event]]:
     target = urlsplit(origin)
     _require_loopback(origin)
     entered, release = Event(), Event()
@@ -60,7 +60,7 @@ def loopback_proxy(origin: str, permit=None) -> Iterator[tuple[str, Event, Event
 
         def _forward(self) -> None:
             if permit is not None and not permit(self.command, self.path, self.headers):
-                self.send_error(403, "synthetic request refused")
+                self.send_error(refusal, "synthetic request refused")
                 return
             if permit is None and self.command == "GET" and urlsplit(self.path).path == f"/{_BUCKET}/{_KEY}":
                 entered.set()

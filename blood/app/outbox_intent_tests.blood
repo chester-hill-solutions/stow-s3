@@ -38,6 +38,31 @@ test "outbox admission fences prepared targets across policies and batches" {
     }
 }
 
+test "outbox create-only puts fence unbound legacy writes and retain observed versions" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let rt = RunthroughRuntime.disabled()
+        rt.outbox_path = "/cache/outbox.json"
+        std.sys.Fs.make_dir_all("/cache")?
+        let store = Store.open_memory()
+        store.create_bucket("bucket")?
+        let state = Store.shared(move store)
+        defer std.sync.Shared.release_mutex(move state)
+        let legacy = std.json.decode<OutboxEntry>(r#"{"id":"outbox-1","operation":"put","bucket":"bucket","key":"key","upstream_version":"old"}"#)?
+        rt.outbox.push(legacy)
+        rt.outbox_seq = 1
+        rt_provenance_save(mut rt, "bucket", "key", "old", false, false)
+        assert outbox_persist(mut rt)
+        assert rt_prepare(mut rt, state, "put", "bucket", ["key"], S3Copy {}, true) is .Err(e) && e.code == "OperationAborted"
+        rt.outbox[0].version = "prior"
+        assert outbox_persist(mut rt)
+        assert rt_prepare(mut rt, state, "put", "bucket", ["key"], S3Copy {}, true) is .Err(e) && e.code == "PreconditionFailed"
+        assert rt.outbox.len() == 1 && rt.outbox_seq == 1
+        assert rt_prepare(mut rt, state, "put", "bucket", ["key"], S3Copy {}, false).is_ok()
+        assert rt.outbox[0].upstream_version == "old" && rt.outbox[1].upstream_version == "old"
+        assert !rt.outbox[1].upstream_absent
+    }
+}
+
 test "only committed delete delivery tolerates a missing local bucket" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
         let rt = RunthroughRuntime.disabled()

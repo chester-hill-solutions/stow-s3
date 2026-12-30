@@ -515,6 +515,23 @@ Check the delivery outcome separately.
 
 ### Check both copies after a mirrored PUT
 
+For an ordinary native `PutObject` with `If-None-Match: *`, an existing local
+object or a recorded or newly observed upstream ETag gives `412 PreconditionFailed`
+before local publication. Stow keeps the upstream validator and queues no new
+intent. A recorded ETag can be stale; check both copies before deciding to
+replace an object. With confirmed absence, the initial upstream PUT and any
+resend require `If-None-Match: *`. Protection against another writer depends
+on the upstream enforcing that condition atomically. If the baseline is
+unknown, the local commit can succeed, but Stow sends no PUT and reports
+`500 InternalError` with “local mutation completed”.
+
+This applies to newly prepared writes. Older pending entries retain their
+original conditions: the journal cannot distinguish a create that captured
+an ETag before the fix from an intentional replacement. Before enabling
+delivery on an upgraded store, inspect and reconcile such entries offline.
+An unresolved legacy write without a bound local version can read new bytes
+on retry, so it blocks a new create-only PUT for the same key.
+
 A local `200` does not guarantee remote delivery. A `500` can follow a
 local commit. Check the local object, `/_stow/inspect` and the upstream
 directly before resubmitting. These outcomes apply to an attempted
