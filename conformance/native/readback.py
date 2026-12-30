@@ -224,10 +224,10 @@ def check_mirror_create(binary, base):
             return True
         return path in ("/bucket/new", "/bucket/race")
 
-    def put(client, key, status, payload=body):
+    def put(client, key, status, payload=body, condition="*"):
         try:
             result = client.put_object(Bucket="bucket", Key=key, Body=payload,
-                                       ContentType="text/plain", IfNoneMatch="*")
+                                       ContentType="text/plain", IfNoneMatch=condition)
         except ClientError as error:
             response = error.response
             require(response["ResponseMetadata"]["HTTPStatusCode"] == status, str(error))
@@ -245,7 +245,7 @@ def check_mirror_create(binary, base):
             loopback_proxy(origin["endpoint"], permit, refusal=503) as (endpoint, _, _):
         upstream.create_bucket(Bucket="bucket")
         pair = {**origin, "endpoint": endpoint}
-        for key in ("cold", "warm"):
+        for key, condition in (("cold", "*"), ("warm", "*"), ("list", '"other",  * , "last"')):
             root = base / key
             tag = upstream.put_object(Bucket="bucket", Key=key, Body=other, ContentType="text/plain")["ETag"]
             with local_pair(binary, pair, root) as client:
@@ -253,18 +253,19 @@ def check_mirror_create(binary, base):
                     verify(client, key, other, tag)
             for _ in range(2):
                 with local_pair(binary, pair, root, mirror=True) as client:
-                    put(client, key, 412)
+                    put(client, key, 412, condition=condition)
                 prove_baseline(root, key, tag)
             with store(binary, root / "data") as local:
                 require(absent(local, key), f"{key}: committed locally")
             verify(upstream, key, other, tag)
-        require(heads.count("/bucket/cold") == 1 and not writes, f"unexpected requests: {heads}, {writes}")
+        require(heads.count("/bucket/cold") == heads.count("/bucket/list") == 1 and not writes, f"unexpected requests: {heads}, {writes}")
 
         root = base / "writes"
         with local_pair(binary, pair, root) as client:
             put(client, "local", 200, other)
         with local_pair(binary, pair, root, mirror=True) as client:
             put(client, "local", 412)
+            put(client, "local", 412, condition='"other", *')
             put(client, "unknown", 500)
             require(not writes and "/bucket/unknown" in heads, "local conflict or unknown state dispatched")
             tag = put(client, "new", 200)

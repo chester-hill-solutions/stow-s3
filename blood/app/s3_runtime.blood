@@ -112,7 +112,7 @@ priv fn runthrough_mutation(mut rt: RunthroughRuntime, state: std.sync.Shared<st
             rt_publish(mut rt, state, config, move info, targets, [])
         }) ?? store_error_response(journal_error(), resource)
     }
-    let create_only = info.route.op is .PutObject && info.conditions.source_if_none_match.trim() == "*"
+    let create_only = info.route.op is .PutObject && etag_header_has_wildcard(info.conditions.source_if_none_match)
     match rt_prepare(mut rt, state, journal_name, bucket, targets, info.source, create_only) {
         .Ok(ids) => rt_publish(mut rt, state, config, move info, targets, ids),
         .Err(err) => store_error_response(err, resource),

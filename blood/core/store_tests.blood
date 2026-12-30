@@ -104,6 +104,20 @@ test "prepared PUT checks the current object at commit" {
     }
 }
 
+test "create-only follows bare wildcard members in write conditions" {
+    for value in ["*", "\"a\", *", " * , \"b\"", "\"a\",  * , \"b\""] {
+        assert etag_header_has_wildcard(value)
+        assert check_write_preconditions("", value, true, "\"other\"") is .Err(e) && e.code == "PreconditionFailed"
+    }
+    for value in ["", "\"*\"", "W/\"*\"", "\"a\", \"b\""] {
+        assert !etag_header_has_wildcard(value)
+        assert check_write_preconditions("", value, true, "\"other\"").is_ok()
+    }
+    assert etag_header_matches("\"*\"", "\"*\"", false)
+    assert etag_header_matches("\"a\", W/\"b\"", "\"b\"", true)
+    assert !etag_header_matches("\"a\", W/\"b\"", "\"b\"", false)
+}
+
 test "preconditions and copy" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
         let s: StoreState = new_state("memory", "")
