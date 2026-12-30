@@ -890,3 +890,87 @@ both revisions offline and verifies the digests of the readable copies.
   publication identity on dispatch. Preserve unexpected state for the
   existing recovery workflow; do not transplant journals, reset the pair
   or reconstruct recovery in the caller.
+
+## M43 · Keep one verified copy outside the cache
+
+Fieldbook uses a third private filesystem Store, `ROOT/kept`, alongside
+`ROOT/data` and `ROOT/cache`. The application owns this copy. Cache
+eviction can remove the original entry without touching it. The retained
+generation belongs to the third Store. It conveys no right to publish,
+retry a write or replace a working object.
+
+Run `bash examples/fieldbook/check.sh` with the M42 prerequisites. The
+[retention checks](../../examples/fieldbook/retention.py) run after the
+embedded publication cases. Each command opens and closes its own handles.
+The harness creates a private temporary root and removes it at exit.
+
+### Application calls
+
+These are commands on the staged example executable `book`, not new
+`stow-s3` commands. `ENDPOINT` and `DEST` are the original synthetic
+loopback endpoint and M38 digest from Fieldbook. `ID` is a fresh,
+caller-recorded 32-character lowercase hex save request key. Keep it
+separate from any publication ID.
+
+| Command | Result |
+| --- | --- |
+| `book ROOT init` | Initialize the empty, private `ROOT/kept` directory supplied by the caller (mode 0700). |
+| `book ROOT ENDPOINT DEST keep-map ID` | Read `bucket/map.bin` offline with normal signed application credentials, verify it and return the retained generation. `keep-legend` selects `legend.bin`. |
+| `book ROOT inspect` | Return `empty` or verified object metadata including the key, `version_id`, byte length, type, user metadata and checksum. |
+| `book ROOT read KEY VERSION` | Recheck the retained representation and emit its exact bytes for that generation. |
+| `book ROOT resolve KEY ID` | After a lost keep reply, return the generation only if the receipt still names the verified current copy. |
+| `book ROOT release KEY VERSION` | Verify the current generation and body under the lock, then delete that copy. |
+
+Only capture needs the live pair. It runs offline with the stub transport.
+The other calls open just the private Store. Protect the parent directory
+and use distinct, dedicated directories. Do not substitute directories or
+share this Store with a writer that ignores `lock_dir`. Capture takes the
+data and cache locks first, then the private lock. Each private operation
+holds that lock from before open through its last Store access. The public
+delete is unconditional; cooperative ownership makes the preceding exact
+generation check valid through deletion.
+
+### What is protected
+
+The [example catalog](../../examples/fieldbook/kept.blood) fixes the
+bucket, keys, lengths, base64 SHA-256 digests, content type and complete
+user metadata (`edition=atlas-1`) independently of the cache. These two
+small UTF-8 fixtures fit a **one-object, six-byte** logical limit. The
+caller checks a full 200 response and refuses local overrides, missing or
+mismatched evidence and excessive length. Store checksum verification
+compares the bytes with the trusted digest. `quota_target` and
+`over_quota` check projected use. The absence guard also prevents a
+same-key replacement, for which ordinary quota accounting could credit
+the old size. Inspection, reading, resolution and release verify the
+owned full body and metadata again.
+
+The control first proves that a previously readable map can disappear
+when only one cache object fits. With a private copy, the same offline
+cache miss leaves `read` able to return the map. A second selection is
+refused while full. Releasing the exact generation makes room for the
+legend. Throughout, the fixture compares the live snapshot and journal
+byte for byte, reopens C and checks the still-selected publication of B.
+No retention operation contacts the origin.
+
+### Failure and rollback
+
+- On `Full`, `SaveConflict`, `Busy` or a verification failure, keep the
+  prior copy. Never evict it automatically. Reopen and inspect before
+  deciding whether to release it. An unreadable Store is not empty.
+- If a keep reply is lost, resolve the original key and ID. Missing or
+  inconclusive evidence does not establish failure. A historical receipt
+  cannot recreate released bytes. For a lost release reply, inspect again.
+  Absence describes current availability only; a different generation
+  requires a new decision even if its bytes and ETag match.
+- Stop on missing, damaged or inconsistent state. Preserve the directory
+  for investigation. Do not initialize over it, copy raw files between
+  Stores or continue delivery from recovered bytes. To roll back the
+  application, stop using the private directory and preserve it separately.
+  The original data/cache pair needs no conversion or journal rewrite.
+- The logical limit reserves no physical disk space. Snapshot, staging and
+  receipt storage are additional. The existing save-request bounds
+  (1,024 entries, 8 MiB total budget, 64 KiB per entry) can refuse a new
+  save even after a release. Release frees the object slot, not receipts.
+  There is no automatic expiry, cache pin, backup, portable recovery or
+  key management. The M39 capture, cache eviction pauses and workspace
+  holds have separate lifetimes and purposes.
