@@ -8,7 +8,7 @@ compiler=$(command -v "${BLOOD:-blood}")
 "$compiler" --version | grep '^blood 0\.0\.26 '
 mkdir "$stage"/{core,pantry}
 cp "$root"/blood/core/*.blood "$stage/core/"
-cp "$here"/{package,main}.blood "$stage/pantry/"
+cp "$here"/{package,main,meal}.blood "$stage/pantry/"
 cp "$here/workspace.blood" "$stage/"
 cd "$stage"
 if [[ $# == 1 ]]; then
@@ -31,3 +31,4 @@ sed '/let saved = book.put_object/a\
 ' "$here/main.blood" | sed 's/needs { std.sys.Fs, std.sys.Clock, std.sys.Random }/needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }/' > pantry/main.blood
 "$compiler" build pantry.main -o "$stage/interrupted"
 python3 -B "$here/check.py" "$stage/book" "$stage/interrupted"
+python3 -B "$here/meal_check.py" "$stage/book"

@@ -47,7 +47,7 @@ priv fn edition(mut book: stow_blood.Store, args: Vec<str>) -> Result<str, stow_
     }
     if args[1] == "resolve" { return .Err(error("unknown")) }
     let projection = stow_blood.quota_target(BOOK, key, .Some(data.len()))
-    if book.over_quota(move projection, 65536, 32)? { return .Err(error("QuotaExceeded")) }
+    if book.over_quota(move projection, MAX_BYTES, MAX_RECIPES)? { return .Err(error("QuotaExceeded")) }
     let _ = ingredients(data)?
     let saved = book.put_object(BOOK, key, data, opts)?
     .Ok("committed ${saved.version_id}\n")
@@ -91,10 +91,18 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("Usage: pantry DIR COMMAND [arguments]")
             return 2
         }
+        let planned = meal_command(args[1])
+        if planned {
+            let .Ok(true) = stow_blood.store_entry_exists("${args[0]}/.stow.lock") else {
+                std.sys.Stdio.eprintln("MealUnavailable")
+                return 1
+            }
+        }
         let fd = stow_blood.lock_dir(args[0])
         if fd < 0 { std.sys.Stdio.eprintln("LockUnavailable"); return 1 }
         defer stow_blood.unlock_dir(fd)
-        match run(args) {
+        let result = if planned { meal(args) } else { run(args) }
+        match move result {
             .Err(e) => { std.sys.Stdio.eprintln(e.code); 1 },
             .Ok(text) => {
                 std.sys.Stdio.write_out(std.bytes.of_str(text)) ?? return 1

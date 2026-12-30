@@ -1,0 +1,70 @@
+/// A caller-held plan binds trusted input bytes to committed recipe versions.
+/// The Store supplies neither the expected digest nor the chosen generation.
+namespace pantry;
+
+priv const MAX_RECIPES: u64 = 32
+priv const MAX_BYTES: u64 = 65536
+
+@derive(std.Json)
+priv struct Choice {
+    key: str,
+    version: str,
+    size: u64,
+    sha256: str,
+}
+
+priv fn meal_command(command: str) -> bool {
+    command == "plan" || command == "ready" || command == "shop-plan"
+}
+
+priv fn choices(args: Vec<str>) -> Result<Vec<Choice>, stow_blood.StoreError> needs { std.sys.Fs } {
+    if args[1] != "plan" {
+        if args.len() != 3 || args[2].len() > MAX_BYTES { return .Err(error("InvalidPlan")) }
+        let plan = std.json.decode<Vec<Choice>>(args[2]) ?? return .Err(error("InvalidPlan"))
+        if plan.is_empty() || plan.len() > MAX_RECIPES || std.json.encode(plan) != args[2] {
+            return .Err(error("InvalidPlan"))
+        }
+        return .Ok(move plan)
+    }
+    let fields = args.len() - 2
+    if fields == 0 || fields % 3 != 0 || fields > MAX_RECIPES * 3 { return .Err(error("InvalidPlan")) }
+    let plan: Vec<Choice> = []
+    let remaining = MAX_BYTES
+    for i in 0..fields / 3 {
+        let at = 2 + i * 3
+        let data = std.sys.Fs.read_regular_bounded_nofollow(args[at + 2], remaining) ?? return .Err(error("InputError"))
+        remaining -= data.len()
+        let .Ok(digest) = stow_blood.compute_checksum("SHA256", data) else { return .Err(error("InputError")) }
+        plan.push(Choice { key: args[at].clone(), version: args[at + 1].clone(), size: data.len(), sha256: digest })
+    }
+    .Ok(move plan)
+}
+
+priv fn meal(args: Vec<str>) -> Result<str, stow_blood.StoreError> needs { std.sys.Fs, std.sys.Random } {
+    let plan = choices(args)?
+    let editions: Vec<stow_blood.OfflineEdition> = []
+    let remaining = MAX_BYTES
+    for item in plan {
+        if item.size > remaining { return .Err(error("InvalidPlan")) }
+        remaining -= item.size
+        let object = stow_blood.OfflineObject { bucket: BOOK, key: item.key.clone(), size: item.size,
+            content_type: "text/markdown", metadata: [], sha256: item.sha256.clone(), checksum: .Absent }
+        editions.push(stow_blood.OfflineEdition { object, version: item.version.clone() })
+    }
+    // Existing Pantry only. Never initialize a book to answer a meal inquiry.
+    let state = std.sys.Fs.lstat("${args[0]}/state.json") ?? return .Err(error("MealUnavailable"))
+    if !(state.kind is .File) { return .Err(error("MealUnavailable")) }
+    let book = stow_blood.Store.open_filesystem(args[0])?
+    let .Ok(check) = book.offline_readiness(editions) else { return .Err(error("InvalidPlan")) }
+    if !check.ready { return .Err(error("MealUnavailable")) }
+    if args[1] == "ready" { return .Ok("ready\n") }
+    if args[1] == "plan" {
+        let text = std.json.encode(plan)
+        if text.len() > MAX_BYTES { return .Err(error("InvalidPlan")) }
+        return .Ok("${text}\n")
+    }
+    // Re-read exact generations under the same lock; stdout sees only a complete list.
+    let list = ""
+    for selected in editions { list.push(ingredients(book.read_edition(selected)?)?) }
+    .Ok(move list)
+}
