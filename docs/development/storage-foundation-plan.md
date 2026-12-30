@@ -6,7 +6,7 @@ The [planning index](planning-index.md) records document dispositions, not anoth
 Older plans retain design rationale, anchors and dated receipts; their checklists,
 assignments and “next” instructions no longer schedule work.
 
-**M41–M44 passed locally. W21 remains open.**
+**M45 is in progress. M41–M44 passed locally. W21 remains open.**
 Follow the [post-RC6 actions](#post-rc6-actions) on `post-rc6/zero-go`.
 They set the order for this branch. The earlier RC5 repair assignments and
 Y8 measurements below are historical context. W21 remains the adoption track.
@@ -411,6 +411,7 @@ Performance and release qualification remain separate.
 | M42 | Embedding + sync · W04/W19 | **Verified locally.** [Synchronize from an embedded Blood application](#m42-synchronize-from-an-embedded-blood-application) with caller-controlled connections. |
 | M43 | Retention + recovery · W03/W04/W16 | **Verified locally.** [Retain and recover selected data](#m43-retain-and-recover-selected-data) under a storage limit. |
 | M44 | Compatibility · W19/W20 | **Verified locally.** [Carry the HTTP 507 correction locally](#m44-carry-the-http-507-correction-locally) for opt-in builds. |
+| M45 | Compatibility · W19/W20 | **In progress.** [Qualify Blood 0.0.28 separately](#m45-qualify-blood-0028-separately) before changing any pin. |
 
 The engineering manager accepts each milestone against the exact commit and
 records the test inputs, expected and actual outcomes, failures and reviewer.
@@ -1031,6 +1032,41 @@ The site build stopped at `site/index.html:139`: it still includes
 The reference predates M44. Keep the website frozen until its examples
 can be updated separately. The site test suite did not run.
 
+At `968338c7` all 45 documentation pages had source files. Across
+those pages and the homepage, 13 of 14 example inclusions expanded.
+The retired Go recipe was the only missing input (`@blob:site-inputs-968338c7`).
+The [site claims check](../../scripts/check-site-claims.mjs) still
+requires the Go install command. When website changes are authorized,
+update that check and its tests with the homepage, agent instructions,
+`llms.txt` and launch cards. Preserve versioned release history and
+the historical API and adapter references. Verify the site build and
+tests without restoring Go sources or publishing unreleased features.
+
+#### M45: qualify Blood 0.0.28 separately
+
+**Decision to test.** Can Stow move from Blood 0.0.26 to
+[0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28)
+without changing its public behavior or adding dependencies? Start
+with disposable exports of `968338c7`. Keep the committed compiler,
+workspace, lock, CI setup, release selectors and M44 patch pinned.
+The new AWS-LC backends and MCP helpers are separate packages outside
+the current dependency graph. Evaluate their adoption separately.
+
+1. Check native compiler archives against the release checksums and
+   record the package revisions and graph. Build the stock candidate
+   first. Keep failures and identify the smallest reproducible cause.
+2. Exercise build, lint, tests, ABI, signed conformance and the Pantry
+   and Fieldbook callers on Linux x86_64 and macOS arm64. Retain the
+   exact toolchain, platform and source identity for each result.
+3. Run the stock boto3 quota check. Verify the committed M44 build
+   refuses changed inputs. If the workaround is still needed, check
+   whether a separately reviewed patch applies in a disposable export
+   and repeat the same SDK checks. Never relax the original guards.
+
+Report what passed, what failed and what remains untested. A toolchain
+change needs separate review of the pins and the new evidence. These
+checks do not qualify four-platform distribution or lift the RC6 hold.
+
 #### Independent decisions
 
 - **Capacity · W16.** The [RC6 results](https://github.com/chester-hill-solutions/stow-s3/issues/235#issuecomment-8205340552)
@@ -1439,6 +1475,7 @@ own repo; optional public Stow integration does not make Stow its execution owne
 ## 7. Handover items for engineering, enumerated
 
 1. [M44](#m44-carry-the-http-507-correction-locally) passed local engineering checks.
+   [M45](#m45-qualify-blood-0028-separately) is active.
    For subsequent work, attach the failing input or characterization, control,
    result, reviewer and stop decision. Use disposable copies.
    Back out isolated changes on regression; keep the evidence. Restore only a
