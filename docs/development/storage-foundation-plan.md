@@ -6,7 +6,7 @@ The [planning index](planning-index.md) records document dispositions, not anoth
 Older plans retain design rationale, anchors and dated receipts; their checklists,
 assignments and “next” instructions no longer schedule work.
 
-**M47 is in progress. The Blood upgrade remains deferred. W21 remains open.**
+**M47 is in progress. M48 follows. The Blood upgrade remains deferred. W21 remains open.**
 Follow the [post-RC6 actions](#post-rc6-actions) on `post-rc6/zero-go`.
 They set the order for this branch. The earlier RC5 repair assignments and
 Y8 measurements below are historical context. W21 remains the adoption track.
@@ -414,6 +414,7 @@ Performance and release qualification remain separate.
 | M45 | Compatibility · W19/W20 | **Adoption deferred.** [Qualify Blood 0.0.28 separately](#m45-qualify-blood-0028-separately) before changing any pin. |
 | M46 | MCP + storage · W19/W20 | **Verified locally.** [Measured preview body opens](#m46-measure-mcp-preview-body-opens-independently-of-descriptor-numbers) without assuming increasing descriptors. |
 | M47 | TLS · W19/W20 | **In progress.** [Qualify the TLS migration](#m47-qualify-tls-client-and-server-migration) in disposable exports. |
+| M48 | Offline reads · W04/W19 | **Queued.** [Verify a Fieldbook read and identify its source](#m48-verify-a-fieldbook-read-and-identify-its-source) after cache eviction. |
 
 The engineering manager accepts each milestone against the exact commit and
 records the test inputs, expected and actual outcomes, failures and reviewer.
@@ -1135,6 +1136,33 @@ Leave unsupported cases open. The upstream warning about `tls.Unaudited`
 still applies after a successful loopback test. Provider adoption, a
 toolchain upgrade and release qualification each need a separate decision.
 
+#### M48: verify a Fieldbook read and identify its source
+
+A caller needs the trusted map or legend offline. The map can be absent
+from the cache while the application's private copy remains usable.
+Give the caller one way to read the catalog entry and identify which
+source supplied its verified bytes. Keep [M43](#m43-retain-and-recover-selected-data)
+exact-generation reads, resolution and release strict even when a
+replacement has identical bytes.
+
+- Reuse Fieldbook's ordinary signed offline GET and private Store checks.
+  Verify the full representation against the independent catalog. Keep
+  the existing route, ownership, lock order and logical limits.
+- [M41](#m41-verify-selected-objects-offline) showed a pending deletion
+  can produce a 404. A 404 alone cannot authorize fallback. If an
+  ordinary miss is indistinguishable from a hidden object or failure,
+  require explicit source selection. Never report a private recovery
+  as a current working read. Preserve local overrides and refusals.
+- Test cache availability, eviction and restart, retained recovery,
+  damage, contention, wrong selection and release. Prove no upstream
+  traffic, no refill from retained bytes and no change to working C
+  or pending B. Run the existing Fieldbook controls with Blood 0.0.26
+  on macOS and Linux. Record the observed failure boundaries.
+
+The standing Engineering Manager and Luna own the example, guide and
+verification. This scope adds no engine API, cache pin, automatic sync
+or delivery claim. The website repair remains parked under M44.
+
 #### Independent decisions
 
 - **Capacity · W16.** The [RC6 results](https://github.com/chester-hill-solutions/stow-s3/issues/235#issuecomment-8205340552)
@@ -1545,6 +1573,7 @@ own repo; optional public Stow integration does not make Stow its execution owne
 1. [M45](#m45-qualify-blood-0028-separately) retained the current toolchain.
    [M46](#m46-measure-mcp-preview-body-opens-independently-of-descriptor-numbers) passed on both toolchains.
    [M47](#m47-qualify-tls-client-and-server-migration) is active.
+   [M48](#m48-verify-a-fieldbook-read-and-identify-its-source) follows.
    For subsequent work, attach the failing input or characterization, control,
    result, reviewer and stop decision. Use disposable copies.
    Back out isolated changes on regression; keep the evidence. Restore only a
