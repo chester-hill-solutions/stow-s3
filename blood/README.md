@@ -322,6 +322,19 @@ location cannot restore a run-through session, even after delivery.
 Keep independent copies of later edits you need for recovery. See the
 [signed workflow](../docs/development/blood-offline-sync.md#before-opting-in).
 
+### Checking a revision offline
+
+Keep the `x-stow-revision` from the local save. A signed
+[revision status check](../docs/development/storage-foundation-plan.md#m40-check-one-revision-from-the-application)
+with that identifier checks the working copy. Include the publication ID
+and destination digest to check a retained copy and its receipt as well.
+
+For example, after publishing B and continuing to edit C, the receipt can
+confirm B's delivery even though only C is still readable. Checking C shows
+whether C committed and can be opened locally. Its delivery remains unknown
+without its own evidence. Status never attempts delivery or reserves bytes
+for a later read.
+
 ## Workspaces and MCP
 
 `workspace serve` shares the HTTP admission and signal handling used by

@@ -112,6 +112,25 @@ Report an observed match separately from a successful acknowledgement.
 Reuse of a retained operation ID for different input must conflict. Missing
 evidence cannot prove the operation had no effect. See the
 [limits and migration decision](../development/storage-foundation-plan.md#m39-publish-one-selected-offline-revision).
+
+**Revision status (M40).** A signed application POST with
+`stow-revision=status` names the bucket, key and local generation.
+The revision alone checks the working store. Supplying both the M39
+operation ID and destination digest also checks that publication. Refuse
+partial or contradictory identities. Authorize each inquiry before
+disclosing evidence. Never contact the origin, start recovery, change
+the journal or extend retention to answer it.
+
+- `confirmed` requires a current committed generation or a valid retained
+  receipt for the named operation and revision. Otherwise commit is `unknown`.
+- `working` and `retained` identify a verified source of the complete
+  revision. `unavailable` applies only to the sources requested. Report
+  `unknown` when verification exceeds the supported bound.
+- Only evidence for that publication can establish `acknowledged`, `matched`
+  or `not_attempted`. A lost upstream reply leaves delivery `unknown` until
+  resolved. A revision-only check always reports `unknown` for delivery.
+
+See the [status examples](../development/storage-foundation-plan.md#m40-check-one-revision-from-the-application).
 <!-- repo-only:end -->
 ### 0.5 Conditional operations and checksums
 

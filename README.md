@@ -752,6 +752,11 @@ introduces a separate, signed request to retain one local revision and
 explicitly create it upstream. Save a stopped backup before selecting:
 the first selection upgrades the outbox to schema 6. Reconnecting alone
 never publishes a selection.
+
+[Revision status](docs/development/storage-foundation-plan.md#m40-check-one-revision-from-the-application)
+lets an application check local commit and offline readability for a
+specific revision. Include the original publication ID and destination
+to check delivery too. The inquiry makes no upstream requests.
 <!-- repo-only:end -->
 ### Working with the network gone
 

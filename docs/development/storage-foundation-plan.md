@@ -755,6 +755,15 @@ remain outside this guarantee.
 
 #### M40: check one revision from the application
 
+**Decision.** Support two [signed inquiries](../contracts/compat-contract.md#04-policies-and-propagation)
+on the native filesystem run-through listener. A revision alone checks
+only the working object. To include the selected copy and delivery
+evidence, the caller also supplies the original publication ID and
+destination digest. Never choose a publication by key, digest or recency.
+M39 already retains the evidence needed for this scope. Add no history
+or journal format. At `1426809f` the caller could read B and C separately
+but the listener lacked this inquiry (`@blob:m40-characterization`).
+
 **Acceptance test.** A caller saves B offline and keeps its revision.
 Select B online, save C locally and reopen offline. Ask about each
 revision with the normal application credentials. Repeat after explicit

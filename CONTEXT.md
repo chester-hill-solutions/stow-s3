@@ -95,6 +95,15 @@ held the expected representation when checked; the writer may be unknown.
 The operation ID identifies the request across restart. Authorization is
 checked separately.
 
+### Revision status
+
+A [local observation](docs/development/storage-foundation-plan.md#m40-check-one-revision-from-the-application)
+of one generation. **Commit** records whether the store has evidence of
+that local save. **Readability** says where the caller can open the bytes
+at check time. **Delivery** describes the evidence for one named publication.
+A receipt can outlive the readable copy. `unknown` means the evidence is
+insufficient to answer that question.
+
 ### Persisted Backend
 
 Filesystem-backed storage using atomic object records and a versioned data format. It is the default backend. The former `.stowmeta` sidecar format is not migrated by 0.2.0.
