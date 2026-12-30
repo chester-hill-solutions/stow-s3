@@ -6,7 +6,7 @@ The [planning index](planning-index.md) records document dispositions, not anoth
 Older plans retain design rationale, anchors and dated receipts; their checklists,
 assignments and “next” instructions no longer schedule work.
 
-**M39 native create-only publication passed locally. W21 remains open.**
+**M40 revision status is in progress. M39 passed locally. W21 remains open.**
 Follow the [post-RC6 actions](#post-rc6-actions) on `post-rc6/zero-go`.
 They set the order for this branch. The earlier RC5 repair assignments and
 Y8 measurements below are historical context. W21 remains the adoption track.
@@ -400,6 +400,7 @@ Performance and release qualification remain separate.
 | M36 | Embedding + consumer owner · W02/W03/W21 | **Verified locally.** [Pantry](post-rc6-zero-go.md#m36-pantry-shopping-lists) uses the direct Blood Store. External adoption remains open. |
 | M38 | Sync + recovery · W02–W04/W20 | **Verified locally.** Bind native recovery to a destination and stop ambiguous resends. [Compatibility decision](#m38-keep-retries-on-the-original-destination). |
 | M39 | Storage + sync · W02–W04/W19/W20 | **Verified locally.** [Publish one selected offline revision](#m39-publish-one-selected-offline-revision) while later edits remain local. |
+| M40 | Storage + sync · W02/W04/W19/W20 | [Check one revision](#m40-check-one-revision-from-the-application) for local commit, offline readability and delivery. |
 
 The engineering manager accepts each milestone against the exact commit and
 records the test inputs, expected and actual outcomes, failures and reviewer.
@@ -750,9 +751,37 @@ This qualifies the native filesystem listener with a single trusted
 application authority and a stable route to a synthetic native origin.
 The cache journal can contain unencrypted object data. Existing remote
 keys, selection while disconnected, other providers and browser hosts
-remain outside this guarantee. The next proposed step is to let a caller
-distinguish current offline availability, local commit and delivery for
-an exact revision without administrative access.
+remain outside this guarantee.
+
+#### M40: check one revision from the application
+
+**Acceptance test.** A caller saves B offline and keeps its revision.
+Select B online, save C locally and reopen offline. Ask about each
+revision with the normal application credentials. Repeat after explicit
+delivery and after losing a success reply. The inquiry itself must work
+without upstream contact, live-write consent or an admin token.
+
+| Evidence to check | Local commit | Readable here now | Delivery |
+| --- | --- | --- | --- |
+| Current C, never selected | Current committed generation | Verify C in the working store | Unknown |
+| B selected before C | Selection proves B had committed | Verify B in the retained copy | No attempt for this operation |
+| B after a lost upstream reply | Same selection | B still retained | Possible effect, unknown result |
+| B after explicit reconciliation finds a match | Receipt for B | Released; C is current | Observed match, writer unknown |
+| B after a confirmed create in a separate run | Receipt for B | Released; C is current | Acknowledged for B only |
+| Superseded B with no surviving evidence | Unknown | No verified B in the supported sources | Unknown |
+
+Use the [M39 workflow](#m39-publish-one-selected-offline-revision) as the
+control. Repeat with identical bytes and distinct generations. Compare
+successful answers against full signed reads and trusted digests. Test a
+missing or damaged body, changed destination, conflicting request ID,
+cancellation, receipt expiry and refused byte admission. A held or unknown
+operation must never turn into an acknowledgement on lookup.
+
+Keep the inquiry bounded and read-only. Verify the snapshot and journal
+stay unchanged. Check online and offline upstream request counts, restart
+and concurrent replacement. A check describes one observation; it cannot
+pin bytes for a later read or establish what the destination holds now.
+Keep ordinary S3 behavior, M39 status, the journal and ABI unchanged.
 
 #### Independent decisions
 
