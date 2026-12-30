@@ -12,7 +12,7 @@ priv fn publish_candidate(query: str) -> bool {
     for part in query.split("&") {
         let eq = part.find("=") ?? part.len()
         let name = decode_form(part[0..eq])
-        if std.text.eq_ignore_ascii_case(name, "stow-publish") { return true }
+        if std.text.eq_ignore_ascii_case(name, "stow-publish") || std.text.eq_ignore_ascii_case(name, "stow-revision") { return true }
     }
     false
 }
@@ -47,6 +47,16 @@ priv fn decode_publish_request(req: http.Request, style: S3Addressing, query: st
     if http.Request.body_bytes(req).len() != 0 { return .Err(publish_reject(resource)) }
     let parts = query.split("&")
     if parts.len() < 2 { return .Err(publish_reject(resource)) }
+    if parts[0] == "stow-revision=status" {
+        if parts.len() != 2 && parts.len() != 4 { return .Err(publish_reject(resource)) }
+        let revision = exact_publish_value(parts[1], "revision") ?? return .Err(publish_reject(resource))
+        if !wfsb_lower_hex(revision, 32) { return .Err(publish_reject(resource)) }
+        if parts.len() == 2 { return .Ok(PublishRequest { action: "revision", revision }) }
+        let id = exact_publish_value(parts[2], "id") ?? return .Err(publish_reject(resource))
+        let destination = exact_publish_value(parts[3], "destination") ?? return .Err(publish_reject(resource))
+        if !wfsb_lower_hex(id, 32) || !wfsb_lower_hex(destination, 64) { return .Err(publish_reject(resource)) }
+        return .Ok(PublishRequest { action: "revision", revision, id, destination })
+    }
     let first_eq = parts[0].find("=") ?? parts[0].len()
     if parts[0][0..first_eq] != "stow-publish" { return .Err(publish_reject(resource)) }
     let action = if first_eq < parts[0].len() { parts[0][first_eq + 1..parts[0].len()] } else { "" }

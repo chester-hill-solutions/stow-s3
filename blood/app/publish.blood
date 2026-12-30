@@ -11,9 +11,13 @@ priv fn pub_unknown() -> http.Response {
     pub_error(500, "publication outcome unknown; inspect by id")
 }
 
-priv fn pub_reply(p: Publication) -> http.Response {
-    let effect = if p.state == "acknowledged" || p.state == "matched" { p.state.clone() }
+priv fn pub_effect(p: Publication) -> str {
+    if p.state == "acknowledged" || p.state == "matched" { p.state.clone() }
         else if p.attempted { "unknown" } else { "not_attempted" }
+}
+
+priv fn pub_reply(p: Publication) -> http.Response {
+    let effect = pub_effect(p)
     let body = "{\"id\":\"${p.id}\",\"state\":\"${p.state}\",\"effect\":\"${effect}\",\"revision\":\"${p.revision}\","
     body.push("\"representation\":\"${p.representation}\",")
     body.push("\"sha256\":\"${p.sha256}\",\"expires_ns\":\"${p.expires}\",\"retry_after_ns\":\"${p.retry_after}\"}\n")

@@ -6,6 +6,13 @@ namespace stow_blood;
 priv fn dispatch_s3(state: std.sync.Shared<std.sync.Mutex<StoreState>>, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, config: StowAppConfig, move info: S3Request) -> http.Response needs { DownloadWindow, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.sys.Process } {
     if info.publish_action != "" {
         if config.mode != "run-through" || config.read_only { return http.Response.empty(403) }
+        if info.publish_action == "revision" {
+            return runtime.try_with_mutex(|mut rt: RunthroughRuntime| -> http.Response {
+                state.try_with_mutex(|mut s: StoreState| -> http.Response {
+                    revision_status(rt, s, info)
+                }) ?? download_busy("/")
+            }) ?? download_busy("/")
+        }
         return runtime.with_mutex(|mut rt: RunthroughRuntime| -> http.Response { pub_request(mut rt, state, info) })
     }
     if config.mode != "run-through" { return dispatch_local(state, config, move info) }
