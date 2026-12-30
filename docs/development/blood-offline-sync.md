@@ -527,6 +527,8 @@ against verified absence. No automatic merge, replacement or rebase.
 
 From the checkout root, build with `make build`. Use Python 3.12 with the
 existing pinned `conformance/native/parity-requirements.txt` environment.
+The example includes the M40 inquiries described below. On an M39-only
+binary, omit the `status()` calls and assertions about their results.
 Save the following as a temporary Python file and run it from the checkout
 root. The fixture starts disposable loopback listeners, handles readiness
 privately and stops each listener before reopening. The application uses
@@ -554,7 +556,18 @@ operation = secrets.token_hex(16)  # persist before selection in a real app
 
 
 def control(ready, action, extra=""):
-    path = f"/bucket/map.bin?stow-publish={action}&id={operation}{extra}"
+    return post(ready, f"stow-publish={action}&id={operation}{extra}", action == "read")
+
+
+def status(ready, revision, destination=None):
+    query = f"stow-revision=status&revision={revision}"
+    if destination:
+        query += f"&id={operation}&destination={destination}"
+    return post(ready, query)
+
+
+def post(ready, query, read=False):
+    path = f"/bucket/map.bin?{query}"
     request = AWSRequest(method="POST", url=ready["endpoint"] + path, data=b"",
                          headers={"x-amz-content-sha256": hashlib.sha256(b"").hexdigest()})
     creds = Credentials(ready["access_key"], ready["secret_key"])
@@ -566,8 +579,8 @@ def control(ready, action, extra=""):
         conn.request("POST", path, body=b"", headers=dict(request.headers))
         with conn.getresponse() as response:
             if response.status != 200:
-                raise RuntimeError(f"{action}: HTTP {response.status}")
-            return response.read() if action == "read" else json.load(response)
+                raise RuntimeError(f"HTTP {response.status}")
+            return response.read() if read else json.load(response)
     finally:
         conn.close()
 
@@ -594,12 +607,21 @@ with tempfile.TemporaryDirectory() as tmp:
             assert selected["state"] == "selected" and selected["revision"] == rev
             assert selected["sha256"] == hashlib.sha256(b"B").hexdigest()
         with pair_server(binary, origin, root, flags=("--offline",)) as (ready, _), s3_client(ready) as local:
-            local.put_object(**target, Body=b"C", Metadata={"revision": "C"})
+            put = local.put_object(**target, Body=b"C", Metadata={"revision": "C"})
+            current = put["ResponseMetadata"]["HTTPHeaders"]["x-stow-revision"]
             assert control(ready, "read") == b"B"
         with pair_server(binary, origin, root, mirror=True) as (ready, _), s3_client(ready) as local:
+            working = status(ready, current)
+            assert working["scope"] == "working" and working["delivery"] == "unknown"
+            assert working["readability"] == "working" and working["sha256"] == hashlib.sha256(b"C").hexdigest()
+            retained = status(ready, rev, dest)
+            assert retained["commit"] == "confirmed" and retained["readability"] == "retained"
+            assert retained["sha256"] == selected["sha256"] and retained["delivery"] == "not_attempted"
             assert control(ready, "status") == selected
             result = control(ready, "send")
             assert result["state"] == "acknowledged"
+            assert status(ready, rev, dest)["delivery"] == "acknowledged"
+            assert status(ready, current)["delivery"] == "unknown"
             verify(local, "C")
             verify(remote, "B")
             print("PASS: acknowledged B; working copy C")
@@ -611,3 +633,86 @@ cover malformed requests, denial, contention, expiry and restart. These
 tests qualify native loopback only. Other providers, browser history,
 general version selection, multipart publication and metadata-safe
 replacement remain outside this profile.
+
+## M40 · Check one revision from the application
+
+Keep the `x-stow-revision` returned by each local save. To check that
+generation, send an empty path-style POST with the [same application
+signature and path rules](#signed-application-requests) as M39. Sign the
+entire query, host, date and empty payload digest. Use one of these exact
+forms in the order shown:
+
+```text
+POST /bucket/key?stow-revision=status&revision=REV
+POST /bucket/key?stow-revision=status&revision=REV&id=ID&destination=DEST
+```
+
+`REV` and the publication `ID` are each 32 lowercase hex digits. `DEST`
+is the 64-lowercase-hex M38 destination digest. Supply both `ID` and
+`DEST` or neither. The native filesystem run-through listener checks
+the configured bucket grant and current application signature online
+or offline. No admin token or live-write consent is needed. As with
+M39, local mode, workspace and `--read-only` listeners reject this POST.
+
+HTTP 200 returns JSON. For example, after selecting B and replacing it
+locally with C, the operation inquiry for B can return:
+
+```json
+{
+  "scope": "publication",
+  "revision": "11111111111111111111111111111111",
+  "commit": "confirmed",
+  "readability": "retained",
+  "delivery": "not_attempted",
+  "sha256": "df7e70e5021544f4834bbee64a9e3789febc4be81470df629cad6ddb03320a5c"
+}
+```
+
+Check `scope` and `revision` before interpreting the three answers:
+
+- **`commit`**: `confirmed` requires that exact generation in the current
+  committed snapshot or an exact, still-valid M39 receipt proving it was
+  selected. A damaged body can leave commit evidence intact. `unknown`
+  does not establish failure.
+- **`readability`**: `working` means the current object was verified in
+  full. `retained` means the active selection supplied the verified bytes.
+  `unavailable` means the requested sources do not offer this generation.
+  `unknown` means verification was inconclusive, including unsupported
+  sizes, unverified bodies and unsupported multipart validators. Only
+  verified bytes include `sha256`. Compare it with a digest saved by the
+  application. The result cannot pin a subsequent read.
+- **`delivery`**: `acknowledged` records the native PUT 200 for this
+  operation. `matched` records an earlier complete observation with unknown
+  authorship. `not_attempted` applies only to this operation. `unknown`
+  covers possible effects and lack of evidence. None describes current
+  remote contents. An empty ordinary queue supplies no delivery evidence.
+
+With `scope: working`, only the working store is checked. Delivery is always
+`unknown`. With `scope: publication`, the operation must match the original
+pair, route, bucket, key and generation. A verified working copy takes
+precedence. A missing or damaged working body can fall back to the verified
+selection until its original deadline. Release or expiry of that copy
+does not erase a live receipt. The same bytes saved again are a different
+generation, even when ETags match.
+
+| Inquiry after saving C | Commit | Readability | Delivery |
+| --- | --- | --- | --- |
+| C, working scope | confirmed | working | unknown |
+| B, working scope | unknown | unavailable | unknown |
+| B, publication scope before send | confirmed | retained | not_attempted |
+| B, lost success reply | confirmed | retained | unknown |
+| B, explicitly reconciled | confirmed | unavailable | matched |
+| B, separate acknowledged run | confirmed | unavailable | acknowledged |
+
+A generic HTTP 404 for an operation means its evidence could not be
+established. Missing, forgotten, mismatched and damaged evidence cannot
+prove a failed send. Ask separately in working scope for local information.
+HTTP 503 `SlowDown` means the inquiry could not acquire the locks or byte
+allowance. Retry with a fresh signature after the indicated delay.
+
+Verification is limited to 1 MiB of object data and 2 MiB each for the
+snapshot and, when requested, journal. Oversized evidence can yield
+`unknown`. The inquiry compares the files with the validated listener
+state and never refreshes, repairs, prunes, binds, probes the destination
+or dispatches work. The ordinary listener's startup recovery and independently
+authorized activities still run. No format change is required.
