@@ -6,7 +6,7 @@ The [planning index](planning-index.md) records document dispositions, not anoth
 Older plans retain design rationale, anchors and dated receipts; their checklists,
 assignments and “next” instructions no longer schedule work.
 
-**M49 is in progress. M47 retained 0.0.26. M48 passed locally. The Blood upgrade remains deferred. W21 remains open.**
+**M48 and M49 passed locally. Blood remains pinned to 0.0.26. W21 remains open.**
 Follow the [post-RC6 actions](#post-rc6-actions) on `post-rc6/zero-go`.
 They set the order for this branch. The earlier RC5 repair assignments and
 Y8 measurements below are historical context. W21 remains the adoption track.
@@ -365,7 +365,7 @@ only backlog; the milestones below decompose those IDs without a second queue.
 | W13 | Qualify confirmed takeover/fencing and uncertain-effect reconciliation for portable external operations. Prove current source release/shared ownership, source restart, two recipients and stale backups; absence of evidence leaves sends paused. No forced failover. | W04, W12 | S1-9 |
 | W14 | Add recipient-encrypted handoff using the verified archive/envelope and protected staging. Prove wrong recipient, namespace/scope binding, destination authorization and inactive effects. Data-only export can precede portable operation sections. | W05, W07; W12 for recovery sections | S1-8, S1-9 |
 | W15 | Add opt-in separately held recovery-key backup support. Prove fresh-host recovery with original provider absent, rotated/wrong/missing keys, protected staging, current grants and no revived sends. Host retains custody/scheduling. | W14 | S1-8, S1-9 |
-| W16 | **Partial.** [Transport and SDK limits](#changes-after-y8) are in source. Filesystem quarantine remains unqualified. Follow the [post-RC6 actions](#post-rc6-actions) for engine and cache work. Preserve the [private results](#integrated-checks-on-2026-12-28), dated [comparisons](../benchmarks/2026-10-19-marketing-comparison) and browser receipts. Measure changed capture, transfer, list, index, range and concurrency profiles separately. Sized `PutObjectStream` and S3 COPY REPLACE staging are implemented; unsized readers may buffer. Parent checkpoints can link verified payloads. The [scale proposal](../design/plan-storage-scale-and-transfer.md) is a frozen design reference: further streaming, a general persistent ordered index or broader COW/dedup needs a named measured bottleneck, bounds and regression acceptance. | Existing baseline; repeat for each changed profile | S0-3–S0-6, S1-5 |
+| W16 | **Partial.** [M49](#m49-report-readiness-after-worker-startup) verified readiness after shard preparation. [Transport and SDK limits](#changes-after-y8) are in source. Filesystem quarantine remains unqualified. Follow the [post-RC6 actions](#post-rc6-actions) for engine and cache work. Preserve the [private results](#integrated-checks-on-2026-12-28), dated [comparisons](../benchmarks/2026-10-19-marketing-comparison) and browser receipts. Measure changed capture, transfer, list, index, range and concurrency profiles separately. Sized `PutObjectStream` and S3 COPY REPLACE staging are implemented; unsized readers may buffer. Parent checkpoints can link verified payloads. The [scale proposal](../design/plan-storage-scale-and-transfer.md) is a frozen design reference: further streaming, a general persistent ordered index or broader COW/dedup needs a named measured bottleneck, bounds and regression acceptance. | Existing baseline; repeat for each changed profile | S0-3–S0-6, S1-5 |
 | W17 | Run an early Workers shared-core/execution/persistence spike with synthetic data. Select a minimal adapter topology and supported operations; reject unsupported native assumptions before building a deployment promise. | W01; existing WASM/browser mechanisms | S4-4 |
 | W18 | Qualify protected native, Railway and Workers profiles separately. Prove warm denial, outage/freshness, key/policy expiry/rotation, restart/redeploy, persistence and resource bounds. Initial edge profile is read-only; write propagation needs separate qualified behavior. | W04, W07, W16; W17 for Workers; W08/W11 only if advertised | S4-4 |
 | W19 | **Partial; published-binary direct Luna profile qualified, 2026-11-14.** [Receipt and method](../history/implementation/2026-11-14-interrupted-cross-host.md) prove a model-written progress save, an actual midturn interruption with post-interrupt status, confirmed owner/bridge shutdown, explicit save-receipt recovery, checkpoint export and sender deletion, then fresh-context continuation on a separate native Linux cloud host. Both macOS ARM64 and Linux amd64 use verified public v0.4.1 binaries; no local QEMU substitute. This direct `gpt-6-luna`/medium official-SDK profile does not qualify Aboiteau, other callers, OS isolation or protected tenancy. Earlier OpenCode/Free Router outcomes remain unchanged. | Existing baseline; explicit model/host profile | S3-1–S3-3, S4-1 |
@@ -415,7 +415,7 @@ Performance and release qualification remain separate.
 | M46 | MCP + storage · W19/W20 | **Verified locally.** [Measured preview body opens](#m46-measure-mcp-preview-body-opens-independently-of-descriptor-numbers) without assuming increasing descriptors. |
 | M47 | TLS · W19/W20 | **Adoption deferred.** [Qualify the TLS migration](#m47-qualify-tls-client-and-server-migration) in disposable exports. |
 | M48 | Offline reads · W04/W19 | **Verified locally.** [Verify a Fieldbook read and identify its source](#m48-verify-a-fieldbook-read-and-identify-its-source) after cache eviction. |
-| M49 | Launcher · W16/W20 | **In progress.** [Report readiness after worker startup](#m49-report-readiness-after-worker-startup). |
+| M49 | Launcher · W16/W20 | **Verified locally.** [Report readiness after shard preparation](#m49-report-readiness-after-worker-startup). |
 
 The engineering manager accepts each milestone against the exact commit and
 records the test inputs, expected and actual outcomes, failures and reviewer.
@@ -1215,6 +1215,29 @@ admission limits, protocol, bind fallback and parent supervision.
 The Engineering Manager and Luna own native changes and verification.
 Review any wider lifecycle or lock changes before implementation.
 
+**Verified locally.** At `26c8b1db`, forced pool refusal exposed credentials
+before exit 1 in all six combinations of plain, TLS and workspace listeners
+with stdout and `--ready-fd`. Both macOS arm64 and Linux x86_64 reproduced
+it (`@blob:m49-pinned-before`, `@blob:m49-linux-before`).
+
+`d7f84170` prepares every bound shard's worker pool and any TLS identity
+before writing the readiness record. A queued shutdown cancels the handoff.
+Reactors and retries start only after the write succeeds. The
+[manual startup checks](blood-release-acceptance.md#native-launcher-readiness-m49)
+at `87e95d64` cover partial failure, shutdown, broken output, disposal,
+signed reads and port reuse. A closed pipe can still terminate the process
+with SIGPIPE. Partial writes cannot be retracted. Readiness confirms
+preparation; use a health check to establish responsiveness.
+
+Both hosts passed all six startup cases, build, lint, 292 Blood tests,
+95 native controls, 14 ABI fixtures and signed conformance with Blood
+0.0.26 (`@blob:m49-final`, `@blob:m49-linux`). On macOS all six caught
+deliberately premature output and served signed reads after forced
+single-shard fallback (`@blob:m49-negative`, `@blob:m49-fallback`).
+Luna review prompted the shutdown check and found no remaining blocker
+(`@blob:m49-review`). Cleanup checks cover disposal calls and port reuse.
+Allocator internals and other listener lifecycles were outside this test.
+
 #### Independent decisions
 
 - **Capacity · W16.** The [RC6 results](https://github.com/chester-hill-solutions/stow-s3/issues/235#issuecomment-8205340552)
@@ -1626,7 +1649,7 @@ own repo; optional public Stow integration does not make Stow its execution owne
    [M46](#m46-measure-mcp-preview-body-opens-independently-of-descriptor-numbers) passed on both toolchains.
    [M47](#m47-qualify-tls-client-and-server-migration) retained 0.0.26.
    [M48](#m48-verify-a-fieldbook-read-and-identify-its-source) passed locally.
-   [M49](#m49-report-readiness-after-worker-startup) is active.
+   [M49](#m49-report-readiness-after-worker-startup) passed on both hosts.
    For subsequent work, attach the failing input or characterization, control,
    result, reviewer and stop decision. Use disposable copies.
    Back out isolated changes on regression; keep the evidence. Restore only a
