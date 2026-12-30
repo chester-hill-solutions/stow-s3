@@ -13,6 +13,7 @@ from threading import Thread
 # The isolated runner omits the script directory from sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import retention
+import sync_check
 from budget import profiles
 
 
@@ -102,10 +103,16 @@ def scenario(app, root, upstream, mode):
     assert len(b) == 32
     assert run("online") == (b, "B")
     assert json.loads(run("select", b, calls=[("GET", draft)])[1])["state"] == "selected"
+    if mode == "identities":
+        sync_check.check(app, root, upstream, endpoint, dest, "1" * 32, b, "selected", "not_attempted",
+                         code=1, working="unavailable", selected="working")
     c, _ = run("save-C")
     assert c != b and len(c) == 32
     if mode == "keep" or mode in profiles:
         return retention.check(app, root, upstream, endpoint, dest, run, b, c, mode)
+    sync_check.check(app, root, upstream, endpoint, dest, c, b, "selected", "not_attempted")
+    if mode == "identities":
+        return sync_check.controls(app, root, upstream, endpoint, dest, c, b, run)
     journal = root / "cache/outbox.json"
     before = journal.read_bytes()
     run("denied", code=403)
@@ -135,6 +142,8 @@ def scenario(app, root, upstream, mode):
         print(status["scope"], status["commit"], status["readability"], status["delivery"])
         assert (status["commit"], status["revision"], status["readability"], status["delivery"]) == (
             "confirmed", rev, source, delivery)
+
+    sync_check.after_send(app, root, upstream, endpoint, dest, c, b, sent, run)
 
     # The application also refuses a directory already leased by another owner.
     def refuse(code, *args):
@@ -166,7 +175,7 @@ with tempfile.TemporaryDirectory() as tmp, HTTPServer(("127.0.0.1", 0), Origin) 
     worker = Thread(target=upstream.serve_forever)
     worker.start()
     try:
-        for mode in ("ack", "conflict", "loss", "keep", *profiles, "type", "metadata", "missing", "checksum", "bytes", "oversized"):
+        for mode in ("ack", "conflict", "loss", "identities", "keep", *profiles, "type", "metadata", "missing", "checksum", "bytes", "oversized"):
             scenario(Path(sys.argv[1]).resolve(), Path(tmp) / mode, upstream, mode)
     finally:
         upstream.shutdown()
