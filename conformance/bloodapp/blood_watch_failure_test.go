@@ -359,3 +359,70 @@ func TestBloodWatchPrunePreservesNewestRows(t *testing.T) {
 	}
 	bloodCheck(t, calls.Load() == 0, "offline upstream calls=%d", calls.Load())
 }
+
+// Leave the second scan paginated until a foreground GET fills the watched key.
+// The completed omission must retire that fill, including on offline reopen.
+func TestBloodWatchRemovalDuringFill(t *testing.T) {
+	endpoint, upstream := watchDeleteOrigin(t, "key")
+	target, err := url.Parse(endpoint)
+	bloodMust(t, err, "origin URL")
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	listing := make(chan struct{})
+	var removed atomic.Bool
+	var scans, calls atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.URL.Query().Get("list-type") == "2" {
+			w.Header().Set("Content-Type", "application/xml")
+			page := scans.Add(1)
+			if page == 1 {
+				fmt.Fprint(w, `<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>key</Key><Size>3</Size><ETag>"old"</ETag></Contents></ListBucketResult>`)
+				return
+			}
+			if !removed.Load() {
+				fmt.Fprintf(w, `<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>%d</NextContinuationToken><Contents><Key>a%06d</Key><Size>1</Size></Contents></ListBucketResult>`, page, page)
+				if page == 2 {
+					close(listing)
+				}
+				return
+			}
+			fmt.Fprint(w, `<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>z</Key><Size>1</Size></Contents></ListBucketResult>`)
+			return
+		}
+		if r.Method == "GET" && r.URL.Path == "/bucket/key" {
+			proxy.ServeHTTP(w, r)
+			return
+		}
+		http.Error(w, "unexpected", 400)
+	}))
+	t.Cleanup(origin.Close)
+	data, cache := t.TempDir(), t.TempDir()
+	env := bloodRunThroughEnv(origin.URL)
+	args := []string{"serve", "--port=0", "--data-dir", data, "--cache-dir", cache, "--mode=run-through", "--upstream-watch", "--upstream-watch-interval=50ms"}
+	ready, cmd := startTestBlood(t, env, args...)
+	migrationRequest(t, ready, bloodS3Request{method: "PUT", path: "/bucket"}, 200)
+	select {
+	case <-listing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no second scan")
+	}
+	bloodWaitUntil(t, 5*time.Second, func() bool {
+		return strings.Contains(string(bloodHTTPGet(t, ready["endpoint"]+"/_stow/inspect")), `"watch_scanning":true`)
+	})
+	_, body := migrationRequest(t, ready, bloodS3Request{method: "GET", path: "/bucket/key"}, 200)
+	v := bloodWatchInspect(t, ready["endpoint"])
+	bloodCheck(t, body == "old" && v.WatchScans == 1 && v.WatchEntries == 1 && v.CachedKeyCount == 1, "missing mid-scan fill: %+v", v)
+	bloodMust(t, deleteBloodBody(t, upstream, "key"), "confirm origin removal")
+	bloodCheck(t, len(bloodListKeys(t, t.Context(), upstream, "bucket")) == 0, "origin retained key")
+	removed.Store(true)
+	bloodWaitUntil(t, 5*time.Second, func() bool {
+		v := bloodWatchInspect(t, ready["endpoint"])
+		return v.WatchScans >= 2 && v.WatchDeleted >= 1 && v.CachedKeyCount == 0
+	})
+	bloodSignalShutdown(t, cmd, syscall.SIGTERM)
+	before := calls.Load()
+	ready, cmd = startTestBlood(t, env, append(args, "--offline")...)
+	checkBloodTombstone(t, ready, "/bucket/key")
+	bloodSignalShutdown(t, cmd, syscall.SIGTERM)
+	bloodCheck(t, calls.Load() == before, "offline reopen reached origin")
+}

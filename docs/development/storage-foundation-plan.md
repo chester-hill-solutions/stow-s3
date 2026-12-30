@@ -458,6 +458,14 @@ and read authorization independent. Record cache bytes, object count and
 journal growth separately. Report availability at verification time; a durable
 pin would need capacity reservation, release and expiry rules.
 
+**M33 local fixture.** [Selected offline reads](../../conformance/bloodapp/blood_cache_expiry_test.go)
+compare signed full GETs with trusted digests after prewarm and restart.
+[Watch removal](../../conformance/bloodapp/blood_watch_failure_test.go)
+interleaves a fill and a confirmed removal with a paginated scan.
+Reuse the selection and its observed survivors for M34. This proves
+point-in-time availability only. See [research](blood-offline-sync.md)
+for limits and `@blob:m33-offline` for coverage.
+
 #### M34: prove restart and conflict behavior
 
 Use the [durable outbox](../guides/outbox.md) and a scripted upstream that
