@@ -29,7 +29,7 @@ class QualificationTests(unittest.TestCase):
 
     def test_requires_individual_starts_completions_and_four_expiries(self):
         lines = [f"{state} {name}" for name in REQUIRED for state in ("RUN", "PASS")]
-        self.assertEqual(len(DETAILS), 31)
+        self.assertEqual(len(DETAILS), 35)
         lines.extend(DETAILS)
         verify_safety(lines)
         for i, line in enumerate(lines):
@@ -70,7 +70,7 @@ exit "$STATUS"
             binary.write_bytes(b"selected")
             binary.chmod(0o700)
             sha = digest(binary.read_bytes())
-            proof = f"Verified parent watches, editor recovery, readers and server safety: {sha} {binary}"
+            proof = f"Verified parent watches, editor recovery, guarded MCP, readers and server safety: {sha} {binary}"
             shim = root / "python3"
             shim.write_text("""#!/bin/sh
 if [ "$2" != conformance/native/lifecycle.py ]; then exec "$PYTHON" "$@"; fi
@@ -111,7 +111,7 @@ esac
 
     def test_process_gate_requires_every_variant(self):
         import lifecycle
-        from qualification import EDITOR_DETAILS, READER_DETAILS, SERVER_DETAILS, EXPIRY, EXPIRY_DETAILS
+        from qualification import EDITOR_DETAILS, PROCESS_DETAILS, SERVER_DETAILS, EXPIRY, EXPIRY_DETAILS
 
         binary = Path(__file__)
 
@@ -123,9 +123,11 @@ esac
 
         self.assertEqual([len(group) for group in SERVER_DETAILS.values()], [4, 2, 3, 2, 2, 1])
 
+        self.assertEqual(len(PROCESS_DETAILS["TestGuardedMCP"]), 4)
+
         def processes(expiry):
             checks = {name: (lambda _, group=group: print(*group, sep="\n"))
-                      for name, group in (READER_DETAILS | SERVER_DETAILS).items()}
+                      for name, group in PROCESS_DETAILS.items()}
             if expiry:
                 checks[EXPIRY] = lambda _: print(*EXPIRY_DETAILS, sep="\n")
             return checks
@@ -143,6 +145,12 @@ esac
                                   patch("qualification.process_probes", return_value=checks),
                                   self.assertRaises(AssertionError)):
                                 lifecycle.check_processes(binary)
+            guarded = "TestGuardedMCP"
+            for line in PROCESS_DETAILS[guarded]:
+                with (patch("qualification.process_probes", return_value={
+                          **processes(False), guarded: lambda _: print(line, line, sep="\n")}),
+                      self.assertRaises(AssertionError)):
+                    lifecycle.check_processes(binary)
             for target in ("lifecycle.parent_exit", "editor_kill.check"):
                 with patch(target, return_value=None), self.assertRaises(AssertionError):
                     lifecycle.check_processes(binary)

@@ -140,25 +140,25 @@ def parent_probes():
 def check_processes(binary):
     import editor_kill
     from identity import digest, read
-    from qualification import EDITOR_DETAILS, EXPIRY, EXPIRY_DETAILS, READER_DETAILS, SERVER_DETAILS, process_probes
+    from qualification import EDITOR_DETAILS, EXPIRY, EXPIRY_DETAILS, PROCESS_DETAILS, process_probes
 
     sha = digest(read(binary))
     editor = "TestBloodEditorKillBoundaries"
     expiry = os.getenv("STOW_TEST_READER_EXPIRY") == "1"
-    names = (*PARENTS, editor, *READER_DETAILS, *SERVER_DETAILS) + ((EXPIRY,) if expiry else ())
+    names = (*PARENTS, editor, *PROCESS_DETAILS) + ((EXPIRY,) if expiry else ())
     lines = run_verified(binary, names, {
         **parent_probes(), editor: editor_kill.check, **process_probes(expiry),
     })
     expected = [line for name, mode in zip(PARENTS, ("memory", "workspace"))
                 for line in (f"RUN {name}", f"verified parent {mode} {binary}", f"PASS {name}")]
     expected.extend([f"RUN {editor}", *EDITOR_DETAILS, f"editor binary {binary}", f"PASS {editor}"])
-    for name, details in (READER_DETAILS | SERVER_DETAILS).items():
+    for name, details in PROCESS_DETAILS.items():
         expected.extend([f"RUN {name}", *details, f"PASS {name}"])
     if expiry:
         expected.extend([f"RUN {EXPIRY}", *EXPIRY_DETAILS, f"PASS {EXPIRY}"])
     require(lines == expected and digest(read(binary)) == sha, "wrong or incomplete process checks")
     suffix = " including expiry" if expiry else ""
-    print(f"Verified parent watches, editor recovery, readers and server safety{suffix}: {sha} {binary}")
+    print(f"Verified parent watches, editor recovery, guarded MCP, readers and server safety{suffix}: {sha} {binary}")
 
 
 def probes(executable):

@@ -611,9 +611,16 @@ provider gates, four-target release comparison and #239 hold independent.
 | Need | Demonstrated on disposable data | Remaining gap |
 | --- | --- | --- |
 | `ReadForSave` and `SaveObject` | MCP observed absence, rejected stale and changed-back writes with equal ETags, and rejected released and previous-process tokens. | Tokens are short-lived, scoped to a process and key. The host must handle expiry and obtain a new observation. |
-| Uncertain results | A save reply was left unread; a new process resolved the original request key and read the new bytes. Replaying a prior request preserved its metadata. | The seven editor cuts cover workspace files. Object-save process death and full receipt retention need separate evidence. Do not retry an unknown result as a fresh save. |
+| Uncertain results | On all four frozen RC6 targets, guarded saves passed on MCP 2025-11-25 and 2026-07-28 (8/8). After SIGKILL with stdout readable but before consuming the save reply, repeated resolution succeeded and a later write survived a second reopen. | This cut tests a lost reply. It establishes neither in-flight commit safety nor power-loss durability. Resolve the original key before considering another save. |
+| Receipt capacity | On the same four targets with MCP 2026-07-28 (4/4), all 1,024 keyed receipts resolved exactly after reopen. First, middle and last requests replayed. Overflow returned `retention_full` / `not_committed`; the refused key resolved as `not_found` and `state.json` was unchanged. | This is frozen evidence. Routine checks cover replay and reopen without filling the receipt store. |
 | Quotas and errors | Byte and object limits returned `quota_exceeded` with `not_committed`; stale observations returned `conflict`. Changed input under a reused request key returned `request_conflict` with `unknown`. Read-only denial returned `denied` with `unknown`. | Map both code and outcome into the consumer's typed errors. Verify shared capacity, usage reconciliation and policy callbacks separately. |
 | Revisions | C `usage_revision` advanced once per successful PUT at all three metadata sizes; refused conditional writes and replay left it unchanged. Usage scans and durable receipts survived filesystem reopen. | A usage counter is distinct from a per-object generation. The MCP object schema exposes ETag and modification time but no durable revision or usage scan. No supported combined consumer binding has been verified. |
+
+Frozen RC6 evidence (primary board, SHA-256):
+
+- `@blob:rc6-mcp-crash-linux` — `fa07c43be730e64225052d5e3e7082b99338a710c7d8b15245f508cf012f47b2`
+- `@blob:rc6-mcp-crash-darwin` — `29dd4e885b183818c0849ec27ea19a05da67159131a0fc85a9ee5f349030a37a`
+- `@blob:rc6-mcp-retention-extra` — `5a7a7f7d29eb808d589e6ea87eb274d1e99eeb51d623db5f9c996233dd011dfd`
 
 Keep the frozen pin for the external filesystem consumer pending owner review.
 The C and MCP tests use separate stores. Opening a live store concurrently

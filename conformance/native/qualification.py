@@ -63,10 +63,15 @@ SERVER_DETAILS = {
     "TestBloodServeNativeMultipartRecovery": ("verified native multipart repair and cleanup",),
 }
 
+PROCESS_DETAILS = {
+    "TestGuardedMCP": tuple(f"verified guarded MCP {scenario} {version}"
+                            for version in ("2025-11-25", "2026-07-28") for scenario in ("lifecycle", "read-only")),
+    **READER_DETAILS, **SERVER_DETAILS,
+}
+
 DETAILS = (
-    *(line for group in SERVER_DETAILS.values() for line in group),
+    *(line for group in PROCESS_DETAILS.values() for line in group),
     *EDITOR_DETAILS,
-    *(line for group in READER_DETAILS.values() for line in group),
     *EXPIRY_DETAILS,
 )
 
@@ -85,6 +90,7 @@ def in_store(check, binary):
 
 
 def process_probes(expiry=True):
+    from guarded import check_guarded
     import downloads
     import multipart
     import safety
@@ -92,6 +98,7 @@ def process_probes(expiry=True):
     import reader_close
     import reader_pressure
     return {
+        "TestGuardedMCP": partial(in_store, check_guarded),
         "TestCheckpointReaderIntegrityAndLifecycle": partial(reader.probe, mode="integrity"),
         "TestBloodCheckpointReaderPrune": reader_close.prune,
         "TestBloodCheckpointReaderCloseWithRead": reader_close.close_with_read,
@@ -109,11 +116,9 @@ def process_probes(expiry=True):
 
 def probes():
     import editor_kill
-    from guarded import check_guarded
     from readback import check_readback
 
     return {
-        "TestGuardedMCP": partial(in_store, check_guarded),
         "TestLoopbackReadback": partial(in_store, check_readback),
         "TestBloodEditorKillBoundaries": editor_kill.check,
         **process_probes(),

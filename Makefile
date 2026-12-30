@@ -55,7 +55,7 @@ define check_processes
 	log=$$("$$envdir/bin/python" -EsB conformance/native/lifecycle.py --processes "$$binary") || { printf '%s\n' "$$log"; exit 1; }; \
 	printf '%s\n' "$$log"; \
 	expiry=; if [ "$${STOW_TEST_READER_EXPIRY:-}" = 1 ]; then expiry=" including expiry"; fi; \
-	test -n "$$proof" && test "$$(printf '%s\n' "$$log" | tail -1)" = "Verified parent watches, editor recovery, readers and server safety$${expiry}: $$proof"
+	test -n "$$proof" && test "$$(printf '%s\n' "$$log" | tail -1)" = "Verified parent watches, editor recovery, guarded MCP, readers and server safety$${expiry}: $$proof"
 endef
 
 .PHONY: test-blood-processes

@@ -37,8 +37,8 @@ provenance; the RC6 evidence comparison uses the frozen manifest pins.
 Require exit 0 and both accounting lines. Archive validation uses the live
 release selectors and historical discovery, currently 30 names. Preserve
 the sole Darwin fixture waiver. The 15 additional groups require a RUN and
-PASS for every name, with no waivers. The verifier also compares 31 variant
-receipts, including the seven editor outcomes, both TLS slot counts, three
+PASS for every name, with no waivers. The verifier also compares 35 variant
+receipts, including both guarded MCP scenarios on both versions, the seven editor outcomes, both TLS slot counts, three
 pipeline modes and both multipart backends. Reader expiry must report three stdio
 completions and one HTTP completion after their real deadlines. Each reader
 has its own temporary workspace. Native Linux and qualification always wait for expiry.
@@ -64,7 +64,7 @@ for detailed conditional, signal, editor and idle reader observations.
 
 | Required safety receipt | Native evidence |
 | --- | --- |
-| `TestGuardedMCP` | `guarded.check_guarded`: observation, stale and changed-back conflicts, quota, denial, replay and resolution after an unread reply. |
+| `TestGuardedMCP` | `guarded.check_guarded` (2025-11-25 and 2026-07-28): observation, stale and changed-back conflicts, quota, denial, replay and resolution after an unread reply. |
 | `TestLoopbackReadback` | `readback.check_readback`: synthetic mirror, restart, competing writer, cold readback and conditional cleanup refusal. |
 | `TestBloodNativeConcurrentConditionalPut` | `safety.competition`: four same-key or quota contenders in memory and on disk, including SIGKILL/reopen. |
 | `TestBloodTransportStopDuringUpload` | `safety.partial_uploads`: one and two shards, SIGTERM with incomplete PUT, original bytes and ETag on reopen. |

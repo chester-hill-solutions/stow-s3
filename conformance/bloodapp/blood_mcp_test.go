@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -120,101 +119,6 @@ func bloodMCPInitialSaveSession(t *testing.T, dir string) {
 		t.Fatalf("replay=%+v", replay)
 	}
 	process.close(t)
-}
-
-func bloodMCPReopenAndReplace(t *testing.T, dir string) {
-	t.Helper()
-	reopened := startBloodMCP(t, dir)
-	resolved := reopened.call(t, "stow_object_resolve_save", map[string]any{"key": "report", "request_key": "rk-original"}, false)
-	if resolved["outcome"] != "committed" || resolved["replayed"] != true {
-		t.Fatalf("resolve after reopen=%+v", resolved)
-	}
-	original := bloodMCPObjectView(t, resolved)
-	if original["size"] != float64(8) || original["content_type"] != "text/plain" {
-		t.Fatalf("original metadata=%+v", original)
-	}
-	metadata, _ := original["metadata"].(map[string]any)
-	if metadata["reviewed"] != "yes" {
-		t.Fatalf("original metadata map=%+v", original["metadata"])
-	}
-	currentObs := reopened.call(t, "stow_object_read_for_save", map[string]any{"key": "report"}, false)
-	current := bloodMCPObjectView(t, currentObs)
-	if current["data_base64"] != base64.StdEncoding.EncodeToString([]byte("original")) {
-		t.Fatalf("current=%+v", current)
-	}
-	replace := map[string]any{
-		"key": "report", "data_base64": base64.StdEncoding.EncodeToString([]byte("later")),
-		"request_key": "rk-later", "replace": true,
-	}
-	if replaced := reopened.call(t, "stow_object_save", replace, false); replaced["outcome"] != "committed" {
-		t.Fatalf("replace=%+v", replaced)
-	}
-	stale := map[string]any{
-		"key": "report", "data_base64": base64.StdEncoding.EncodeToString([]byte("stale")),
-		"request_key": "rk-stale", "observation_token": currentObs["observation_token"],
-	}
-	refused := reopened.call(t, "stow_object_save", stale, true)
-	if refused["outcome"] != "not_committed" || bloodMCPErrorCode(refused) != "conflict" {
-		t.Fatalf("stale save=%+v", refused)
-	}
-	again := reopened.call(t, "stow_object_resolve_save", map[string]any{"key": "report", "request_key": "rk-original"}, false)
-	if bloodMCPObjectView(t, again)["etag"] != original["etag"] {
-		t.Fatalf("old receipt changed: before=%+v after=%+v", original, again)
-	}
-	latest := reopened.call(t, "stow_object_read_for_save", map[string]any{"key": "report"}, false)
-	if bloodMCPObjectView(t, latest)["data_base64"] != base64.StdEncoding.EncodeToString([]byte("later")) {
-		t.Fatalf("latest=%+v", latest)
-	}
-	caps := reopened.call(t, "stow_object_capabilities", map[string]any{}, false)
-	if caps["capabilities"] == nil {
-		t.Fatalf("caps=%+v", caps)
-	}
-	released := reopened.call(t, "stow_object_release_observation", map[string]any{"observation_token": latest["observation_token"]}, false)
-	if released["released"] != true {
-		t.Fatalf("release=%+v", released)
-	}
-	reopened.close(t)
-}
-
-func TestBloodMCPObjectLifecycleAndReopen(t *testing.T) {
-	dir := t.TempDir()
-	bloodMCPInitialSaveSession(t, dir)
-	bloodMCPReopenAndReplace(t, dir)
-	if _, err := os.Stat(filepath.Join(dir, "state.json")); err != nil {
-		t.Fatalf("state not persisted: %v", err)
-	}
-}
-
-func TestBloodMCPObjectReadOnlyRefusesSave(t *testing.T) {
-	dir := t.TempDir()
-	process := startBloodMCP(t, dir, "--create-bucket")
-	save := map[string]any{
-		"key": "report", "data_base64": base64.StdEncoding.EncodeToString([]byte("original")),
-		"request_key": "rk-initial", "replace": true,
-	}
-	if saved := process.call(t, "stow_object_save", save, false); saved["outcome"] != "committed" {
-		t.Fatalf("initial save=%+v", saved)
-	}
-	process.close(t)
-
-	readonly := startBloodMCP(t, dir, "--read-only")
-	readonly.call(t, "stow_object_read_for_save", map[string]any{"key": "report"}, false)
-	denied := map[string]any{
-		"key": "report", "data_base64": base64.StdEncoding.EncodeToString([]byte("denied")),
-		"request_key": "rk-denied", "replace": true,
-	}
-	refused := readonly.call(t, "stow_object_save", denied, true)
-	if bloodMCPErrorCode(refused) != "denied" || refused["outcome"] != "unknown" {
-		t.Fatalf("read-only save=%+v", refused)
-	}
-	readonly.close(t)
-
-	reopened := startBloodMCP(t, dir)
-	read := reopened.call(t, "stow_object_read_for_save", map[string]any{"key": "report"}, false)
-	if bloodMCPObjectView(t, read)["data_base64"] != base64.StdEncoding.EncodeToString([]byte("original")) {
-		t.Fatalf("read-only save changed body: %+v", read)
-	}
-	reopened.close(t)
 }
 
 func bloodObjectStdio(t *testing.T, dir, input string) ([]byte, error) {

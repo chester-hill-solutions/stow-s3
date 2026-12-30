@@ -148,7 +148,7 @@ def _start_mcp(binary: Path, registry: Path, workspace_id: str):
 
 
 @contextmanager
-def session(binary, *flags):
+def session(binary, *flags, protocol=_PROTOCOL_VERSION):
     args = [binary, "mcp", *flags]
     stderr = tempfile.TemporaryFile()
     try:
@@ -168,13 +168,13 @@ def session(binary, *flags):
         initialized = client.request(
             "initialize",
             {
-                "protocolVersion": _PROTOCOL_VERSION,
+                "protocolVersion": protocol,
                 "capabilities": {},
                 "clientInfo": {"name": "stow-native-conformance", "version": "1"},
             },
             timeout=10,
         )
-        if initialized.get("protocolVersion") != _PROTOCOL_VERSION:
+        if initialized.get("protocolVersion") != protocol:
             raise RuntimeError(
                 f"unexpected MCP protocol version: {initialized.get('protocolVersion')!r}"
             )

@@ -14,9 +14,16 @@ def encoded(data):
 
 
 def check_guarded(binary, root):
+    for protocol in ("2025-11-25", "2026-07-28"):
+        check_version(binary, root / protocol, protocol)
+
+
+def check_version(binary, root, protocol):
+    root.mkdir()
+
     def start(*flags):
         return session(binary, "--object-dir", root, "--bucket", "bucket",
-                       "--max-bytes", "8", "--max-objects", "1", *flags)
+                       "--max-bytes", "8", "--max-objects", "1", *flags, protocol=protocol)
 
     def call(operation, error=None, outcome=None, **args):
         result = tool(client, "stow_object_" + operation, args, expect_error=error is not None)
@@ -38,11 +45,14 @@ def check_guarded(binary, root):
         result = call("resolve_save", outcome="committed", key="report", request_key="original")
         require(result["replayed"] is True and result["object"] == original, "receipt changed")
 
-    with start("--create-bucket") as client:
-        require(len(client.request("tools/list", {})["tools"]) == 5, "unexpected object tools")
+    def capabilities():
         caps = call("capabilities")["capabilities"]
         require(all(caps[k] is True for k in ("persistent", "guarded_saves", "durable_save_requests"))
                 and caps["observation_ttl_seconds"] > 0, "missing durable guard capabilities")
+
+    with start("--create-bucket") as client:
+        require(len(client.request("tools/list", {})["tools"]) == 5, "unexpected object tools")
+        capabilities()
         absent = read()
         token = absent["observation_token"]
         require(absent["absent"] is True and token, "missing absence guard")
@@ -65,7 +75,11 @@ def check_guarded(binary, root):
         save("later", b"later")
         save("stale", b"stale", token, "conflict", "not_committed")
         resolve()
-        require(read()["object"]["data_base64"] == encoded(b"later"), "stale write changed bytes")
+        latest = read()
+        require(latest["object"]["data_base64"] == encoded(b"later"), "stale write changed bytes")
+        capabilities()
+        require(latest["observation_token"] and call("release_observation", observation_token=latest["observation_token"])["released"] is True,
+                "latest release failed")
         back = save("back", b"original")
         require(back["object"]["etag"] == original["etag"], "changed-back fixture needs equal ETags")
         save("aba", b"stale", token, "conflict", "not_committed")
@@ -89,6 +103,22 @@ def check_guarded(binary, root):
         receipt = call("resolve_save", outcome="committed", key="report", request_key="unread")
         require(receipt["replayed"] is True and read()["object"]["data_base64"] == encoded(b"new"),
                 "unread reply could not be resolved")
+    print(f"verified guarded MCP lifecycle {protocol}")
+
+    # Start from a blind replacement in a separate store with default limits.
+    def fresh(*flags):
+        return session(binary, "--object-dir", root.with_name(protocol + "-readonly"), "--bucket", "objects", *flags, protocol=protocol)
+
+    with fresh("--create-bucket") as client:
+        call("save", outcome="committed", key="report", request_key="rk-initial",
+             replace=True, data_base64=encoded(b"original"))
+    with fresh("--read-only") as client:
+        require(read()["object"]["data_base64"] == encoded(b"original"), "read-only read changed bytes")
+        call("save", "denied", "unknown", key="report", request_key="rk-denied",
+             replace=True, data_base64=encoded(b"denied"))
+    with fresh() as client:
+        require(read()["object"]["data_base64"] == encoded(b"original"), "denial changed bytes")
+    print(f"verified guarded MCP read-only {protocol}")
 
 
 if __name__ == "__main__":
