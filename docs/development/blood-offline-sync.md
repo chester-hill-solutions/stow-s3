@@ -798,3 +798,95 @@ denied with 403 could return cached bytes to the local reader. Use fresh
 stores for preparation and enforce local authorization independently.
 If policy requires fresh remote authorization, or the application cannot
 establish the listener configuration, refuse this workflow.
+
+## M42 · Synchronize from an embedded Blood application
+
+[Fieldbook](../../examples/fieldbook/main.blood) uses the public Blood
+packages directly. It never runs a Stow listener, CLI or sidecar. From
+the checkout root with Blood 0.0.26, the pinned package dependencies
+already fetched and Python 3 available, run:
+
+```sh
+bash examples/fieldbook/check.sh
+```
+
+The [build script](../../examples/fieldbook/check.sh) stages `stow_core`,
+`stow_app`, the existing lockfile and a separate consumer in a disposable
+workspace. The [Python test](../../examples/fieldbook/check.py) owns a
+synthetic loopback origin and invokes the application afresh for each
+step. The application uses fixed synthetic credentials and accepts only
+literal `127.0.0.1` HTTP endpoints. The origin checks the signing ID and
+conditional create header; it does not implement provider authentication.
+
+### Where the application boundary is
+
+- **Direct Store:** the trusted host opens its own filesystem store,
+  checks usage and creates the local bucket. These calls have no SigV4
+  authorization or automatic delivery. Use `Store.shared` to give the
+  same state to the request handler.
+- **Signed in-process requests:** build a bounded request with
+  `sign_upstream_request`, preserving the ordered M39/M40 selector on
+  the wire. Parse it with `http.next_request` and `http.Request.from_wire`.
+  Pass it to `handle_stow_http` with independent application credentials,
+  run-through configuration and a shared `RunthroughRuntime`. No bytes
+  go to a local socket. The handler performs the normal signature checks.
+  The example accepts fixed operations only and disables trusted loopback
+  administration.
+- **Network access:** `RunthroughRuntime.open` receives the offline
+  decision explicitly. Offline steps also provide an empty `http.Client.Stub`
+  instead of a network transport. Online steps use a scoped `ClientFetch`.
+  Opening online starts no worker. Consent defaults to false on each open.
+  Only an explicit send gets both valid authority and consent for the
+  original destination. Never carry consent across invocations.
+
+### Reproduce the evidence
+
+Prepare `map.bin` and `legend.bin` with two signed GETs. Reopen offline,
+check the exact bytes and PUT B at `draft`. An online GET of that local
+revision produces no upstream request. Select B with a new operation ID
+and the original route digest. Selection observes a precise `NoSuchKey`.
+Save C offline. Keep both revision IDs. A missing application signature
+and missing consent each produce 403. A changed upstream signing ID
+produces 409. None changes the journal or contacts the origin.
+
+The harness uses a fixed ID once per disposable pair. Use a unique ID
+per operation in a real application. The same signed send gives these
+results across three independent runs:
+
+| Origin at send | Upstream requests | B after offline restart | C after offline restart |
+| --- | --- | --- | --- |
+| Absent, PUT 200 | GET, PUT with `If-None-Match: *` | confirmed, unavailable, acknowledged | confirmed, working, unknown |
+| Competing create | GET only | confirmed, retained, not_attempted | confirmed, working, unknown |
+| Absent, PUT applied, reply dropped | GET, conditional PUT | confirmed, retained, unknown | confirmed, working, unknown |
+
+The test checks the upstream bytes separately. The application cannot
+infer that the dropped PUT succeeded. It preserves `uncertain` and
+does not retry. Reopening online to read C sends nothing. M40 checks
+both revisions offline and verifies the digests of the readable copies.
+
+### Host responsibilities and limits
+
+- Use a private, dedicated pair. Take `lock_dir` on data then cache before
+  either open. Hold both advisory locks through response consumption.
+  Release shared runtime and store handles before unlocking in reverse
+  order, including failures. The harness holds each lock from another
+  process, checks refusal, then verifies C after release and after errors.
+- Allow one request per invocation. Fieldbook constructs fixed small
+  bodies, bounds revision input, sets `max_request_bytes` to 64 and checks
+  a 65-byte negative case (`400 EntityTooLarge`). Store limits are 4 KiB
+  and four objects; cache limits are 4 KiB and two objects. These are
+  logical limits, separate from journal space and process memory.
+- `handle_stow_http` uses caller-owned replies. Budget for the complete
+  buffered cold fetch (8 MiB in this toolchain) before dispatch. Publication
+  observations have the existing 1 MiB limit. Fieldbook refuses a response
+  body above 4 KiB before copying it to output; the test exercises 4,097
+  bytes. That output check happens **after** buffering. A concurrent host
+  must separately budget outstanding bodies, headers and copies until
+  drained. This example provides no managed-listener admission queue.
+- Fieldbook never schedules ordinary mirror writes. It refuses a nonempty
+  ordinary outbox. The public runtime opener does not perform the listener's
+  full startup sequence for prepared intents, publication cleanup or pair
+  validation. Keep the original private pair together. M39 and M40 check
+  publication identity on dispatch. Preserve unexpected state for the
+  existing recovery workflow; do not transplant journals, reset the pair
+  or reconstruct recovery in the caller.
