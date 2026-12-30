@@ -1359,3 +1359,8 @@ contents and exact request sequences across restarts. Separate disposable
 clock, credential and response faults exercise refusal without adding
 test switches to the executable. These checks do not simulate a crash
 inside a durable write or a writer bypassing cooperative locks.
+
+## M54 · Caller-defined offline collections
+
+See the [Fieldbook collection guide](../../examples/fieldbook/README.md) for the
+manifest, runnable example, source rules, private budgets and lost-output recovery.
