@@ -6,7 +6,7 @@ The [planning index](planning-index.md) records document dispositions, not anoth
 Older plans retain design rationale, anchors and dated receipts; their checklists,
 assignments and “next” instructions no longer schedule work.
 
-**M48 and M49 passed locally. Blood remains pinned to 0.0.26. W21 remains open.**
+**M50 is in progress. M51–M53 follow in order. Blood remains pinned to 0.0.26. W21 remains open.**
 Follow the [post-RC6 actions](#post-rc6-actions) on `post-rc6/zero-go`.
 They set the order for this branch. The earlier RC5 repair assignments and
 Y8 measurements below are historical context. W21 remains the adoption track.
@@ -416,6 +416,10 @@ Performance and release qualification remain separate.
 | M47 | TLS · W19/W20 | **Adoption deferred.** [Qualify the TLS migration](#m47-qualify-tls-client-and-server-migration) in disposable exports. |
 | M48 | Offline reads · W04/W19 | **Verified locally.** [Verify a Fieldbook read and identify its source](#m48-verify-a-fieldbook-read-and-identify-its-source) after cache eviction. |
 | M49 | Launcher · W16/W20 | **Verified locally.** [Report readiness after shard preparation](#m49-report-readiness-after-worker-startup). |
+| M50 | Offline readiness · W04/W19 | **In progress.** [Check required objects together](#m50-check-required-objects-together) before disconnecting. |
+| M51 | Retention · W03/W04 | **Queued.** [Protect selected copies within a budget](#m51-protect-selected-copies-within-a-budget) across eviction and restart. |
+| M52 | Sync visibility · W04/W19 | **Queued.** [Explain synchronization offline](#m52-explain-synchronization-offline) for saved revisions and their operations. |
+| M53 | Recovery · W04/W19 | **Queued.** [Recover interrupted work deliberately](#m53-recover-interrupted-work-deliberately) after reopening. |
 
 The engineering manager accepts each milestone against the exact commit and
 records the test inputs, expected and actual outcomes, failures and reviewer.
@@ -1238,6 +1242,66 @@ Luna review prompted the shutdown check and found no remaining blocker
 (`@blob:m49-review`). Cleanup checks cover disposal calls and port reuse.
 Allocator internals and other listener lifecycles were outside this test.
 
+#### M50: check required objects together
+
+Before disconnecting, Fieldbook needs both the map and its legend.
+Start at `8781cf37`. Reuse the [M48 source choice](#m48-verify-a-fieldbook-read-and-identify-its-source)
+and trusted catalog. Report the requested source and verification
+outcome for each entry in one machine-readable result. Return success
+only when every required representation verifies under the same period
+of cooperative ownership. Refuse an incomplete or invalid selection.
+
+Show both cache hits, a partial result after eviction and success with
+the retained map and cached legend after restart. Check contention,
+bad data or metadata, changed routing, local overrides and pending
+deletion. A failed read alone cannot explain why bytes are missing.
+Do not fall back to another source. Check that no origin requests,
+refills, journal changes or mutations of working C or selected B occur.
+A positive answer covers this check only. It cannot reserve the data,
+prove freshness or establish local commitment or delivery.
+
+#### M51: protect selected copies within a budget
+
+Use M43's private Store and M50's readiness result to keep both required
+objects available across cache pressure and restart. Preserve the original
+one-object profile. Bound total logical bytes and item count independently.
+Require explicit capture and release, per-object receipts and verification
+of the exact generation before release. Verify both orders of selection,
+a full budget, interrupted capture, a lost reply, an identical replacement
+and a stale release. An incomplete set must stay visibly incomplete.
+Never evict another retained copy to finish a request. Document how to
+recover each item without claiming an atomic set or physical disk reserve.
+
+#### M52: explain synchronization offline
+
+Use the caller's known key, revisions, operation ID and destination.
+Reuse the signed M39 and M40 inquiries. Show current local C alongside
+the selected B after restart. Keep commitment, readability, publication
+state and delivery evidence distinct. Check selection, conflict, uncertain
+delivery, matching bytes of unknown authorship and acknowledgement. Treat
+missing, expired, inaccessible or mismatched evidence conservatively.
+No origin request, dispatch or silent reconciliation is allowed. State
+what the application cannot infer about ordinary outbox work or other keys.
+
+#### M53: recover interrupted work deliberately
+
+Reopen after losing a caller reply or an upstream reply. Inspect before
+acting. Preserve current C, retained B and any competing upstream object.
+Show the effect of a deliberate recovery decision, including a lost PUT
+reply followed by a verified match without a second write. Prove that
+reopening alone cannot send an edit. Require the original destination,
+a fresh authorization and explicit consent for any synthetic online action.
+Exercise refusal on uncertain identity and damaged evidence. State the
+limits of cancellation, expiry and rollback.
+
+The standing Engineering Manager owns Fieldbook, the guide, verification
+on macOS arm64 and Linux x86_64 with Blood 0.0.26, and independent Luna
+review. The Chief of Staff records each acceptance and resolves scope
+changes. Use verified local application behavior first. Review any new
+engine interface or persistent format separately. These milestones do
+not authorize external adoption, real provider writes, publication,
+performance runs or website changes.
+
 #### Independent decisions
 
 - **Capacity · W16.** The [RC6 results](https://github.com/chester-hill-solutions/stow-s3/issues/235#issuecomment-8205340552)
@@ -1650,6 +1714,7 @@ own repo; optional public Stow integration does not make Stow its execution owne
    [M47](#m47-qualify-tls-client-and-server-migration) retained 0.0.26.
    [M48](#m48-verify-a-fieldbook-read-and-identify-its-source) passed locally.
    [M49](#m49-report-readiness-after-worker-startup) passed on both hosts.
+   [M50](#m50-check-required-objects-together) is active. M51–M53 follow in order.
    For subsequent work, attach the failing input or characterization, control,
    result, reviewer and stop decision. Use disposable copies.
    Back out isolated changes on regression; keep the evidence. Restore only a
