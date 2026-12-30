@@ -58,6 +58,77 @@ priv layer OverwriteTarget(legacy: bool): std.sim.CutSweepTarget needs { std.sys
     }
 }
 
+/// Public guarded saves with distinct predictable generations, including when
+/// the receipt is the only way to identify an interrupted replacement.
+priv const FIRST_VERSION: str = "07070707070707070707070707070707"
+priv const NEXT_VERSION: str = "09090909090909090909090909090909"
+
+priv fn acknowledged_book() -> Result<Store, StoreError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let book = Store.open_filesystem("data")?
+    book.create_bucket("bucket")?
+    let opts = PutOptions.default()
+    opts.request_key = "acknowledged"
+    opts.guard_present = true
+    opts.guard_absent = true
+    let ack = book.put_object("bucket", "key", std.bytes.of_str("first"), opts)?
+    if ack.version_id != FIRST_VERSION { return .Err(publication_error()) }
+    .Ok(move book)
+}
+
+priv fn edit_options(book: Store) -> Result<PutOptions, StoreError> needs { std.sys.Fs } {
+    let prior = book.get_object("bucket", "key")?
+    let opts = PutOptions.default()
+    opts.guard_present = true
+    opts.guard_fingerprint = object_fingerprint(prior.meta, prior.data)
+    opts.request_key = "replacement"
+    .Ok(move opts)
+}
+
+priv fn guarded_edit(mut book: Store, opts: PutOptions) -> Result<ObjectMeta, StoreError> needs { std.sys.Fs, std.sys.Clock } {
+    provide { ReopenEntropy(9) } {
+        book.put_object("bucket", "key", std.bytes.of_str("replacement"), opts)
+    }
+}
+
+priv fn recovered_version() -> Result<str, StoreError> needs { std.sys.Fs, std.sys.Random } {
+    let book = Store.open_filesystem("data")?
+    let prior = book.resolve_save_request("bucket", "key", "acknowledged")?
+    if prior.outcome != "committed" || !prior.has_meta || prior.meta.version_id != FIRST_VERSION {
+        return .Err(publication_error())
+    }
+    let entry = book.get_object("bucket", "key")?
+    match book.resolve_save_request("bucket", "key", "replacement") {
+        .Ok(receipt) => {
+            if receipt.outcome != "committed" || !receipt.has_meta || receipt.meta.version_id != NEXT_VERSION ||
+                entry.meta.version_id != NEXT_VERSION || !std.bytes.eq(entry.data, "replacement") {
+                return .Err(publication_error())
+            }
+        },
+        .Err(e) => {
+            if e.code != "SaveRequestNotFound" || entry.meta.version_id != FIRST_VERSION || !std.bytes.eq(entry.data, "first") {
+                return .Err(publication_error())
+            }
+        },
+    }
+    .Ok(entry.meta.version_id.clone())
+}
+
+priv layer PublicReplaceTarget: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn setup() fails { std.sys.IoError } {
+        if acknowledged_book().is_err() { fail std.sys.io(.Invalid, "initial save") }
+    }
+    fn run() fails { std.sys.IoError } {
+        let .Ok(book) = Store.open_filesystem("data") else { fail std.sys.io(.Invalid, "open") }
+        let .Ok(opts) = edit_options(book) else { fail std.sys.io(.Invalid, "basis") }
+        if guarded_edit(mut book, opts).is_err() { fail std.sys.io(.Invalid, "edit") }
+    }
+    fn verify() -> bool {
+        let .Ok(first) = provide { ReopenEntropy(31) } { recovered_version() } else { return false }
+        let .Ok(second) = provide { ReopenEntropy(47) } { recovered_version() } else { return false }
+        first == second
+    }
+}
+
 test "a power cut either side of every write, sync and namespace change preserves one version" {
     for legacy in [false, true] {
         let sweep = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, OverwriteTarget(legacy) } {
@@ -67,6 +138,51 @@ test "a power cut either side of every write, sync and namespace change preserve
         assert sweep.checks() > 2 * sweep.edges() && sweep.edges() > 8
         if !sweep.passed() { dbg(sweep.first_bad()) }
         assert sweep.passed()
+    }
+}
+
+test "public keyed guarded replacement survives every cut with prior receipt and exact reopen state" {
+    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, ReopenEntropy(7), PublicReplaceTarget } {
+        std.sim.sim_fs_cut_sweep()?
+    }
+    assert sweep.baseline()
+    assert sweep.checks() > 2 * sweep.edges() && sweep.edges() > 8
+    if !sweep.passed() { dbg(sweep.first_bad()) }
+    assert sweep.passed()
+}
+
+test "public replacement stays recoverable across bounded space, short writes and EIO" {
+    for fault in 0..3 {
+        let failures: u64 = 0
+        let successes: u64 = 0
+        // Repeat the fault range with a simulated cut before any recovery.
+        for trial in 0..128 {
+            let edge = trial % 64 + 1
+            provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, ReopenEntropy(7) } {
+                let book = acknowledged_book()?
+                let opts = edit_options(book)?
+                std.sim.Disk.faults(std.sim.SimFsFaults {
+                    space: if fault == 0 { edge * 150 } else { 0 },
+                    eio_at: if fault == 1 { edge } else { 0 },
+                    short_write_at: if fault == 2 { edge } else { 0 },
+                    drop_dirty_on_sync_eio: true,
+                })
+                let result = guarded_edit(mut book, opts)
+                std.sim.Disk.faults(std.sim.SimFsFaults { space: 0, eio_at: 0 })
+                if trial >= 64 { std.sim.Disk.crash(0) }
+                let first = provide { ReopenEntropy(21) } { recovered_version()? }
+                if result is .Ok(ack) {
+                    assert first == NEXT_VERSION && first == ack.version_id
+                    successes += 1
+                } else {
+                    failures += 1
+                }
+                std.sim.Disk.crash(0)
+                let second = provide { ReopenEntropy(37) } { recovered_version()? }
+                assert first == second
+            }
+        }
+        assert failures > 0 && successes > 0
     }
 }
 

@@ -21,6 +21,7 @@ fi
 "$compiler" lint
 "$compiler" test core
 "$compiler" build pantry.main -o "$stage/book"
+python3 -B "$here/interruption.py" "$compiler" "$stage/book"
 # Insert a deterministic interruption point only in the disposable copy.
 sed '/let saved = book.put_object/a\
     let known = book.resolve_save_request(BOOK, key, opts.request_key)?\

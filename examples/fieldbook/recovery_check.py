@@ -153,7 +153,13 @@ def recovery(app, root, upstream, endpoint, dest, c, b, run, mode, sent=None):
 
     inspect("uncertain", "unknown")
     local("recover-read", *intent, expected=b"B")
+    # An obsolete state with consent must not authorize uncertain work.
     local("recover-send", *intent, *selected)
+    inspect("uncertain", "unknown")
+    local("recover-read", *intent, expected=b"B")
+    local("recover-send", *intent, "uncertain")
+    inspect("uncertain", "unknown")
+    print("PASS uncertain restart: C current, B retained, stale or missing consent, zero origin calls")
     # Fixture only: obey the original receipt deadline before a separate decision.
     delay = int(sent["retry_after_ns"]) - time.time_ns()
     assert delay <= 2_000_000_000
