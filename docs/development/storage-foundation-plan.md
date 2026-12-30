@@ -6,7 +6,7 @@ The [planning index](planning-index.md) records document dispositions, not anoth
 Older plans retain design rationale, anchors and dated receipts; their checklists,
 assignments and “next” instructions no longer schedule work.
 
-**M46 passed locally. The Blood upgrade remains deferred. W21 remains open.**
+**M47 is in progress. The Blood upgrade remains deferred. W21 remains open.**
 Follow the [post-RC6 actions](#post-rc6-actions) on `post-rc6/zero-go`.
 They set the order for this branch. The earlier RC5 repair assignments and
 Y8 measurements below are historical context. W21 remains the adoption track.
@@ -413,6 +413,7 @@ Performance and release qualification remain separate.
 | M44 | Compatibility · W19/W20 | **Verified locally.** [Carry the HTTP 507 correction locally](#m44-carry-the-http-507-correction-locally) for opt-in builds. |
 | M45 | Compatibility · W19/W20 | **Adoption deferred.** [Qualify Blood 0.0.28 separately](#m45-qualify-blood-0028-separately) before changing any pin. |
 | M46 | MCP + storage · W19/W20 | **Verified locally.** [Measured preview body opens](#m46-measure-mcp-preview-body-opens-independently-of-descriptor-numbers) without assuming increasing descriptors. |
+| M47 | TLS · W19/W20 | **In progress.** [Qualify the TLS migration](#m47-qualify-tls-client-and-server-migration) in disposable exports. |
 
 The engineering manager accepts each milestone against the exact commit and
 records the test inputs, expected and actual outcomes, failures and reviewer.
@@ -1110,6 +1111,30 @@ each time (`@blob:m46-darwin`, `@blob:m46-linux`). Luna independently
 reviewed the test and found no blocker (`@blob:m46-review`). Only tests
 and documentation changed. Keep 0.0.26 pinned pending TLS qualification.
 
+#### M47: qualify TLS client and server migration
+
+**Decision to test.** Can the [M45 adaptation](blood-v28-qualification.md#scope-of-the-disposable-tls-and-http-checks)
+preserve the current client and server behavior on Blood 0.0.28? The
+standing Engineering Manager owns the disposable builds, Luna review
+and technical findings. The Chief of Staff owns the adoption decision.
+Use `b7bd7ff0` as the baseline on macOS arm64 and Linux x86_64. Keep
+0.0.26 pinned and the existing dependency graph intact.
+
+1. Compare trusted loopback transfers and exact bytes, untrusted
+   certificate refusal and hostname mismatch on the relevant client
+   paths, including Fieldbook. Exercise the server with a real TLS peer.
+2. Account for server handle ownership at validation, startup failure,
+   handoff, repeated connections and shutdown. Distinguish observed
+   cleanup from ownership inferred from source. Record any gap.
+3. Keep build, lint, tests and signed conformance results separate.
+   Include ABI, Pantry and Fieldbook. Identify which exact binaries
+   received the stock boto3 controls with and without the M44 correction.
+
+Report the migration changes, failures and remaining limits by platform.
+Leave unsupported cases open. The upstream warning about `tls.Unaudited`
+still applies after a successful loopback test. Provider adoption, a
+toolchain upgrade and release qualification each need a separate decision.
+
 #### Independent decisions
 
 - **Capacity · W16.** The [RC6 results](https://github.com/chester-hill-solutions/stow-s3/issues/235#issuecomment-8205340552)
@@ -1519,6 +1544,7 @@ own repo; optional public Stow integration does not make Stow its execution owne
 
 1. [M45](#m45-qualify-blood-0028-separately) retained the current toolchain.
    [M46](#m46-measure-mcp-preview-body-opens-independently-of-descriptor-numbers) passed on both toolchains.
+   [M47](#m47-qualify-tls-client-and-server-migration) is active.
    For subsequent work, attach the failing input or characterization, control,
    result, reviewer and stop decision. Use disposable copies.
    Back out isolated changes on regression; keep the evidence. Restore only a
