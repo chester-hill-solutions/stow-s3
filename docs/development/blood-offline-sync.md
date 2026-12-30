@@ -1026,3 +1026,54 @@ each call, compare the filesystem tree and check for zero origin calls.
 They cover cache hits, eviction, retained recovery, release, damage,
 wrong selection and destination, contention, pending deletion and a
 working override. Draft C and pending publication B survive unchanged.
+
+## M50 · Check the map and legend together
+
+Before disconnecting, use the same staged executable and dedicated
+directories as M48. Supply **two** sources in order: `map.bin` first,
+`legend.bin` second. Each must be `cache` or `retained`.
+
+```text
+book ROOT ENDPOINT DEST readiness cache cache
+book ROOT ENDPOINT DEST readiness retained cache
+```
+
+For example, after cache pressure the first command can exit 1 with:
+
+```json
+{"ready":false,"items":[{"key":"map.bin","source":"cache","outcome":"http_404"},{"key":"legend.bin","source":"cache","outcome":"verified"}]}
+```
+
+If you previously kept the map, the second command can exit 0 with:
+
+```json
+{"ready":true,"items":[{"key":"map.bin","source":"retained","outcome":"verified"},{"key":"legend.bin","source":"cache","outcome":"verified"}]}
+```
+
+Require exit 0 and one complete JSON line with both items `verified`.
+Exit 1 means the check ran but at least one item could not be verified.
+`http_N` records the actual unsuccessful offline GET status, including
+404 or 503. A 404 cannot distinguish eviction, masking or deletion.
+`unverified` covers a failed representation check, `unobserved` lacks
+positive prior evidence, and `local_override` means a working object
+takes precedence. There is no automatic retry or source switch.
+
+On invalid input, contention or a failed shared precondition, both
+outcomes are `unchecked` and the command returns a higher nonzero code.
+An omitted or unsupported source appears as `missing` or `invalid`.
+Treat missing or truncated output as failure. A damaged private store
+can prevent the entire check from opening safely.
+
+Fieldbook holds data, cache and, when selected, kept locks in that order
+through both checks and the verdict. The report describes that interval
+among cooperating owners. It reuses the signed offline GET and private
+verification from M48, with separate catalog expectations for each key.
+The one-object retained budget still applies. An identical replacement
+can verify while an old generation remains stale. A successful check
+neither reserves future access nor establishes remote freshness, local
+commitment, synchronization or delivery.
+
+Run `bash examples/fieldbook/check.sh` on Blood 0.0.26. The
+[application checks](../../examples/fieldbook/retention.py) compare the
+tree and synthetic origin calls across fresh processes, including a
+second cache check after mixed success to detect an unintended refill.
