@@ -713,6 +713,41 @@ Report overload honestly. A failed rate target blocks that claim; it does not ju
    A downloads-only rehearsal grants no publication authority. Any later GitHub-only RC needs a new, non-`v` prerelease tag and separate approval.
    Stop only task-owned runners after verified export. Remove temporary stores and safely integrated worktrees; release file claims and retain the evidence.
 
+### Native launcher readiness (M49)
+
+At `26c8b1db` on Blood 0.0.26, forcing pool creation to return `None`
+produced credentials followed by exit 1 on all six paths: plain, TLS
+and workspace, each on stdout and `--ready-fd`. Binding alone cannot
+establish that a shard can start.
+
+`serve` (including the plain executable) and `workspace serve` now
+prepare the actual bound group, including single-listener fallback.
+Each listener gets its own worker pool. TLS keeps the initial preflight
+and also loads one independently owned identity per shard. A queued
+shutdown cancels the handoff. Only after preparation may the launcher
+write its one record. Reactors and the retry task start after that write.
+A connection can queue in the kernel backlog during preparation.
+Readiness does not guarantee ongoing health or a completed first request.
+
+Keep the ordinary legacy stdout line and descriptor `protocolVersion: 1`
+JSON distinct from workspace `version: 1` JSON on either channel. The
+workspace retains its own session lock and parent supervision. MCP HTTP,
+Explorer and site listeners have separate lifecycles. No readiness
+payload may be copied to stderr on a write error. Returned write errors
+unwind prepared resources; a closed pipe can terminate the process with
+SIGPIPE before unwinding. A partial OS write cannot be retracted.
+
+After `make build`, use the pinned native parity Python environment and
+set `BLOOD` to the absolute 0.0.26 compiler path. Run
+`python -EsB conformance/native/startup.py bin/stow-s3` with the locked
+packages cached. The [control](../../conformance/native/startup.py)
+injects faults only in a temporary source copy. Require first and later
+pool refusals, a later invalid TLS key, shutdown before handoff, matching
+disposal calls, broken outputs, bounded exits and port reuse. Verify
+framing, signed reads and signal shutdown on the unmodified executable.
+Keep the existing bind fallback and parent-watch controls in the native
+suite. Disposal counts cover application calls, not allocator internals.
+
 ### Native cache and routing checks
 
 Test retention separately from the prewarm transport experiment. For

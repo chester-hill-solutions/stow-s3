@@ -38,6 +38,22 @@ def prepare_workspace(binary, base, destination="seed.txt", body="seed", *, buck
     return json.loads(prepared)["workspace_id"], registry
 
 
+def localhost_tls(base):
+    cert, key = base / "cert.pem", base / "key.pem"
+    config = base / "localhost.cnf"
+    config.write_text("[req]\ndistinguished_name=dn\nx509_extensions=ext\n"
+                      "[dn]\n[ext]\nsubjectAltName=DNS:localhost\n"
+                      "extendedKeyUsage=serverAuth\nkeyUsage=digitalSignature,keyEncipherment\n")
+    subprocess.run([openssl(), "ecparam", "-name", "prime256v1", "-genkey",
+                    "-noout", "-out", key], check=True, timeout=10)
+    subprocess.run([openssl(), "req", "-new", "-x509", "-key", key, "-config", config,
+                    "-out", cert, "-days", "1", "-subj", "/CN=localhost"],
+                   check=True, timeout=10)
+    tls = ssl.create_default_context(cafile=str(cert))
+    tls.minimum_version = ssl.TLSVersion.TLSv1_3
+    return cert, key, tls
+
+
 @contextmanager
 def listener(binary, mode, slots, limit=None, *, memory=False, origin=None):
     with tempfile.TemporaryDirectory(prefix="stow-admission-") as directory:
@@ -50,19 +66,8 @@ def listener(binary, mode, slots, limit=None, *, memory=False, origin=None):
             args = ["serve", "--port", "0", "--http-shards", "2"]
             args += ["--backend", "memory"] if memory else ["--data-dir", base / "data"]
             if mode == "tls":
-                cert, key = base / "cert.pem", base / "key.pem"
-                config = base / "localhost.cnf"
-                config.write_text("[req]\ndistinguished_name=dn\nx509_extensions=ext\n"
-                                  "[dn]\n[ext]\nsubjectAltName=DNS:localhost\n"
-                                  "extendedKeyUsage=serverAuth\nkeyUsage=digitalSignature,keyEncipherment\n")
-                subprocess.run([openssl(), "ecparam", "-name", "prime256v1", "-genkey",
-                                "-noout", "-out", key], check=True, timeout=10)
-                subprocess.run([openssl(), "req", "-new", "-x509", "-key", key, "-config", config,
-                                "-out", cert, "-days", "1", "-subj", "/CN=localhost"],
-                               check=True, timeout=10)
+                cert, key, tls = localhost_tls(base)
                 args.extend(["--tls-cert", cert, "--tls-key", key])
-                tls = ssl.create_default_context(cafile=str(cert))
-                tls.minimum_version = ssl.TLSVersion.TLSv1_3
             elif mode != "plain":
                 raise ValueError(mode)
         args += ["--max-concurrent-requests", str(slots)]
