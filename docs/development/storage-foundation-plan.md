@@ -662,6 +662,15 @@ receipts for up to seven days. Refuse excess work before capture. These are
 product limits for the first implementation. They make no throughput or
 physical disk-space guarantee.
 
+The reservation ends at expiry. Block new sends and retained-copy reads
+then, even if the listener was stopped when the deadline passed. Keep
+any data still required to resolve an admitted operation. Reclaim it
+under the same ownership rules as dispatch. A possible remote effect
+stays uncertain until there is evidence. Neither expiry nor cleanup
+promises physical erasure. Keep payloads out of diagnostics and terminal
+receipts. The [protected cache profile](../adr/0016-scoped-access-encrypted-cache.md)
+requires separate qualification.
+
 Preserve the original data/cache pair and matching executable in a stopped
 backup before opting in. Keep ordinary schema-5 stores on schema 5. First
 durable selection upgrades the journal to schema 6. Retain that format

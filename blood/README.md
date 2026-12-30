@@ -306,8 +306,13 @@ adds opt-in create-only publication to the native run-through listener.
 Select the current local generation before replacing it. Wait for durable
 selection or resolve a missing reply by the original request ID. Keep
 later edits local. Send the retained revision explicitly. A conflicting
-remote object remains untouched. Retrieve the retained copy before expiry
-if the working version has changed and you need both.
+remote object remains untouched.
+
+Selection can put a complete copy of the object and its metadata in
+`<cache-dir>/outbox.json`. Protect the cache directory and its backups
+as carefully as the working store. Keep your own copy if you need the
+revision beyond the 24-hour selection window. Expiry stops new sends
+and reads of the selection. Files and backups can still contain the data.
 
 First selection moves the journal to schema 6. Keep a stopped backup of
 the data and cache directories with their executable before opting in.
