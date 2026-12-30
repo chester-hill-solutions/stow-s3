@@ -1,12 +1,12 @@
 # Consolidated working-storage plan
 
-**Sole canonical scope, status, ordering and dispatch queue — updated 2026-12-29.**
+**Sole canonical scope, status, ordering and dispatch queue — updated 2026-12-30.**
 W01–W28 and the legacy S0–S4 mappings remain stable.
 The [planning index](planning-index.md) records document dispositions, not another backlog.
 Older plans retain design rationale, anchors and dated receipts; their checklists,
 assignments and “next” instructions no longer schedule work.
 
-**Go removal is complete on the transition branch. Next: M34 sync recovery.**
+**M34 sync recovery passed locally on the Go-free branch. M35 has not started.**
 Follow the [post-RC6 actions](#post-rc6-actions) on `post-rc6/zero-go`.
 They set the order for this branch. The earlier RC5 repair assignments and
 Y8 measurements below are historical context. W21 remains the adoption track.
@@ -386,7 +386,7 @@ operator access.
 The milestones below split the existing W items for `post-rc6/zero-go`.
 M32 and M33 passed on Linux and macOS at their original revisions.
 [M37 verification](post-rc6-zero-go.md#verification-and-remaining-limits)
-covers the Go-free checkout. M34 will use native loopback checks.
+covers the Go-free checkout. M34 uses signed native loopback checks.
 The engineering manager owns integration and independent review.
 Performance and release qualification remain separate.
 
@@ -395,7 +395,7 @@ Performance and release qualification remain separate.
 | M32 | Storage + Multipart · W03/W06/W16 | Count work per mutation. Select one safe reduction or close with evidence that the candidate does no duplicate work. |
 | M33 | Cache · W04/W16 | Prove selective offline availability under restart and eviction. Identify what can be promised for an exact version. |
 | M37 | Engineering manager + release engineering · W16/W20 | **Complete.** [Removed all 828 Go files](#m37-remove-go-from-the-working-tree). Linux and macOS passed without Go. |
-| M34 | Sync + recovery · W02–W04/W20 | Use the M33 fixture to distinguish local-only edits from conditional delivery. Capture both copies and the recovery decision at every interruption. |
+| M34 | Sync + recovery · W02–W04/W20 | **Complete locally.** [Signed restart checks](#m34-prove-restart-and-conflict-behavior) distinguish local-only edits, conditional delivery and terminal conflicts. |
 | M35 | Clients + product · W04/W19/W20 | Compare actual browser and native outcomes. Decide whether explicit publication of an offline edit needs an API or a documented workflow. |
 | M36 | Embedding + consumer owner · W02/W03/W21 | Prove a named application can use the selected native surface. Record unsupported capabilities. |
 
@@ -522,6 +522,16 @@ Check ordered PUT/DELETE on one key and progress on an unrelated key. Preserve
 admin checks on manual retry and discard. Stop on any unconsented network
 write, lost acknowledged version, guessed success or silent conflict overwrite.
 A conditional resend can occur; do not promise exactly-once delivery.
+
+**M34 local evidence.** At `a95e6277`, Linux x86_64 and macOS arm64 passed
+the Go-free native gates. The [reconnect checks](../../conformance/native/reconnect.py)
+observed zero sends for the offline edit. The authorized edit retained its
+original `If-Match` after a 503: 200 on delivery or 412 against a competing
+writer. Both copies survived conflict. Lost-reply checks distinguish matching
+state from divergent metadata when A and B have different ETags. DELETE
+conflict used a scripted 412; file capacity was limited per process.
+See transition board `@blob:m34-recovery` for fault controls, limits and review.
+No API or sync policy changed. Release qualification remains separate.
 
 #### M35: decide how an offline edit can be published
 
@@ -960,12 +970,9 @@ own repo; optional public Stow integration does not make Stow its execution owne
 
 ## 7. Handover items for engineering, enumerated
 
-1. For [M34](#m34-prove-restart-and-conflict-behavior), extend the existing
-   [native loopback checks](../../conformance/native/readback.py). Start with
-   an offline edit and an authorized edit interrupted by a 503. Verify the
-   recorded condition and both versions after restart. Attach the failing
-   input or characterization, control, result, reviewer and stop decision.
-   Use disposable copies.
+1. [M34](#m34-prove-restart-and-conflict-behavior) is complete locally.
+   For subsequent work, attach the failing input or characterization, control,
+   result, reviewer and stop decision. Use disposable copies.
    Back out isolated changes on regression; keep the evidence. Restore only a
    stopped, untouched backup with its matching binary. Reconcile subsequent edits
    before switching stores. Never downgrade a modified store in place.
