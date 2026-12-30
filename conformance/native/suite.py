@@ -86,6 +86,7 @@ def main():
     from outbox_order import check_order
     from publication_workflow import check_publication
     from selected_publication import check_selected
+    from selective_cache import check_selective_cache
     from revision_status import check_revision_status
     from revision_controls import check_revision_controls
     from publication_controls import check_accepted, check_admission, check_controls, check_reclamation
@@ -94,7 +95,7 @@ def main():
     before = digest(read(candidate))
     for case in (check_readback, check_mirror_create, check_reconnect, check_faults,
                  check_legacy, check_order, check_publication, check_boundaries, check_selected, check_controls, check_admission, check_reclamation,
-                 check_accepted, check_revision_status, check_revision_controls):
+                 check_accepted, check_revision_status, check_revision_controls, check_selective_cache):
         with tempfile.TemporaryDirectory() as directory:
             case(candidate, Path(directory))
         print("PASS", case.__name__, flush=True)
