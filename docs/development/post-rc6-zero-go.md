@@ -252,6 +252,12 @@ scripts/export-native.sh "$export_dir"
 scripts/export-native.sh --check "$export_dir"
 ```
 
+After M26 the mixed tree contains 828 tracked `.go` files. The 507 Go files
+inside the historical disk baseline archive and the Go patch are separate
+fixtures in `benchmark/variants/`. M27 excludes that directory from native
+exports and rejects it after staging. Mixed-tree disk profiling and its race
+gate still use the original inputs.
+
 At the M5 base this excluded 862 source files and six module, checksum and
 toolchain files from the export. Check the result again after dependency staging: the locked
 SDK lint dependency `flatted` also ships `golang/pkg/flatted/flatted.go`.

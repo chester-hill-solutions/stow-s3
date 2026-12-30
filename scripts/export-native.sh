@@ -4,7 +4,7 @@ set -euo pipefail
 check_tree() {
   local found
   found=$(cd "$1" && find . \( -name '*.go' -o -name go.mod -o -name go.sum -o \
-    -name go.work -o -name go.work.sum -o -name .go-version \) -print -quit)
+    -name go.work -o -name go.work.sum -o -name .go-version -o -path '*/benchmark/variants' \) -print -quit)
   [[ -z "$found" ]] || { echo "Unexpected Go input: $found" >&2; exit 1; }
 }
 
@@ -16,7 +16,7 @@ if [[ $# == 2 && $1 == --check ]]; then
 elif [[ $# == 1 && $1 == /* ]]; then
   cd "$(dirname "$0")/.."
   mkdir "$1"
-  git archive HEAD -- . ':(glob,exclude)**/*.go' ':(glob,exclude)**/.go-version' \
+  git archive HEAD -- . ':(exclude)benchmark/variants' ':(glob,exclude)**/*.go' ':(glob,exclude)**/.go-version' \
     ':(glob,exclude)**/go.mod' ':(glob,exclude)**/go.sum' \
     ':(glob,exclude)**/go.work' ':(glob,exclude)**/go.work.sum' | tar -xf - -C "$1"
   git ls-tree -rz --name-only HEAD -- blood > "$1/.native-blood-files"

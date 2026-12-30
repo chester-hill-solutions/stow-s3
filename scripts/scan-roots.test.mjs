@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { test } from "node:test";
 import { isNativeExport } from "./lib/native-export.mjs";
 
@@ -76,5 +77,31 @@ test("partial exports retain compatibility checks even outside the production sc
     assert.equal(isNativeExport(root), false, marker);
     rmSync(path, { recursive: true });
     assert.equal(isNativeExport(root), true);
+  }
+});
+
+test("staged native trees reject the historical benchmark fixtures at any export depth", t => {
+  const runner = mkdtempSync(resolve(tmpdir(), "stow-runner-"));
+  t.after(() => rmSync(runner, { recursive: true, force: true }));
+  const root = resolve(runner, "native-ci/src");
+  mkdirSync(resolve(root, "other/variants"), { recursive: true });
+  symlinkSync("/usr/bin/find", resolve(runner, "find"));
+  const check = expected => {
+    for (const tree of [root, runner]) {
+      assert.equal(isNativeExport(tree), expected);
+      const result = spawnSync("/bin/bash", ["scripts/export-native.sh", "--check", tree],
+        { cwd: repoRoot, env: { PATH: runner }, encoding: "utf8" });
+      assert.equal(result.status, expected ? 0 : 1, result.stderr);
+      if (!expected) assert.match(result.stderr, /Unexpected Go input/);
+    }
+  };
+  check(true);
+  for (const marker of ["go.mod", "root.go", "benchmark/variants/before-read-performance.tar.gz",
+    "benchmark/variants/before-write-preparation.patch"]) {
+    mkdirSync(dirname(resolve(root, marker)), { recursive: true });
+    writeFileSync(resolve(root, marker), "stale");
+    check(false);
+    rmSync(resolve(root, marker.startsWith("benchmark/") ? "benchmark/variants" : marker), { recursive: true });
+    check(true);
   }
 });
