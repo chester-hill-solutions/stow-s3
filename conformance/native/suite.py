@@ -75,9 +75,13 @@ def main():
         tsan.main()
         return
     from readback import check_mirror_create, check_readback
+    from reconnect import check_reconnect
+    from outbox_faults import check_faults
+    from outbox_legacy import check_legacy
+    from outbox_order import check_order
     candidate = ROOT / "bin/stow-s3"
     before = digest(read(candidate))
-    for case in (check_readback, check_mirror_create):
+    for case in (check_readback, check_mirror_create, check_reconnect, check_faults, check_legacy, check_order):
         with tempfile.TemporaryDirectory() as directory:
             case(candidate, Path(directory))
         print("PASS", case.__name__, flush=True)

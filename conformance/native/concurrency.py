@@ -35,7 +35,7 @@ def _require_loopback(endpoint: str) -> None:
 
 
 @contextmanager
-def loopback_proxy(origin: str, permit=None, *, refusal=403, listing=None) -> Iterator[tuple[str, Event, Event]]:
+def loopback_proxy(origin: str, permit=None, *, refusal=403, listing=None, drop_reply=None) -> Iterator[tuple[str, Event, Event]]:
     target = urlsplit(origin)
     _require_loopback(origin)
     entered, release = Event(), Event()
@@ -87,6 +87,9 @@ def loopback_proxy(origin: str, permit=None, *, refusal=403, listing=None) -> It
                 connection.request(self.command, self.path, body=body, headers=forwarded)
                 response = connection.getresponse()
                 payload = response.read()
+                if drop_reply and drop_reply(self.command, self.path, self.headers, response.status):
+                    self.close_connection = True
+                    return
                 self.send_response(response.status, response.reason)
                 for name, value in response.getheaders():
                     if name.lower() not in {

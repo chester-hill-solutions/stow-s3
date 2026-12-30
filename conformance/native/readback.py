@@ -1,9 +1,12 @@
 """Probe mirror delivery and cold readback using disposable native loopback stores only."""
 
 import argparse
+import json
 import tempfile
 from contextlib import contextmanager
+from http.client import HTTPConnection
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from botocore.exceptions import ClientError
 
@@ -13,8 +16,7 @@ from native_process import server
 from stores import get, require, s3_client, store
 
 
-@contextmanager
-def local_pair(binary, origin, root, *, mirror=False):
+def pair_server(binary, origin, root, *, mirror=False, flags=(), settings=None, prefix=(), expected_exit=0):
     env = {
         "STOW_ENDPOINT": origin["endpoint"],
         "STOW_ACCESS_KEY_ID": origin["access_key"],
@@ -26,10 +28,44 @@ def local_pair(binary, origin, root, *, mirror=False):
         env.update(STOW_POLICY="mirrorWrites", STOW_ALLOW_LIVE_WRITES="true")
     args = ["serve", "--host=127.0.0.1", "--port=0", "--mode=run-through",
             "--data-dir", root / "data", "--cache-dir", root / "cache"]
-    with server(binary, args, extra_env=env) as (ready, _), s3_client(ready) as client:
+    return server(binary, [*prefix, *args, *flags], extra_env={**env, **(settings or {})}, expected_exit=expected_exit)
+
+
+@contextmanager
+def local_pair(binary, origin, root, *, mirror=False, **options):
+    with pair_server(binary, origin, root, mirror=mirror, **options) as (ready, _), s3_client(ready) as client:
         if not mirror:
             client.create_bucket(Bucket="bucket")
         yield client
+
+
+def stored_meta(root, key):
+    """Operator evidence for a stopped, single-object fixture."""
+    snapshot = json.loads((root / "data/state.json").read_bytes())
+    bucket, = snapshot["buckets"]
+    obj, = bucket["objects"]
+    meta = obj["meta"]
+    require(bucket["name"] == "bucket" and meta["key"] == key and meta["version_id"],
+            "wrong durable revision")
+    return meta
+
+
+def admin(client, path="inspect", *, token=None, status=200):
+    endpoint = urlsplit(client.meta.endpoint_url)
+    conn = HTTPConnection(endpoint.hostname, endpoint.port, timeout=5)
+    try:
+        headers = {"X-Stow-Admin": token} if token else {}
+        conn.request("GET" if path == "inspect" else "POST", "/_stow/" + path, headers=headers)
+        with conn.getresponse() as response:
+            require(response.status == status, f"{path}: expected {status}, got {response.status}")
+            if status == 200:
+                return json.load(response)
+    finally:
+        conn.close()
+
+
+def inspect(client):
+    return {entry["key"]: entry for entry in admin(client)["outbox_entries"]}
 
 
 def absent(client, key):
@@ -111,7 +147,7 @@ def verify(client, key, body, etag):
 def check_readback(binary, base):
     key = "synthetic/custom/run/1"
     body = b"loopback payload"
-    args = ["serve", "--host=127.0.0.1", "--port=0", "--backend=memory"]
+    args = ["serve", "--host=127.0.0.1", "--port=0", "--backend=memory", "--data-dir", base / "origin"]
     with server(binary, args) as (origin, _), s3_client(origin) as upstream:
         upstream.create_bucket(Bucket="bucket")
         tag = guarded_create(binary, origin, base / "writer", key, body)
@@ -181,10 +217,7 @@ def check_readback(binary, base):
 
 def check_mirror_create(binary, base):
     """Current source only: exercise signed PUTs without pre-seeding absence."""
-    import json
-    from http.client import HTTPConnection
     from threading import Event
-    from urllib.parse import urlsplit
 
     body = b"\x00local\xff"
     other = b"concurrent writer"
@@ -192,18 +225,6 @@ def check_mirror_create(binary, base):
     heads = []
     reopened = Event()
     retried = {"/bucket/retry": Event(), "/bucket/delayed": Event()}
-
-    def inspect(client):
-        endpoint = urlsplit(client.meta.endpoint_url)
-        conn = HTTPConnection(endpoint.hostname, endpoint.port, timeout=5)
-        try:
-            conn.request("GET", "/_stow/inspect")
-            with conn.getresponse() as response:
-                require(response.status == 200, "cannot inspect mirror")
-                entries = json.load(response)["outbox_entries"]
-                return {entry["key"]: entry for entry in entries}
-        finally:
-            conn.close()
 
     def permit(method, path, headers):
         if method == "HEAD":
@@ -240,7 +261,7 @@ def check_mirror_create(binary, base):
         require(status == 200, f"{key}: unexpected successful create")
         return result["ETag"]
 
-    args = ["serve", "--host=127.0.0.1", "--port=0", "--backend=memory"]
+    args = ["serve", "--host=127.0.0.1", "--port=0", "--backend=memory", "--data-dir", base / "origin"]
     with server(binary, args) as (origin, _), s3_client(origin) as upstream, \
             loopback_proxy(origin["endpoint"], permit, refusal=503) as (endpoint, _, _):
         upstream.create_bucket(Bucket="bucket")
@@ -287,10 +308,13 @@ def check_mirror_create(binary, base):
             require(set(final) == {"unknown", "race", "retry"} and all(e["terminal"] for e in final.values())
                     and final["retry"]["attempts"] > pending["retry"]["attempts"], str(final))
             require(get(upstream, "delayed", bucket="bucket")[0] == body, "retry bytes changed")
+        with local_pair(binary, pair, root, mirror=True) as client:
+            require(inspect(client) == final, "settled create-only entries changed on second reopen")
         paths = [path for _, path, _, _ in writes]
         require(paths[:2] == ["/bucket/new", "/bucket/race"] and set(paths[2:]) == set(retried)
-                and all(paths.count(path) >= 2 for path in retried)
+                and all(paths.count(path) == 2 for path in retried)
                 and all(w == ("PUT", w[1], ["*"], None) for w in writes), str(writes))
+        print(f"PASS create-only writes={writes} terminal={sorted(final)} reopens=2")
         with store(binary, root / "data") as local:
             for key in ("local", "unknown", "new", "race", "retry", "delayed"):
                 expected = other if key == "local" else body
