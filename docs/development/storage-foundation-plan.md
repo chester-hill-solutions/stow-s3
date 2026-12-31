@@ -1,12 +1,12 @@
 # Consolidated working-storage plan
 
-**Sole canonical scope, status, ordering and dispatch queue — updated 2026-12-30.**
+**Sole canonical scope, status, ordering and dispatch queue — updated 2026-12-31.**
 W01–W28 and the legacy S0–S4 mappings remain stable.
 The [planning index](planning-index.md) records document dispositions, not another backlog.
 Older plans retain design rationale, anchors and dated receipts; their checklists,
 assignments and “next” instructions no longer schedule work.
 
-**M59–M63 passed locally. The assessment queue is closed. M58 remains parked. Blood remains pinned to 0.0.26. W21 remains open.**
+**M59–M63 are on the Blood branch. M64 reproduced the shipment blocker. M58 remains parked. Blood remains pinned to 0.0.26. W21 remains open.**
 Follow the [post-RC6 actions](#post-rc6-actions) on `post-rc6/zero-go`.
 They set the order for this branch. The earlier RC5 repair assignments and
 Y8 measurements below are historical context. W21 remains the adoption track.
@@ -371,7 +371,7 @@ only backlog; the milestones below decompose those IDs without a second queue.
 | W17 | Run an early Workers shared-core/execution/persistence spike with synthetic data. Select a minimal adapter topology and supported operations; reject unsupported native assumptions before building a deployment promise. | W01; existing WASM/browser mechanisms | S4-4 |
 | W18 | Qualify protected native, Railway and Workers profiles separately. Prove warm denial, outage/freshness, key/policy expiry/rotation, restart/redeploy, persistence and resource bounds. Initial edge profile is read-only; write propagation needs separate qualified behavior. | W04, W07, W16; W17 for Workers; W08/W11 only if advertised | S4-4 |
 | W19 | [M63](#m63-exercise-portable-requests-from-both-clients) verified local TypeScript and Python checkpoint requests on two hosts. [M56](#m56-use-offline-collections-in-pantry) verified receipt recovery and offline shopping in Pantry. **Partial; published-binary direct Luna profile qualified, 2026-11-14.** [Receipt and method](../history/implementation/2026-11-14-interrupted-cross-host.md) prove a model-written progress save, an actual midturn interruption with post-interrupt status, confirmed owner/bridge shutdown, explicit save-receipt recovery, checkpoint export and sender deletion, then fresh-context continuation on a separate native Linux cloud host. Both macOS ARM64 and Linux amd64 use verified public v0.4.1 binaries; no local QEMU substitute. This direct `gpt-6-luna`/medium official-SDK profile does not qualify Aboiteau, other callers, OS isolation or protected tenancy. Earlier OpenCode/Free Router outcomes remain unchanged. | Existing baseline; explicit model/host profile | S3-1–S3-3, S4-1 |
-| W20 | **Stable: v0.4.4. Blood: [RC6 on hold](#post-rc6-actions) pending a supported HTTP 507 fix and requalification.** [M44](#m44-carry-the-http-507-correction-locally) passed on two hosts as a separate local build. [M45](#m45-qualify-blood-0028-separately) deferred 0.0.28. [M46](#m46-measure-mcp-preview-body-opens-independently-of-descriptor-numbers) resolved the preview test failure. [M47](#m47-qualify-tls-client-and-server-migration) verified loopback compatibility only and retained 0.0.26. The [release notes](../releases/v0.4.4.md) document the adapter fixes. The [release record](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4) provides four native archives and checksums. npm serves **0.4.4** with [anonymous verification](npm-publishing.md#published-044) of all five packages. Python is source-only. Automated npm and PyPI publication remain disabled. Fresh AWS, R2 and custom provider qualification and registry trust are separate work. Preserve legacy-format diagnostics, reproducible artifacts and scoped provider exceptions. | Applicable feature evidence, W16, required Linux/provider checks | S2-1–S2-5 |
+| W20 | **Stable: v0.4.4. Blood: [RC6 on hold](#m64-rehearse-installation-and-recovery). A successor must include the M59 deletion fix, a supported HTTP 507 fix and fresh four-platform qualification.** [M44](#m44-carry-the-http-507-correction-locally) passed on two hosts as a separate local build. [M45](#m45-qualify-blood-0028-separately) deferred 0.0.28. [M46](#m46-measure-mcp-preview-body-opens-independently-of-descriptor-numbers) resolved the preview test failure. [M47](#m47-qualify-tls-client-and-server-migration) verified loopback compatibility only and retained 0.0.26. The [release notes](../releases/v0.4.4.md) document the adapter fixes. The [release record](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4) provides four native archives and checksums. npm serves **0.4.4** with [anonymous verification](npm-publishing.md#published-044) of all five packages. Python is source-only. Automated npm and PyPI publication remain disabled. Fresh AWS, R2 and custom provider qualification and registry trust are separate work. Preserve legacy-format diagnostics, reproducible artifacts and scoped provider exceptions. | Applicable feature evidence, W16, required Linux/provider checks | S2-1–S2-5 |
 | W21 | **Application consumer pilot remaining; direct caller acceptance qualified.** The [interrupted direct Luna host](../history/implementation/2026-11-14-interrupted-cross-host.md) closes the bounded alternate caller profile, not Aboiteau application adoption. Reuse Aboiteau B2 native-amd64 and C2 R2 receipts; its current Dockerfile/source patch and smoke digest do not select the current published native artifact (v0.4.4). Next qualify an explicit public-artifact pin in the actual consumer/controller before claiming its newer-version acceptance. Preserve failed QEMU runs. cococlips/pg_backup remain source-fit S3 transfer candidates after demonstrated access/ownership. No new Stow runner/client SDK. | W06; supported artifact/profile | S4-1 |
 | W22 | Run independent repeat-use study and decide deepen/narrow/rework. Two teams each complete at least three genuine save/reopen/review events over two weeks and retain use; measure setup/recovery effort, correctness and costs against actual alternatives. Research/outreach requires its own actual evidence/authorization. | Usable supported workflow; W19/W21 evidence | S4-2, S4-3 |
 | W23 | **Released v0.4.0 native profile.** Opt-in live workspace overview, bounded complete direct-child observations, regular-file resources, shared read leases and exclusive registered-removal guard. [Contract](../contracts/workspace-resources-contract.md) and [dated qualification](../reviews/2026-11-11-workspace-resources.md). Maintain platform regressions; host/second-host/protected claims remain separate. | Existing workspace/MCP baseline; W04 for protected claims | Workspace access extension, 2026-11-11 |
@@ -432,6 +432,7 @@ Performance and release qualification remain separate.
 | M61 | S3 compatibility · W04/W16 | **Verified locally.** [Close silent protocol gaps](#m61-close-silent-protocol-gaps) in the shared corpus. |
 | M62 | Workspace capture · W04/W05 | **Verified locally.** [Preview and exclude checkpoint inputs](#m62-preview-and-exclude-checkpoint-inputs) under the capture rules. |
 | M63 | Client coverage · W04/W19 | **Verified locally.** [Exercise portable requests from both clients](#m63-exercise-portable-requests-from-both-clients) including resolution after lost output. |
+| M64 | Release readiness · W16/W20 | **Local rehearsal complete. Shipment blocked.** [Rehearse installation and recovery](#m64-rehearse-installation-and-recovery) with verified historical readers and local builds. |
 
 The engineering manager accepts each milestone against the exact commit and
 records the test inputs, expected and actual outcomes, failures and reviewer.
@@ -1775,6 +1776,110 @@ See `@blob:m63-mac`, `@blob:m63-mac-type`, `@blob:m63-lin`,
 local client builds and the native development binary. Package pins and
 published artifacts are unchanged.
 
+#### M64: rehearse installation and recovery
+
+**Scope.** The engineering manager started from the pushed Blood branch
+at `963b524b`, tree `3a7b49079424c98fadd4c867281f3c210441099c`.
+The local builds report the RC6 version. Keep their digests separate
+from the [frozen rehearsal](post-rc6-zero-go.md). The frozen RC6 lacks
+M59. Its mixed-version batch can delete unversioned keys. The
+[successor checklist](blood-release-acceptance.md#candidate-qualification)
+now uses the native entry points and records the difference between
+checkout tests, installed consumers and extracted executables.
+
+**Local rehearsal, shipment failed.** On macOS arm64 and Linux x86_64
+the installed Node package and Python wheel each resolved to the same
+executable as the host archive. Both used unpatched Blood 0.0.26.
+
+| Target | Archive SHA-256 | Executable SHA-256 |
+| --- | --- | --- |
+| darwin-arm64 | `d1b03f92210d0245fb6e3311e18a89315bf6131db54eae57934dc397bcaf9077` | `c06990b2fce1850d478cbafbaecda2970410d00dc2c66e7e55327f4d76a5b2a1` |
+| linux-amd64 | `ebd84d19e80b6966863891998baa8af700ee19dfa07f3d4e498375b2f86d5d9a` | `8124f7e71cf75b14a12035161b0f19480e0780e2e8949a7621cf4c2ac738434c` |
+
+Both hosts authenticated the v0.4.4 and 0.5.0-rc.4 readers against the
+[pinned manifests](../../conformance/native/identity.py). Linux passed
+30 archive checks. Darwin passed 29 with the existing non-UTF-8 filename
+waiver. Migration preserved the stopped source and resumed the pending
+upload. A fresh backup copy reopened on v0.4.4 without later writes.
+Both hosts passed 15 safety checks including real reader expiry, 244
+signed cases, all four batch deletion paths on each binary, M61/M62
+controls and installed Node, Python and MCP checks including M63 handoff.
+Each retry key had two guarded PUTs, one before and one after reopen.
+The extra M62 PUT remains unexplained.
+
+Stock boto3 1.45.8 sent automatic `Expect: 100-continue`. Empty PUT
+and replacement succeeded within quota. At quota, both listeners on both
+hosts raised `ConnectionClosedError` and all refused keys stayed absent.
+**0/4 readable 507 responses.** Both shipment runs exited 1. The required
+immediate same-client replacement after a typed refusal remains unverified.
+See `@blob:m64-results`, `@blob:m64-darwin-build-pack`,
+`@blob:m64-maccount`, `@blob:m64-darwin-safety` and `@blob:m64-linux-host`.
+
+**Local changes.** After all 30 archive selectors, `88d108fa` makes
+`--shipment` run the signed M59 batch tests against the same extracted
+executable, including mirror warmup. It requires one result each for
+memory, filesystem, workspace and mirror. Missing, extra, reordered or
+wrong-binary receipts, a nonzero exit and a changed executable all stop
+the run. The independent stock boto3 test follows another hash check.
+The 55-case archive corpus and the separate 244 development combinations
+are unchanged.
+
+The M63 lint warnings failed the historical ratchet. At `17ff8a44` the
+corpus driver writes the same receipts to stdout and separates signed
+response assertions. TypeScript lint, duplication, state machines and
+type escapes passed against `fe9af036` without changing baselines
+(`@blob:m64-history`, `@blob:m64-integrated-history`). The default Node test
+list omitted the shared workspace contract. `222a8ae5` includes it once
+and leaves browser tests separate (`@blob:m64-contract-list`).
+
+**Documentation.** Two missing-compiler controls each left an empty
+temporary directory. `d2c350c1` removes the directory on spawn or build
+failure, preserves the error and leaves unrelated siblings intact.
+Blood 0.0.26 confirmed nine commands, 17 workspace verbs and 89 flags
+across 20 documents. In a disposable export the generated API check
+failed on the committed TypeScript page. Regeneration changed
+`typescript.md`, `workspace.md`, `python.md` and `inventory.json` in
+`docs/api`. The regenerated reference passed its five checks but
+showed only the preview overload of `checkpointWorkspace`
+(`@blob:m64-node-api`). At `d924470e` the generator lists all four
+public signatures once under each export and uses the broad signature
+for the parameter and return summary (`@blob:m64-signatures`).
+These pages feed the frozen website. Refresh the four files and check
+them against the chosen candidate when the website hold lifts.
+
+**Linux sessions.** At `963b524b`, running two test files at a time
+failed during 100 concurrent session starts on Node 22 and 24. The
+Node 24 run subsequently reported `EAGAIN` on spawn. The earlier M63
+log stops before recording a cause. In the test, one rejected start
+could bypass the cleanup for every successful sibling. `f48029b7`
+waits for all starts and closes both early and late successes before
+reporting the original failure. An injected failure covers the case
+where a close also fails. All 100 real sessions still start in parallel.
+
+**Independent check.** At `d924470e` (tree
+`b3b0d1c8d5b871ebf1c82327304c2e8bbf9693d0`), the Chief ran all 30 SDK
+files on Linux with `--test-concurrency=1`. Node 24.24.0 passed 559/559.
+Node 22.22.3 passed 489 with 70 JSPI skips. A default server used seven
+threads. Tasks peaked at 750 of 768, returning to two after each run.
+Resource pressure is plausible. The original two-file run remains
+unqualified. Keep files serial on this runner.
+
+The same export passed type checking, lint, 202 script tests across 19
+files and 16 native qualification controls. After scratch regeneration,
+all 12 API pages verified and all six reference tests passed. The stale
+committed pages still block standards. Luna independently reviewed the
+six tooling and test changes. See `@blob:m64-final-linux`,
+`@blob:m64-session-failure`, `@blob:m64-gate-tests`,
+`@blob:m64-doc-cleanup` and `@blob:m64-overloads`. Earlier setup failures
+include a missing compiler (`@blob:m64-chief-checks`), a mismatched
+snapshot (`@blob:m64-native-docs-node`) and an exported tree without
+the Git index needed for install claims (`@blob:m64-chief-release`).
+
+**Stop.** Keep the [shipment hold](#independent-decisions), website
+freeze and Blood 0.0.26 pin. The two local archives do not qualify
+any future release. No publication, hosted run, live write or performance
+measurement followed this rehearsal.
+
 #### Independent decisions
 
 - **Capacity · W16.** The [RC6 results](https://github.com/chester-hill-solutions/stow-s3/issues/235#issuecomment-8205340552)
@@ -1796,7 +1901,10 @@ published artifacts are unchanged.
   A faster average alone fails. Keep [design review](blood-release-acceptance.md#changes-requiring-a-design-review)
   mandatory for lock changes, group commit, stable reader snapshots or a new log.
 - **Shipment · W20.** After a supported upstream correction, rebuild all four
-  platforms from an identified candidate. Run the [default boto3 probe](../../conformance/native/empty_put.py)
+  platforms from an identified candidate that includes the M59 fix.
+  Require the [shipment checks](../../conformance/CONFORMANCE.md#release-qualification)
+  on each executable, including signed batch deletion before the
+  [default boto3 probe](../../conformance/native/empty_put.py)
   on ordinary and workspace listeners: automatic Expect, one empty PUT, typed
   507, absent refused key and immediate same-client replacement/readback.
   Require 8/8, exact archives, matching wheels, packed clients, migration and
@@ -2201,8 +2309,9 @@ own repo; optional public Stow integration does not make Stow its execution owne
    [M61](#m61-close-silent-protocol-gaps) passed locally.
    [M62](#m62-preview-and-exclude-checkpoint-inputs) passed locally.
    [M63](#m63-exercise-portable-requests-from-both-clients) passed locally.
-   Stop here. No further implementation wave is authorized. Keep the
-   release, website, provider and publication holds in place.
+   [M64](#m64-rehearse-installation-and-recovery) reproduced the HTTP 507
+   failure on both hosts. Stop here. Keep the release, website, provider
+   and publication holds in place.
    For subsequent work, attach the failing input or characterization, control,
    result, reviewer and stop decision. Use disposable copies.
    Back out isolated changes on regression; keep the evidence. Restore only a
