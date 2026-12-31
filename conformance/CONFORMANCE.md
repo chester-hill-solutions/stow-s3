@@ -19,6 +19,23 @@ one missing upload and the original bytes after invalid replacements. The
 offline probes distinguish a cached hit from an origin request, including a
 deletion during a paginated refresh.
 
+## Batch deletion
+
+`make test-conformance` runs the [signed batch checks](native/delete_batch.py)
+against both native binaries. Stow does not support S3 version selection.
+A well-formed `DeleteObjects` request containing `Object/VersionId` returns
+`400 InvalidArgument` for the entire batch, as for `DeleteObject` with a
+`versionId` query. An empty element still selects a version. Neither record
+order nor `Quiet` changes the refusal. Unversioned requests retain the
+usual deletion and quiet-response behaviour.
+
+The checks use disposable memory and filesystem stores, a workspace and
+a loopback mirror. They compare persisted files across reopen, including
+the workspace index, cache and outbox. After warming the mirror, the
+fixture requires zero origin requests during refusal and verifies local
+and cached bytes offline. The shared corpus continues to check ordinary
+and quiet deletion with the SDK.
+
 ## Shared declarative corpus
 
 The [Node runner](../packages/stow-s3/test/shared-corpus.ts) uses the

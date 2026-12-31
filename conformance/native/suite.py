@@ -104,6 +104,7 @@ def main():
         editor_kill.check(candidate)
         probe("startup.py", candidate)
     if gate == "conformance":
+        from delete_batch import check_delete_batch
         from lifecycle import check_processes
         from multipart import competing_completions
         workspace_policy(candidate)
@@ -111,6 +112,7 @@ def main():
         check_processes(candidate)
         probe("lifecycle.py")
         for binary in (candidate, ROOT / "bin/stow-blood-plain"):
+            check_delete_batch(binary)
             probe("protocol.py", binary)
         for script in ("registry.py", "workspace.py", "checks.py", "offline.py"):
             probe(script, candidate)
