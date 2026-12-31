@@ -6,7 +6,7 @@ The [planning index](planning-index.md) records document dispositions, not anoth
 Older plans retain design rationale, anchors and dated receipts; their checklists,
 assignments and “next” instructions no longer schedule work.
 
-**M54–M57 passed locally. M58 remains parked. Blood remains pinned to 0.0.26. W21 remains open.**
+**M59 is in progress. M60–M63 follow. M58 remains parked. Blood remains pinned to 0.0.26. W21 remains open.**
 Follow the [post-RC6 actions](#post-rc6-actions) on `post-rc6/zero-go`.
 They set the order for this branch. The earlier RC5 repair assignments and
 Y8 measurements below are historical context. W21 remains the adoption track.
@@ -425,6 +425,11 @@ Performance and release qualification remain separate.
 | M56 | Application · W04/W19 | **Verified locally.** [Use offline collections in Pantry](#m56-use-offline-collections-in-pantry) with Cookbook content. |
 | M57 | Durability · W03/W16 | **Verified locally.** [Qualify interrupted writes and restart](#m57-qualify-interrupted-writes-and-restart) on both native hosts. |
 | M58 | Capacity · W16 | **Parked.** [Railway measurements](#independent-decisions) require fresh authorization and budget. |
+| M59 | Batch deletion · W04/W16 | **In progress.** [Refuse unsupported versioned deletes](#m59-refuse-unsupported-versioned-deletes) before dispatch. |
+| M60 | Mirror conditions · W02/W04 | **Queued.** [Separate local and remote validators](#m60-separate-local-and-remote-validators) with signed checks. |
+| M61 | S3 compatibility · W04/W16 | **Queued.** [Close silent protocol gaps](#m61-close-silent-protocol-gaps) in the shared corpus. |
+| M62 | Workspace capture · W04/W05 | **Queued.** [Preview and exclude checkpoint inputs](#m62-preview-and-exclude-checkpoint-inputs) under the capture rules. |
+| M63 | Client coverage · W04/W19 | **Queued.** [Exercise portable requests from both clients](#m63-exercise-portable-requests-from-both-clients) including resolution after lost output. |
 
 The engineering manager accepts each milestone against the exact commit and
 records the test inputs, expected and actual outcomes, failures and reviewer.
@@ -1568,6 +1573,87 @@ Production persistence, locks and grants are unchanged. See
 `@blob:m57-baseline`, `@blob:m57-attempts`, `@blob:m57-controls`,
 `@blob:m57-darwin`, `@blob:m57-linux` and `@blob:m57-review`.
 
+#### M59: refuse unsupported versioned deletes
+
+The incoming assessment exercised frozen RC6 `fe9af036`. Start with
+`f23c2fda` on the Blood branch. The authenticated request decoder calls
+`delete_request` before dispatch. The shared XML parser records `Key`
+but drops `VersionId`, allowing deletion of the current object. Refuse
+the whole request with `400 InvalidArgument` as for a single versioned
+DELETE. Check a normal key on either side of a versioned entry, Quiet,
+empty selectors and namespaces. Preserve valid unversioned requests,
+checksum checks, authorization and existing conditional refusals.
+
+Use disposable memory and filesystem stores, actual workspace files
+and a loopback mirror. Verify bytes and generations after reopen, the
+workspace index, cache and journal, and zero upstream requests. Review
+the baseline and fix before moving to M60. Keep the frozen artifacts,
+main, release, publication, provider and budget holds in place.
+
+#### M60: separate local and remote validators
+
+The RC6 create-only mirror finding is already covered by `c6f96b79`
+and `c796cd68`. [The existing control](../../conformance/native/readback.py)
+passed on both hosts at M57 (`@blob:m57-darwin`, `@blob:m57-linux`).
+It covers occupied cold and warm keys, absence, concurrent creation and
+restart. Keep its exact upstream `If-None-Match: *` assertions. Unknown
+baselines and previously prepared intents retain their documented limits.
+
+Exercise the inverse independently. A native PUT checks `If-Match`
+against the current local object. A read-through cache hit supplies no
+local working generation. Require `412 PreconditionFailed` for a remote-only
+key even with its exact ETag. Check no local commit, outstanding delivery,
+cache loss or upstream mutation across reopen. Demonstrate a matching
+local edit and a stale one, with the mirror separately guarding delivery
+using the recorded upstream condition. Never infer write authority from
+a cached read. Document the boundary in the technical guide.
+
+#### M61: close silent protocol gaps
+
+Add shared signed cases and relevant workspace and cache checks before
+changing behavior. Use seven bytes, a satisfiable `bytes=1-2` HEAD and
+an unsatisfiable `bytes=50-60` HEAD. Require correct lengths, status and
+empty response bodies, preserving read preconditions. Distinguish an
+explicit `MaxKeys=0` from an omitted limit for both list versions,
+including common prefixes. Do not silently accept unsupported tagging
+on PUT, or ignore response overrides on reads. Support the requested
+semantics or return an explicit error before side effects. Retain ordinary
+requests, including existing range and listing behavior. Record exact
+case counts and expected refusals. The assessment's selected diagnostic
+sets do not establish general compatibility or a ranking.
+
+#### M62: preview and exclude checkpoint inputs
+
+Keep v1 file-only capture and v2 portable capture distinct. Retain the
+existing archive preview. Provide a bounded pre-capture view of included
+and excluded inputs, limits and profile omissions using the same scan,
+authorization and ownership rules as capture. Publish no checkpoint or
+receipt during preview. State that empty directories are omitted, and
+show the difference for extra buckets, object metadata and working
+directory. Do not infer exclusions from Git ignore rules.
+
+Use explicit workspace-relative exclusions with deterministic identity.
+Skip excluded subtrees before descent. Never follow symlinks; refuse
+remaining symlinks. Test a dependency tree containing `.bin` symlinks
+and an ignored file. Prevent excluded bytes from returning via portable
+object mappings. Preserve built-in sensitive and private exclusions,
+receipt compatibility for existing options, and request conflicts when
+selection changes. Review selection semantics before implementation.
+Keep archive formats, quotas and durability fences intact.
+
+#### M63: exercise portable requests from both clients
+
+Extend the existing TypeScript and Python checkpoint wrappers to cover
+portable capture, request key, resolution and timeout. Carry supported
+selection options consistently. Use the native executable on synthetic
+local workspaces. Verify uncertain output followed by explicit resolve,
+missing receipts, conflicting options and timeout behavior. Resolution
+must never create a new checkpoint. Check handoff after the sender is
+gone, binary and Unicode files, modes, metadata, additional buckets and
+working directory. Retain refusal of wrong digests and truncated archives
+and regression checks for MCP stale saves and restart receipts. Keep
+unkeyed callers working. No package publication or pin changes.
+
 #### Independent decisions
 
 - **Capacity · W16.** The [RC6 results](https://github.com/chester-hill-solutions/stow-s3/issues/235#issuecomment-8205340552)
@@ -1988,7 +2074,9 @@ own repo; optional public Stow integration does not make Stow its execution owne
    [M55](#m55-expose-reusable-blood-operations) passed locally.
    [M56](#m56-use-offline-collections-in-pantry) passed locally.
    [M57](#m57-qualify-interrupted-writes-and-restart) passed locally.
-   Stop here. M58 requires fresh Railway authorization and budget.
+   M58 requires fresh Railway authorization and budget.
+   [M59](#m59-refuse-unsupported-versioned-deletes) is active. Review each
+   milestone before dispatching the next, through M63.
    For subsequent work, attach the failing input or characterization, control,
    result, reviewer and stop decision. Use disposable copies.
    Back out isolated changes on regression; keep the evidence. Restore only a
