@@ -8,7 +8,15 @@ import selectors
 import subprocess
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Literal, cast, overload
 
+from ._workspace_checkpoint import (
+    WorkspaceCheckpointCaptureResult,
+    WorkspaceCheckpointOutput,
+    WorkspaceCheckpointPreview,
+    WorkspaceCheckpointRequestResponse,
+    _checkpoint_options,
+)
 from .bin import require_stow_binary
 
 WorkspaceJSON = dict[str, object]
@@ -19,9 +27,22 @@ class WorkspaceCommandError(RuntimeError):
     """A workspace CLI command failed and returned a nonzero exit status."""
 
     def __init__(self, command: Sequence[str], returncode: int, stderr: str) -> None:
+        safe_command: list[str] = []
+        hide_next = False
+        for item in command:
+            if hide_next:
+                safe_command.append("<redacted>")
+                hide_next = False
+            elif item == "--request-key":
+                safe_command.append(item)
+                hide_next = True
+            elif item.startswith("--request-key="):
+                safe_command.append("--request-key=<redacted>")
+            else:
+                safe_command.append(item)
         detail = stderr.strip() or "no error details were returned"
-        super().__init__(f"stow-s3 {' '.join(command)} failed ({returncode}): {detail}")
-        self.command = tuple(command)
+        super().__init__(f"stow-s3 {' '.join(safe_command)} failed ({returncode}): {detail}")
+        self.command = tuple(safe_command)
         self.returncode = returncode
         self.stderr = stderr
 
@@ -33,8 +54,10 @@ def _capture_workspace(argv: list[str]) -> subprocess.CompletedProcess[str]:
         argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE
     ) as child:
         try:
-            ready.register(child.stdout, selectors.EVENT_READ, "stdout")
-            ready.register(child.stderr, selectors.EVENT_READ, "stderr")
+            stdout, stderr = child.stdout, child.stderr
+            assert stdout is not None and stderr is not None
+            ready.register(stdout, selectors.EVENT_READ, "stdout")
+            ready.register(stderr, selectors.EVENT_READ, "stderr")
             while ready.get_map():
                 for key, _ in ready.select():
                     target = streams[key.data]
@@ -77,9 +100,9 @@ def _decode_workspace_json(raw: str) -> WorkspaceJSON:
         value = json.loads(raw)
     except json.JSONDecodeError as error:
         raise ValueError("stow-s3 workspace command returned invalid JSON") from error
-    if not isinstance(value, dict):
-        raise ValueError("stow-s3 workspace command returned a non-object JSON value")
-    return value
+    if isinstance(value, dict):
+        return value
+    raise ValueError("stow-s3 workspace command returned a non-object JSON value")
 
 
 def _read_workspace_json(path: str) -> WorkspaceJSON:
@@ -263,6 +286,7 @@ def apply_workspace_delta(
     return run_workspace_command(*args)
 
 
+@overload
 def checkpoint_workspace(
     id: str,
     *,
@@ -272,7 +296,105 @@ def checkpoint_workspace(
     max_bytes: int | None = None,
     max_files: int | None = None,
     include_sensitive: bool = False,
-) -> WorkspaceJSON:
+    portable: bool = False,
+    request_key: None = None,
+    resolve: Literal[False] = False,
+    timeout: None = None,
+    preview: Literal[True],
+    exclude: Sequence[str] = (),
+) -> WorkspaceCheckpointPreview: ...
+
+
+@overload
+def checkpoint_workspace(
+    id: str,
+    *,
+    registry_dir: str | None = None,
+    team: str | None = None,
+    parent: str | None = None,
+    max_bytes: int | None = None,
+    max_files: int | None = None,
+    include_sensitive: bool = False,
+    portable: bool = False,
+    request_key: str,
+    resolve: bool = False,
+    timeout: str,
+    preview: Literal[False] = False,
+    exclude: Sequence[str] = (),
+) -> WorkspaceCheckpointRequestResponse: ...
+
+
+@overload
+def checkpoint_workspace(
+    id: str,
+    *,
+    registry_dir: str | None = None,
+    team: str | None = None,
+    parent: str | None = None,
+    max_bytes: int | None = None,
+    max_files: int | None = None,
+    include_sensitive: bool = False,
+    portable: bool = False,
+    request_key: None = None,
+    resolve: Literal[False] = False,
+    timeout: None = None,
+    preview: Literal[False] = False,
+    exclude: Sequence[str] = (),
+) -> WorkspaceCheckpointCaptureResult: ...
+
+
+@overload
+def checkpoint_workspace(
+    id: str,
+    *,
+    registry_dir: str | None = None,
+    team: str | None = None,
+    parent: str | None = None,
+    max_bytes: int | None = None,
+    max_files: int | None = None,
+    include_sensitive: bool = False,
+    portable: bool = False,
+    request_key: str | None = None,
+    resolve: bool = False,
+    timeout: str | None = None,
+    preview: bool = False,
+    exclude: Sequence[str] = (),
+) -> WorkspaceCheckpointOutput: ...
+
+
+def checkpoint_workspace(
+    id: str,
+    *,
+    registry_dir: str | None = None,
+    team: str | None = None,
+    parent: str | None = None,
+    max_bytes: int | None = None,
+    max_files: int | None = None,
+    include_sensitive: bool = False,
+    portable: bool = False,
+    request_key: str | None = None,
+    resolve: bool = False,
+    timeout: str | None = None,
+    preview: bool = False,
+    exclude: Sequence[str] = (),
+) -> WorkspaceCheckpointOutput:
+    """Capture or preview a workspace checkpoint.
+
+    A request key makes capture idempotent and requires a positive native CLI
+    duration. Set ``resolve=True`` with that same key to look up its receipt
+    without capturing. Exclusions are literal workspace-relative roots; the
+    native CLI validates their path syntax. Request keys are never included in
+    command-error diagnostics.
+    """
+    request_key, timeout, exclusions = _checkpoint_options(
+        portable=portable,
+        include_sensitive=include_sensitive,
+        request_key=request_key,
+        resolve=resolve,
+        timeout=timeout,
+        preview=preview,
+        exclude=exclude,
+    )
     args = ["checkpoint", "--id", id]
     _append_flag(args, "--registry-dir", registry_dir)
     _append_flag(args, "--team", team)
@@ -280,7 +402,17 @@ def checkpoint_workspace(
     _append_flag(args, "--max-bytes", max_bytes)
     _append_flag(args, "--max-files", max_files)
     _append_bool(args, "--include-sensitive", include_sensitive)
-    return run_workspace_command(*args)
+    _append_bool(args, "--portable", portable)
+    _append_bool(args, "--preview", preview)
+    for root in exclusions:
+        args.extend(("--exclude", root))
+    if request_key is not None:
+        # Equals form keeps flag-like keys as one value through legacy CLI
+        # normalization, without exposing the key in wrapper diagnostics.
+        args.append(f"--request-key={request_key}")
+        _append_bool(args, "--resolve", resolve)
+        _append_flag(args, "--timeout", timeout)
+    return cast(WorkspaceCheckpointOutput, run_workspace_command(*args))
 
 
 def diff_workspaces(
