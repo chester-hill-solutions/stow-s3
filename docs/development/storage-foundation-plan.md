@@ -2023,6 +2023,17 @@ native provider writer is disabled. The tag targets exact artifact source
 npm/PyPI disablement, DNS/domain and main remain unchanged; stable promotion
 and W20 adoption remain on hold. Parked M58 remains unchanged.
 
+**Published outcome.** [GitHub prerelease 0.5.0-rc.7](https://github.com/chester-hill-solutions/stow-s3/releases/tag/0.5.0-rc.7)
+was published as a prerelease targeting `df53ef24` with the four qualified
+archives and `SHA256SUMS.txt` (its SHA-256 is
+`653019e098f7715ca941345816a8bf24ed272df5af53ebff73199198c508362a`).
+Public downloads matched the four archive digests above. Website release
+docs were committed at `118622eaa396e535c178cb3229a5636ffbd7f326` and
+deployed to `stow-site` as version `1779d761-15ca-4a36-a0fa-05966aebde7b`;
+the live release page, sidebar link and stable 0.4.4 install guidance were
+verified, while `/docs/api/go/` returns 404. Release body, assets and
+prerelease status were verified through the public GitHub release endpoint.
+
 #### Independent decisions
 
 - **Capacity · W16.** The [RC6 results](https://github.com/chester-hill-solutions/stow-s3/issues/235#issuecomment-8205340552)
