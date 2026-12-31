@@ -1,4 +1,5 @@
 """Signed DeleteObjects admission checks, using only disposable local listeners."""
+import argparse
 import tempfile
 from pathlib import Path
 
@@ -153,3 +154,10 @@ def check_delete_batch(binary, warmer):
             else:
                 ordinary(binary, base, backend)
         print("PASS signed batch deletion", binary.name, backend, flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("candidate", type=Path)
+    candidate = parser.parse_args().candidate
+    check_delete_batch(candidate, candidate)

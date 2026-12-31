@@ -84,6 +84,13 @@ registry. Missing readers, incomplete receipts or an unexpected skip fail
 qualification. The sole filename waiver requires the specific Darwin filesystem
 refusal. See the [transition record](../docs/development/post-rc6-zero-go.md).
 
+After those archive checks, `--shipment` runs signed batch deletion against
+the extracted executable, which also warms the mirror cache. It requires one
+receipt each for memory, filesystem, workspace and mirror, in that order.
+The runner rechecks the executable hashes before the separate default boto3
+empty PUT check. Both plain and workspace listeners must return a readable
+507 InsufficientStorage response and pass the follow-up reads and writes.
+
 ## Live-provider matrix
 
 `make test-loopback` exercises signed mirror and readback behavior locally.

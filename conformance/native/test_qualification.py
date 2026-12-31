@@ -263,10 +263,44 @@ esac
                   patch("parity.subprocess.check_output", return_value=b"{}"),
                   patch("parity.doctor"), patch("parity.stage", return_value=[]) as invoke,
                   redirect_stdout(io.StringIO())):
+                batch = [f"PASS signed batch deletion stow-s3 {backend}"
+                         for backend in ("memory", "filesystem", "workspace", "mirror")]
+                for lines in ([], batch[:-1], batch + batch[:1], batch[::-1],
+                              batch[:-1] + [batch[0]], batch + ["SKIP mirror"],
+                              [line.replace("stow-s3", "other") for line in batch]):
+                    with self.subTest(lines=lines):
+                        invoke.reset_mock()
+                        invoke.side_effect = [[], lines]
+                        with self.assertRaisesRegex(ValueError, "signed batch receipts"):
+                            run("linux-amd64", "1", archive, root, shipment=True)
+                        self.assertEqual(invoke.call_count, 2)
+                invoke.reset_mock()
+                invoke.side_effect = [[], subprocess.CalledProcessError(23, "delete_batch.py")]
+                with self.assertRaises(subprocess.CalledProcessError) as failure:
+                    run("linux-amd64", "1", archive, root, shipment=True)
+                self.assertEqual(failure.exception.returncode, 23)
+                self.assertEqual(invoke.call_count, 2)
+                invoke.reset_mock()
+                invoke.side_effect = [[], batch, []]
                 with self.assertRaisesRegex(ValueError, "shipment receipts"):
                     run("linux-amd64", "1", archive, root, shipment=True)
+                archive_call, batch_call, empty_call = invoke.call_args_list
+                self.assertEqual(batch_call.args, ([sys.executable, "-B", ROOT / "conformance/native/delete_batch.py",
+                                                    root / "stow-s3"], archive_call.args[1], 120))
+                self.assertEqual(empty_call.args[1], batch_call.args[1])
+                self.assertEqual(empty_call.args[0][-2:], [ROOT / "conformance/native/empty_put.py", root / "stow-s3"])
+
+                def replace_candidate(command, env, timeout, **kwargs):
+                    if command[-2] == ROOT / "conformance/native/delete_batch.py":
+                        command[-1].write_bytes(b"changed")
+                        return batch
+
+                invoke.reset_mock()
+                invoke.side_effect = replace_candidate
+                with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                    run("linux-amd64", "1", archive, root, shipment=True)
                 self.assertEqual(invoke.call_count, 2)
-                self.assertEqual(invoke.call_args.args[0][-2:], [ROOT / "conformance/native/empty_put.py", root / "stow-s3"])
+                (root / "stow-s3").write_bytes(b"original")
                 invoke.reset_mock()
                 invoke.side_effect = replace_reader
                 with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):

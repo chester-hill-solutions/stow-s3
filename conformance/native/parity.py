@@ -42,6 +42,13 @@ def confirm_inputs(expected):
         check(os.access(path, os.X_OK), f"not executable: {path}")
 
 
+def signed_batch_check(candidate, env):
+    lines = stage([sys.executable, "-B", ROOT / "conformance/native/delete_batch.py", candidate], env, 120)
+    expected = [f"PASS signed batch deletion {candidate.name} {backend}"
+                for backend in ("memory", "filesystem", "workspace", "mirror")]
+    check(lines == expected, "incomplete or unexpected signed batch receipts")
+
+
 def shipment_check(candidate, env):
     lines = stage([sys.executable, "-B", ROOT / "conformance/native/empty_put.py", candidate], env, 120)
     expected = [line for mode in ("plain", "workspace") for line in (
@@ -73,6 +80,8 @@ def run(target, version, archive, directory, work=ROOT, qualify=False, shipment=
         stage([work / "scripts/check-native-archive.sh", *expected], env, 1200, capture=False)
         confirm_inputs(expected)
         if shipment:
+            signed_batch_check(candidate, env)
+            confirm_inputs(expected)
             shipment_check(candidate, env)
             confirm_inputs(expected)
         if qualify:
