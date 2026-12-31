@@ -35,7 +35,12 @@ export function typescriptCatalog() {
     const node = actual.declarations?.find((d) => !ts.isExportSpecifier(d)) ?? actual.valueDeclaration;
     if (!node) throw new Error(`No declaration for ${symbol.name}`);
     const item = { name: symbol.name, description: documentation(actual), methods: [], fields: [] };
-    if (ts.isFunctionDeclaration(node)) return { ...item, kind: "function", ...callable(node, symbol.name) };
+    if (ts.isFunctionDeclaration(node)) {
+      // Call signatures omit the implementation and keep the broad fallback last.
+      const overloads = checker.getTypeOfSymbolAtLocation(actual, node).getCallSignatures()
+        .map((signature) => callable(signature.getDeclaration(), symbol.name));
+      return { ...item, kind: "function", ...overloads.at(-1), signature: overloads.map((o) => o.signature).join("\n") };
+    }
     if (ts.isClassDeclaration(node) || ts.isInterfaceDeclaration(node)) {
       item.kind = ts.isClassDeclaration(node) ? "class" : "interface";
       const signatures = [];

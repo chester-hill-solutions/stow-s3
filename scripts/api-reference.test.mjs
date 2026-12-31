@@ -19,6 +19,26 @@ test("reference preserves nullable results and exposes public methods without im
   assert.match(worker, /\| `source` \|/);
 });
 
+test("both TypeScript exports list checkpointWorkspace overloads once and summarize the broad signature", () => {
+  for (const page of ["typescript", "workspace"]) {
+    const markdown = references.get(`docs/api/${page}.md`);
+    const sections = markdown.split("\n## checkpointWorkspace\n");
+    assert.equal(sections.length, 2, page);
+    const section = sections[1].split("\n## ")[0];
+    const code = section.split("```ts\n")[1].split("```")[0].replaceAll(/\s+/g, " ").trim();
+    const signatures = code.split("checkpointWorkspace(options: WorkspaceCheckpointOptions").map((s) => s.trim());
+    assert.equal(signatures.length, 5, page);
+    assert.equal(signatures[0], "");
+    assert.equal(signatures[1], "& { preview: true; }): Promise<WorkspaceCheckpointPreview>");
+    assert.equal(signatures[2], "& { requestKey: string; }): Promise<WorkspaceCheckpointRequest>");
+    assert.match(signatures[3], /^& \{ preview\?: false(?: \| undefined)?; requestKey\?: undefined; \}\): Promise<WorkspaceCheckpoint>$/);
+    const union = signatures[4].match(/^\): Promise<(.+)>$/)[1];
+    assert.deepEqual(union.split(" | ").sort(), ["WorkspaceCheckpoint", "WorkspaceCheckpointPreview", "WorkspaceCheckpointRequest"]);
+    assert.ok(section.includes("| `options` | `WorkspaceCheckpointOptions` | Yes |"));
+    assert.ok(section.includes(`Returns: \`Promise<${union}>\`.`));
+  }
+});
+
 test("native aliases include public methods and typed constants; Python retains keyword defaults", () => {
   const go = references.get("docs/api/go.md");
   assert.match(go, /const BackendMemory Backend = "memory"/);
