@@ -17,6 +17,8 @@ export class SHA256 {
   async digest(): Promise<Uint8Array> { return this.hash.digest(); }
 }
 
+type SignedResponse = { status: number | undefined; body: string; headers: IncomingHttpHeaders };
+
 export async function runSignedRequest(client: S3Client, testCase: CorpusCase): Promise<void> {
   const endpoint = await client.config.endpoint?.();
   assert.ok(endpoint);
@@ -31,7 +33,7 @@ export async function runSignedRequest(client: S3Client, testCase: CorpusCase): 
     query: testCase.responseContentType ? { "response-content-type": testCase.responseContentType } : {},
   }, { unhoistableHeaders: new Set(["x-amz-tagging"]), expiresIn: 300, signingDate: new Date(Date.now() + (testCase.signingOffsetSeconds ?? 0) * 1000) });
   const query = signedQuery(signed.query);
-  const response = await new Promise<{ status: number | undefined; body: string; headers: IncomingHttpHeaders }>((resolve, reject) => {
+  const response = await new Promise<SignedResponse>((resolve, reject) => {
     const outgoing = request({ hostname: endpoint.hostname, port: endpoint.port, method: signed.method, path: `${signed.path}?${query}`, headers: signed.headers }, (incoming) => {
       const chunks: Buffer[] = [];
       incoming.on("data", (chunk: Buffer) => chunks.push(chunk));
@@ -41,6 +43,10 @@ export async function runSignedRequest(client: S3Client, testCase: CorpusCase): 
     outgoing.on("error", reject);
     outgoing.end(testCase.body);
   });
+  await assertSignedResponse(client, testCase, response);
+}
+
+async function assertSignedResponse(client: S3Client, testCase: CorpusCase, response: SignedResponse): Promise<void> {
   assert.equal(response.status, testCase.expect.status, response.body);
   if (testCase.method === "HEAD") {
     assert.equal(response.body, "");

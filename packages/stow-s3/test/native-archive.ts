@@ -6,7 +6,7 @@ import { loadCorpus, runSharedCorpus } from "./shared-corpus.js";
 
 const [binary, plain] = process.argv.slice(2);
 assert(binary, "expected native binary path");
-if (!plain) console.log("RUN TestSharedCorpus");
+if (!plain) process.stdout.write("RUN TestSharedCorpus\n");
 const ids = (await loadCorpus(Boolean(plain))).cases.map((c) => c.id);
 const variants: string[] = [];
 
@@ -21,13 +21,13 @@ async function check(path: string, backend: "filesystem" | "memory", variant?: s
   assert.equal(Object.keys(corpus.operations).length, 13);
   if (variant) {
     variants.push(`${variant}/${backend}`);
-    for (const id of completed) console.log(`PASS TestSharedCorpus/${variant}/${backend}/${id}`);
+    for (const id of completed) process.stdout.write(`PASS TestSharedCorpus/${variant}/${backend}/${id}\n`);
   }
   if (!variant) {
     const sha = createHash("sha256").update(await readFile(path)).digest("hex");
-    console.log(`PROBE TestSharedCorpus ${completed.length} ${sha}`);
+    process.stdout.write(`PROBE TestSharedCorpus ${completed.length} ${sha}\n`);
   }
-  console.log(`corpus ${JSON.stringify(corpus)}`);
+  process.stdout.write(`corpus ${JSON.stringify(corpus)}\n`);
 }
 
 if (plain) {
@@ -41,4 +41,4 @@ if (plain) {
 } else {
   await check(binary, "filesystem");
 }
-console.log("PASS TestSharedCorpus");
+process.stdout.write("PASS TestSharedCorpus\n");
