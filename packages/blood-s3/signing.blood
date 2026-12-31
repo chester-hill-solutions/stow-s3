@@ -70,11 +70,11 @@ priv fn hmac_sha256(key: [u8], data: [u8]) -> [u8; 32] {
     mac.finish()
 }
 
-priv fn signing_key(secret: str, date: str, reg: str, service: str) -> [u8; 32] {
+priv fn signing_key(secret: str, date: str, reg: str) -> [u8; 32] {
     let prefix: str = "AWS4${secret}"
     let k_date: [u8; 32] = hmac_sha256(std.bytes.of_str(prefix), std.bytes.of_str(date))
     let k_region: [u8; 32] = hmac_sha256(k_date, std.bytes.of_str(reg))
-    let k_service: [u8; 32] = hmac_sha256(k_region, std.bytes.of_str(service))
+    let k_service: [u8; 32] = hmac_sha256(k_region, std.bytes.of_str("s3"))
     hmac_sha256(k_service, std.bytes.of_str("aws4_request"))
 }
 
@@ -199,7 +199,7 @@ ${payload_hash}"
 ${amz_date}
 ${scope}
 ${sha256_hex(std.bytes.of_str(canonical_request))}"
-    let key_bytes: [u8; 32] = signing_key(config.secret_key, date_stamp, config.signing_region, "s3")
+    let key_bytes: [u8; 32] = signing_key(config.secret_key, date_stamp, config.signing_region)
     let signature: [u8; 32] = hmac_sha256(key_bytes, std.bytes.of_str(string_to_sign))
     let authorization: str = "AWS4-HMAC-SHA256 Credential=${config.access_key}/${scope}, SignedHeaders=${signed_headers}, Signature=${std.enc.hex_str(signature)}"
     let out_headers: Vec<(str, str)> = Vec.new<(str, str)>()
@@ -237,7 +237,7 @@ priv fn presign_url_extra_at(config: SigningConfig, method: http.Method, bucket:
     let scope: str = "${date_stamp}/${config.signing_region}/s3/aws4_request"
     let (url, canonical_uri, host_header) = build_upstream_url(config, bucket, key, "")
     let pairs: Vec<(str, str)> = Vec.new<(str, str)>()
-    pairs.push(("host", collapse_ws(host_header.clone())))
+    pairs.push(("host", collapse_ws(host_header)))
     for pair in extra {
         if pair.0 == "" || pair.1 == "" { continue }
         let lower_name: str = std.text.ascii_lower_str(pair.0)
@@ -261,7 +261,7 @@ priv fn presign_url_extra_at(config: SigningConfig, method: http.Method, bucket:
             value.push(pairs[j].1.clone())
             j += 1u64
         }
-        canonical_headers.push(name.clone())
+        canonical_headers.push(name)
         canonical_headers.push(":")
         canonical_headers.push(value)
         canonical_headers.push("
@@ -309,7 +309,7 @@ UNSIGNED-PAYLOAD"
 ${amz_date}
 ${scope}
 ${sha256_hex(std.bytes.of_str(canonical_request))}"
-    let key_bytes: [u8; 32] = signing_key(config.secret_key, date_stamp, config.signing_region, "s3")
+    let key_bytes: [u8; 32] = signing_key(config.secret_key, date_stamp, config.signing_region)
     let signature: [u8; 32] = hmac_sha256(key_bytes, std.bytes.of_str(string_to_sign))
     let out: str = url
     out.push("?")

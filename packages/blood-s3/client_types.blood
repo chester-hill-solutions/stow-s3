@@ -12,6 +12,7 @@ pub fn Credentials.new(access_key: str, secret_key: str) -> Credentials {
     Credentials { access_key: access_key.clone(), secret_key: secret_key.clone() }
 }
 
+@derive(Copy)
 pub enum Addressing { Path, VirtualHost }
 
 pub struct Config {
@@ -53,6 +54,11 @@ pub fn S3Error.is_not_found(e: S3Error) -> bool {
 pub struct MetadataEntry {
     pub key: str,
     pub value: str,
+}
+
+pub struct ObjectPath {
+    pub bucket: str,
+    pub key: str,
 }
 
 pub struct Bucket {
@@ -227,6 +233,7 @@ pub struct CompleteMultipartUploadResult {
     pub checksum_type: str = "",
 }
 
+@derive(Copy)
 pub struct ListPartsOptions {
     pub part_number_marker: Option<u64> = Option<u64>.None,
     pub max_parts: Option<u64> = Option<u64>.None,

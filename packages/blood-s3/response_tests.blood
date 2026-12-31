@@ -86,7 +86,7 @@ test "list and multipart XML builders keep tokens, escaping and checksums" {
     assert copy.contains("<CopyObjectResult") && copy.contains("<ETag>&quot;etag&quot;</ETag>")
     let initiated = initiate_multipart_xml("bucket", "key&", "upload")
     assert initiated.contains("<UploadId>upload</UploadId>")
-    let completed = complete_multipart_xml("bucket", "key", "\"e\"", "crc32", "NhCmhg==")
+    let completed = complete_multipart_xml(MultipartCompleteDocument { bucket: "bucket", key: "key", etag: "\"e\"", checksum_algorithm: "crc32", checksum_value: "NhCmhg==" })
     assert completed.contains("<ChecksumCRC32>NhCmhg==</ChecksumCRC32>")
     assert completed.contains("<ChecksumType>FULL_OBJECT</ChecksumType>")
     let parts = list_parts_xml("bucket", "key", "upload", ListPartsPage {

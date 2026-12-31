@@ -1,7 +1,7 @@
 /// S3 multipart upload operations.
 namespace s3;
 
-pub fn create_multipart_upload(client: Client, bucket: str, key: str, options: CreateMultipartUploadOptions = CreateMultipartUploadOptions {}) -> Result<CreateMultipartUploadResult, S3Error> needs { http.Client, std.sys.Clock } {
+pub fn Client.create_multipart_upload(client: Client, bucket: str, key: str, options: CreateMultipartUploadOptions = CreateMultipartUploadOptions {}) -> Result<CreateMultipartUploadResult, S3Error> needs { http.Client, std.sys.Clock } {
     let resource = resource_of(bucket, key)
     let headers: Vec<(str, str)> = Vec.new<(str, str)>()
     if options.content_type != "" { headers.push(("Content-Type", options.content_type.clone())) }
@@ -12,7 +12,7 @@ pub fn create_multipart_upload(client: Client, bucket: str, key: str, options: C
     parse_initiate_multipart_xml(resp.body.view_of(), resp.status, resource)
 }
 
-pub fn upload_part(client: Client, bucket: str, key: str, upload_id: str, part_number: u64, move body: Vec<u8>, options: UploadPartOptions = UploadPartOptions {}) -> Result<UploadPartResult, S3Error> needs { http.Client, std.sys.Clock } {
+pub fn Client.upload_part(client: Client, bucket: str, key: str, upload_id: str, part_number: u64, move body: Vec<u8>, options: UploadPartOptions = UploadPartOptions {}) -> Result<UploadPartResult, S3Error> needs { http.Client, std.sys.Clock } {
     let resource = resource_of(bucket, key)
     if upload_id == "" {
         return .Err(S3Error { status: 0u16, code: "InvalidArgument", message: "upload_id is required", resource })
@@ -54,7 +54,7 @@ priv fn apply_complete_checksum_headers(mut headers: Vec<(str, str)>, options: C
     .Ok(())
 }
 
-pub fn complete_multipart_upload(client: Client, bucket: str, key: str, upload_id: str, parts: Vec<CompletedPart>, options: CompleteMultipartUploadOptions = CompleteMultipartUploadOptions {}) -> Result<CompleteMultipartUploadResult, S3Error> needs { http.Client, std.sys.Clock } {
+pub fn Client.complete_multipart_upload(client: Client, bucket: str, key: str, upload_id: str, parts: Vec<CompletedPart>, options: CompleteMultipartUploadOptions = CompleteMultipartUploadOptions {}) -> Result<CompleteMultipartUploadResult, S3Error> needs { http.Client, std.sys.Clock } {
     let resource = resource_of(bucket, key)
     if upload_id == "" {
         return .Err(S3Error { status: 0u16, code: "InvalidArgument", message: "upload_id is required", resource })
@@ -76,7 +76,7 @@ pub fn complete_multipart_upload(client: Client, bucket: str, key: str, upload_i
     .Ok(move parsed)
 }
 
-pub fn abort_multipart_upload(client: Client, bucket: str, key: str, upload_id: str) -> Result<(), S3Error> needs { http.Client, std.sys.Clock } {
+pub fn Client.abort_multipart_upload(client: Client, bucket: str, key: str, upload_id: str) -> Result<(), S3Error> needs { http.Client, std.sys.Clock } {
     if upload_id == "" {
         return .Err(S3Error { status: 0u16, code: "InvalidArgument", message: "upload_id is required", resource: resource_of(bucket, key) })
     }
@@ -85,7 +85,7 @@ pub fn abort_multipart_upload(client: Client, bucket: str, key: str, upload_id: 
     .Ok(())
 }
 
-pub fn list_parts(client: Client, bucket: str, key: str, upload_id: str, options: ListPartsOptions = ListPartsOptions {}) -> Result<ListPartsResult, S3Error> needs { http.Client, std.sys.Clock } {
+pub fn Client.list_parts(client: Client, bucket: str, key: str, upload_id: str, options: ListPartsOptions = ListPartsOptions {}) -> Result<ListPartsResult, S3Error> needs { http.Client, std.sys.Clock } {
     let resource = resource_of(bucket, key)
     if upload_id == "" {
         return .Err(S3Error { status: 0u16, code: "InvalidArgument", message: "upload_id is required", resource })
@@ -98,7 +98,7 @@ pub fn list_parts(client: Client, bucket: str, key: str, upload_id: str, options
     parse_list_parts_xml(resp.body.view_of(), resp.status, resource)
 }
 
-pub fn list_multipart_uploads(client: Client, bucket: str, options: ListMultipartUploadsOptions = ListMultipartUploadsOptions {}) -> Result<ListMultipartUploadsResult, S3Error> needs { http.Client, std.sys.Clock } {
+pub fn Client.list_multipart_uploads(client: Client, bucket: str, options: ListMultipartUploadsOptions = ListMultipartUploadsOptions {}) -> Result<ListMultipartUploadsResult, S3Error> needs { http.Client, std.sys.Clock } {
     let resource = resource_of(bucket, "")
     let query: Vec<(str, str)> = [("uploads", "")]
     if options.prefix != "" { query.push(("prefix", options.prefix.clone())) }

@@ -22,19 +22,21 @@ config.r#region = "us-east-1"          // `r#region` is Blood's raw identifier f
 config.addressing = .Path              // or .VirtualHost
 let client = s3.Client.new(config)
 
-s3.create_bucket(client, "bucket")?
+client.create_bucket("bucket")?
 let put = s3.PutObjectOptions {
     content_type: "text/plain",
     metadata: [s3.MetadataEntry { key: "owner", value: "ada" }],
     checksum_algorithm: "CRC32",
 }
-s3.put_object(client, "bucket", "dir/report.txt", std.bytes.of_str("hello"), put)?
-let got = s3.get_object(client, "bucket", "dir/report.txt")?
-let url = s3.presign_get(client, "bucket", "dir/report.txt", 300u64)?
+client.put_object("bucket", "dir/report.txt", std.bytes.of_str("hello"), put)?
+let got = client.get_object("bucket", "dir/report.txt")?
+let url = client.presign_get("bucket", "dir/report.txt", 300u64)?
 ```
 
-Every operation returns `Result<T, s3.S3Error>` and needs `http.Client` and
-`std.sys.Clock`; presign helpers need only `std.sys.Clock`. Provide
+Operations are receiver methods on `s3.Client` (for example
+`client.put_object(...)`, matching `http.Client.get(...)` and AWS SDK/boto3 style),
+return `Result<T, s3.S3Error>` and need `http.Client` and `std.sys.Clock`; presign
+helpers need only `std.sys.Clock`. Provide
 `http.Client.Host` (or `http.ClientFetch`/`http.Client.Stub` in tests) and a
 Clock in the calling program.
 
@@ -45,6 +47,7 @@ Clock in the calling program.
 | `Credentials` | `access_key`, `secret_key`, `session_token` (optional). |
 | `Config` | `endpoint`, `r#region` (default `us-east-1`), `credentials`, `addressing` (`.Path` default, `.VirtualHost`), `max_response_bytes` (default 8 MiB). |
 | `Client` | Created with `Client.new(config)`; `Client.config(client)` returns the config. |
+| `ObjectPath` | `bucket`, `key` for `copy_object` source/destination. |
 | `S3Error` | `status: u16`, `code: str`, `message: str`, `resource: str`. Non-2xx responses parse S3 XML `<Error>`; transport failures use `status: 0`, `code: "ClientError"`; client-side validation uses `status: 0`, `code: "InvalidConfig"` or `"InvalidArgument"`. Headerless HEAD 404s map to `NoSuchBucket`/`NoSuchKey`. |
 
 `S3Error.is_not_found(error)` checks status 404.
@@ -53,22 +56,22 @@ Clock in the calling program.
 
 | Operation | Options / result |
 |---|---|
-| `list_buckets(client)` | `ListBucketsResult` (`buckets: Vec<Bucket>`, owner). |
-| `create_bucket`, `head_bucket`, `delete_bucket` | `Result<(), S3Error>`; `head_bucket` maps 404 to `NoSuchBucket`. |
-| `list_objects_v2(client, bucket, options)` | `ListObjectsV2Options` (`prefix`, `delimiter`, `continuation_token`, `start_after`, `max_keys: Option<u64>`); `max_keys: .Some(0)` sends explicit `max-keys=0`. Returns `ListObjectsV2Result` with `contents: Vec<ListedObject>`, `common_prefixes`, tokens, `is_truncated`, `key_count`. |
-| `put_object(client, bucket, key, body, options)` | `PutObjectOptions` (`content_type`, `metadata`, `if_match`, `if_none_match`, `checksum_algorithm`, `checksum_value`, `content_md5`). Returns `PutObjectResult { etag, checksum_algorithm, checksum_value }`. A declared algorithm with no value is computed locally. |
-| `get_object(client, bucket, key, options)` | `GetObjectOptions` (`range`, conditions, `checksum_mode`). Returns `GetObjectResult` with body bytes, headers, metadata and response checksum. |
-| `head_object(client, bucket, key, options)` | `HeadObjectOptions` (range, conditions, checksum mode); returns `HeadObjectResult`; maps 404 to `NoSuchKey`. |
-| `delete_object(client, bucket, key)` | `Result<(), S3Error>`. |
-| `delete_objects(client, bucket, keys, options)` | `DeleteObjectsOptions` (`quiet`, `content_md5`); serializes the Delete XML and sends `?delete=`. Returns `DeleteObjectsResult`. |
-| `copy_object(client, src_bucket, src_key, dst_bucket, dst_key, options)` | `CopyObjectOptions` (`replace_metadata`, `content_type`, `metadata`, source conditions); encodes `x-amz-copy-source` and returns `CopyObjectResult`. Metadata fields imply `REPLACE`. |
-| `create_multipart_upload` | `CreateMultipartUploadOptions` (content type, metadata, checksum declaration); returns `CreateMultipartUploadResult { bucket, key, upload_id }`. Sends `?uploads=`. |
-| `upload_part` | `UploadPartOptions` (checksum, content MD5); part number 1..10000; returns `UploadPartResult`. |
-| `complete_multipart_upload` | `parts: Vec<CompletedPart>` and `CompleteMultipartUploadOptions` (checksum headers); serializes CompleteMultipartUpload XML; returns `CompleteMultipartUploadResult`. |
-| `abort_multipart_upload` | `Result<(), S3Error>`. |
-| `list_parts` | `ListPartsOptions` (`part_number_marker`, `max_parts`); returns `ListPartsResult`. |
-| `list_multipart_uploads` | `ListMultipartUploadsOptions` (prefix, delimiter, markers, `max_uploads`); returns `ListMultipartUploadsResult`. Sends `?uploads=`. |
-| `presign_get`, `presign_put`, `presign_head` | `(client, bucket, key, expires_seconds = 900)`; returns `Result<str, S3Error>`, validating config, bucket/key and 1..604800 seconds. |
+| `client.list_buckets()` | `ListBucketsResult` (`buckets: Vec<Bucket>`, owner). |
+| `client.create_bucket`, `client.head_bucket`, `client.delete_bucket` | `Result<(), S3Error>`; `head_bucket` maps 404 to `NoSuchBucket`. |
+| `client.list_objects_v2(bucket, options)` | `ListObjectsV2Options` (`prefix`, `delimiter`, `continuation_token`, `start_after`, `max_keys: Option<u64>`); `max_keys: .Some(0)` sends explicit `max-keys=0`. Returns `ListObjectsV2Result` with `contents: Vec<ListedObject>`, `common_prefixes`, tokens, `is_truncated`, `key_count`. |
+| `client.put_object(bucket, key, body, options)` | `PutObjectOptions` (`content_type`, `metadata`, `if_match`, `if_none_match`, `checksum_algorithm`, `checksum_value`, `content_md5`). Returns `PutObjectResult { etag, checksum_algorithm, checksum_value }`. A declared algorithm with no value is computed locally. |
+| `client.get_object(bucket, key, options)` | `GetObjectOptions` (`range`, conditions, `checksum_mode`). Returns `GetObjectResult` with body bytes, headers, metadata and response checksum. |
+| `client.head_object(bucket, key, options)` | `HeadObjectOptions` (range, conditions, checksum mode); returns `HeadObjectResult`; maps 404 to `NoSuchKey`. |
+| `client.delete_object(bucket, key)` | `Result<(), S3Error>`. |
+| `client.delete_objects(bucket, keys, options)` | `DeleteObjectsOptions` (`quiet`, `content_md5`); serializes the Delete XML and sends `?delete=`. Returns `DeleteObjectsResult`. |
+| `client.copy_object(source: ObjectPath, destination: ObjectPath, options)` | `CopyObjectOptions` (`replace_metadata`, `content_type`, `metadata`, source conditions); encodes `x-amz-copy-source` and returns `CopyObjectResult`. Metadata fields imply `REPLACE`. |
+| `client.create_multipart_upload(bucket, key, options)` | `CreateMultipartUploadOptions` (content type, metadata, checksum declaration); returns `CreateMultipartUploadResult { bucket, key, upload_id }`. Sends `?uploads=`. |
+| `client.upload_part(bucket, key, upload_id, part_number, body, options)` | `UploadPartOptions` (checksum, content MD5); part number 1..10000; returns `UploadPartResult`. |
+| `client.complete_multipart_upload(bucket, key, upload_id, parts, options)` | `parts: Vec<CompletedPart>` and `CompleteMultipartUploadOptions` (checksum headers); serializes CompleteMultipartUpload XML; returns `CompleteMultipartUploadResult`. |
+| `client.abort_multipart_upload(bucket, key, upload_id)` | `Result<(), S3Error>`. |
+| `client.list_parts(bucket, key, upload_id, options)` | `ListPartsOptions` (`part_number_marker`, `max_parts`); returns `ListPartsResult`. |
+| `client.list_multipart_uploads(bucket, options)` | `ListMultipartUploadsOptions` (prefix, delimiter, markers, `max_uploads`); returns `ListMultipartUploadsResult`. Sends `?uploads=`. |
+| `client.presign_get`, `client.presign_put`, `client.presign_head` | `(bucket, key, expires_seconds = 900)`; returns `Result<str, S3Error>`, validating config, bucket/key and 1..604800 seconds. |
 
 ## Internal implementation
 
@@ -101,7 +104,7 @@ be added by callers or future work without changing the client surface.
 BLOOD="$HOME/.blood/toolchains/v0.0.26/blood"
 cd packages/blood-s3
 BLOOD_OFFLINE=1 "$BLOOD" check
-BLOOD_OFFLINE=1 "$BLOOD" lint
+BLOOD_OFFLINE=1 "$BLOOD" lint # 0 findings
 BLOOD_OFFLINE=1 "$BLOOD" test
 BLOOD_OFFLINE=1 "$BLOOD" pkg fetch --offline
 ```

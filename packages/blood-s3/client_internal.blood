@@ -99,11 +99,18 @@ priv fn append_metadata_headers(mut headers: Vec<(str, str)>, entries: Vec<Metad
     .Ok(())
 }
 
-priv fn append_conditions(mut headers: Vec<(str, str)>, if_match: str, if_none_match: str, if_modified_since: str, if_unmodified_since: str) {
-    if if_match != "" { headers.push(("If-Match", if_match.clone())) }
-    if if_none_match != "" { headers.push(("If-None-Match", if_none_match.clone())) }
-    if if_modified_since != "" { headers.push(("If-Modified-Since", if_modified_since.clone())) }
-    if if_unmodified_since != "" { headers.push(("If-Unmodified-Since", if_unmodified_since.clone())) }
+priv struct ConditionValues {
+    if_match: str = "",
+    if_none_match: str = "",
+    if_modified_since: str = "",
+    if_unmodified_since: str = "",
+}
+
+priv fn append_conditions(mut headers: Vec<(str, str)>, values: ConditionValues) {
+    if values.if_match != "" { headers.push(("If-Match", values.if_match.clone())) }
+    if values.if_none_match != "" { headers.push(("If-None-Match", values.if_none_match.clone())) }
+    if values.if_modified_since != "" { headers.push(("If-Modified-Since", values.if_modified_since.clone())) }
+    if values.if_unmodified_since != "" { headers.push(("If-Unmodified-Since", values.if_unmodified_since.clone())) }
 }
 
 /// Applies checksum headers for a request carrying bytes. A declared algorithm
@@ -149,7 +156,7 @@ priv fn apply_checksum_declaration(mut headers: Vec<(str, str)>, algorithm: str,
 
 priv fn execute_signed(config: Config, method: http.Method, bucket: str, key: str, query: Vec<(str, str)>, move body: Vec<u8>, extra: Vec<(str, str)>) -> Result<http.ClientResponse, S3Error> needs { http.Client, std.sys.Clock } {
     if validate_config(config) is .Some(e) { return .Err(e) }
-    let spec = sign_request_client_at(client_signing_config(config.clone()), method, bucket, key, query, move body, extra, std.time.wall_ns())
+    let spec = sign_request_client_at(client_signing_config(config), method, bucket, key, query, move body, extra, std.time.wall_ns())
     let req = http.ClientRequest.new(spec.method, spec.url)
     if config.max_response_bytes > 0u64 {
         req = req.with_max_response_bytes(config.max_response_bytes)
