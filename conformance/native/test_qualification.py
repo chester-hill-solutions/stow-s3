@@ -61,7 +61,7 @@ echo "$RECEIPT"
 exit "$STATUS"
 """)
             shim.chmod(0o700)
-            proof = "PASS live-provider shell cases: 28"
+            proof = "PASS live-provider shell cases: 31"
             for receipt, status in ((proof, 0), ("", 0), (proof, 1), (proof[:-1] + "7", 0), ("SKIP", 0)):
                 run = subprocess.run(["make", "-f", str(ROOT / "Makefile"), "-o", "blood-build", "-o", "blood-app",
                                       "-o", "blood-test", "native_checks=true", "test", "test-race"], cwd=root, capture_output=True,

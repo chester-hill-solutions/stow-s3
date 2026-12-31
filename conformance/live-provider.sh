@@ -10,10 +10,13 @@ profile, and writes active/configured/provider/reason values to GITHUB_OUTPUT.
 With no configuration it is an explicit skip unless
 STOW_CONFORMANCE_REQUIRE_CONFIGURED=1.
 
-test validates selection and consent. Live writes are unavailable until the
-native driver has qualified ownership, cleanup and readback.
+test validates selection, configuration and explicit disposable consent, then
+runs the bounded native provider qualification driver. A successful run emits
+the observed executed scope to GITHUB_OUTPUT after cleanup is verified.
 EOF
 }
+
+LIVE_SCOPE="mirror-write-readback-conflict-retry-cleanup"
 
 fail() {
   printf 'live-provider: %s\n' "$*" >&2
@@ -192,7 +195,27 @@ run_test() {
     [[ $(classify_endpoint "${STOW_ENDPOINT:-}") == "$STOW_CONFORMANCE_PROVIDER" ]] ||
       fail "native readback requires the matching endpoint profile"
   fi
-  fail "live provider writes are disabled pending native ownership and cleanup qualification"
+  local missing=() name
+  for name in STOW_ENDPOINT STOW_ACCESS_KEY_ID STOW_SECRET_ACCESS_KEY STOW_LIVE_BUCKET STOW_LIVE_BUCKET_PREFIX; do
+    if [[ -z ${!name:-} ]]; then
+      missing+=("$name")
+    fi
+  done
+  if ((${#missing[@]} > 0)); then
+    local missing_csv
+    missing_csv=$(IFS=,; printf '%s' "${missing[*]}")
+    fail "live provider configuration is required (missing: $missing_csv)"
+  fi
+  local python=${STOW_CONFORMANCE_PYTHON:-python3}
+  if [[ $python == */* ]]; then
+    [[ -x $python ]] || fail "live provider qualification interpreter is not executable: $python"
+  else
+    command -v "$python" >/dev/null 2>&1 || fail "live provider qualification requires $python"
+  fi
+  local driver
+  driver="${BASH_SOURCE[0]%/*}/native/live_provider_driver.py"
+  "$python" -EsB "$driver"
+  emit executed "$LIVE_SCOPE"
 }
 
 main() {

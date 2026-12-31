@@ -99,9 +99,22 @@ runs against the unchanged executable, not a locally substituted binary.
 `make test-loopback` exercises signed mirror and readback behavior locally.
 `conformance/live-provider.sh resolve` validates profile selection.
 `STOW_CONFORMANCE_DRY_RUN=1 ./conformance/live-provider.sh test` makes no
-provider request and produces no evidence. Configured writes require explicit
-disposable consent and are disabled pending native ownership and cleanup
-qualification. No local run qualifies a live provider.
+provider request and produces no evidence. A configured `test` requires
+explicit disposable consent, a valid HTTPS endpoint matching the selected
+provider, the configured bucket/prefix/credentials, and the built native
+executable (`STOW_BLOOD_APP`). It then runs
+`conformance/native/live_provider_driver.py` against one unique disposable
+prefix: conditional mirror create through the native run-through server, raw
+upstream and local readback (plus cold native readback when
+`STOW_CONFORMANCE_NATIVE_READBACK=1`), a competing-writer conflict refusal
+followed by a retry after the competitor is conditionally removed, and
+fail-closed conditional cleanup with HEAD and complete prefix-LIST absence
+checks. The driver writes a credential-free receipt only after cleanup is
+verified; the workflow accepts it only for the matching profile, provider,
+commit, run, attempt and executed scope, and [the release receipt gate](../scripts/check-live-receipts.mjs)
+still requires verified receipts for all three provider profiles. AWS S3
+remains unverified until separately run with configured credentials. No dry
+run, loopback check or synthetic test qualifies a live provider.
 
 ## Historical Go transfer continuation
 

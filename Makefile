@@ -77,7 +77,7 @@ endef
 .PHONY: test-live-provider test-blood test-loopback
 test-live-provider:
 	@proof=$$(python3 -ISB conformance/native/live_provider.py) && \
-		printf '%s\n' "$$proof" && test "$$proof" = "PASS live-provider shell cases: 28"
+		printf '%s\n' "$$proof" && test "$$proof" = "PASS live-provider shell cases: 31"
 
 test: blood-test test-live-provider
 	$(if $(STOW_BLOOD_APP),$(call check_processes,$${STOW_BLOOD_APP}))

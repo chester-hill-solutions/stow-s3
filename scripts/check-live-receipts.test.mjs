@@ -2,11 +2,11 @@ import {execFileSync} from 'node:child_process';
 import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {verifyReceipts} from './check-live-receipts.mjs';
-const receipts=()=>['aws-s3','cloudflare-r2','custom'].map(profile=>({profile,provider:profile,status:'verified',commit:'abc'}));
+import {VERIFIED_SCOPE,verifyReceipts} from './check-live-receipts.mjs';
+const receipts=()=>['aws-s3','cloudflare-r2','custom'].map(profile=>({profile,provider:profile,status:'verified',scope:VERIFIED_SCOPE,commit:'abc'}));
 test('three actual provider outcomes satisfy release gate',()=>verifyReceipts(receipts(),'abc'));
 test('configuration, dry run, duplicate or stale receipts cannot claim verification',()=>{
- for(const alteration of [r=>r.pop(),r=>r[1].status='unverified',r=>r[1].provider='custom',r=>r[1].commit='old',r=>r[1].profile='aws-s3']) {
+ for(const alteration of [r=>r.pop(),r=>r[1].status='unverified',r=>r[1].scope='none',r=>r[1].provider='custom',r=>r[1].commit='old',r=>r[1].profile='aws-s3']) {
   const input=receipts();alteration(input);assert.throws(()=>verifyReceipts(input,'abc'));
  }
 });
@@ -29,7 +29,12 @@ test('live profiles build the pinned native CLI before synthetic and live checks
   assert.match(live, /workflow_dispatch:\s+inputs:\s+native_readback:[^]+?type: boolean\s+default: false/);
   assert.doesNotMatch(live.split('workflow_dispatch:')[0], /native_readback/);
   assert.match(live, /EXECUTED: \${{ steps.live.outputs.executed }}/);
-  assert.match(live, /const verified=false;/);
+  assert.match(live, /candidate\.status==='verified'/);
+  assert.match(live, /candidate\.scope==='mirror-write-readback-conflict-retry-cleanup'/);
+  assert.match(live, /STOW_CONFORMANCE_RECEIPT: receipts\/\$\{\{ matrix\.provider \}\}\.json/);
+  assert.match(live, /STOW_CONFORMANCE_PYTHON="\$envdir\/bin\/python"/);
+  assert.match(live, /STOW_LIVE_PROFILE: \$\{\{ matrix\.provider \}\}/);
+  assert.doesNotMatch(live, /const verified=(?:false|true);/);
 });
 
 test('scheduled and default manual profiles stay dry; explicit calls retain their inputs', () => {
@@ -65,7 +70,7 @@ test('scheduled and default manual profiles stay dry; explicit calls retain thei
   for (const line of secrets) assert.match(line, /env\.STOW_CONFORMANCE_DRY_RUN == 'false' && secrets\.STOW_LIVE_\w+ \|\| ''/);
   assert.equal(live.match(/STOW_CONFORMANCE_DRY_RUN=\$dry/g).length, 1);
   assert.doesNotMatch(live, /STOW_CONFORMANCE_DRY_RUN:/);
-  assert.match(live, /const verified=false;/);
+  assert.match(live, /status:'unverified'/);
 });
 
 test('browser qualification requires consent before setup, build and credentials', () => {

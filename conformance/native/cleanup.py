@@ -56,35 +56,35 @@ def _head_present(client, bucket: str, key: str) -> bool:
     return _head_object(client, bucket, key) is not None
 
 
-def _list_contains_key(client, bucket: str, key: str) -> bool:
+def _list_keys(client, bucket: str, prefix: str) -> list[str]:
     token = None
     seen_tokens: set[str] = set()
-    found = False
+    keys: list[str] = []
     for _ in range(_MAX_LIST_PAGES):
-        options = {"Bucket": bucket, "Prefix": key, "MaxKeys": 1000}
+        options = {"Bucket": bucket, "Prefix": prefix, "MaxKeys": 1000}
         if token is not None:
             options["ContinuationToken"] = token
         try:
             page = client.list_objects_v2(**options)
         except Exception as error:
-            raise CleanupError(f"prefix LIST verification failed for {bucket}/{key}: {error}") from error
-        if (not isinstance(page, dict) or page.get("Name") != bucket or page.get("Prefix") != key
+            raise CleanupError(f"prefix LIST verification failed for {bucket}/{prefix}: {error}") from error
+        if (not isinstance(page, dict) or page.get("Name") != bucket or page.get("Prefix") != prefix
                 or page.get("ResponseMetadata", {}).get("HTTPStatusCode") != 200):
-            raise CleanupError(f"prefix LIST returned an invalid page for {bucket}/{key}: {page!r}")
+            raise CleanupError(f"prefix LIST returned an invalid page for {bucket}/{prefix}: {page!r}")
         entries = page.get("Contents", [])
         if not isinstance(entries, list) or page.get("KeyCount") != len(entries):
-            raise CleanupError(f"prefix LIST returned invalid Contents for {bucket}/{key}: {page!r}")
+            raise CleanupError(f"prefix LIST returned invalid Contents for {bucket}/{prefix}: {page!r}")
         for entry in entries:
             if not isinstance(entry, dict) or not isinstance(entry.get("Key"), str):
                 raise CleanupError(f"prefix LIST returned an invalid object entry: {entry!r}")
-            if not entry["Key"].startswith(key):
+            if not entry["Key"].startswith(prefix):
                 raise CleanupError("prefix LIST returned an unrelated object")
-            found |= entry["Key"] == key
+            keys.append(entry["Key"])
         truncated = page.get("IsTruncated")
         if not isinstance(truncated, bool):
             raise CleanupError(f"prefix LIST returned invalid IsTruncated: {page!r}")
         if not truncated:
-            return found
+            return keys
         next_token = page.get("NextContinuationToken")
         if not isinstance(next_token, str) or not next_token:
             raise CleanupError("truncated prefix LIST omitted its continuation token")
@@ -93,6 +93,10 @@ def _list_contains_key(client, bucket: str, key: str) -> bool:
         seen_tokens.add(next_token)
         token = next_token
     raise CleanupError(f"prefix LIST exceeded {_MAX_LIST_PAGES} pages")
+
+
+def _list_contains_key(client, bucket: str, key: str) -> bool:
+    return key in _list_keys(client, bucket, key)
 
 
 def _confirm_absence(client, bucket: str, key: str) -> bool:
@@ -108,6 +112,52 @@ def _confirm_absence(client, bucket: str, key: str) -> bool:
     return False
 
 
+def _validate_object(bucket: str, key: str, etag: str) -> None:
+    if not isinstance(bucket, str) or not bucket or not isinstance(key, str) or not key:
+        raise CleanupError("cleanup requires a nonempty bucket and key")
+    if not isinstance(etag, str) or not re.fullmatch(r'"[^"\s,]+"', etag):
+        raise CleanupError("cleanup requires a concrete nonempty ETag; wildcard is not allowed")
+
+
+def _require_live_single_attempt(client) -> None:
+    from urllib.parse import urlsplit
+
+    endpoint = getattr(getattr(client, "meta", None), "endpoint_url", None)
+    parsed = urlsplit(endpoint or "")
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+        raise CleanupError("live cleanup requires an HTTPS endpoint without userinfo")
+    config = getattr(getattr(client, "meta", None), "config", None)
+    retries = getattr(config, "retries", None)
+    if not isinstance(retries, dict) or retries.get("total_max_attempts") != 1:
+        raise CleanupError("live cleanup requires a client configured for exactly one request attempt")
+    if getattr(config, "proxies", None) != {}:
+        raise CleanupError("live cleanup refuses proxy-configured clients")
+
+
+def cleanup_live(client, bucket: str, key: str, etag: str, *, prefix: str) -> None:
+    """Delete one disposable live object conditionally and prove its absence.
+
+    The client must use HTTPS and one request attempt so a conditional DELETE
+    is never retried automatically. The key must belong to the caller-verified
+    disposable prefix. The same fail-closed HEAD/LIST confirmation applies.
+    """
+    _require_live_single_attempt(client)
+    _validate_object(bucket, key, etag)
+    if not isinstance(prefix, str) or not prefix or not key.startswith(prefix):
+        raise CleanupError("live cleanup requires a key inside the verified disposable prefix")
+    _cleanup_object(client, bucket, key, etag)
+
+
+def verify_empty_prefix(client, bucket: str, prefix: str) -> None:
+    """Fail unless a complete, well-formed prefix listing has no objects."""
+    _require_live_single_attempt(client)
+    if not isinstance(bucket, str) or not bucket or not isinstance(prefix, str) or not prefix:
+        raise CleanupError("prefix verification requires a nonempty bucket and prefix")
+    keys = _list_keys(client, bucket, prefix)
+    if keys:
+        raise CleanupError(f"disposable prefix still contains {len(keys)} object(s)")
+
+
 def cleanup(client, bucket: str, key: str, etag: str) -> None:
     """Delete one synthetic object conditionally and prove its absence.
 
@@ -118,11 +168,11 @@ def cleanup(client, bucket: str, key: str, etag: str) -> None:
     turn it into success. This helper never retries DELETE.
     """
     _require_local_single_attempt(client)
-    if not isinstance(bucket, str) or not bucket or not isinstance(key, str) or not key:
-        raise CleanupError("cleanup requires a nonempty bucket and key")
-    if not isinstance(etag, str) or not re.fullmatch(r'"[^"\s,]+"', etag):
-        raise CleanupError("cleanup requires a concrete nonempty ETag; wildcard is not allowed")
+    _validate_object(bucket, key, etag)
+    _cleanup_object(client, bucket, key, etag)
 
+
+def _cleanup_object(client, bucket: str, key: str, etag: str) -> None:
     current = _head_object(client, bucket, key)
     if current is None:
         if _confirm_absence(client, bucket, key):

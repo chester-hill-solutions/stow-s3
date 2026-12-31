@@ -148,14 +148,22 @@ jobs:
           STOW_CONFORMANCE_UPSTREAM: "1"
           STOW_CONFORMANCE_DISPOSABLE: ${{ env.STOW_CONFORMANCE_DRY_RUN == 'false' && '1' || '0' }}
           STOW_CONFORMANCE_PROVIDER: ${{ steps.provider.outputs.provider }}
+          STOW_CONFORMANCE_PROFILE: ${{ matrix.provider }}
+          STOW_CONFORMANCE_RECEIPT: receipts/${{ matrix.provider }}.json
           STOW_CONFORMANCE_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.provider }}
+          STOW_LIVE_PROFILE: ${{ matrix.provider }}
           STOW_ENDPOINT: ${{ env.STOW_CONFORMANCE_DRY_RUN == 'false' && secrets.STOW_LIVE_ENDPOINT || '' }}
           STOW_ACCESS_KEY_ID: ${{ env.STOW_CONFORMANCE_DRY_RUN == 'false' && secrets.STOW_LIVE_ACCESS_KEY_ID || '' }}
           STOW_SECRET_ACCESS_KEY: ${{ env.STOW_CONFORMANCE_DRY_RUN == 'false' && secrets.STOW_LIVE_SECRET_ACCESS_KEY || '' }}
           STOW_SESSION_TOKEN: ${{ env.STOW_CONFORMANCE_DRY_RUN == 'false' && secrets.STOW_LIVE_SESSION_TOKEN || '' }}
           STOW_LIVE_BUCKET: ${{ vars.STOW_LIVE_BUCKET }}
           STOW_LIVE_BUCKET_PREFIX: ${{ vars.STOW_LIVE_BUCKET_PREFIX }}
-        run: ./conformance/live-provider.sh test
+        run: |
+          envdir=$(mktemp -d)
+          trap 'rm -rf "$envdir"' EXIT
+          uv venv --no-config --no-python-downloads --python 3.12 "$envdir"
+          uv pip install --no-config --python "$envdir/bin/python" --require-hashes --only-binary :all: -r conformance/native/parity-requirements.txt
+          STOW_CONFORMANCE_PYTHON="$envdir/bin/python" ./conformance/live-provider.sh test
 
       - name: Report provider status
         if: always()
@@ -170,7 +178,7 @@ jobs:
           elif [[ "$REASON" == "dry-run" ]]; then
             printf 'Dry run for %s: no provider evidence (%s).\n' "$PROVIDER" "$TEST_OUTCOME"
           elif [[ "$TEST_OUTCOME" == "success" ]]; then
-            printf 'Disposable single-object mirror completed for %s.\n' "$PROVIDER"
+            printf 'Disposable live qualification verified for %s.\n' "$PROVIDER"
           else
             printf 'Live provider %s did not complete: %s.\n' "$PROVIDER" "${TEST_OUTCOME:-not-run}"
           fi
@@ -186,10 +194,26 @@ jobs:
         run: |
           mkdir -p receipts
           node - <<'JS'
-          const {writeFileSync}=require('node:fs');
+          const {existsSync,readFileSync,writeFileSync}=require('node:fs');
           const e=process.env;
-          const verified=false; // No qualified native provider writer.
-          writeFileSync(`receipts/${e.PROFILE}.json`,JSON.stringify({profile:e.PROFILE,provider:e.PROVIDER,status:verified?'verified':'unverified',scope:verified?e.EXECUTED:'none',commit:e.GITHUB_SHA,run:e.GITHUB_RUN_ID,attempt:e.GITHUB_RUN_ATTEMPT}));
+          const path=`receipts/${e.PROFILE}.json`;
+          let receipt=null;
+          if(e.TEST_OUTCOME==='success' && existsSync(path)) {
+            try {
+              const candidate=JSON.parse(readFileSync(path,'utf8'));
+              if(candidate.profile===e.PROFILE && candidate.provider===e.PROVIDER &&
+                 candidate.status==='verified' && candidate.scope===e.EXECUTED &&
+                 candidate.scope==='mirror-write-readback-conflict-retry-cleanup' &&
+                 candidate.commit===e.GITHUB_SHA && candidate.run===e.GITHUB_RUN_ID &&
+                 candidate.attempt===e.GITHUB_RUN_ATTEMPT) {
+                receipt=candidate;
+              }
+            } catch {}
+          }
+          if(!receipt) {
+            receipt={profile:e.PROFILE,provider:e.PROVIDER,status:'unverified',scope:'none',commit:e.GITHUB_SHA,run:e.GITHUB_RUN_ID,attempt:e.GITHUB_RUN_ATTEMPT};
+          }
+          writeFileSync(path,JSON.stringify(receipt));
           JS
       - name: Upload provider receipt
         if: always()

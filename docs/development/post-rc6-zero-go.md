@@ -900,8 +900,11 @@ After a lost reply, both views must confirm absence; losing the request
 before deletion leaves the object present and fails. The native loopback
 origin refuses conditional DELETE. A separate synthetic HTTP fixture covers
 success, refusal, loss, stale listings and malformed pagination. No live
-credentials, configuration or provider are needed. These tests give no
-authority to enable live writes or replace the existing provider gate.
+credentials, configuration or provider are needed. These loopback controls
+give no authority to enable live writes or replace the provider gate. Live
+qualification now runs only through the explicitly consented native driver in
+the [live-provider matrix](../../conformance/CONFORMANCE.md#live-provider-matrix);
+an unconfigured or uncleared provider remains unverified.
 
 ### Retired root benchmark
 

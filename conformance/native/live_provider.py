@@ -16,7 +16,7 @@ MIXED = "cloudflare-r2-custom"
 MISMATCH = "endpoint-does-not-match-profile"
 MISSING = "missing-configuration"
 DISPOSABLE = "STOW_CONFORMANCE_DISPOSABLE=1 is required"
-DISABLED = "live provider writes are disabled"
+EXECUTED = "mirror-write-readback-conflict-retry-cleanup"
 
 
 def check():
@@ -24,6 +24,14 @@ def check():
         root = Path(directory)
         for tool in ("/bin/bash", "/usr/bin/tr", "/usr/bin/awk"):
             (root / Path(tool).name).symlink_to(tool)
+        python = root / "python3"
+        python.write_text("""#!/bin/sh
+[ "$1" = "-EsB" ] || { echo bad-driver-flags >&2; exit 2; }
+case "$2" in */conformance/native/live_provider_driver.py) ;; *) echo bad-driver-path >&2; exit 2;; esac
+if [ "${STUB_DRIVER:-ok}" = fail ]; then echo "runner failure" >&2; exit 1; fi
+exit 0
+""")
+        python.chmod(0o700)
         output = root / "output"
         seen = set()
 
@@ -35,7 +43,8 @@ def check():
             isolated = dict(env, PATH=directory, GITHUB_OUTPUT=str(output))
             proc = subprocess.run([SCRIPT, command], cwd=SCRIPT.parent, timeout=10,
                                   capture_output=True, text=True, env=isolated)
-            if (proc.returncode != int(bool(error)) or proc.stdout != lines or output.read_text() != (lines if command == "resolve" else "")
+            expected_output = lines if command == "resolve" or lines.startswith("executed=") else ""
+            if (proc.returncode != int(bool(error)) or proc.stdout != lines or output.read_text() != expected_output
                     or error not in proc.stderr
                     or (not error and proc.stderr) or "executed=" in proc.stderr
                     or CONFIG["STOW_ACCESS_KEY_ID"] in proc.stderr or CONFIG["STOW_SECRET_ACCESS_KEY"] in proc.stderr):
@@ -82,11 +91,17 @@ def check():
         run("test", explicit, error=DISPOSABLE)
 
         consent = dict(STOW_CONFORMANCE_PROVIDER="custom", STOW_CONFORMANCE_DISPOSABLE="1")
-        run("test", consent, error=DISABLED)
-        run("test", dict(derived, STOW_CONFORMANCE_DISPOSABLE="1"), error=DISABLED)
-        run("test", dict(explicit, STOW_CONFORMANCE_DISPOSABLE="1", **NATIVE), error=DISABLED)
+        run("test", consent, error="missing: STOW_ENDPOINT,STOW_ACCESS_KEY_ID,STOW_SECRET_ACCESS_KEY,STOW_LIVE_BUCKET,STOW_LIVE_BUCKET_PREFIX")
+        success = f"executed={EXECUTED}\n"
+        run("test", dict(derived, STOW_CONFORMANCE_DISPOSABLE="1", STUB_DRIVER="ok"), success)
+        run("test", dict(explicit, STOW_CONFORMANCE_DISPOSABLE="1", **NATIVE, STUB_DRIVER="ok"), success)
         run("test", dict(consent, STOW_ENDPOINT=R2, **NATIVE), error="matching endpoint")
         run("test", dict(STOW_CONFORMANCE_DRY_RUN="1"), "Dry run only; no provider access or evidence.\n")
+        custom_ready = dict(CONFIG, STOW_ENDPOINT=CUSTOM, STOW_LIVE_PROFILE="custom",
+                            STOW_CONFORMANCE_PROVIDER="custom", STOW_CONFORMANCE_DISPOSABLE="1")
+        run("test", dict(custom_ready, STUB_DRIVER="ok"), success)
+        run("test", dict(custom_ready, STUB_DRIVER="fail"), error="runner failure")
+        run("test", dict(custom_ready, STOW_CONFORMANCE_PYTHON="missing-python"), error="requires missing-python")
         return len(seen)
 
 
