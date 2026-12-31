@@ -6,7 +6,7 @@ The [planning index](planning-index.md) records document dispositions, not anoth
 Older plans retain design rationale, anchors and dated receipts; their checklists,
 assignments and “next” instructions no longer schedule work.
 
-**M59–M63 are on the Blood branch. M64 reproduced the shipment blocker. M65 carries the HTTP 507 patch in standard application builds. M58 remains parked. Blood remains pinned to 0.0.26. W21 remains open.**
+**M59–M63 are on the Blood branch. M64 reproduced the shipment blocker. M65 carries the HTTP 507 patch in standard application builds. Candidate 0.5.0-rc.7 at `df53ef24` has a successful four-platform rehearsal and local safety evidence; provider evidence remains missing and the W20 hold remains. M58 remains parked. Blood remains pinned to 0.0.26. W21 remains open.**
 Follow the [post-RC6 actions](#post-rc6-actions) on `post-rc6/zero-go`.
 They set the order for this branch. The earlier RC5 repair assignments and
 Y8 measurements below are historical context. W21 remains the adoption track.
@@ -373,7 +373,7 @@ only backlog; the milestones below decompose those IDs without a second queue.
 | W17 | Run an early Workers shared-core/execution/persistence spike with synthetic data. Select a minimal adapter topology and supported operations; reject unsupported native assumptions before building a deployment promise. | W01; existing WASM/browser mechanisms | S4-4 |
 | W18 | Qualify protected native, Railway and Workers profiles separately. Prove warm denial, outage/freshness, key/policy expiry/rotation, restart/redeploy, persistence and resource bounds. Initial edge profile is read-only; write propagation needs separate qualified behavior. | W04, W07, W16; W17 for Workers; W08/W11 only if advertised | S4-4 |
 | W19 | [M63](#m63-exercise-portable-requests-from-both-clients) verified local TypeScript and Python checkpoint requests on two hosts. [M56](#m56-use-offline-collections-in-pantry) verified receipt recovery and offline shopping in Pantry. **Partial; published-binary direct Luna profile qualified, 2026-11-14.** [Receipt and method](../history/implementation/2026-11-14-interrupted-cross-host.md) prove a model-written progress save, an actual midturn interruption with post-interrupt status, confirmed owner/bridge shutdown, explicit save-receipt recovery, checkpoint export and sender deletion, then fresh-context continuation on a separate native Linux cloud host. Both macOS ARM64 and Linux amd64 use verified public v0.4.1 binaries; no local QEMU substitute. This direct `gpt-6-luna`/medium official-SDK profile does not qualify Aboiteau, other callers, OS isolation or protected tenancy. Earlier OpenCode/Free Router outcomes remain unchanged. | Existing baseline; explicit model/host profile | S3-1–S3-3, S4-1 |
-| W20 | **Stable: v0.4.4. Blood: [RC6 on hold](#m64-rehearse-installation-and-recovery). A successor must include the M59 deletion fix, a supported HTTP 507 fix and fresh four-platform qualification.** [M44](#m44-carry-the-http-507-correction-locally) passed on two hosts as a separate local build. [M45](#m45-qualify-blood-0028-separately) deferred 0.0.28. [M46](#m46-measure-mcp-preview-body-opens-independently-of-descriptor-numbers) resolved the preview test failure. [M47](#m47-qualify-tls-client-and-server-migration) verified loopback compatibility only and retained 0.0.26. The [release notes](../releases/v0.4.4.md) document the adapter fixes. The [release record](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4) provides four native archives and checksums. npm serves **0.4.4** with [anonymous verification](npm-publishing.md#published-044) of all five packages. Python is source-only. Automated npm and PyPI publication remain disabled. Fresh AWS, R2 and custom provider qualification and registry trust are separate work. Preserve legacy-format diagnostics, reproducible artifacts and scoped provider exceptions. | Applicable feature evidence, W16, required Linux/provider checks | S2-1–S2-5 |
+| W20 | **Stable: v0.4.4. Blood: [RC6 on hold](#m64-rehearse-installation-and-recovery); [0.5.0-rc.7 candidate qualified with hold retained](#candidate-0500-rc7-successor-qualification).** [M44](#m44-carry-the-http-507-correction-locally) passed on two hosts as a separate local build. [M45](#m45-qualify-blood-0028-separately) deferred 0.0.28. [M46](#m46-measure-mcp-preview-body-opens-independently-of-descriptor-numbers) resolved the preview test failure. [M47](#m47-qualify-tls-client-and-server-migration) verified loopback compatibility only and retained 0.0.26. The [release notes](../releases/v0.4.4.md) document the adapter fixes. The [release record](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4) provides four native archives and checksums. npm serves **0.4.4** with [anonymous verification](npm-publishing.md#published-044) of all five packages. Python is source-only. Automated npm and PyPI publication remain disabled. Fresh AWS, R2 and custom provider qualification and registry trust are separate work. Preserve legacy-format diagnostics, reproducible artifacts and scoped provider exceptions. | Applicable feature evidence, W16, required Linux/provider checks | S2-1–S2-5 |
 | W21 | **Application consumer pilot remaining; direct caller acceptance qualified.** The [interrupted direct Luna host](../history/implementation/2026-11-14-interrupted-cross-host.md) closes the bounded alternate caller profile, not Aboiteau application adoption. Reuse Aboiteau B2 native-amd64 and C2 R2 receipts; its current Dockerfile/source patch and smoke digest do not select the current published native artifact (v0.4.4). Next qualify an explicit public-artifact pin in the actual consumer/controller before claiming its newer-version acceptance. Preserve failed QEMU runs. cococlips/pg_backup remain source-fit S3 transfer candidates after demonstrated access/ownership. No new Stow runner/client SDK. | W06; supported artifact/profile | S4-1 |
 | W22 | Run independent repeat-use study and decide deepen/narrow/rework. Two teams each complete at least three genuine save/reopen/review events over two weeks and retain use; measure setup/recovery effort, correctness and costs against actual alternatives. Research/outreach requires its own actual evidence/authorization. | Usable supported workflow; W19/W21 evidence | S4-2, S4-3 |
 | W23 | **Released v0.4.0 native profile.** Opt-in live workspace overview, bounded complete direct-child observations, regular-file resources, shared read leases and exclusive registered-removal guard. [Contract](../contracts/workspace-resources-contract.md) and [dated qualification](../reviews/2026-11-11-workspace-resources.md). Maintain platform regressions; host/second-host/protected claims remain separate. | Existing workspace/MCP baseline; W04 for protected claims | Workspace access extension, 2026-11-11 |
@@ -1936,6 +1936,84 @@ also leaves the regenerated `docs/api` pages stale. Fresh four-platform
 archive qualification, installed consumers, migration/rollback and
 supported-provider evidence remain outstanding. No release, tag,
 publication, hosted run, live write or performance measurement followed.
+
+#### Candidate 0.5.0-rc.7: successor qualification
+
+**Candidate:** commit `df53ef240b7014a9288519dc94536ed46b722da9`, tree
+`c600d790f3ec8dde236f2ff5dda43650375f5fce`, on
+`post-rc6/zero-go`. Blood remains pinned to 0.0.26. This is a non-`v`
+GitHub-only prerelease candidate, not a stable release, tag, publication or
+lift of the W20/website holds.
+
+Scope includes M59 versioned batch refusal and M65 carried HTTP 507 mappings,
+plus the post-RC6 protocol cleanup, generated-output verifier and retired Go
+site-claim cleanup. No Stow app wiring or publication change was made.
+
+**Release rehearsal.** [Release run 53041445297](https://github.com/chester-hill-solutions/stow-s3/actions/runs/53041445297)
+was dispatched on `df53ef24` with version `0.5.0-rc.7`; the plan resolved
+`publish_packages=false` and skipped live-provider publication gates.
+All jobs succeeded: Verify release, four Build jobs, four Packed consumers
+jobs and Release rehearsal.
+
+- Verify release passed `make check-generated`, `make test-all` (303 Blood
+  tests, 170 Python tests, 559 Node tests, 230 script tests, ABI `--built 14`,
+  28 provider shell cases) and `make standards` (version, site claims,
+  install claims, generated output, API reference 12 pages, 457 documentation
+  links, ADR index, file size and lint gates), then packed the npm tarball.
+- Each Packed consumers job passed the extracted archive checks, migration
+  and rollback against the checksum-pinned v0.4.4 and 0.5.0-rc.4 readers,
+  installed npm/wheel/MCP consumers and `check-native-parity.sh --shipment`:
+  30 archive selectors on Linux x64/arm64; 29 plus the approved
+  `TestBloodMigrationRefusesInvalidFilenames` Darwin filename waiver on
+  Darwin x64/arm64; four signed M59 batch-deletion paths (memory, filesystem,
+  workspace, mirror) and two stock-boto3 empty-PUT 507 paths (plain,
+  workspace) per executable (8/8 typed 507 results).
+- Local qualification on the exact extracted archives: `--qualify` passed
+  all 15 safety groups with real five-minute reader expiry on darwin-arm64,
+  darwin-amd64 (Rosetta) and Linux x86_64 (testbox). Linux arm64 was not
+  executed for the local safety stage; its archive/shipment and consumer gates
+  passed in the hosted run. Local checkout startup controls passed all six
+  plain/TLS/workspace stdout/descriptor modes; local M59 and empty-PUT probes
+  passed both listeners.
+
+**Artifact digests.** GitHub artifact ZIP digests and file digests from run
+53041445297:
+
+| Target | Archive SHA-256 | Extracted binary SHA-256 | Wheel SHA-256 |
+| --- | --- | --- | --- |
+| darwin-amd64 | `a1bc0c15493b62e89fc4c2357d258f04ebe93d4d13cfb02ae1adb1c78b4c7596` | `dd4b209754c4f212495309f5840dbb29c79712b2ede47a31a0456d43d3b2de11` | `3b1f0f89b19b421f0e1fefe3c4577496d52d4981c5d2ef134bbc3c4756a8f764` |
+| darwin-arm64 | `584b5a716ba3b5b53eacfb28011c292072bbcb4b2f9e1ab0e95f52749899cfe6` | `bd4ecf800607b010152caf0578183880117fc024dde9be9b241e447d2c5db373` | `f187f2b605a9d608d3e3c5a451a802c54c3292a519e9c77fbb89941fd6dfaa58` |
+| linux-amd64 | `41f5778ffaab7d1b4a1e8ed4184ef8592cde4cbf0b6160a4f6da2526322b4c6b` | `019d03ff80848a2790d9948a9877d85e2895841e694b93f26b37c4e6c868d0cb` | `f49316bcd2b1e96d99c7b4dc25c840cf83799cc496d6dd4321a041b7ee72183b` |
+| linux-arm64 | `ea1a7c4da86dbb422cde3079d2db94cf0369b88985d72c90371715ac84cd0737` | `46a00e82933e2bbdffb2c1f8ca0e009b325315d3eb3eac03dab011cb1349361d` | `c8cb3dd2787deddf3a097be8def07fe202d51376b1e8ef4b3cab3fe0685b4f1b` |
+
+npm tarball: `chester-hill-solutions-stow-s3-0.5.0-rc.7.tgz`, SHA-256
+`04de64fddfd279c0f99a73bac6dbde1cb7c483ddc8c8b615f00ca439e1d65ae7`.
+GitHub artifact ZIP digests: npm-package `sha256:11ac82150c6961abbe66c9fdfa5d5ab846dedc3a63204e417c8c7a02d2807233`;
+stow targets `sha256:dfa6b73f17eb864d55493dd78393fd6c40e916be9f4bb01b6c28a11e6af97aff`
+(darwin-amd64), `sha256:6c3fcb0f032cc0a7b15d1ba2fbcdb9d8d4588f11cf316d0fe603419faa015a3a`
+(darwin-arm64), `sha256:3c2cee74dfbf97c0ada76aa4cae1d4d9279736fbc0e964e573793ab5014c1503`
+(linux-amd64), `sha256:194cfed6fcf0c62b1cc4ef0834ced6f9b1fa80f57969a2ee618d9cbf0ceeeaaa`
+(linux-arm64); wheels `sha256:271ea36de2e35fd8dc74a93198cf13ba32f52c73b92f4d27fe02234b30bd1134`,
+`sha256:0d377724fdc5eacc944c14fb94b065c69d3b690c31b6eeedb9c4eb067672151a`,
+`sha256:75d55afad88835396a238b7f085e7ca7766b5daaec879870c3c31b67eaca6c5c`,
+`sha256:aefd105a510ae3d1f01874f055323688351dc99230393f7faa47357c66a6ed36`
+respectively.
+
+**Provider evidence: missing configuration.** [Live run 53041861889](https://github.com/chester-hill-solutions/stow-s3/actions/runs/53041861889)
+on `df53ef24` ran all three profiles (aws-s3, cloudflare-r2, custom);
+each resolved `active=false provider=none reason=missing-configuration`.
+Its receipts are explicitly `status=unverified, scope=none`. Local
+`STOW_*/S3_*/AWS_*` provider variables are absent, GitHub environment
+secret/variable listings for the three profiles are empty, and
+`conformance/live-provider.sh test` fails closed with
+"live provider writes are disabled pending native ownership and cleanup
+qualification" even with a synthetic endpoint. No provider result is claimed;
+an explicit release-owner exception or configured provider ownership is needed.
+
+**Residual decisions.** Keep W20 promotion on hold until the release owner
+decides provider evidence/exception and any promotion; any later GitHub-only
+RC needs the separate non-`v` tag and approval. Website hold, npm/PyPI
+publication disablement, stable v0.4.4 and parked M58 remain unchanged.
 
 #### Independent decisions
 
