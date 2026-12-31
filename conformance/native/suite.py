@@ -105,6 +105,8 @@ def main():
         probe("startup.py", candidate)
     if gate == "conformance":
         from delete_batch import check_delete_batch
+        from checkpoint_selection import check_selection
+        check_selection(candidate)
         from lifecycle import check_processes
         from protocol_edges import check_edges
         with tempfile.TemporaryDirectory() as directory:

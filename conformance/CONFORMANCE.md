@@ -146,3 +146,46 @@ records bounded upload/download costs; the opt-in cost tests skip in ordinary CI
 This coverage does not qualify a live S3 provider, physical second host, portable
 unfinished multipart state, signed-link expiry or large-media capacity. Remaining work stays in the
 [canonical plan](../docs/development/storage-foundation-plan.md).
+
+## Workspace checkpoint selection (native development contract)
+
+`native/checkpoint_selection.py` exercises the executable on synthetic local
+workspaces. Use `workspace checkpoint --id ID --registry-dir DIR --preview`
+with optional `--portable` and repeated `--exclude PATH`. The separate
+`workspace preview --archive FILE` inspects an existing archive.
+
+- Pass each path as one argument. The native parser accepts up to 64 distinct
+  roots, 1,024 UTF-8 bytes each and 8,192 in total. Use literal, case-sensitive
+  workspace-relative components separated by `/`. No glob expansion, Git
+  ignore rules, case folding or Unicode normalization. Reject absolute paths,
+  leading `-`, empty or dot components, surrounding component whitespace,
+  trailing dots, ASCII controls, backslashes, colons, `.git` and root `.stow`.
+  `build` prunes `build` and descendants before descent, leaving `builder`.
+  Remaining symlinks fail the scan. Sensitive defaults and private paths
+  still apply. `--include-sensitive` cannot override an explicit exclusion.
+- V1 (`files`) includes regular files only. V2 (`portable`) also captures
+  logical objects, metadata, extra buckets and relative working directory.
+  Primary keys follow the same literal selection even in escaped storage.
+  Other buckets remain independent. Empty directories have no entries;
+  portable restore creates the working directory if needed, so portable
+  capture and preview refuse exclusions covering it. V1 restores at root.
+- Preview holds the capture locks and measures inputs under capture admission.
+  Lock files may appear. No staging area, receipt or checkpoint is reserved.
+  Use the bare `--preview` switch, without `--request-key` or `--resolve`.
+  A subsequent capture scans again. Preview grants no capacity or identity.
+- JSON reports `version`, `profile`, `exclude` (requested roots), `excluded`
+  (pruned roots, sensitive paths and omitted logical keys), `files`, `objects`,
+  `buckets`, `omissions` and full counts. Private trees are skipped wholesale.
+  Names are visible; treat the output as private. No contents, metadata values,
+  credentials, provenance or absolute workspace root are printed. Each inventory
+  list stops at 128 rows or 12 KiB. Check `truncated` before relying on lists.
+  The whole response including newline is capped at 64 KiB; overflow fails.
+  `max_files` counts files plus separate payloads (`payload_count`); `bytes`
+  counts their combined sizes once. `max_bytes`, `max_files` and workspace
+  and registry retention limits use zero for no explicit cap.
+- For capture and resolution pass the same options, positive `--timeout` and
+  `--request-key`; add `--resolve` for lookup only. Order of exclusions does
+  not matter. The sorted `exclude` array enters the options digest only when
+  nonempty. A changed set conflicts even for unmatched or redundant roots.
+  Existing requests verify retained data without scanning current inputs.
+  MCP continues to use its existing portable profile without selection flags.
