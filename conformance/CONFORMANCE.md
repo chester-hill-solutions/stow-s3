@@ -189,3 +189,28 @@ with optional `--portable` and repeated `--exclude PATH`. The separate
   nonempty. A changed set conflicts even for unmatched or redundant roots.
   Existing requests verify retained data without scanning current inputs.
   MCP continues to use its existing portable profile without selection flags.
+
+### Client checkpoint controls
+
+The existing `checkpointWorkspace` and `checkpoint_workspace` calls accept
+`portable`, `preview`, `exclude`, `resolve`, `timeout` and `requestKey`
+(Python: `request_key`). Pass an array or Python sequence of literal strings;
+each item becomes one `--exclude` argument. The default unkeyed call still
+returns `checkpoint_id`. Preview returns the native report directly.
+
+For a keyed call supply a nonempty, unpadded key and a positive CLI duration
+such as `10s` or `1m250ms`. This is a native checkpoint deadline, not a client
+process timer. Inspect `result.outcome` before using `result.checkpoint.id`.
+A lost reply does not establish whether the checkpoint committed. Neither
+client retries. Explicitly set `resolve: true` (Python: `resolve=True`) with
+the same key and capture options. A missing receipt returns `not_found`.
+Nonzero status, including conflict or cancellation, remains an exception.
+Avoid logging arguments: the executable receives the key on its command line.
+
+With the TypeScript package built, its dependencies installed without a
+bundled platform binary, and Python using the native conformance environment,
+run `python -EsB conformance/native/client_checkpoints.py bin/stow-s3`.
+It uses the source Python package and compiled Node entry points. Both run
+against disposable roots. A shim drops one successful reply and counts calls.
+The receiver adopts only after the sender tree and registry are deleted.
+The scenario also checks stale workspace edits and save receipts after restart.
