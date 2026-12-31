@@ -6,7 +6,7 @@ The [planning index](planning-index.md) records document dispositions, not anoth
 Older plans retain design rationale, anchors and dated receipts; their checklists,
 assignments and “next” instructions no longer schedule work.
 
-**M59–M63 are on the Blood branch. M64 reproduced the shipment blocker. M58 remains parked. Blood remains pinned to 0.0.26. W21 remains open.**
+**M59–M63 are on the Blood branch. M64 reproduced the shipment blocker. M65 carries the HTTP 507 patch in standard application builds. M58 remains parked. Blood remains pinned to 0.0.26. W21 remains open.**
 Follow the [post-RC6 actions](#post-rc6-actions) on `post-rc6/zero-go`.
 They set the order for this branch. The earlier RC5 repair assignments and
 Y8 measurements below are historical context. W21 remains the adoption track.
@@ -15,8 +15,10 @@ Y8 measurements below are historical context. W21 remains the adoption track.
 a GitHub-only prerelease. Keep RC6 frozen at `fe9af036`. The
 [release decision](https://github.com/chester-hill-solutions/stow-s3/issues/239#issuecomment-8205341147)
 requires a supported Blood HTTP 507 fix and fresh artifact qualification.
-Any successor must also include the [versioned batch delete fix](#m59-refuse-unsupported-versioned-deletes)
-and pass the signed deletion checks against the candidate binaries.
+M65 carries the pinned HTTP 507 patch in ordinary application builds; a
+successor must use that build, pass the unchanged stock boto3 probe, include
+the [versioned batch delete fix](#m59-refuse-unsupported-versioned-deletes), and pass the signed deletion
+checks against the candidate binaries.
 Use `fe9af036` as the final Go compatibility snapshot. End public Go
 embedding on this branch. No consumer migration, replacement SDK or new
 release is required to retire Go here. Preserve existing releases and
@@ -433,6 +435,7 @@ Performance and release qualification remain separate.
 | M62 | Workspace capture · W04/W05 | **Verified locally.** [Preview and exclude checkpoint inputs](#m62-preview-and-exclude-checkpoint-inputs) under the capture rules. |
 | M63 | Client coverage · W04/W19 | **Verified locally.** [Exercise portable requests from both clients](#m63-exercise-portable-requests-from-both-clients) including resolution after lost output. |
 | M64 | Release readiness · W16/W20 | **Local rehearsal complete. Shipment blocked.** [Rehearse installation and recovery](#m64-rehearse-installation-and-recovery) with verified historical readers and local builds. |
+| M65 | Release build · W16/W20 | **Verified locally.** [Carry the HTTP 507 patch in standard app builds](#m65-carry-the-http-507-patch-in-standard-app-builds) and retire the opt-in executable. |
 
 The engineering manager accepts each milestone against the exact commit and
 records the test inputs, expected and actual outcomes, failures and reviewer.
@@ -1879,6 +1882,60 @@ the Git index needed for install claims (`@blob:m64-chief-release`).
 freeze and Blood 0.0.26 pin. The two local archives do not qualify
 any future release. No publication, hosted run, live write or performance
 measurement followed this rehearsal.
+
+#### M65: carry the HTTP 507 patch in standard app builds
+
+**Decision.** After reviewing Blood and botocore updates, no upstream
+correction had landed. Carry the pinned two-mapping patch in ordinary
+Stow builds instead of waiting for one. Keep Blood 0.0.26, the locked
+dependency graph and the frozen RC6 archives. Retire M44's opt-in-only
+`build-local-http507` target and synthetic executable identity.
+
+**Implementation.** At `a5944f75` (tree
+`f32a9ddda15678ddf7ed880d07de7a383536c670`), `scripts/http507.py`
+stages a private copy of the working Blood tree, copies the six locked
+packages from the package cache, checks preimage, postimage and final
+package digests, applies `scripts/http507.patch`, and makes the private
+workspace local for Blood 0.0.26. Upstream package tests and test
+dependencies are removed only from that staged workspace. Compiler output
+is published atomically only after a successful run; failed builds leave
+existing outputs untouched. Missing cache, drifted inputs, already-fixed
+packages and unexpected outputs fail closed. Compiler home, cache and
+temporary files are private; compiler settings pass through. Core-only
+C ABI and WASM targets stay direct.
+
+The standard Makefile application, check, lint, test and cdylib targets,
+the command-surface, API-reference and site-claim gates, and the native
+startup and race builds use the helper. `make check-http507` runs the
+seven helper tests from `standards`. Stock boto3 still sends automatic
+`Expect: 100-continue` without retries or header changes. See the
+[carried patch guide](../../docs/development/blood-http507.md).
+
+**Verified locally.** On macOS arm64 and Linux x86_64 with Blood 0.0.26
+and the pinned cache, standard builds ran the helper in a Go-free
+environment. The stock boto3/botocore 1.45.8 probe passed both `plain`
+and `workspace` listeners: automatic Expect, one empty PUT, typed
+`507 InsufficientStorage`, absent refused key and immediate
+same-client replacement/readback. The seven helper tests passed on both
+hosts. macOS passed `make blood-check`, `make blood-lint`,
+`make blood-test` (303/303), `make blood-build-cdylib`,
+`make test-conformance`, `make check-doc-commands`, the API-reference
+build, the startup fault matrix and the carried build probe. Linux passed
+the exported-tree build, one-listener-pair probe, helper controls,
+`make test`, `make test-conformance` and the standalone startup fault
+matrix; the combined Linux run reached its 750s runner limit during
+startup after test and conformance passed. Linux ThreadSanitizer passed
+303/303 tests with instrumented read/write verification and six safety
+variants (`@blob:m65-linux-tsan`). See `@blob:m65-mac`,
+`@blob:m65-mac-conformance`, `@blob:m65-linux-full` and
+`@blob:m65-linux-startup`.
+
+**Limits.** Local builds still report `0.5.0-rc.6`; a successor candidate
+still needs its own version and release notes. The frozen website hold
+also leaves the regenerated `docs/api` pages stale. Fresh four-platform
+archive qualification, installed consumers, migration/rollback and
+supported-provider evidence remain outstanding. No release, tag,
+publication, hosted run, live write or performance measurement followed.
 
 #### Independent decisions
 
