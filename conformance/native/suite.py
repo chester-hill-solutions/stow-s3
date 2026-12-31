@@ -112,7 +112,7 @@ def main():
         check_processes(candidate)
         probe("lifecycle.py")
         for binary in (candidate, ROOT / "bin/stow-blood-plain"):
-            check_delete_batch(binary)
+            check_delete_batch(binary, candidate)
             probe("protocol.py", binary)
         for script in ("registry.py", "workspace.py", "checks.py", "offline.py"):
             probe(script, candidate)

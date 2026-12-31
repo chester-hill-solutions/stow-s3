@@ -102,7 +102,7 @@ def positive(client, bucket):
             client.get_object(Bucket=bucket, Key=key)
 
 
-def mirror(binary, root):
+def mirror(binary, root, warmer):
     calls = []
     warm = [("GET", f"/{BUCKET}/{key}") for key in KEYS]
 
@@ -115,7 +115,8 @@ def mirror(binary, root):
         seed(upstream, BUCKET)
         with loopback_proxy(origin["endpoint"], permit) as (endpoint, _, _):
             pair = dict(origin, endpoint=endpoint)
-            with local_pair(binary, pair, root) as client:
+            # Only the ordinary executable has an outbound client.
+            with local_pair(warmer, pair, root) as client:
                 verify(client, BUCKET)
             require(calls == warm, f"unexpected warm requests: {calls}")
             # Cover both a local revision and a cache-only entry in the same batch.
@@ -143,12 +144,12 @@ def mirror(binary, root):
             verify(upstream, BUCKET)
 
 
-def check_delete_batch(binary):
+def check_delete_batch(binary, warmer):
     for backend in ("memory", "filesystem", "workspace", "mirror"):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
             if backend == "mirror":
-                mirror(binary, base)
+                mirror(binary, base, warmer)
             else:
                 ordinary(binary, base, backend)
         print("PASS signed batch deletion", binary.name, backend, flush=True)
