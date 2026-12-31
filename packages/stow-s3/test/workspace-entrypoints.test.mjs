@@ -101,7 +101,7 @@ test("invalid checkpoint options cannot start an unkeyed capture", async () => {
     { resolve: true }, { timeout: "1s" }, { requestKey: "key" }, { ...keyed, preview: true },
     { preview: true, resolve: true }, { includeSensitive: "false" }, { portable: 1 }, { resolve: 0 }, { preview: null },
     ...["", " ", " key", "key ", "a\0b", "\ud800", "é".repeat(129), null, 1].map(requestKey => ({ ...keyed, requestKey })),
-    ...["", "2", "0s", "-1s", ".1ns", "2s junk", "9223372036854775808ns", 1].map(timeout => ({ ...keyed, timeout })),
+    ...["", " ", "-1s", " --resolve", "1s\0", "\ud800", null, 1].map(timeout => ({ ...keyed, timeout })),
     ...["build", null, {}, new Set(["x"]), [1], [""], ["a", "a"], ["x\0y"], ["\ud800"], Array(65).fill("a")].map(exclude => ({ exclude })),
   ]) {
     await assert.rejects(root.checkpointWorkspace({ id: "ws", ...options }), TypeError);

@@ -277,33 +277,6 @@ export function applyWorkspaceDelta(options: WorkspaceApplyOptions): Promise<Wor
   return runWorkspaceCommand(args);
 }
 
-const durationUnits = new Map([
-  ["h", 3_600_000_000_000], ["m", 60_000_000_000], ["s", 1_000_000_000],
-  ["ms", 1_000_000], ["us", 1000], ["µs", 1000], ["μs", 1000], ["ns", 1],
-]);
-
-// Match native truncation per component, including sub-nanosecond fractions.
-function positiveDuration(value: unknown): boolean {
-  if (typeof value !== "string") return false;
-  const text = value.trim();
-  const part = /([0-9]+(?:\.[0-9]*)?|\.[0-9]+)(ns|[uµμ]s|ms|s|m|h)/y;
-  part.lastIndex = text.startsWith("+") ? 1 : 0;
-  let total = 0n;
-  while (part.lastIndex < text.length) {
-    const match = part.exec(text);
-    if (!match) return false;
-    const factor = durationUnits.get(match[2] ?? "");
-    if (!factor) return false;
-    const [whole, fraction = ""] = (match[1] ?? "").split(".");
-    let sub = 0;
-    for (let i = fraction.length - 1; i >= 0; i--) {
-      sub = Math.floor(((fraction.charCodeAt(i) - 48) * factor + sub) / 10);
-    }
-    total += BigInt(whole || "0") * BigInt(factor) + BigInt(sub);
-  }
-  return total > 0n && total <= 9223372036854775807n;
-}
-
 // Node replaces lone UTF-16 surrogates in argv, which could alias a different request or path.
 function validArgument(value: string): boolean {
   return !value.includes("\0") && Buffer.from(value).toString() === value;
@@ -335,8 +308,12 @@ function appendRequest(args: string[], { requestKey, timeout, resolve, preview }
       !validArgument(requestKey) || Buffer.byteLength(requestKey) > 256) {
     throw new TypeError("invalid checkpoint requestKey");
   }
-  if (timeout === undefined || !positiveDuration(timeout)) throw new TypeError("expected a positive CLI timeout");
-  args.push(`--request-key=${requestKey}`, "--timeout", timeout.trim());
+  // Native validation owns duration syntax, precision and overflow.
+  const duration = typeof timeout === "string" ? timeout.trim() : "";
+  if (!duration || duration.startsWith("-") || !validArgument(duration)) {
+    throw new TypeError("expected a CLI timeout string");
+  }
+  args.push(`--request-key=${requestKey}`, "--timeout", duration);
   appendBooleanFlag(args, "--resolve", resolve);
 }
 

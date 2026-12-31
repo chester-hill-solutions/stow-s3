@@ -199,8 +199,10 @@ each item becomes one `--exclude` argument. The default unkeyed call still
 returns `checkpoint_id`. Preview returns the native report directly.
 
 For a keyed call supply a nonempty, unpadded key and a positive CLI duration
-such as `10s` or `1m250ms`. This is a native checkpoint deadline, not a client
-process timer. Inspect `result.outcome` before using `result.checkpoint.id`.
+such as `10s` or `1m250ms`. Clients check pairing and reject missing,
+non-string, blank or flag-like values before launch. The native CLI validates
+units, fractional precision, positivity and overflow before dispatch. The
+duration sets the checkpoint deadline inside the native process. Inspect `result.outcome` before using `result.checkpoint.id`.
 A lost reply does not establish whether the checkpoint committed. Neither
 client retries. Explicitly set `resolve: true` (Python: `resolve=True`) with
 the same key and capture options. A missing receipt returns `not_found`.

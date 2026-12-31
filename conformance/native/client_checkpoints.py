@@ -108,6 +108,11 @@ def scenario(client, binary, base):
     missing = checkpoint(**lookup)["result"]["result"]
     require(missing["outcome"] == "not_found" and not missing["replayed"] and
             not missing["checkpoint"]["id"], "missing receipt")
+    for invalid in ("2", "0s", ".1ns", "2s junk", "9223372036854775808ns", "9223372036854775807ns1ns"):
+        refused = checkpoint(**dict(keyed, timeout=invalid))
+        require(refused["code"] != 0 and "invalid value for --timeout" in refused["stderr"],
+                "invalid duration did not reach native validation")
+        require(snapshot(checkpoints) == before, "invalid duration changed checkpoints")
     timeout = checkpoint(**dict(keyed, timeout="1ns"))
     require(timeout["code"] != 0 and "deadline exceeded" in timeout["stderr"], "deadline ignored")
     require(snapshot(checkpoints) == before, "preview, resolution or timeout published")
