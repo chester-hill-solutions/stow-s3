@@ -2034,6 +2034,18 @@ the live release page, sidebar link and stable 0.4.4 install guidance were
 verified, while `/docs/api/go/` returns 404. Release body, assets and
 prerelease status were verified through the public GitHub release endpoint.
 
+#### Post-RC7 native live-provider qualification evidence
+
+At local revision `011a9d48c4abede906d7e25b6cce819eaccd2920` (not pushed, tagged or released), the bounded native provider gate and driver are implemented. `conformance/live-provider.sh test` now requires explicit disposable consent, matching HTTPS provider/profile configuration, bucket/prefix/credentials and the built native executable, then runs `conformance/native/live_provider_driver.py`. The driver exercises a unique disposable prefix through the native run-through server: conditional mirror create, raw and local readback (plus cold native readback when requested), a competing-writer `412 PreconditionFailed` refusal with unchanged remote bytes and no local commit, conditional competitor removal and a retried create, then fail-closed conditional cleanup with HEAD and complete prefix-LIST absence checks. It writes a credential-free receipt only after cleanup verification. The live workflow installs the pinned parity Python environment, passes the profile/receipt path, and accepts a verified receipt only when profile, provider, commit, run, attempt and executed scope all match; [`check-live-receipts.mjs`](../../scripts/check-live-receipts.mjs) requires verified receipts with scope `mirror-write-readback-conflict-retry-cleanup` for all three release profiles. Shell controls now cover 31 cases.
+
+Local macOS qualification ran against the two authorized providers at that revision:
+
+- **Cloudflare R2:** profile/provider `cloudflare-r2`, bucket `stow-conformance`, disposable prefix `conformance/live`, using short-lived temporary credentials scoped to that prefix (900 s TTL) derived from a temporary user token that was deleted after the run. Scope `mirror-write-readback-conflict-retry-cleanup` verified; receipt SHA-256 `7c42f18c57fd6edcc5f4c4f698a00df5159df488f7e5ca0931179a91371ced8a`. The prefix and bucket list were empty after cleanup.
+- **Railway S3 custom profile:** profile/provider `custom`, bucket `stow-conformance-kvun-ytc`, endpoint host `t3.storageapi.dev`, virtual-host addressing, disposable prefix `conformance/live`, using Railway bucket credentials without logging them. Scope verified; receipt SHA-256 `ced2c26e3e660b93b1b2530c97f5f581d9a3ad90304843ab1f08c20158c817de`. The conformance prefix was empty after cleanup; two pre-existing `stow-pilot/f549276` objects outside that prefix were retained untouched.
+- **AWS S3:** explicitly unverified. No AWS credentials were configured and no live AWS run or verified receipt was produced. The release receipt gate still requires all three profiles, so stable promotion remains blocked.
+
+Credential-free receipt summary: `@blob:live-provider-evidence-011a9d48` (SHA-256 `5dfd8ce2230feefdfb2cb0cb51226419d04324a7cb0eb9d5cb4fdeecc4516cd1`). Local ignored copies remain in `.cache/live-provider-evidence/`. These runs establish bounded mirror/readback/conflict/retry/cleanup evidence for R2 and the Railway custom endpoint only; they do not qualify AWS S3, other custom providers, large media, Linux/hosted live runs or any release promotion.
+
 #### Independent decisions
 
 - **Capacity · W16.** The [RC6 results](https://github.com/chester-hill-solutions/stow-s3/issues/235#issuecomment-8205340552)
