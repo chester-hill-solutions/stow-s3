@@ -23,7 +23,7 @@ npm install @chester-hill-solutions/stow-s3@0.4.4
 ```
 
 The package includes the native carrier for your Linux or macOS host on x64 or ARM64.
-Native sessions need no Go installation or `STOW_BIN` setting.
+Native sessions need no `STOW_BIN` setting.
 The package also includes the WASM assets for its embedded and browser entry points.
 Remove any old `@chester-hill-solutions` registry override to `npm.pkg.github.com`.
 

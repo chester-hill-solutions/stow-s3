@@ -32,7 +32,6 @@ export const pages = [
   { route: "/docs/browser-editor/", title: "Browser editor demo", source: "examples/browser-editor/README.md", group: "Browser storage" },
   { route: "/docs/api/", title: "API index", source: "docs/api/README.md", group: "API reference" },
   ...Object.values(apiNotes).map(({ slug, title }) => ({ route: `/docs/api/${slug}/`, title, source: `docs/api/${slug}.md`, group: "API reference" })),
-  { route: "/docs/api/go/", title: "Go API", source: "docs/api/go.md", group: "API reference" },
   { route: "/docs/api/python/", title: "Python API", source: "docs/api/python.md", group: "API reference" },
   { route: "/docs/api/mcp/", title: "MCP API", source: "docs/api/mcp.md", group: "API reference" },
   { route: "/docs/s3-compatibility/", title: "S3 HTTP API", source: "docs/contracts/compat-contract.md", group: "API reference" },

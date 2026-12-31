@@ -65,6 +65,13 @@ test("saved reference includes every current public entry point and matches the 
   }
 });
 
+test("active API index omits the retired Go reference while preserving its frozen inventory", () => {
+  const apiIndex = references.get("docs/api/README.md");
+  assert.doesNotMatch(apiIndex, /\[Go API\]/);
+  const inventory = JSON.parse(references.get("docs/api/inventory.json"));
+  assert.ok(inventory.some((page) => page.path === "docs/api/go.md"));
+});
+
 test("native-only check preserves the Go inventory entry and checks every other generated document", () => {
   const native = generateReferences();
   assert.equal(native.has("docs/api/go.md"), false);

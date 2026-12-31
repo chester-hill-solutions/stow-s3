@@ -10,7 +10,7 @@ Choose a guide for your application. The [full reference](../README.md) covers t
 | --- | --- |
 | [Guides](guides/README.md) | Installation, native storage and browser workflows |
 | [Contracts](contracts/README.md) | S3, workspaces, task manifests and MCP |
-| [API reference](api/README.md) | Go, TypeScript, Python and MCP interfaces |
+| [API reference](api/README.md) | TypeScript, Python and MCP interfaces |
 | [Design references](design/README.md) | Product boundaries and retained design rationale |
 | [Development](development/README.md) | Current work plan, publishing and performance tools |
 | [Release notes](releases/README.md) | Published versions and upgrade notes |
@@ -21,7 +21,7 @@ Choose a guide for your application. The [full reference](../README.md) covers t
 ## Getting started
 
 - [Getting started](guides/getting-started.md): install from npm or native downloads and choose an API.
-- [v0.4.4 release notes](releases/v0.4.4.md) cover the browser and copy fixes in the current native and Go release.
+- [v0.4.4 release notes](releases/v0.4.4.md) cover the browser and copy fixes in the current stable native release.
 - [v0.4.3 release notes](releases/v0.4.3.md) cover the file-save journal, persistence adapter and CRC64NVME multipart checksums.
 - [v0.4.2 release notes](releases/v0.4.2.md): dependency maintenance and download-recovery qualification.
 - [v0.4.1 release notes](releases/v0.4.1.md): policy-mode correction and retained-transfer conformance.

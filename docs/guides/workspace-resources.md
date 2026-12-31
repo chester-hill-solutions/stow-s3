@@ -73,8 +73,8 @@ continues to use its own bucket profile.
 | Caller | Evidence and scope |
 | --- | --- |
 | Installed native release artifacts | Linux/macOS x64/ARM64 consumers passed resource browsing, managed save/resolve and immutable checkpoint reads; see the [release notes](../releases/v0.4.0.md) |
-| Native Go API | Scoped reader and bounded metadata observations; focused race regressions |
-| MCP Go client | Resource routing, paging, expiry, confinement and profile regressions |
+| Historical Go API (retired) | Scoped reader and bounded metadata observations; focused race regressions |
+| Historical MCP Go client (retired) | Resource routing, paging, expiry, confinement and profile regressions |
 | Independent TypeScript MCP client | Passed scoped 235-entry traversal against the actual native stdio server |
 | OpenCode v2.2.7 | Passed one synthetic resource-only task through OpenRouter Free Router; this does not qualify checkpoint continuation or editing |
 | Rendered App SDK bridge fixture | Browser navigation, keyboard, zoom and composer contract verification |
