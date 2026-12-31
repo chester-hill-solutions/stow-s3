@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 
 import {
+  buildBinary,
   codeSpans,
   commandProblems,
   commandSurface,
@@ -140,6 +144,26 @@ test("every exemption carries a reason", () => {
       typeof reason === "string" && reason.length > 10,
       `exemption "${token}" has no reason; an unexplained exemption is a suppression`,
     );
+  }
+});
+
+test("buildBinary preserves compiler failures and removes only its own directory", () => {
+  const env = process.env;
+  const dir = mkdtempSync(join(tmpdir(), "docgate-test-"));
+  try {
+    const blood = join(dir, "compiler");
+    process.env = { ...env, TMPDIR: dir, BLOOD: blood };
+    mkdtempSync(join(dir, "stow-docgate-"));
+    const siblings = readdirSync(dir);
+    assert.throws(buildBinary, { code: "ENOENT", path: blood });
+    assert.deepEqual(readdirSync(dir), siblings);
+
+    writeFileSync(blood, '#!/bin/sh\necho partial > "$5"\necho "compile failed" >&2\nexit 23\n', { mode: 0o700 });
+    assert.throws(buildBinary, { status: 23, stderr: Buffer.from("compile failed\n") });
+    assert.deepEqual(readdirSync(dir).sort(), [...siblings, "compiler"].sort());
+  } finally {
+    process.env = env;
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

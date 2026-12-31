@@ -163,11 +163,21 @@ export function buildBinary() {
   const dir = mkdtempSync(join(tmpdir(), "stow-docgate-"));
   const out = join(dir, BINARY);
   const blood = process.env.BLOOD ?? join(homedir(), ".blood", "bin", "blood");
-  execFileSync(blood, ["build", "stow_blood.main", "--dev", "-o", out], {
-    cwd: join(root, "blood"),
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  return { path: out, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+  const cleanup = () => rmSync(dir, { recursive: true, force: true });
+  try {
+    execFileSync(blood, ["build", "stow_blood.main", "--dev", "-o", out], {
+      cwd: join(root, "blood"),
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  } catch (error) {
+    try {
+      cleanup();
+    } catch (cleanupError) {
+      error.cleanupError = cleanupError;
+    }
+    throw error;
+  }
+  return { path: out, cleanup };
 }
 
 // codeSpans returns the code in a document and nothing else: every fenced block
