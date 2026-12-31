@@ -256,3 +256,22 @@ test "signed part validation binds the ETag to the accepted replacement" {
         assert upload.parts.len() == 1 && upload.parts[0].size == 0 && upload.parts[0].etag == etag_for(b"")
     }
 }
+
+test "batch deletion rejects version selectors by presence after parsing the entire document" {
+    let plain = "<Object><Key>current</Key></Object>"
+    for selector in ["<VersionId>old</VersionId>", "<VersionId/>", "<VersionId></VersionId>",
+                     "<s:VersionId />", "<VersionId> </VersionId>", "<Size>1</Size><VersionId/>"] {
+        let record = "<s:Object><s:Key>other</s:Key>${selector}</s:Object>"
+        for items in ["$plain$record", "$record$plain"] {
+            let body = "<s:Delete xmlns:s='urn:s3'>$items<Quiet>true</Quiet></s:Delete>"
+            let .Err(reply) = delete_request(std.bytes.of_str(body), "bucket") else { assert false; return }
+            assert reply.status == 400 && response_text(reply).contains("<Code>InvalidArgument</Code>")
+        }
+    }
+    let broken = "<Delete><Object><Key>a</Key><VersionId/></Object><Object></Delete>"
+    let .Err(bad) = delete_request(std.bytes.of_str(broken), "bucket") else { assert false; return }
+    assert response_text(bad).contains("<Code>MalformedXML</Code>")
+    let literal = "<Delete><!-- <VersionId/> --><Object><Key>&lt;VersionId/&gt;</Key></Object></Delete>"
+    let .Ok(doc) = delete_request(std.bytes.of_str(literal), "bucket") else { assert false; return }
+    assert doc.keys.len() == 1 && doc.keys[0] == "<VersionId/>"
+}

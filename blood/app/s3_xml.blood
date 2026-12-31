@@ -8,6 +8,7 @@ priv struct MutationXml {
     keys: Vec<str> = [],
     quiet: bool = false,
     guarded: bool = false,
+    versioned: bool = false,
     parts: Vec<PartRef> = [],
 }
 
@@ -107,6 +108,9 @@ priv fn xml_field(mut doc: MutationXml, stack: Vec<str>, value: str) -> bool {
         let parent = xml_local(stack[1])
         if parent == "Object" && field == "Key" {
             doc.keys[doc.keys.len() - 1] = value.clone()
+        } else if parent == "Object" && field == "VersionId" {
+            // Presence selects a version, even with an empty or self-closing tag.
+            doc.versioned = true
         } else if parent == "Object" && (field == "ETag" || field == "LastModifiedTime" || field == "Size") {
             doc.guarded = true
         } else if parent == "Part" && field.starts_with("Checksum") {
@@ -196,6 +200,9 @@ priv fn mutation_xml(body: [u8], root: str) -> Option<MutationXml> {
 
 priv fn delete_request(body: [u8], bucket: str) -> Result<MutationXml, http.Response> {
     let .Some(doc) = mutation_xml(body, "Delete") else { return .Err(malformed_xml(resource_of(bucket, ""))) }
+    if doc.versioned {
+        return .Err(error_response(400, "InvalidArgument", "versionId is not supported", resource_of(bucket, "")))
+    }
     if doc.guarded {
         return .Err(error_response(501, "NotImplemented", "Conditional batch deletion is unsupported", resource_of(bucket, "")))
     }
