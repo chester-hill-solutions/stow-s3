@@ -290,13 +290,18 @@ priv struct WcUsage {
     bytes: u64 = 0,
 }
 
+priv struct WcRetention {
+    registry: WsRegistryPolicy,
+    workspace: WsLimits,
+}
+
 /// Caller holds registry mutation and capture through publication. Imports
 /// and deltas may refer to a workspace absent from this registry.
-priv fn wc_admit_checkpoint(registry: str, id: str, new_bytes: u64, expected: str = "") -> Result<(), str> needs { std.sys.Fs, std.os.Libc } {
+priv fn wc_admit_checkpoint(registry: str, id: str, new_bytes: u64, expected: str = "") -> Result<WcRetention, str> needs { std.sys.Fs, std.os.Libc } {
     let policy = ws_registry_policy(registry)?
     let limits = ws_registered_limits(registry, id, expected)?
     if policy.max_checkpoints == 0 && policy.max_checkpoint_bytes == 0 && limits.checkpoints == 0 && limits.checkpoint_bytes == 0 {
-        return .Ok(())
+        return .Ok(WcRetention { registry: policy, workspace: limits })
     }
     let all = WcUsage {}
     let local = WcUsage {}
@@ -324,11 +329,7 @@ priv fn wc_admit_checkpoint(registry: str, id: str, new_bytes: u64, expected: st
     if cap > 0 && (local.bytes > cap || new_bytes > cap - local.bytes) {
         return .Err("stow: checkpoint byte limit exceeded (${local.bytes} existing + ${new_bytes} new > ${cap}); remove a checkpoint or raise the workspace limit")
     }
-    .Ok(())
-}
-
-priv fn wc_retention_violation(registry: str, id: str, record: str, bytes: u64) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
-    wc_admit_checkpoint(registry, id, bytes, record).err()
+    .Ok(WcRetention { registry: policy, workspace: limits })
 }
 
 priv fn ws_registered_limits(registry: str, id: str, expected: str) -> Result<WsLimits, str> needs { std.sys.Fs } {

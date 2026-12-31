@@ -7,11 +7,17 @@ priv struct CaptureOptions {
     max_bytes: i64,
     max_files: i64,
     portable: bool,
+    preview: bool = false,
+    exclusions: Vec<str> = [],
     include_sensitive: bool,
     request_id: str,
     request_digest: str,
     options_digest: str,
     deadline: u64,
+}
+
+priv enum CaptureOutcome {
+    Preview(str), Committed(WcManifest),
 }
 
 priv enum CaptureFailure {
@@ -33,7 +39,7 @@ priv fn wc_admit_files(files: Vec<WcFile>, prior_count: u64, mut bytes: u64, opt
     .Ok(())
 }
 
-priv fn wc_capture(registry: str, id: str, record: str, opts: CaptureOptions) -> Result<WcManifest, CaptureFailure> needs { ExclusiveRename, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
+priv fn wc_capture(registry: str, id: str, record: str, opts: CaptureOptions) -> Result<CaptureOutcome, CaptureFailure> needs { ExclusiveRename, std.sys.Fs, std.sys.Clock, std.sys.Random, std.os.Libc } {
     if wc_deadline_expired(opts.deadline) { return .Err(.Cancelled) }
     let working = ws_field(record, "root")
     let bucket = ws_field(record, "bucket")
@@ -42,7 +48,7 @@ priv fn wc_capture(registry: str, id: str, record: str, opts: CaptureOptions) ->
     defer std.os.DirFd.close_quiet(move dir)
     if !ws_same_root(dir, working) { return .Err(.Root("workspace root changed")) }
     let inputs = wc_inputs()
-    let (files, excluded) = match ws_scan(dir, opts.include_sensitive, mut inputs) {
+    let (files, excluded) = match ws_scan(dir, opts, mut inputs) {
         .Ok(v) => v,
         .Err(e) => return .Err(.Scan(e)),
     }
@@ -50,7 +56,7 @@ priv fn wc_capture(registry: str, id: str, record: str, opts: CaptureOptions) ->
     let bytes: u64 = 0
     wc_admit_files(files, 0, mut bytes, opts)?
     let captured = if opts.portable {
-        match wp_capture(working, dir, bucket, ws_field(record, "working_directory"), opts.include_sensitive, mut inputs) {
+        match wp_capture(working, dir, bucket, ws_field(record, "working_directory"), opts, mut inputs) {
             .Ok(v) => v,
             .Err(e) => return .Err(.Portable(e)),
         }
@@ -64,7 +70,10 @@ priv fn wc_capture(registry: str, id: str, record: str, opts: CaptureOptions) ->
         for item in captured.excluded { excluded.push(item.clone()) }
         wc_admit_files(captured.payloads, files.len(), mut bytes, opts)?
     }
-    if wc_retention_violation(registry, id, record, bytes) is .Some(message) { return .Err(.Retention(message)) }
+    let retention = match wc_admit_checkpoint(registry, id, bytes, record) {
+        .Ok(value) => value,
+        .Err(message) => return .Err(.Retention(message)),
+    }
     if wc_measure(dir, mut inputs, mut files, mut captured, opts.deadline) is .Some(error) {
         return .Err(match error {
             .Cancelled => .Cancelled,
@@ -73,27 +82,35 @@ priv fn wc_capture(registry: str, id: str, record: str, opts: CaptureOptions) ->
             .Portable(message) => .Portable(message),
         })
     }
+    if !ws_same_root(dir, working) { return .Err(.Copy("workspace_changed")) }
+    let manifest = WcManifest {
+        version: if opts.portable { 2u64 } else { 1u64 }, id: "", workspace_id: id.clone(), parent_id: opts.parent.clone(),
+        created: "", files, excluded, bytes,
+        primary_bucket: captured.primary_bucket, buckets: captured.buckets, objects: captured.objects,
+        payloads: captured.payloads, working_directory: captured.working_directory, provenance_json: captured.provenance_json,
+    }
+    if opts.preview {
+        let report = wc_preview_json(manifest, opts, retention)
+        if report.len() >= 65536 { return .Err(.Limit("checkpoint preview exceeds output limit")) }
+        return .Ok(.Preview(move report))
+    }
     let cp_id = if opts.request_id != "" { opts.request_id.clone() } else {
         let hexid = random_hex_32()
         "cp_${hexid[0..24]}"
     }
     let dest = wc_stage_checkpoint(registry, cp_id) ?? return .Err(.Reserve)
     defer wc_finish(move dest)
-    if wc_copy_inputs(working, dir, dest, files, captured.payloads, captured.payload_sources, inputs, opts.deadline) is .Some(code) {
+    if wc_copy_inputs(working, dir, dest, manifest.files, manifest.payloads, captured.payload_sources, inputs, opts.deadline) is .Some(code) {
         if code == "cancelled" { return .Err(.Cancelled) }
         return .Err(.Copy(code))
     }
-    let manifest = WcManifest {
-        version: if opts.portable { 2u64 } else { 1u64 }, id: cp_id, workspace_id: id.clone(), parent_id: opts.parent.clone(),
-        created: wc_now(), files, excluded, bytes,
-        primary_bucket: captured.primary_bucket, buckets: captured.buckets, objects: captured.objects,
-        payloads: captured.payloads, working_directory: captured.working_directory, provenance_json: captured.provenance_json,
-    }
+    manifest.id = move cp_id
+    manifest.created = wc_now()
     if wc_publish_capture(dest, manifest, opts.request_digest, opts.options_digest, opts.deadline) is .Err(message) {
         if message == "cancelled" { return .Err(.Cancelled) }
         return .Err(.Publish(message))
     }
-    .Ok(move manifest)
+    .Ok(.Committed(move manifest))
 }
 
 priv fn wc_publish_outcome(message: str) -> str {

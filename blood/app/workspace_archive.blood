@@ -148,13 +148,13 @@ priv fn wc_copy_inputs(root: str, dir: std.os.DirFd, dest: WcDestination, files:
     Option.None
 }
 
-priv fn ws_scan(dir: std.os.DirFd, include_sensitive: bool, mut inputs: WcInputs) -> Result<(Vec<WcFile>, Vec<str>), str> needs { std.sys.Fs, std.os.Libc } {
+priv fn ws_scan(dir: std.os.DirFd, opts: CaptureOptions, mut inputs: WcInputs) -> Result<(Vec<WcFile>, Vec<str>), str> needs { std.sys.Fs, std.os.Libc } {
     let paths = Map.new<str, str>()
-    ws_collect_files(dir, "", "", true, mut paths)?
     let files: Vec<WcFile> = []
     let excluded: Vec<str> = []
+    ws_collect_files(dir, "", "", true, mut paths, opts.exclusions, mut excluded)?
     for child in paths.keys_view() {
-        if !include_sensitive && wca_sensitive(child) {
+        if !opts.include_sensitive && wca_sensitive(child) {
             excluded.push(child.clone())
             continue
         }

@@ -1,0 +1,89 @@
+/// Selection applies only to checkpoint discovery, never to listing or quota accounting.
+namespace stow_blood;
+
+priv fn wc_excluded(path: str, exclusions: Vec<str>) -> bool {
+    for root in exclusions {
+        if path == root || (path.len() > root.len() && path.starts_with(root) && path.byte(root.len()) == 47) {
+            return true
+        }
+    }
+    false
+}
+
+// workspace_parse_flags preserves each --exclude as a separate canonical hit.
+priv fn wc_exclusions(args: Vec<str>, start: u64, preview: bool) -> Option<Vec<str>> {
+    let roots: Vec<str> = []
+    let bytes: u64 = 0
+    for i in start..args.len() {
+        let arg = args[i]
+        if preview && (arg == "--request-key" || arg.starts_with("--request-key=")
+            || arg == "--resolve" || arg.starts_with("--resolve=")) { return .None }
+        if !arg.starts_with("--exclude=") { continue }
+        let path = arg[10..arg.len()].clone()
+        bytes += path.len()
+        if roots.len() >= 64 || bytes > 8192 || path.len() > 1024 || !wca_valid_path(path)
+            || path.starts_with("-") || roots.contains(path) { return .None }
+        for part in path.split("/") {
+            if part.trim() != part || part.ends_with(".") { return .None }
+        }
+        for c in path.chars() {
+            if c < 32 || c == 127 { return .None }
+        }
+        roots.push(move path)
+    }
+    roots.sort()
+    .Some(move roots)
+}
+
+// Each category has its own budget so a large file list cannot hide the
+// excluded roots or extra buckets. Counts always describe the full scan.
+priv struct WcRows {
+    text: str = "",
+    count: u64 = 0,
+}
+
+priv fn WcRows.add(mut rows: WcRows, row: str) -> bool {
+    if rows.count >= 128 || rows.text.len() + row.len() + 1 > 12288 { return false }
+    if rows.count != 0 { rows.text.push(",") }
+    rows.text.push(row)
+    rows.count += 1
+    true
+}
+
+priv fn wc_preview_json(m: WcManifest, opts: CaptureOptions, retention: WcRetention) -> str {
+    let files = WcRows {}
+    for file in m.files {
+        if !files.add("{\"path\":${json_string(file.path)},\"size\":${file.size}}") { break }
+    }
+    let objects = WcRows {}
+    for obj in m.objects {
+        let row = "{\"bucket\":${json_string(obj.bucket)},\"key\":${json_string(obj.key)},\"size\":${obj.size},\"metadata_count\":${obj.metadata.len()}}"
+        if !objects.add(row) { break }
+    }
+    let buckets = WcRows {}
+    for bucket in m.buckets {
+        if !buckets.add(json_string(bucket)) { break }
+    }
+    let excluded = WcRows {}
+    for path in m.excluded {
+        if !excluded.add(json_string(path)) { break }
+    }
+    let truncated = files.count != m.files.len() || objects.count != m.objects.len()
+        || buckets.count != m.buckets.len() || excluded.count != m.excluded.len()
+    let profile = if opts.portable { "portable" } else { "files" }
+    let out = "{\"preview\":true,\"version\":${m.version},\"profile\":${json_string(profile)},\"truncated\":${truncated}"
+    out.push(",\"max_files\":${opts.max_files},\"max_bytes\":${opts.max_bytes},\"include_sensitive\":${opts.include_sensitive}")
+    out.push(",\"workspace_max_checkpoints\":${retention.workspace.checkpoints},\"workspace_max_checkpoint_bytes\":${retention.workspace.checkpoint_bytes}")
+    out.push(",\"registry_max_checkpoints\":${retention.registry.max_checkpoints},\"registry_max_checkpoint_bytes\":${retention.registry.max_checkpoint_bytes}")
+    out.push(",\"bytes\":${m.bytes},\"payload_count\":${m.payloads.len()},\"file_count\":${m.files.len()},\"files\":[${files.text}]")
+    out.push(",\"object_count\":${m.objects.len()},\"objects\":[${objects.text}],\"bucket_count\":${m.buckets.len()},\"buckets\":[${buckets.text}]")
+    out.push(",\"excluded_count\":${m.excluded.len()},\"excluded\":[${excluded.text}],\"exclude\":")
+    ws_push_strings(mut out, opts.exclusions)
+    if opts.portable {
+        out.push(",\"primary_bucket\":${json_string(m.primary_bucket)},\"working_directory\":${json_string(m.working_directory)}")
+    }
+    out.push(",\"omissions\":[\"empty_directories\",\".git\",\".stow internals\"")
+    if !opts.portable { out.push(",\"extra_buckets\",\"escaped_objects\",\"object_metadata\",\"working_directory\"") }
+    out.push("]}")
+    out
+}

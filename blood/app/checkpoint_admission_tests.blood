@@ -42,6 +42,10 @@ test "checkpoint admission rejects size and count before reading any payload" {
             let retention = mcpwc_create_or_resolve(registry, wid, 1024, 10, 0, std.json.Cursor.new(args), false)
             assert retention.contains("checkpoint byte limit exceeded")
             provide { std.sys.Stdio.Capture } {
+                assert !ws_checkpoint_cmd(["--registry-dir", registry.clone(), "--id", wid.clone(), "--preview"], 0)
+                assert std.sys.Stdio.Capture.stderr_text()?.contains("checkpoint byte limit exceeded")
+            }
+            provide { std.sys.Stdio.Capture } {
                 assert !ws_checkpoint_cmd(["--registry-dir", registry.clone(), "--id", wid.clone(), "--portable"], 0)
                 assert std.sys.Stdio.Capture.stderr_text()?.contains("checkpoint byte limit exceeded")
             }
@@ -149,10 +153,26 @@ test "checkpoint admission counts portable payloads before either source is read
                 let retention = mcpwc_create_or_resolve(registry, wid, 8, 2, 0, std.json.Cursor.new(args), false)
                 assert retention.contains("checkpoint byte limit exceeded")
                 provide { std.sys.Stdio.Capture } {
+                    assert !ws_checkpoint_cmd(["--registry-dir", registry.clone(), "--id", wid.clone(), "--portable", "--preview"], 0)
+                    assert std.sys.Stdio.Capture.stderr_text()?.contains("checkpoint byte limit exceeded")
+                }
+                provide { std.sys.Stdio.Capture } {
                     assert !ws_checkpoint_cmd(["--registry-dir", registry.clone(), "--id", wid.clone(), "--portable", "--max-files", "1", "--max-bytes", "7"], 0)
                     assert std.sys.Stdio.Capture.stderr_text()?.contains("checkpoint files exceed limit 1")
                 }
             }
         }
+    }
+}
+
+test "checkpoint selection keeps legacy option bytes and sorts literal roots" {
+    assert wc_checkpoint_options_json("", 0, 0, false, false) == "{}"
+    assert wc_checkpoint_options_json("p", 7, 3, true, true) == r#"{"portable_objects":true,"parent_id":"p","max_bytes":7,"max_files":3,"include_sensitive_files":true}"#
+    let roots = wc_exclusions(["--exclude=z", "--exclude=build"], 0, false) ?? []
+    assert wc_checkpoint_options_json("", 0, 0, false, true, roots) == r#"{"portable_objects":true,"exclude":["build","z"]}"#
+    assert wc_excluded("build", roots) && wc_excluded("build/a", roots)
+    assert !wc_excluded("builder", roots) && !wc_excluded("src/build", roots)
+    for bad in ["", ".", "..", "a/../b", "a/.", "a//b", "a/", "/abs", "C:x", "a\\b", "a\tb", ".git", ".stow/a", " a", "a/ b", "x."] {
+        assert wc_exclusions(["--exclude=${bad}"], 0, false).is_none()
     }
 }

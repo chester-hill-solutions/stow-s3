@@ -63,7 +63,7 @@ priv fn wc_read_payload(dir: std.os.DirFd, path: str, size: u64, sha256: str) ->
     Result.Ok(move bytes)
 }
 
-priv fn wc_checkpoint_options_json(parent: str, max_bytes: i64, max_files: i64, include_sensitive: bool, portable: bool) -> str {
+priv fn wc_checkpoint_options_json(parent: str, max_bytes: i64, max_files: i64, include_sensitive: bool, portable: bool, exclusions: Vec<str> = []) -> str {
     let out: str = "{"
     let first: bool = true
     if portable {
@@ -86,6 +86,12 @@ priv fn wc_checkpoint_options_json(parent: str, max_bytes: i64, max_files: i64, 
         if !first { out.push(",") }
         first = false
         out.push("\"max_files\":${max_files}")
+    }
+    if !exclusions.is_empty() {
+        if !first { out.push(",") }
+        first = false
+        out.push("\"exclude\":")
+        ws_push_strings(mut out, exclusions)
     }
     if include_sensitive {
         if !first { out.push(",") }
@@ -258,6 +264,11 @@ priv fn wc_cli_limits(args: Vec<str>, start: u64, verb: str) -> Option<(i64, i64
 pub fn ws_checkpoint_cmd(args: Vec<str>, start: u64) -> bool needs { ExclusiveRename, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.os.Libc } {
     let id: str = ws_flag(args, start, "id")
     if id == "" { std.sys.Stdio.eprintln("workspace checkpoint requires --id"); return false }
+    let preview = ws_flag_bool(args, start, "preview")
+    let .Some(exclusions) = wc_exclusions(args, start, preview) else {
+        std.sys.Stdio.eprintln("workspace checkpoint: invalid exclusions or incompatible preview options")
+        return false
+    }
     let policy_path: str = ws_flag(args, start, "policy")
     if policy_path != "" && (ws_flag(args, start, "request-key") != "" || ws_flag_bool(args, start, "resolve")) {
         std.sys.Stdio.eprintln("workspace checkpoint --policy cannot be combined with --request-key or --resolve; request-backed capture and resolution do not support policy authorization")
@@ -318,7 +329,7 @@ pub fn ws_checkpoint_cmd(args: Vec<str>, start: u64) -> bool needs { ExclusiveRe
             return false
         }
         let deadline = std.time.wall_ns().to_u64() + timeout_ns
-        let options = wc_checkpoint_options_json(parent, max_bytes, max_files, include_sensitive, portable)
+        let options = wc_checkpoint_options_json(parent, max_bytes, max_files, include_sensitive, portable, exclusions)
         let (request_id, digest, options_digest) = wc_request_identity(id, request_key, options)
         let .Some(exists) = ws_directory_present(wc_cp_dir(registry, request_id)) else {
             print_out("${wc_request_error("io_failure", "resolve", "unknown")}\n")
@@ -345,11 +356,12 @@ pub fn ws_checkpoint_cmd(args: Vec<str>, start: u64) -> bool needs { ExclusiveRe
         ("", "", "", 0u64)
     }
     let opts = CaptureOptions {
-        parent, max_bytes, max_files, portable, include_sensitive,
+        parent, max_bytes, max_files, portable, include_sensitive, preview, exclusions,
         request_id: request_cp_id, request_digest, options_digest, deadline: request_deadline_ns,
     }
     let manifest = match wc_capture(registry, id, record, opts) {
-        .Ok(value) => value,
+        .Ok(.Preview(report)) => { print_out("${report}\n"); return true },
+        .Ok(.Committed(value)) => value,
         .Err(error) => return match error {
             .Cancelled => wc_capture_cancelled(),
             .Root(e) => { std.sys.Stdio.eprintln("scan checkpoint inputs: ${e}"); false },

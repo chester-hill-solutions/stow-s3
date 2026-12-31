@@ -192,16 +192,20 @@ priv fn ws_open_bucket(dir: std.os.DirFd, primary: str, bucket: str) -> std.os.D
     buckets.open_dir_at_nofollow(bucket)?
 }
 
-priv fn ws_collect_files(dir: std.os.DirFd, base: str, rel: str, portable: bool, mut out: Map<str, str>) -> Result<(), str> needs { std.os.Libc } {
+priv fn ws_collect_files(dir: std.os.DirFd, base: str, rel: str, portable: bool, mut out: Map<str, str>, exclusions: Vec<str>, mut skipped: Vec<str>) -> Result<(), str> needs { std.os.Libc } {
     let entries = dir.list_dir() ?? return Result.Err("failed to list workspace")
     for entry in entries {
         let lower = std.text.lower(entry.name)
         if (rel == "" && lower == ".stow") || (portable && lower == ".git") { continue }
         let child = if rel == "" { entry.name.clone() } else { "${rel}/${entry.name}" }
+        if base == "" && wc_excluded(child, exclusions) {
+            skipped.push(child)
+            continue
+        }
         if entry.kind is std.sys.FileKind.Dir {
             let sub = dir.open_dir_at_nofollow(entry.name) ?? return Result.Err("cannot open workspace directory")
             defer std.os.DirFd.close_quiet(move sub)
-            ws_collect_files(sub, base, child, portable, mut out)?
+            ws_collect_files(sub, base, child, portable, mut out, exclusions, mut skipped)?
         } else if entry.kind is std.sys.FileKind.File {
             out.insert(child.clone(), if base == "" { child } else { "${base}/${child}" })
         } else if portable {
@@ -215,15 +219,25 @@ priv fn ws_collect_files(dir: std.os.DirFd, base: str, rel: str, portable: bool,
 /// Map logical keys to workspace-relative files, preferring recorded escaped
 /// objects. The same inventory drives listing, quota scans and checkpoints.
 priv fn ws_bucket_files(root: str, dir: std.os.DirFd, primary: str, bucket: str, index: WsIndex, portable: bool) -> Result<Map<str, str>, str> needs { std.sys.Fs, std.os.Libc } {
+    let skipped: Vec<str> = []
+    ws_selected_bucket_files(root, dir, primary, bucket, index, portable, [], mut skipped)
+}
+
+priv fn ws_selected_bucket_files(root: str, dir: std.os.DirFd, primary: str, bucket: str, index: WsIndex, portable: bool, exclusions: Vec<str>, mut excluded: Vec<str>) -> Result<Map<str, str>, str> needs { std.sys.Fs, std.os.Libc } {
     let files = Map.new<str, str>()
     let base = ws_bucket_base(primary, bucket)
     let cursor = ws_open_bucket(dir, primary, bucket) ?? return Result.Err("cannot open bucket directory")
     defer std.os.DirFd.close_quiet(move cursor)
-    ws_collect_files(cursor, base, "", portable, mut files)?
+    let skipped: Vec<str> = []
+    ws_collect_files(cursor, base, "", portable, mut files, exclusions, mut skipped)?
     if index.buckets.get_view(bucket) is .Some(entries) {
         for key in entries.keys_view() {
             let .Some(entry) = entries.get_view(key) else { continue }
             if entry.form != "escaped" { continue }
+            if bucket == primary && wc_excluded(key, exclusions) {
+                excluded.push("s3://${bucket}/${key}")
+                continue
+            }
             let .Some(rel) = ws_escaped_path(root, bucket, key) else { return Result.Err("invalid escaped key directory") }
             let st = try { std.sys.Fs.lstat(std.path.join(root, rel))? } catch {
                 std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => continue,
