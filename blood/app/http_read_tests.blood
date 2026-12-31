@@ -84,6 +84,10 @@ test "filesystem range restricts logical reads to one KiB of sixteen MiB" {
             assert part.header("Content-Range") == .Some("bytes 8388608-8389631/16777216")
             assert part.body is .Bytes(bytes) && bytes == Vec.filled<u8>(1024, 42)
             req.route.op = .HeadObject
+            let ranged = op_get_object(s, req)
+            assert ranged.status == 206 && ranged.body is .SizedEmpty(size) && size == 1024
+            assert ranged.header("Content-Range") == part.header("Content-Range")
+            req.range_header = ""
             let head = op_get_object(s, req)
             assert head.status == 200
             assert head.body is .SizedEmpty(n) && n == 16_777_216
@@ -277,7 +281,11 @@ test "retained HEAD and conditional GET never read body bytes" {
         let rt = offline_fixture()?
         let opts = CopyOptions.default()
         provide { SelectedReads(0, 0, false) } {
-            let head = rt_http_read(mut rt, "bucket", "key", true, opts, "bytes=6-")?
+            let ranged = rt_http_read(mut rt, "bucket", "key", true, opts, "bytes=1-2")?
+            assert ranged.status == 206 && ranged.body is .SizedEmpty(size) && size == 2
+            let past = rt_http_read(mut rt, "bucket", "key", true, opts, "bytes=6-")?
+            assert past.status == 416 && past.header("Content-Range") == .Some("bytes */6")
+            let head = rt_http_read(mut rt, "bucket", "key", true, opts, "")?
             assert head.status == 200
             assert head.body is .SizedEmpty(n) && n == 6
             let invalid = rt_http_read(mut rt, "bucket", "key", false, opts, "bytes=6-")?
@@ -288,7 +296,7 @@ test "retained HEAD and conditional GET never read body bytes" {
             opts.source_if_none_match = "\"origin\""
             assert rt_http_read(mut rt, "bucket", "key", false, opts, "bytes=6-")?.status == 304
         }
-        assert rt.hits == 4 && rt.entries.len() == 1
+        assert rt.hits == 6 && rt.entries.len() == 1
     }
 }
 
@@ -408,5 +416,24 @@ test "inspection identifies stale journal details even with no selected cache ro
         let restored = rt_inspect_snapshot(mut rt, "limit=0")
         assert restored.entries.is_empty() && restored.outbox_entries.len() == 1
         assert restored.outbox_last_error == "previous error"
+    }
+}
+
+test "only HTTP treats an explicit zero object limit as an empty page" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let s = load_state("memory", "/data")?
+        assert create_bucket(mut s, "bucket").is_ok()
+        assert put_object(mut s, "bucket", "key", std.bytes.of_str("value"), put_default()).is_ok()
+        for query in ["max-keys=0", "list-type=2&max-keys=0"] {
+            let .Ok(opts) = list_options("bucket", query) else { assert false; return }
+            assert opts.max_keys == 0
+            assert list_objects(s, "bucket", opts)?.key_count == 1
+            assert local_list_page(s, "bucket", opts)?.key_count == 0
+            assert op_list_objects(s, "absent", query).status == 404
+        }
+        for query in ["", "max-keys=", "max-keys=-1", "max-keys=invalid", "max-keys=1001"] {
+            let .Ok(opts) = list_options("bucket", query) else { assert false; return }
+            assert opts.max_keys == 1000
+        }
     }
 }

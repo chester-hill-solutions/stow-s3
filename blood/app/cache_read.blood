@@ -90,7 +90,7 @@ priv fn rt_cache_hit(mut rt: RunthroughRuntime, i: u64, need_body: bool, move va
     .Ok((source, observation))
 }
 
-priv fn rt_resolve_source(mut rt: RunthroughRuntime, bucket: str, key: str, need_body: bool) -> Result<(ReadSource, ReadObservation), StoreError> needs { DownloadWindow, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+priv fn rt_resolve_source(mut rt: RunthroughRuntime, bucket: str, key: str, need_body: bool, metadata_only: bool = false) -> Result<(ReadSource, ReadObservation), StoreError> needs { DownloadWindow, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
     let missing = StoreError { code: "ObjectNotFound", message: "object not found" }
     if !rt_bucket_allowed(rt, bucket) { return .Err(missing) }
     // A speculative GET started before this read cannot publish afterwards,
@@ -126,7 +126,7 @@ priv fn rt_resolve_source(mut rt: RunthroughRuntime, bucket: str, key: str, need
                     }
                     rt_remove_entry(mut rt, bucket, key)?
                     checked_size = true
-                    if !need_body && rt.max_bytes > 0 && meta.size > rt.max_bytes {
+                    if metadata_only || (!need_body && rt.max_bytes > 0 && meta.size > rt.max_bytes) {
                         return rt_bypass_cache(mut rt, move meta)
                     }
                 },
@@ -146,9 +146,9 @@ priv fn rt_resolve_source(mut rt: RunthroughRuntime, bucket: str, key: str, need
         }
     }
     if rt.offline || op_hold(rt) != "" { return .Err(missing) }
-    if !need_body && !checked_size && rt.max_bytes > 0 {
+    if !need_body && !checked_size && (metadata_only || rt.max_bytes > 0) {
         match upstream_head(rt.upstream, bucket, key) {
-            .Ok(meta) => if meta.size > rt.max_bytes { return rt_bypass_cache(mut rt, move meta) },
+            .Ok(meta) => if metadata_only || meta.size > rt.max_bytes { return rt_bypass_cache(mut rt, move meta) },
             .Err(e) => {
                 if e.code == "ObjectNotFound" { rt_observe_read(mut rt, bucket, key, "", true)? }
                 return .Err(e)
@@ -203,7 +203,8 @@ priv fn rt_full_entry(rt: RunthroughRuntime, i: u64, bucket: str, key: str) -> R
 
 priv fn rt_http_read(mut rt: RunthroughRuntime, bucket: str, key: str, head: bool, conditions: CopyOptions, range_header: str) -> Result<http.Response, StoreError> needs { DownloadWindow, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
     let resource = resource_of(bucket, key)
-    let (source, observation) = rt_resolve_source(mut rt, bucket, key, !head)?
+    // A ranged HEAD needs only the origin's metadata, even on a cold cache.
+    let (source, observation) = rt_resolve_source(mut rt, bucket, key, !head, head && range_header != "")?
     let reply = match move source {
         .Ready(entry) => {
             let selection = select_read(entry.meta, conditions, head, range_header, resource)

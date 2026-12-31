@@ -46,8 +46,9 @@ priv fn runthrough_list(state: std.sync.Shared<std.sync.Mutex<StoreState>>, runt
     }
     let page = runtime.with_mutex(|mut rt: RunthroughRuntime| -> Result<ListResult, StoreError> {
         let local = state.with_mutex(|mut s: StoreState| -> Result<ListResult, StoreError> {
-            list_objects(s, info.bucket, opts)
+            local_list_page(s, info.bucket, opts)
         })?
+        if opts.max_keys == 0 { return .Ok(move local) }
         if rt_bucket_allowed(rt, info.bucket) && !op_reload(mut rt) { return .Err(journal_error()) }
         let remote = runthrough_list_page(rt, info.bucket, opts)?
         .Ok(rt_merge_pages(move local, move remote, opts))

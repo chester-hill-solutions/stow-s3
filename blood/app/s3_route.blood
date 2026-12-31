@@ -81,6 +81,9 @@ priv fn s3_selectors(method: http.Method, query: str, bucket: str, key: str) -> 
 
 priv fn unsupported_marker(name: str) -> bool {
     match name {
+        "response-cache-control" | "response-content-disposition" | "response-content-encoding" |
+        "response-content-language" | "response-content-type" | "response-expires" |
+        "x-amz-tagging" | "x-amz-tagging-directive" |
         "versioning" | "versions" | "acl" | "policy" | "policystatus" | "lifecycle" |
         "replication" | "notification" | "cors" | "publicaccessblock" | "ownershipcontrols" |
         "tagging" | "website" | "logging" | "accelerate" | "requestpayment" | "encryption" |
@@ -92,6 +95,9 @@ priv fn unsupported_marker(name: str) -> bool {
 priv fn s3_route(req: http.Request, query: str, bucket: str, key: str) -> Result<S3Route, http.Response> {
     let q = s3_selectors(req.head.method, query, bucket, key)?
     let method = req.head.method
+    if !(method is .Get || method is .Head) && (header_present(req, "x-amz-tagging") || header_present(req, "x-amz-tagging-directive")) {
+        return .Err(error_response(501, "NotImplemented", "Object tagging is unsupported", resource_of(bucket, key)))
+    }
     let copy = header_present(req, "x-amz-copy-source")
     let range = header_present(req, "x-amz-copy-source-range")
     if (copy || range) && !(method is .Put) {

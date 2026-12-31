@@ -67,21 +67,28 @@ priv fn op_delete_bucket(mut s: StoreState, bucket: str) -> http.Response needs 
 
 priv fn list_options(bucket: str, query: str) -> Result<ListOptions, http.Response> {
     let v2 = query_str(query, "list-type") == "2"
-    let raw = query_u64(query, "max-keys", 0)
+    let raw = query_u64(query, "max-keys", 1000)
     let token = query_str(query, if v2 { "continuation-token" } else { "marker" })
     if v2 && token != "" && validate_key(token).is_err() {
         return .Err(error_response(400, "InvalidArgument", "Invalid continuation token", resource_of(bucket, "")))
     }
     .Ok(ListOptions {
         prefix: query_str(query, "prefix"), delimiter: query_str(query, "delimiter"),
-        continuation_token: token, max_keys: if raw == 0 || raw > 1000 { 1000 } else { raw },
+        continuation_token: token, max_keys: if raw > 1000 { 1000 } else { raw },
         start_after: query_str(query, "start-after"),
     })
 }
 
+// Core callers use zero for the default. Only the HTTP API has an explicit empty page.
+priv fn local_list_page(s: StoreState, bucket: str, opts: ListOptions) -> Result<ListResult, StoreError> {
+    if opts.max_keys != 0 { return list_objects(s, bucket, opts) }
+    let _ = head_bucket(s, bucket)?
+    .Ok(paginate_objects([], opts))
+}
+
 priv fn op_list_objects(s: StoreState, bucket: str, query: str) -> http.Response {
     let opts = match list_options(bucket, query) { .Ok(v) => v, .Err(resp) => return resp }
-    match list_objects(s, bucket, opts) {
+    match local_list_page(s, bucket, opts) {
         .Ok(result) => list_response(bucket, query, opts, result),
         .Err(e) => store_error_response(e, resource_of(bucket, "")),
     }

@@ -110,6 +110,7 @@ priv fn ws_s3_list(ctx: WsServeCtx, index: WsIndex, query: str) -> http.Response
     let dir = std.os.DirFd.open_dir_nofollow(ctx.root) ?? return ws_s3_index_error()
     defer std.os.DirFd.close_quiet(move dir)
     if !ws_dir_matches(dir, ctx.root_id) { return ws_s3_index_error() }
+    if opts.max_keys == 0 { return list_response(ctx.bucket, query, opts, paginate_objects([], opts)) }
     let .Ok(files) = ws_bucket_files(ctx.root, dir, ctx.primary, ctx.bucket, index, false) else { return ws_s3_index_error() }
     let result = list_object_names(files.keys_view(), opts, |key: str| -> ObjectMeta {
         let .Some(rel) = files.get_view(key) else { fail std.NotFound {} }
