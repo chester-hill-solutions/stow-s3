@@ -1,4 +1,4 @@
-.PHONY: check-eval-cases conversion-eval check-install-claims test-browser browser-editor test-agent test-agent-real test-benchmark build build-wasm test test-race check-density test-conformance test-node test-python test-wasm test-all lint check-ts-quality check-type-escapes check-dry check-file-size check-version check-install-surface check-eval-cases check-doc-commands check-adr-index check-doc-links check-site check-scripts standards check-generated check-mcp-browser benchmark
+.PHONY: check-eval-cases conversion-eval check-install-claims test-browser browser-editor test-agent test-agent-real test-benchmark build build-wasm test test-race check-density test-conformance test-node test-python test-wasm test-all lint check-ts-quality check-type-escapes check-dry check-file-size check-version check-http507 check-install-surface check-eval-cases check-doc-commands check-adr-index check-doc-links check-site check-scripts standards check-generated check-mcp-browser benchmark
 
 .PHONY: blood-build blood-check blood-lint blood-test blood-build-cdylib blood-app blood-app-plain blood-app-dev blood-app-smoke
 
@@ -10,33 +10,31 @@ build: blood-app
 	cp bin/stow-blood $(BINARY)
 
 BLOOD ?= $(HOME)/.blood/bin/blood
-.PHONY: build-local-http507
-build-local-http507:
-	python3 -I scripts/http507.py "$(BLOOD)"
+BLOOD_PATCHED = python3 -I ../scripts/http507.py --compiler "$(BLOOD)" --
 
 blood-build:
 	mkdir -p blood/target
 	cd blood && $(BLOOD) build stow_cabi --emit staticlib --emit-header target/stow_blood.h -o target/libstow_blood.a
 blood-check:
-	cd blood && $(BLOOD) check
+	cd blood && $(BLOOD_PATCHED) check core app cabi wasm
 blood-lint:
-	cd blood && $(BLOOD) lint
+	cd blood && $(BLOOD_PATCHED) lint core app cabi wasm
 blood-test:
-	cd blood && $(BLOOD) test
+	cd blood && $(BLOOD_PATCHED) test core app cabi wasm
 blood-build-cdylib:
 	mkdir -p blood/target
-	cd blood && $(BLOOD) build stow_blood --emit cdylib --emit-header target/stow_blood.h -o target/libstow_blood.$$(if [ "$$(uname)" = Darwin ]; then echo dylib; else echo so; fi)
+	cd blood && $(BLOOD_PATCHED) build stow_blood --emit cdylib --emit-header target/stow_blood.h -o target/libstow_blood.$$(if [ "$$(uname)" = Darwin ]; then echo dylib; else echo so; fi)
 # The standalone Blood application: an S3-compatible server implemented in Blood.
 BLOOD_TARGET ?=
 blood-app:
 	mkdir -p bin
-	cd blood && $(BLOOD) build stow_blood.main --release --opt z --lto full $(if $(BLOOD_TARGET),--target $(BLOOD_TARGET)) -o ../bin/stow-blood
+	cd blood && $(BLOOD_PATCHED) build stow_blood.main --release --opt z --lto full $(if $(BLOOD_TARGET),--target $(BLOOD_TARGET)) -o ../bin/stow-blood
 blood-app-plain:
 	mkdir -p bin
-	cd blood && $(BLOOD) build stow_plain.main --release --opt z --lto full $(if $(BLOOD_TARGET),--target $(BLOOD_TARGET)) -o ../bin/stow-blood-plain
+	cd blood && $(BLOOD_PATCHED) build stow_plain.main --release --opt z --lto full $(if $(BLOOD_TARGET),--target $(BLOOD_TARGET)) -o ../bin/stow-blood-plain
 blood-app-dev:
 	mkdir -p bin
-	cd blood && $(BLOOD) build stow_blood.main --dev -o ../bin/stow-blood
+	cd blood && $(BLOOD_PATCHED) build stow_blood.main --dev -o ../bin/stow-blood
 blood-app-smoke: blood-app-dev
 	./bin/stow-blood --help
 # Preserve literal dollars in overrides, including command-line assignments.
@@ -233,6 +231,9 @@ check-density: build
 check-version:
 	node scripts/check-version.mjs
 
+check-http507:
+	python3 -B scripts/test_http507.py
+
 # The documented install surface has to match what is actually published. The
 # default run is offline and deterministic so it is safe as a required check;
 # --online resolves each published target against its registry and belongs in
@@ -293,4 +294,4 @@ check-mcp-browser: build mcp-test-deps
 	npm test --prefix extensions/stow
 	node extensions/stow/build.mjs --check
 
-standards: lint test-live-provider check-state-machines check-file-size check-version check-site-claims check-install-surface check-install-claims check-eval-cases check-doc-commands check-adr-index check-doc-links check-api-reference check-scripts check-ts-quality check-generated check-mcp-browser
+standards: lint test-live-provider check-state-machines check-file-size check-version check-http507 check-site-claims check-install-surface check-install-claims check-eval-cases check-doc-commands check-adr-index check-doc-links check-api-reference check-scripts check-ts-quality check-generated check-mcp-browser

@@ -72,12 +72,14 @@ make test-conformance
 The C fixtures in `internal/storage/blood` exercise the static library
 directly. The historical Go adapter described below was retired after RC6.
 
-For the [local HTTP 507 workaround](../docs/development/blood-http507.md),
-run `make build-local-http507` from a clean committed checkout with Blood
-0.0.26, the populated package cache and a Go-free PATH. Use the exact
-output path printed on success. This separate build adds the reason
-phrase that stock botocore 1.45.8 expects on a quota refusal. It leaves
-`make build` and the shared Blood installation unchanged.
+The [carried HTTP 507 patch](../docs/development/blood-http507.md) is
+part of every ordinary Blood application build. `make build`, the plain
+and dev application targets, and `make blood-check`, `make blood-lint`
+and `make blood-test` stage a private workspace and apply the pinned
+patch with Blood 0.0.26. The helper needs the populated locked package
+cache and a Go-free PATH; it leaves the shared compiler installation and
+package cache unchanged. `make blood-build` and `make build-wasm` build
+the core package alone and do not use HTTP.
 
 ### Standalone Blood application
 

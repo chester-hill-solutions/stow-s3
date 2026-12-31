@@ -18,6 +18,19 @@ test("planning checks versions and native builds need no Go setup", () => {
   for (const job of [plan, build]) assert.doesNotMatch(job, /actions\/setup-go|\.go-version/);
 });
 
+test("ordinary Blood application builds carry the pinned HTTP 507 patch", () => {
+  const makefile = readFileSync(new URL("../Makefile", import.meta.url), "utf8");
+  for (const target of ["blood-app", "blood-app-plain", "blood-app-dev", "blood-check", "blood-lint", "blood-test", "blood-build-cdylib"]) {
+    const recipe = makefile.split(`
+${target}:`)[1].split("\n\n")[0];
+    assert.match(recipe, /\$\(BLOOD_PATCHED\)/, target);
+  }
+  assert.match(makefile, /^BLOOD_PATCHED = python3 -I \.\.\/scripts\/http507\.py --compiler "\$\(BLOOD\)" --$/m);
+  assert.doesNotMatch(makefile, /build-local-http507/);
+  assert.match(makefile, /blood-build:\n\tmkdir -p blood\/target\n\tcd blood && \$\(BLOOD\) build stow_cabi/);
+  assert.match(makefile, /build-wasm:\n\tmkdir -p bin\n\tcd blood && \$\(BLOOD\) build stow_wasm/);
+});
+
 test("CI keeps independent checks without a Go toolchain", () => {
   const ci = readFileSync(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8");
   const jobs = ci.split(/^  (?=[\w-]+:$)/m);

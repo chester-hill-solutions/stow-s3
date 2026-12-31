@@ -164,8 +164,15 @@ export function buildBinary() {
   const out = join(dir, BINARY);
   const blood = process.env.BLOOD ?? join(homedir(), ".blood", "bin", "blood");
   const cleanup = () => rmSync(dir, { recursive: true, force: true });
+  if (!existsSync(blood)) {
+    const error = new Error(`Failed to spawn ${blood}: ENOENT`);
+    error.code = "ENOENT";
+    error.path = blood;
+    throw error;
+  }
   try {
-    execFileSync(blood, ["build", "stow_blood.main", "--dev", "-o", out], {
+    execFileSync("python3", ["-I", join(root, "scripts/http507.py"), "--compiler", blood, "--",
+      "build", "stow_blood.main", "--dev", "-o", out], {
       cwd: join(root, "blood"),
       stdio: ["ignore", "pipe", "pipe"],
     });

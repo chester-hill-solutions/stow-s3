@@ -71,6 +71,9 @@ def fault_binary(base):
            "move ch: std.sync.Channel<tls.TlsServer>) needs { std.sys.Stdio } {")
     inject(app, "http_server", "{ item.close() }",
            '{ item.close(); std.sys.Stdio.eprintln("disposed TLS") }')
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import http507
+    http507.prepare(source)
     binary = base / "fault"
     subprocess.run([os.environ["BLOOD"], "build", "stow_blood.main", "--offline", "-o", binary],
                    cwd=source, check=True, timeout=240)

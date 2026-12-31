@@ -51,13 +51,16 @@ def main():
     blood = Path(blood).resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="stow-tsan-") as tmp:
         root = Path(tmp)
-        source = shutil.copytree(ROOT / "blood", root / "blood", ignore=shutil.ignore_patterns(".blood", "target"))
+        source = shutil.copytree(ROOT / "blood", root / "blood", ignore=shutil.ignore_patterns(".blood", "target", "pkg"))
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import http507
+        http507.prepare(source)
         app = root / "stow-tsan"
         env = dict(child_env(), TMPDIR=tmp, BLOOD_TEST_CC="clang", BLOOD_NO_VERDICT_CACHE="1",
                    TSAN_OPTIONS=f"log_path={root}/diagnostic")
         try:
-            output = checked_run([blood, "test", "--tsan", "--engine", "native", "--show-output"],
-                                 source, env, 1800)
+            output = checked_run([blood, "test", "--tsan", "--engine", "native", "--show-output",
+                                  "core", "app", "cabi", "wasm"], source, env, 1800)
             verify_tests(output)
             checked_run([blood, "build", "stow_blood.main", "--dev", "--tsan", "-o", app], source, env, 900)
             instrumented(app)

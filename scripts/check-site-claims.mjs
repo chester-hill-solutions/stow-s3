@@ -115,8 +115,9 @@ export function largestPublishedBinary(repoRoot) {
     const out = join(dir, "stow-s3");
     const blood = process.env.BLOOD ?? join(homedir(), ".blood", "bin", "blood");
     const built = spawnSync(
-      blood,
-      ["build", "stow_blood.main", "--release", "--opt", "z", "--lto", "full", "-o", out],
+      "python3",
+      ["-I", join(repoRoot, "scripts/http507.py"), "--compiler", blood, "--",
+        "build", "stow_blood.main", "--release", "--opt", "z", "--lto", "full", "-o", out],
       { cwd: join(repoRoot, "blood"), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
     );
     if (built.status !== 0 || !existsSync(out)) return undefined;

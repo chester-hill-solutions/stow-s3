@@ -90,6 +90,9 @@ receipt each for memory, filesystem, workspace and mirror, in that order.
 The runner rechecks the executable hashes before the separate default boto3
 empty PUT check. Both plain and workspace listeners must return a readable
 507 InsufficientStorage response and pass the follow-up reads and writes.
+The shipped executable must come from the standard application build carrying
+the [HTTP 507 patch](../docs/development/blood-http507.md); the shipment probe
+runs against the unchanged executable, not a locally substituted binary.
 
 ## Live-provider matrix
 

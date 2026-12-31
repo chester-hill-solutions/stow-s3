@@ -692,7 +692,10 @@ SHA-256. A version string alone cannot identify the bytes under test.
    `scripts/check-native-parity.sh --corpus` without SDK `node_modules`.
    The [checkout runner](../../conformance/native/suite.py) rejects retired
    external binary selectors. Use the archive runner below for packaged bytes.
-   Record the resolved binary path and digest. Treat a skipped required suite or a run against another installed binary as missing evidence.
+   Record the resolved binary path and digest. Application builds from
+   `make build` carry the [HTTP 507 patch](blood-http507.md); do not
+   substitute an unpatched binary. Treat a skipped required suite or a run
+   against another installed binary as missing evidence.
    Retest 512 conditional competitors, 32 forced restarts, signal drain, migration, multipart continuation, policy and outbox recovery.
    Run standards, generated-output, API, docs, coverage, version and artifact checks. Require no unexplained skips or stale test results.
 2. **Consumers.** Check all nine commands (`serve`, `doctor`, `bind-outbox`,
@@ -727,8 +730,9 @@ SHA-256. A version string alone cannot identify the bytes under test.
    run the [empty PUT probe](../../conformance/native/empty_put.py) with
    stock boto3 on both listeners. Require eight typed 507 results across
    the four targets. Confirm the refused key stayed absent and the same
-   client immediately replaced and read back an existing object. Exclude
-   the [local diagnostic patch](blood-http507.md) from release evidence.
+   client immediately replaced and read back an existing object. The
+   executable must be built by the standard carried [HTTP 507 patch](blood-http507.md)
+   path; a locally substituted diagnostic binary is not release evidence.
 4. **Upgrade and rollback.** Stop every reader and writer. Preserve the original, executable and untouched backup.
    Run `stow-s3 migrate --from COPY --to NEW` on a separate stopped 0.4.4 copy. Require siblings and a nonexistent destination.
    Verify the [migration limits and refusals](../guides/filesystem-store.md#move-a-044-store-to-blood): 512 MiB per record or part including framing,
