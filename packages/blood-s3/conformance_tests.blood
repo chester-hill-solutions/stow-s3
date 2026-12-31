@@ -69,7 +69,7 @@ test "shared presigned cases cover get put head virtual host and time skew" {
         let creds = credentials_for(config)
         let now = std.time.wall_ns()
         let url = presign_url_at(config, .Get, "bucket", "object", [], 300u64, now)
-        let get = wire_from_url(.Get, url.clone(), [("Range", "bytes=0-4")], "")?
+        let get = wire_from_url(.Get, url, [("Range", "bytes=0-4")], "")?
         let decoded_get = decode_request(get, creds, .PathOnly, "", "/bucket/object")?
         assert decoded_get.request.route.op is .GetObject && decoded_get.request.range_header == "bytes=0-4"
 

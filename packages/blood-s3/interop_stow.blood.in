@@ -23,38 +23,38 @@ pub fn main() -> u8 {
 }
 
 priv fn run_smoke(client: Client) -> Result<(), S3Error> needs { http.Client, std.sys.Clock } {
-    create_bucket(client, "interop")?
-    head_bucket(client, "interop")?
+    client.create_bucket("interop")?
+    client.head_bucket("interop")?
     let put_options = PutObjectOptions { content_type: "text/plain", metadata: [MetadataEntry { key: "owner", value: "ada" }], checksum_algorithm: "CRC32" }
-    let put = put_object(client, "interop", "dir/a b", std.bytes.of_str("hello"), put_options)?
+    let put = client.put_object("interop", "dir/a b", std.bytes.of_str("hello"), put_options)?
     if put.etag == "" || put.checksum_algorithm != "CRC32" { return .Err(S3Error { status: 0, code: "Put", message: "put result", resource: "" }) }
-    let got = get_object(client, "interop", "dir/a b")?
+    let got = client.get_object("interop", "dir/a b")?
     if std.text.from_utf8_lossy(got.body) != "hello" || got.metadata.len() != 1u64 { return .Err(S3Error { status: 0, code: "Get", message: "get result", resource: "" }) }
-    let head = head_object(client, "interop", "dir/a b")?
+    let head = client.head_object("interop", "dir/a b")?
     if head.content_length != 5u64 || head.metadata.len() != 1u64 { return .Err(S3Error { status: 0, code: "Head", message: "head result", resource: "" }) }
-    let listed = list_objects_v2(client, "interop")?
+    let listed = client.list_objects_v2("interop")?
     if listed.contents.len() != 1u64 { return .Err(S3Error { status: 0, code: "List", message: "list result", resource: "" }) }
     let copy_options = CopyObjectOptions { replace_metadata: true, content_type: "text/plain", metadata: [MetadataEntry { key: "copied", value: "yes" }] }
-    let copied = copy_object(client, "interop", "dir/a b", "interop", "copy.txt", copy_options)?
+    let copied = client.copy_object(ObjectPath { bucket: "interop", key: "dir/a b" }, ObjectPath { bucket: "interop", key: "copy.txt" }, copy_options)?
     if copied.etag == "" { return .Err(S3Error { status: 0, code: "Copy", message: "copy result", resource: "" }) }
-    let upload = create_multipart_upload(client, "interop", "multi.txt", CreateMultipartUploadOptions { content_type: "text/plain" })?
-    let part = upload_part(client, "interop", "multi.txt", upload.upload_id, 1u64, std.bytes.of_str("hello multipart"), UploadPartOptions {})?
-    let parts = list_parts(client, "interop", "multi.txt", upload.upload_id)?
+    let upload = client.create_multipart_upload("interop", "multi.txt", CreateMultipartUploadOptions { content_type: "text/plain" })?
+    let part = client.upload_part("interop", "multi.txt", upload.upload_id, 1u64, std.bytes.of_str("hello multipart"), UploadPartOptions {})?
+    let parts = client.list_parts("interop", "multi.txt", upload.upload_id)?
     if parts.parts.len() != 1u64 { return .Err(S3Error { status: 0, code: "ListParts", message: "parts", resource: "" }) }
-    let composed = complete_multipart_upload(client, "interop", "multi.txt", upload.upload_id, [CompletedPart { part_number: 1u64, etag: part.etag }])?
+    let composed = client.complete_multipart_upload("interop", "multi.txt", upload.upload_id, [CompletedPart { part_number: 1u64, etag: part.etag }])?
     if composed.etag == "" { return .Err(S3Error { status: 0, code: "Complete", message: "complete", resource: "" }) }
-    let uploads = list_multipart_uploads(client, "interop")?
+    let uploads = client.list_multipart_uploads("interop")?
     if uploads.uploads.len() != 0u64 { return .Err(S3Error { status: 0, code: "ListUploads", message: "uploads", resource: "" }) }
-    let second = create_multipart_upload(client, "interop", "abort.txt")?
-    abort_multipart_upload(client, "interop", "abort.txt", second.upload_id)?
-    let deleted = delete_objects(client, "interop", ["copy.txt", "multi.txt"])?
+    let second = client.create_multipart_upload("interop", "abort.txt")?
+    client.abort_multipart_upload("interop", "abort.txt", second.upload_id)?
+    let deleted = client.delete_objects("interop", ["copy.txt", "multi.txt"])?
     if deleted.deleted.len() != 2u64 { return .Err(S3Error { status: 0, code: "Delete", message: "delete", resource: "" }) }
-    create_bucket(client, "interop-empty")?
-    delete_bucket(client, "interop-empty")?
-    let url = presign_get(client, "interop", "dir/a b", 60u64)?
+    client.create_bucket("interop-empty")?
+    client.delete_bucket("interop-empty")?
+    let url = client.presign_get("interop", "dir/a b", 60u64)?
     let response = try { http.Client.get(url)? } catch { err => return .Err(S3Error { status: 0, code: "PresignFetch", message: err.describe(), resource: "" }) }
     if response.status != 200u16 || std.text.from_utf8_lossy(response.body) != "hello" { return .Err(S3Error { status: response.status, code: "Presign", message: "presigned get", resource: "" }) }
-    match head_object(client, "interop", "missing") {
+    match client.head_object("interop", "missing") {
         .Err(e) => if e.status != 404u16 { return .Err(e) },
         .Ok(_) => return .Err(S3Error { status: 0, code: "Missing", message: "expected 404", resource: "" }),
     }

@@ -178,31 +178,39 @@ priv fn initiate_multipart_xml(bucket: str, key: str, upload_id: str) -> str {
     out
 }
 
-priv fn complete_multipart_xml(bucket: str, key: str, etag: str, checksum_algorithm: str, checksum_value: str) -> str {
+priv struct MultipartCompleteDocument {
+    bucket: str,
+    key: str,
+    etag: str,
+    checksum_algorithm: str = "",
+    checksum_value: str = "",
+}
+
+priv fn complete_multipart_xml(doc: MultipartCompleteDocument) -> str {
     let out: str = XML_DECL
     out.push("\n<CompleteMultipartUploadResult xmlns=\"${S3_XMLNS}\"><Location>/")
-    out.push(xml_escape(bucket))
+    out.push(xml_escape(doc.bucket))
     out.push("/")
-    out.push(xml_escape(key))
+    out.push(xml_escape(doc.key))
     out.push("</Location><Bucket>")
-    out.push(xml_escape(bucket))
+    out.push(xml_escape(doc.bucket))
     out.push("</Bucket><Key>")
-    out.push(xml_escape(key))
+    out.push(xml_escape(doc.key))
     out.push("</Key><ETag>")
-    out.push(xml_escape(etag))
+    out.push(xml_escape(doc.etag))
     out.push("</ETag>")
-    if checksum_algorithm != "" {
-        let alg = normalize_algorithm(checksum_algorithm)
+    if doc.checksum_algorithm != "" {
+        let alg = normalize_algorithm(doc.checksum_algorithm)
         if alg == "CRC32" {
-            out.push("<ChecksumCRC32>${xml_escape(checksum_value)}</ChecksumCRC32>")
+            out.push("<ChecksumCRC32>${xml_escape(doc.checksum_value)}</ChecksumCRC32>")
         } else if alg == "CRC32C" {
-            out.push("<ChecksumCRC32C>${xml_escape(checksum_value)}</ChecksumCRC32C>")
+            out.push("<ChecksumCRC32C>${xml_escape(doc.checksum_value)}</ChecksumCRC32C>")
         } else if alg == "CRC64NVME" {
-            out.push("<ChecksumCRC64NVME>${xml_escape(checksum_value)}</ChecksumCRC64NVME>")
+            out.push("<ChecksumCRC64NVME>${xml_escape(doc.checksum_value)}</ChecksumCRC64NVME>")
         } else if alg == "SHA1" {
-            out.push("<ChecksumSHA1>${xml_escape(checksum_value)}</ChecksumSHA1>")
+            out.push("<ChecksumSHA1>${xml_escape(doc.checksum_value)}</ChecksumSHA1>")
         } else if alg == "SHA256" {
-            out.push("<ChecksumSHA256>${xml_escape(checksum_value)}</ChecksumSHA256>")
+            out.push("<ChecksumSHA256>${xml_escape(doc.checksum_value)}</ChecksumSHA256>")
         }
         out.push("<ChecksumType>FULL_OBJECT</ChecksumType>")
     }
