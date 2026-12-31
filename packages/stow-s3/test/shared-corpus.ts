@@ -45,8 +45,8 @@ export interface CorpusRunSummary {
   operations: Record<string, number>;
 }
 
-export async function runSharedCorpus(backend: CorpusBackend, passed?: (id: string) => void): Promise<CorpusRunSummary> {
-  const corpus = await loadCorpus();
+export async function runSharedCorpus(backend: CorpusBackend, passed?: (id: string) => void, native = false): Promise<CorpusRunSummary> {
+  const corpus = await loadCorpus(native);
   const operations: Record<string, number> = {};
   let expectedErrors = 0;
   for (const testCase of corpus.cases) {
@@ -67,7 +67,7 @@ export async function runSharedCorpus(backend: CorpusBackend, passed?: (id: stri
   return { cases: corpus.cases.length, expectedErrors, operations };
 }
 
-export async function loadCorpus(): Promise<Corpus> {
+export async function loadCorpus(native = false): Promise<Corpus> {
   const text = await readFile(
     new URL("../../../conformance/corpus/cases.json", import.meta.url),
     "utf8",
@@ -75,6 +75,12 @@ export async function loadCorpus(): Promise<Corpus> {
   const corpus = JSON.parse(text) as Corpus;
   assert.equal(corpus.version, 1, "unsupported corpus version");
   assert.ok(corpus.cases.length > 0, "shared corpus must contain cases");
+  if (native) {
+    const extra = JSON.parse(await readFile(new URL("../../../conformance/corpus/native.json", import.meta.url), "utf8")) as Corpus;
+    assert.equal(extra.version, corpus.version);
+    assert.equal(extra.cases.length, 6);
+    corpus.cases.push(...extra.cases);
+  }
   const ids = new Set<string>();
   for (const testCase of corpus.cases) {
     assert.ok(testCase.id, "corpus case must have an id");

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, createHmac, type Hash, type Hmac } from "node:crypto";
-import { request } from "node:http";
+import { request, type IncomingHttpHeaders } from "node:http";
 import { SignatureV4 } from "@smithy/signature-v4";
 import type { SourceData } from "@smithy/types";
 import { GetObjectCommand, type S3Client } from "@aws-sdk/client-s3";
@@ -24,19 +24,31 @@ export async function runSignedRequest(client: S3Client, testCase: CorpusCase): 
   const host = `${hostname}${endpoint.port ? `:${endpoint.port}` : ""}`;
   const path = testCase.virtualHost ? `/${testCase.key}` : `/${testCase.bucket}/${testCase.key}`;
   const signer = new SignatureV4({ credentials: client.config.credentials, region: client.config.region, service: "s3", sha256: SHA256, uriEscapePath: false });
-  const signed = await signer.presign({ protocol: endpoint.protocol, hostname, port: endpoint.port, method: testCase.method ?? "GET", path, headers: { host, "x-amz-content-sha256": "UNSIGNED-PAYLOAD" }, query: {} }, { expiresIn: 300, signingDate: new Date(Date.now() + (testCase.signingOffsetSeconds ?? 0) * 1000) });
+  const headers: Record<string, string> = { host, "x-amz-content-sha256": "UNSIGNED-PAYLOAD" };
+  if (testCase.range) headers.range = testCase.range;
+  if (testCase.tagging) headers["x-amz-tagging"] = testCase.tagging;
+  const signed = await signer.presign({ protocol: endpoint.protocol, hostname, port: endpoint.port, method: testCase.method ?? "GET", path, headers,
+    query: testCase.responseContentType ? { "response-content-type": testCase.responseContentType } : {},
+  }, { unhoistableHeaders: new Set(["x-amz-tagging"]), expiresIn: 300, signingDate: new Date(Date.now() + (testCase.signingOffsetSeconds ?? 0) * 1000) });
   const query = signedQuery(signed.query);
-  const response = await new Promise<{ status: number | undefined; body: string }>((resolve, reject) => {
+  const response = await new Promise<{ status: number | undefined; body: string; headers: IncomingHttpHeaders }>((resolve, reject) => {
     const outgoing = request({ hostname: endpoint.hostname, port: endpoint.port, method: signed.method, path: `${signed.path}?${query}`, headers: signed.headers }, (incoming) => {
       const chunks: Buffer[] = [];
       incoming.on("data", (chunk: Buffer) => chunks.push(chunk));
-      incoming.on("end", () => resolve({ status: incoming.statusCode, body: Buffer.concat(chunks).toString() }));
+      incoming.on("end", () => resolve({ status: incoming.statusCode, headers: incoming.headers, body: Buffer.concat(chunks).toString() }));
       incoming.on("error", reject);
     });
     outgoing.on("error", reject);
     outgoing.end(testCase.body);
   });
   assert.equal(response.status, testCase.expect.status, response.body);
+  if (testCase.method === "HEAD") {
+    assert.equal(response.body, "");
+    assert.equal(response.headers["content-range"], testCase.expect.contentRange);
+    if (testCase.expect.bodyLength !== undefined) {
+      assert.equal(response.headers["content-length"], String(testCase.expect.bodyLength));
+    }
+  }
   if (testCase.expect.errorCode) assert.ok(response.body.includes(`<Code>${testCase.expect.errorCode}</Code>`), response.body);
   if (testCase.method === "GET" && response.status === 200) assert.equal(response.body, testCase.expect.body);
   if (testCase.method === "PUT" && response.status === 200) {

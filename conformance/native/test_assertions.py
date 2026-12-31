@@ -25,6 +25,8 @@ class AssertionTests(unittest.TestCase):
             self.assertTrue(lock["node_modules/" + name]["integrity"].startswith("sha512-"))
 
     def test_audited_scenarios(self):
+        self.assertEqual(digest((ROOT / "conformance/corpus/native.json").read_bytes()),
+                         "1a5d46b4e57607e7097df114f3300de3008a561b48f8eac1989ece53435047b5")
         # Reconcile the assertion map before accepting changes to either fixture.
         for name, sha in {
             "corpus": "b50ae007245933a1e6ea5413fe198f38c96de36d38b2261059eb353aece44fd6",

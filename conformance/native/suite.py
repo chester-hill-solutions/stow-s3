@@ -106,6 +106,9 @@ def main():
     if gate == "conformance":
         from delete_batch import check_delete_batch
         from lifecycle import check_processes
+        from protocol_edges import check_edges
+        with tempfile.TemporaryDirectory() as directory:
+            check_edges(candidate, Path(directory))
         from multipart import competing_completions
         workspace_policy(candidate)
         competing_completions(candidate)

@@ -7,17 +7,17 @@ import { loadCorpus, runSharedCorpus } from "./shared-corpus.js";
 const [binary, plain] = process.argv.slice(2);
 assert(binary, "expected native binary path");
 if (!plain) console.log("RUN TestSharedCorpus");
-const ids = (await loadCorpus()).cases.map((c) => c.id);
+const ids = (await loadCorpus(Boolean(plain))).cases.map((c) => c.id);
 const variants: string[] = [];
 
 async function check(path: string, backend: "filesystem" | "memory", variant?: string) {
   // A platform carrier wins over STOW_BIN. Never qualify it in place of the supplied executable.
   assert.deepEqual(resolveStowBinaryDetailed(), { source: "environment", path });
   const completed: string[] = [];
-  const corpus = await runSharedCorpus(backend, (id) => completed.push(id));
+  const corpus = await runSharedCorpus(backend, (id) => completed.push(id), Boolean(plain));
   assert.deepEqual(completed, ids);
-  assert.equal(corpus.cases, 55);
-  assert.equal(corpus.expectedErrors, 20);
+  assert.equal(corpus.cases, plain ? 61 : 55);
+  assert.equal(corpus.expectedErrors, plain ? 23 : 20);
   assert.equal(Object.keys(corpus.operations).length, 13);
   if (variant) {
     variants.push(`${variant}/${backend}`);

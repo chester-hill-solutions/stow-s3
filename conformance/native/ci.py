@@ -17,7 +17,8 @@ from receipts import verify
 
 
 def verify_corpus(lines):
-    cases = json.loads((ROOT / "conformance/corpus/cases.json").read_text())["cases"]
+    cases = [case for name in ("cases.json", "native.json")
+             for case in json.loads((ROOT / "conformance/corpus" / name).read_text())["cases"]]
     expected = [f"PASS TestSharedCorpus/{variant}/{backend}/{case['id']}"
                 for variant in ("ordinary", "plain") for backend in ("filesystem", "memory") for case in cases]
     check([s for s in lines if s.startswith(("PASS", "SKIP", "FAIL"))] == expected + ["PASS TestSharedCorpus"],

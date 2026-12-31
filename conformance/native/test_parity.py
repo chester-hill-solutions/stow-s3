@@ -135,12 +135,13 @@ exit 23
         import json
         from ci import ROOT, verify_corpus
 
-        cases = json.loads((ROOT / "conformance/corpus/cases.json").read_text())["cases"]
+        cases = [case for name in ("cases.json", "native.json")
+                 for case in json.loads((ROOT / "conformance/corpus" / name).read_text())["cases"]]
         lines = [f"PASS TestSharedCorpus/{variant}/{case['id']}"
                  for variant in ("ordinary/filesystem", "ordinary/memory", "plain/filesystem", "plain/memory")
                  for case in cases] + ["PASS TestSharedCorpus"]
         verify_corpus(lines)
-        for altered in ([], lines[-1:], lines[:-1], lines[55:], lines + lines[:1],
+        for altered in ([], lines[-1:], lines[:-1], lines[55:], lines[len(cases):], lines + lines[:1],
                         lines[1:2] + lines[:1] + lines[2:], lines + ["SKIP TestOther"]):
             with self.assertRaises(ValueError):
                 verify_corpus(altered)
