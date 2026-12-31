@@ -23,11 +23,15 @@ Use a clean committed checkout, a Go-free PATH, Git, Make, Python 3.12,
 the approved Blood 0.0.26 executable and its normal native linker tools.
 The six locked packages must already be available at `BLOOD_PKG_CACHE`
 (default `${XDG_CACHE_HOME:-$HOME/.cache}/blood/v1/pkgs`). Missing inputs
-stop the build. `BLOOD_CPU`, `BLOOD_NO_RELR`, `BLOOD_TARGET` and other
+stop the build with the missing lock cache path. Run `make blood-pkg-fetch`
+explicitly before builds to populate that cache with `blood pkg fetch`;
+builds, tests and `make standards` never make implicit network calls.
+`BLOOD_CPU`, `BLOOD_NO_RELR`, `BLOOD_TARGET` and other
 compiler settings are preserved.
 
 ```sh
 export BLOOD="$HOME/.blood/toolchains/v0.0.26/blood"
+make blood-pkg-fetch
 python3 -B scripts/test_http507.py -v
 make build
 ```

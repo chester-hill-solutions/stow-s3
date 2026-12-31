@@ -12,6 +12,10 @@ build: blood-app
 BLOOD ?= $(HOME)/.blood/bin/blood
 BLOOD_PATCHED = python3 -I ../scripts/http507.py --compiler "$(BLOOD)" --
 
+.PHONY: blood-pkg-fetch
+# Populate the locked Blood package cache explicitly. Builds and tests never fetch.
+blood-pkg-fetch:
+	cd blood && $(BLOOD) pkg fetch
 blood-build:
 	mkdir -p blood/target
 	cd blood && $(BLOOD) build stow_cabi --emit staticlib --emit-header target/stow_blood.h -o target/libstow_blood.a

@@ -1,7 +1,7 @@
 # Stow: agent instructions
 
 Stow exposes a native S3-compatible HTTP endpoint and an embedded object engine
-in Go and WebAssembly. Use prepared workspaces to checkpoint and transfer an
+in WebAssembly. Use prepared workspaces to checkpoint and transfer an
 agent's files, browser file history to save edits offline, or scoped S3 sessions
 for disposable test data. Native run-through mode caches reads from an upstream
 bucket. The host owns execution and sandbox enforcement.
@@ -189,12 +189,6 @@ Native binaries are distributed from the
 the [v0.4.1 patch notes](/docs/releases/v0.4.1/) for the checkpoint policy-mode correction.
 Verify the archive with `SHA256SUMS.txt` and run `stow-s3 --version`.
 
-The Go module is published:
-
-```bash
-go get github.com/chester-hill-solutions/stow-s3/pkg/stow
-```
-
 The Python client is not yet published to PyPI. Use a source checkout:
 
 ```bash
@@ -310,13 +304,9 @@ yourself. Both hand back an endpoint and credentials; the hand-run server
 prints them on stdout, a session receives them over a file descriptor so they
 never reach a log.
 
-Go has no HTTP server in the embedded profile at all:
-
-```go
-import stow "github.com/chester-hill-solutions/stow-s3/pkg/stow"
-
-rt, err := stow.Open(stow.Options{Backend: stow.BackendMemory})
-```
+The embedded WebAssembly profile has no HTTP server. Use the package's
+`@chester-hill-solutions/stow-s3/node-wasm` or
+`@chester-hill-solutions/stow-s3/browser-wasm` entry points for in-process storage.
 
 ## What is not implemented
 

@@ -1,15 +1,15 @@
 # Stow
 
 > Embeddable object storage for applications, tests and ephemeral workloads.
-> One object model through an in-process Go/WASM runtime or a native S3
+> One object model through an in-process WebAssembly runtime or a native S3
 > endpoint, with portable workspaces and browser persistence when you need them.
 
 Stow is an Apache 2.0 object engine with native S3 HTTP compatibility and a
 WebAssembly profile. Prepared filesystem workspaces support checkpoints,
 comparison, and portable handoff. The browser profile offers IndexedDB
 persistence, retained file stages, undo/redo, and explicit conditional sync
-through host-supplied networking. Embedded Go and Node WASM runtimes need no
-HTTP listener. Native run-through mode adds an S3 read-through cache with
+through host-supplied networking. Embedded Node and browser WebAssembly runtimes
+need no HTTP listener. Native run-through mode adds an S3 read-through cache with
 prewarming, cache limits, TTL, and explicit offline operation. WASM enables
 embedding in compatible hosts; edge platform integrations need qualification.
 Stow owns storage; the host owns execution and sandbox enforcement.
@@ -73,7 +73,7 @@ checks do not establish compatibility with every model provider or App host.
 
 ## Start here
 
-- [API reference](/docs/api/): public Go, TypeScript and Python declarations, methods, defaults and errors.
+- [API reference](/docs/api/): public TypeScript and Python declarations, methods, defaults and errors.
 
 - [Browser file history and sync](/docs/browser-file-history/):
   local commit, undo/redo, conditional writes, recovery, and limits.
@@ -92,14 +92,12 @@ checks do not establish compatibility with every model provider or App host.
   writing a launcher.
 - [Task manifest guide](/docs/task-manifests/): manifest fields, lifecycle, checkpoints, archives, and isolation limits.
 - [Full reference](/docs/reference/):
-  the full reference, including the CLI, the Go runtime, and the WebAssembly
-  profile.
+  the full reference, including the CLI and the WebAssembly profile.
 
 ## Install
 
 ```bash
 npm install @chester-hill-solutions/stow-s3@0.4.4
-go get github.com/chester-hill-solutions/stow-s3/pkg/stow
 ```
 
 The npm package includes its native binary for Linux or macOS on x64 or ARM64.

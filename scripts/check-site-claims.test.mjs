@@ -9,9 +9,11 @@
 // deliberately reintroduced `go get /pkg/stow`, because prettier wraps that line
 // across a newline and the check collapsed only spaces.
 //
-// That is the whole argument for testing the decision rather than the script: the
-// break that mattered was invisible to the running check, and a break that is
-// invisible to the running check is a gate that is green for the wrong reason.
+// The Go SDK is now retired, so the gate requires the npm and source-checkout
+// commands and forbids advertising the retired Go install or runtime. That is the
+// whole argument for testing the decision rather than the script: the break that
+// mattered was invisible to the running check, and a break that is invisible to
+// the running check is a gate that is green for the wrong reason.
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -32,11 +34,7 @@ const cleanIndex = `
   </ul>
   <p>Defaults are <strong>64 MiB</strong> and <strong>10,000 objects</strong>.</p>
   <code id="install-cmd">npm install @chester-hill-solutions/stow-s3</code>
-  <span class="installline"><b>go get</b>
-    github.com/chester-hill-solutions/stow-s3/pkg/stow</span>
-  <pre>rt, _ := stow.Open(stow.Options{
-    Backend: stow.BackendMemory,
-  })</pre>
+  <p>Python uses a source checkout. The embedded profile is WebAssembly.</p>
 `;
 
 const cleanEcosystem = `<span class="installline"><b>5.8 MB</b> runtime</span>`;
@@ -64,26 +62,20 @@ test("markup between the halves of a command does not hide it", () => {
   assert.equal(problems.length, 0, JSON.stringify(problems));
 });
 
-test("a Go install line that is not a module path is reported", () => {
+test("a retired Go install line is reported", () => {
   const broken = cleanIndex.replace(
-    "github.com/chester-hill-solutions/stow-s3/pkg/stow",
-    "/pkg/stow",
+    "</code>\n  <p>Python",
+    `</code>\n  <span class="installline"><b>go get</b>
+    github.com/chester-hill-solutions/stow-s3/pkg/stow</span>\n  <p>Python`,
   );
   const problems = siteClaimProblems({ text: site(broken), sizes });
-  // Two, and both are right: the short form is forbidden, and the real command it
-  // replaced is now absent. Reporting only the first would let a page drop the
-  // install line entirely and pass.
   assert.ok(
-    problems.some((p) => /go get \/pkg\/stow/.test(p) && /not a module path/.test(p)),
-    JSON.stringify(problems),
-  );
-  assert.ok(
-    problems.some((p) => /no site file prints the install command go get/.test(p)),
+    problems.some((p) => /go get github\.com\/chester-hill-solutions\/stow-s3\/pkg\/stow/.test(p) && /Go SDK is retired/.test(p)),
     JSON.stringify(problems),
   );
 });
 
-test("the short form is reported even when markup and a newline split it", () => {
+test("the retired short form is reported even when markup and a newline split it", () => {
   // This is the break the first version of the gate missed. It has its own case
   // because the fix was to collapse all whitespace, and an edit to that collapse
   // would otherwise leave the wrapping test above passing while this one silently
@@ -98,6 +90,20 @@ test("the short form is reported even when markup and a newline split it", () =>
   );
 });
 
+test("retired Go module and embedded-runtime marketing is reported", () => {
+  const broken = cleanIndex.replace(
+    "</code>",
+    "</code><p>The Go module is published. Embedded Go and the Go runtime are available.</p>",
+  );
+  const problems = siteClaimProblems({ text: site(broken), sizes });
+  for (const needle of ["Go module", "Embedded Go", "Go runtime"]) {
+    assert.ok(
+      problems.some((p) => p.includes(needle) && /Go SDK is retired/.test(p)),
+      `${needle} went unreported; problems were ${JSON.stringify(problems)}`,
+    );
+  }
+});
+
 test("a required command split across a newline is still found", () => {
   // The mirror of the case above, and the reason the collapse is not one-sided: a
   // check that stops recognising a command once it is wrapped would start
@@ -109,8 +115,11 @@ test("a required command split across a newline is still found", () => {
   assert.ok(wrapped.includes("npm install @chester-hill-solutions/stow-s3"));
 });
 
-test("a Go snippet that does not compile is reported", () => {
-  const broken = cleanIndex.replace("stow.BackendMemory", "memory");
+test("a retired Go snippet that does not compile is reported", () => {
+  const broken = cleanIndex.replace(
+    "</code>",
+    "</code><pre>rt, _ := stow.Open(stow.Options{ Backend: memory })</pre>",
+  );
   const problems = siteClaimProblems({ text: site(broken), sizes });
   assert.equal(problems.length, 1);
   assert.match(problems[0], /does not compile/);

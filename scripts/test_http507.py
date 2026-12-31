@@ -70,6 +70,19 @@ class Http507Tests(unittest.TestCase):
                 self.prepare(Path(empty))
             self.assertEqual((self.blood / "package.lock").read_bytes(), lock)
 
+    def test_missing_package_names_cache_path_and_fetch_guidance(self):
+        with tempfile.TemporaryDirectory() as empty:
+            cache = Path(empty)
+            first_key = http507.dependencies(REPO / "blood/package.lock")[0][1]
+            with self.assertRaises(SystemExit) as failure:
+                self.prepare(cache)
+            message = str(failure.exception)
+            self.assertIn("missing locked package", message)
+            self.assertIn(str(cache / first_key), message)
+            self.assertIn("make blood-pkg-fetch", message)
+            self.assertIn("BLOOD_PKG_CACHE", message)
+            self.assertIn("XDG_CACHE_HOME", message)
+
     def test_successful_noop_is_refused(self):
         with patch("subprocess.run"), self.assertRaisesRegex(SystemExit, "postimage"):
             self.prepare(http507.package_cache())

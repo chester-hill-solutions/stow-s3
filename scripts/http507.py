@@ -88,7 +88,12 @@ def prepare(blood, cache=None, patch=PATCH):
     for name, key in dependencies(lock):
         source = cache / key
         if not source.is_dir():
-            raise SystemExit(f"missing locked package {name}: {source}; populate BLOOD_PKG_CACHE")
+            raise SystemExit(
+                f"missing locked package {name}: {source}; "
+                "run `make blood-pkg-fetch` to populate the cache "
+                "(or set BLOOD_PKG_CACHE / XDG_CACHE_HOME; "
+                f"current cache is {cache})"
+            )
         shutil.copytree(source, packages / name)
     for path in packages.rglob("*"):
         if path.is_file():
