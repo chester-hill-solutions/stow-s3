@@ -1,0 +1,157 @@
+/// S3 checksum computation and verification.
+namespace s3;
+
+priv const CRC64_NVME_POLY: u64 = 0x9a6c_9329_ac4b_c9b5u64
+priv const CRC64_NVME_TABLES: [[u64; 256]; 8] = crc64_nvme_tables()
+
+priv fn crc64_nvme_tables() -> [[u64; 256]; 8] {
+    let all: [[u64; 256]; 8] = [[0u64; 256]; 8]
+    let base: [u64; 256] = [0u64; 256]
+    for n in 0u64..256u64 {
+        let c: u64 = n
+        for _ in 0u64..8u64 {
+            c = if (c & 1u64) != 0u64 { (c >> 1u64) ^ CRC64_NVME_POLY } else { c >> 1u64 }
+        }
+        base[n] = c
+    }
+    all[0] = base
+    for k in 1u64..8u64 {
+        let prev_row: [u64; 256] = all[k - 1u64]
+        let row: [u64; 256] = [0u64; 256]
+        for n in 0u64..256u64 {
+            let prev: u64 = prev_row[n]
+            row[n] = (prev >> 8u64) ^ base[(prev & 0xffu64)]
+        }
+        all[k] = row
+    }
+    all
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn crc64_nvme_step8(c: u64, d: [u8], i: u64) -> u64
+    requires i <= d.len && 8u64 <= d.len - i {
+    let w: u64 = std.bytes.load_u64_le(d, i) ^ c
+    (CRC64_NVME_TABLES[7][w & 0xffu64] ^ CRC64_NVME_TABLES[6][(w >> 8u64) & 0xffu64])
+        ^ (CRC64_NVME_TABLES[5][(w >> 16u64) & 0xffu64] ^ CRC64_NVME_TABLES[4][(w >> 24u64) & 0xffu64])
+        ^ (CRC64_NVME_TABLES[3][(w >> 32u64) & 0xffu64] ^ CRC64_NVME_TABLES[2][(w >> 40u64) & 0xffu64])
+        ^ (CRC64_NVME_TABLES[1][(w >> 48u64) & 0xffu64] ^ CRC64_NVME_TABLES[0][w >> 56u64])
+}
+
+/// CRC-64/NVME (reflected polynomial 0x9a6c_9329_ac4b_c9b5, initial and final
+/// XOR 0xffff_ffff_ffff_ffff): slicing-by-8 with a straight-line scalar tail.
+@overflow(wrap)
+priv fn crc64_nvme(data: [u8]) -> u64 {
+    let crc: u64 = 0xffff_ffff_ffff_ffffu64
+    let n: u64 = data.len()
+    let i: u64 = 0u64
+    while n - i >= 8u64 {
+        crc = crc64_nvme_step8(crc, data, i)
+        i += 8u64
+    }
+    while i < n {
+        crc = (crc >> 8u64) ^ CRC64_NVME_TABLES[0][(crc ^ data[i].to_u64()) & 0xffu64]
+        i += 1u64
+    }
+    crc ^ 0xffff_ffff_ffff_ffffu64
+}
+
+priv fn crc64_nvme_bitwise(data: [u8]) -> u64 {
+    let crc: u64 = 0xffff_ffff_ffff_ffffu64
+    for i in 0..data.len() {
+        crc = crc ^ data[i].to_u64()
+        for _ in 0..8u64 {
+            if (crc & 1u64) == 1u64 {
+                crc = (crc >> 1u64) ^ CRC64_NVME_POLY
+            } else {
+                crc = crc >> 1u64
+            }
+        }
+    }
+    crc ^ 0xffff_ffff_ffff_ffffu64
+}
+
+priv fn base64_u32_be(v: u32) -> str {
+    let raw: [u8; 4] = [
+        ((v >> 24u32) & 0xffu32).to_u8(),
+        ((v >> 16u32) & 0xffu32).to_u8(),
+        ((v >> 8u32) & 0xffu32).to_u8(),
+        (v & 0xffu32).to_u8(),
+    ]
+    std.enc.base64_str(raw, std.enc.Base64.Standard)
+}
+
+priv fn base64_u64_be(v: u64) -> str {
+    let raw: [u8; 8] = [
+        ((v >> 56u64) & 0xffu64).to_u8(),
+        ((v >> 48u64) & 0xffu64).to_u8(),
+        ((v >> 40u64) & 0xffu64).to_u8(),
+        ((v >> 32u64) & 0xffu64).to_u8(),
+        ((v >> 24u64) & 0xffu64).to_u8(),
+        ((v >> 16u64) & 0xffu64).to_u8(),
+        ((v >> 8u64) & 0xffu64).to_u8(),
+        (v & 0xffu64).to_u8(),
+    ]
+    std.enc.base64_str(raw, std.enc.Base64.Standard)
+}
+
+/// Returns the S3 base64 checksum for a normalized algorithm name, or an
+/// error message in `.Err` for an unsupported algorithm.
+priv fn compute_checksum(algorithm: str, data: [u8]) -> Result<str, str> {
+    let alg: str = normalize_algorithm(algorithm)
+    if alg == "CRC32" {
+        return Result<str, str>.Ok(base64_u32_be(std.hash.crc32(data)))
+    }
+    if alg == "CRC32C" {
+        return Result<str, str>.Ok(base64_u32_be(std.hash.crc32c(data)))
+    }
+    if alg == "CRC64NVME" {
+        return Result<str, str>.Ok(base64_u64_be(crc64_nvme(data)))
+    }
+    if alg == "SHA1" {
+        let digest: [u8; 20] = std.crypto.sha1(data)
+        return Result<str, str>.Ok(std.enc.base64_str(digest, std.enc.Base64.Standard))
+    }
+    if alg == "SHA256" {
+        let digest: [u8; 32] = std.crypto.sha256(data)
+        return Result<str, str>.Ok(std.enc.base64_str(digest, std.enc.Base64.Standard))
+    }
+    Result<str, str>.Err("unsupported checksum algorithm \"${algorithm}\"")
+}
+
+/// Applies the S3 PutObject checksum rules. `compute` requests a new digest;
+/// `algorithm` and `value` are caller inputs. Answers the normalized algorithm
+/// and resolved value.
+priv fn resolve_put_checksum(compute: bool, algorithm: str, value: str, data: [u8]) -> Result<(str, str), Error> {
+    let alg = normalize_algorithm(algorithm)
+    if alg == "" && value == "" { return .Ok(("", "")) }
+    if !compute && (alg == "" || value == "") {
+        return .Err(fail_code("ChecksumError", "checksum algorithm and value must be supplied together"))
+    }
+    if alg == "" { return .Err(fail_code("ChecksumError", "checksum value requires an algorithm")) }
+    let computed = match compute_checksum(alg, data) {
+        .Ok(sum) => sum,
+        .Err(message) => return .Err(fail_code("ChecksumError", message)),
+    }
+    if value != "" && value != computed { return .Err(fail_code("ChecksumMismatch", "checksum mismatch")) }
+    .Ok((alg, computed))
+}
+
+/// Resolves the checksum of an assembled multipart object: an algorithm
+/// declaration alone is kept with an empty value; a supplied value is checked.
+priv fn resolve_multipart_checksum(algorithm: str, value: str, data: [u8]) -> Result<(str, str), Error> {
+    let alg: str = normalize_algorithm(algorithm)
+    if alg == "" {
+        return Result<(str, str), Error>.Ok(("", ""))
+    }
+    let computed: Result<str, str> = compute_checksum(alg, data)
+    match computed {
+        .Ok(v) => {
+            if value != "" && value != v {
+                return Result<(str, str), Error>.Err(Error { code: "ChecksumMismatch", message: "checksum mismatch" })
+            }
+            return Result<(str, str), Error>.Ok((alg, v))
+        },
+        .Err(message) => return Result<(str, str), Error>.Err(Error { code: "ChecksumError", message }),
+    }
+}

@@ -1,0 +1,14 @@
+/// Presigned object URLs.
+namespace s3;
+
+pub fn presign_get(client: Client, bucket: str, key: str, expires_seconds: u64 = 900u64) -> Result<str, S3Error> needs { std.sys.Clock } {
+    presign_client_url(client.config, .Get, bucket, key, expires_seconds)
+}
+
+pub fn presign_put(client: Client, bucket: str, key: str, expires_seconds: u64 = 900u64) -> Result<str, S3Error> needs { std.sys.Clock } {
+    presign_client_url(client.config, .Put, bucket, key, expires_seconds)
+}
+
+pub fn presign_head(client: Client, bucket: str, key: str, expires_seconds: u64 = 900u64) -> Result<str, S3Error> needs { std.sys.Clock } {
+    presign_client_url(client.config, .Head, bucket, key, expires_seconds)
+}

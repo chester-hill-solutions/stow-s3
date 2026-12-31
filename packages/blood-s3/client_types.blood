@@ -1,0 +1,279 @@
+/// Public S3 client model: configuration, options, results and typed errors.
+namespace s3;
+
+@derive(std.Eq)
+pub struct Credentials {
+    pub access_key: str,
+    pub secret_key: str,
+    pub session_token: str = "",
+}
+
+pub fn Credentials.new(access_key: str, secret_key: str) -> Credentials {
+    Credentials { access_key: access_key.clone(), secret_key: secret_key.clone() }
+}
+
+pub enum Addressing { Path, VirtualHost }
+
+pub struct Config {
+    pub endpoint: str,
+    pub r#region: str = "us-east-1",
+    pub credentials: Credentials,
+    pub addressing: Addressing = .Path,
+    pub max_response_bytes: u64 = 8_388_608,
+}
+
+pub fn Config.new(endpoint: str, credentials: Credentials) -> Config {
+    Config { endpoint: endpoint.clone(), credentials: credentials.clone() }
+}
+
+pub struct Client {
+    config: Config,
+}
+
+pub fn Client.new(config: Config) -> Client {
+    Client { config: config.clone() }
+}
+
+pub fn Client.config(client: Client) -> Config {
+    client.config.clone()
+}
+
+@derive(std.Eq)
+pub struct S3Error {
+    pub status: u16,
+    pub code: str,
+    pub message: str,
+    pub resource: str = "",
+}
+
+pub fn S3Error.is_not_found(e: S3Error) -> bool {
+    e.status == 404u16
+}
+
+pub struct MetadataEntry {
+    pub key: str,
+    pub value: str,
+}
+
+pub struct Bucket {
+    pub name: str,
+    pub creation_date: str = "",
+}
+
+pub struct ListBucketsResult {
+    pub buckets: Vec<Bucket> = [],
+    pub owner_id: str = "",
+    pub owner_display_name: str = "",
+}
+
+pub struct ListedObject {
+    pub key: str,
+    pub last_modified: str = "",
+    pub etag: str = "",
+    pub size: u64 = 0,
+    pub storage_class: str = "STANDARD",
+}
+
+pub struct ListObjectsV2Options {
+    pub prefix: str = "",
+    pub delimiter: str = "",
+    pub continuation_token: str = "",
+    pub start_after: str = "",
+    pub max_keys: Option<u64> = Option<u64>.None,
+}
+
+pub struct ListObjectsV2Result {
+    pub bucket: str = "",
+    pub prefix: str = "",
+    pub delimiter: str = "",
+    pub max_keys: u64 = 0,
+    pub key_count: u64 = 0,
+    pub is_truncated: bool = false,
+    pub contents: Vec<ListedObject> = [],
+    pub common_prefixes: Vec<str> = [],
+    pub continuation_token: str = "",
+    pub next_continuation_token: str = "",
+    pub encoding_type: str = "",
+}
+
+pub struct PutObjectOptions {
+    pub content_type: str = "",
+    pub metadata: Vec<MetadataEntry> = [],
+    pub if_match: str = "",
+    pub if_none_match: str = "",
+    pub checksum_algorithm: str = "",
+    pub checksum_value: str = "",
+    pub content_md5: str = "",
+}
+
+pub struct PutObjectResult {
+    pub etag: str,
+    pub checksum_algorithm: str = "",
+    pub checksum_value: str = "",
+}
+
+pub struct GetObjectOptions {
+    pub range: str = "",
+    pub if_match: str = "",
+    pub if_none_match: str = "",
+    pub if_modified_since: str = "",
+    pub if_unmodified_since: str = "",
+    pub checksum_mode: bool = false,
+}
+
+pub struct GetObjectResult {
+    pub body: Vec<u8> = [],
+    pub etag: str = "",
+    pub content_type: str = "",
+    pub content_length: u64 = 0,
+    pub content_range: str = "",
+    pub last_modified: str = "",
+    pub metadata: Vec<MetadataEntry> = [],
+    pub checksum_algorithm: str = "",
+    pub checksum_value: str = "",
+}
+
+pub struct HeadObjectOptions {
+    pub range: str = "",
+    pub if_match: str = "",
+    pub if_none_match: str = "",
+    pub if_modified_since: str = "",
+    pub if_unmodified_since: str = "",
+    pub checksum_mode: bool = false,
+}
+
+pub struct HeadObjectResult {
+    pub etag: str = "",
+    pub content_type: str = "",
+    pub content_length: u64 = 0,
+    pub content_range: str = "",
+    pub last_modified: str = "",
+    pub metadata: Vec<MetadataEntry> = [],
+    pub checksum_algorithm: str = "",
+    pub checksum_value: str = "",
+    pub accept_ranges: str = "",
+}
+
+pub struct DeleteObjectsOptions {
+    pub quiet: bool = false,
+    pub content_md5: str = "",
+}
+
+pub struct DeleteObjectsResult {
+    pub deleted: Vec<str> = [],
+    pub quiet: bool = false,
+}
+
+pub struct CopyObjectOptions {
+    pub replace_metadata: bool = false,
+    pub content_type: str = "",
+    pub metadata: Vec<MetadataEntry> = [],
+    pub source_if_match: str = "",
+    pub source_if_none_match: str = "",
+    pub source_if_modified_since: str = "",
+    pub source_if_unmodified_since: str = "",
+}
+
+pub struct CopyObjectResult {
+    pub etag: str = "",
+    pub last_modified: str = "",
+}
+
+pub struct CreateMultipartUploadOptions {
+    pub content_type: str = "",
+    pub metadata: Vec<MetadataEntry> = [],
+    pub checksum_algorithm: str = "",
+    pub checksum_type: str = "",
+}
+
+pub struct CreateMultipartUploadResult {
+    pub bucket: str = "",
+    pub key: str = "",
+    pub upload_id: str = "",
+}
+
+pub struct UploadPartOptions {
+    pub checksum_algorithm: str = "",
+    pub checksum_value: str = "",
+    pub content_md5: str = "",
+}
+
+pub struct UploadPartResult {
+    pub etag: str = "",
+    pub checksum_algorithm: str = "",
+    pub checksum_value: str = "",
+}
+
+pub struct CompletedPart {
+    pub part_number: u64,
+    pub etag: str,
+    pub checksum_algorithm: str = "",
+    pub checksum_value: str = "",
+}
+
+pub struct CompleteMultipartUploadOptions {
+    pub checksum_algorithm: str = "",
+    pub checksum_value: str = "",
+    pub checksum_type: str = "",
+}
+
+pub struct CompleteMultipartUploadResult {
+    pub location: str = "",
+    pub bucket: str = "",
+    pub key: str = "",
+    pub etag: str = "",
+    pub checksum_algorithm: str = "",
+    pub checksum_value: str = "",
+    pub checksum_type: str = "",
+}
+
+pub struct ListPartsOptions {
+    pub part_number_marker: Option<u64> = Option<u64>.None,
+    pub max_parts: Option<u64> = Option<u64>.None,
+}
+
+pub struct ListedPart {
+    pub part_number: u64 = 0,
+    pub last_modified: str = "",
+    pub etag: str = "",
+    pub size: u64 = 0,
+}
+
+pub struct ListPartsResult {
+    pub bucket: str = "",
+    pub key: str = "",
+    pub upload_id: str = "",
+    pub part_number_marker: u64 = 0,
+    pub next_part_number_marker: u64 = 0,
+    pub max_parts: u64 = 0,
+    pub is_truncated: bool = false,
+    pub parts: Vec<ListedPart> = [],
+}
+
+pub struct ListMultipartUploadsOptions {
+    pub prefix: str = "",
+    pub delimiter: str = "",
+    pub key_marker: str = "",
+    pub upload_id_marker: str = "",
+    pub max_uploads: Option<u64> = Option<u64>.None,
+}
+
+pub struct MultipartUpload {
+    pub key: str = "",
+    pub upload_id: str = "",
+    pub initiated: str = "",
+}
+
+pub struct ListMultipartUploadsResult {
+    pub bucket: str = "",
+    pub prefix: str = "",
+    pub delimiter: str = "",
+    pub key_marker: str = "",
+    pub upload_id_marker: str = "",
+    pub next_key_marker: str = "",
+    pub next_upload_id_marker: str = "",
+    pub max_uploads: u64 = 0,
+    pub is_truncated: bool = false,
+    pub uploads: Vec<MultipartUpload> = [],
+    pub common_prefixes: Vec<str> = [],
+}

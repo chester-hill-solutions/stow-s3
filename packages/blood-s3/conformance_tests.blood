@@ -1,0 +1,157 @@
+/// Portable signed protocol vectors that need no Stow store.
+namespace s3;
+
+priv fn fixed_vector_time() -> i64 { 1_767_225_600i64 * 1_000_000_000i64 }
+
+priv fn decode_header_case(method: http.Method, key: str, query: Vec<(str, str)>, body: str, extra: Vec<(str, str)>) -> Result<DecodedRequest, http.Response> needs { std.sys.Clock } {
+    let config = test_signing_config()
+    let req = match signed_wire(config, method, "bucket", key, query, body, extra, std.time.wall_ns()) {
+        .Ok(req) => req,
+        .Err(_) => return .Err(http.Response.empty(500u16)),
+    }
+    decode_request(req, credentials_for(config), .PathOnly, "", "/bucket/${key}")
+}
+
+test "fixed signing vectors match independent HMAC calculations" {
+    let config = test_signing_config()
+    let now = fixed_vector_time()
+    let presigned = presign_url_at(config, .Get, "bucket", "dir/a b", [("prefix", "x y")], 300u64, now)
+    assert presigned == "https://localhost/bucket/dir/a%20b?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIDEXAMPLE%2F20260101%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Date=20260101T000000Z&X-Amz-Expires=300&X-Amz-SignedHeaders=host&prefix=x%20y&X-Amz-Signature=7ff89423e53b27bc5d13a1d6fd0b69608ab48e747053bec4ec6a45aa8d17e75e"
+    let spec = sign_request_extra_at(config, .Put, "bucket", "dir/a b", [("partNumber", "1"), ("uploadId", "u")], std.bytes.of_str("hello"), [("x-amz-checksum-crc32", "NhCmhg=="), ("Content-Type", "text/plain")], now)
+    assert spec.url == "https://localhost/bucket/dir/a%20b?partNumber=1&uploadId=u"
+    assert spec.body_sha256 == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+    let expected_auth = "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20260101/us-east-1/s3/aws4_request, SignedHeaders=content-type;host;x-amz-checksum-crc32;x-amz-content-sha256;x-amz-date, Signature=ec9bd0a9efca709979b022ab9f9e929f0dd5f56fd633b77d6075177616ac034b"
+    assert spec.headers.contains(("Authorization", expected_auth))
+}
+
+test "shared signed header cases decode without a storage engine" {
+    provide { std.sys.Clock.Fixed } {
+        let put = decode_header_case(.Put, "key", [], "signed body", [])?
+        assert put.request.route.op is .PutObject
+        assert put.request.bucket == "bucket" && put.request.key == "key"
+        assert put.consumes_body && put.request.content_type == "application/octet-stream"
+        let copy = decode_header_case(.Put, "key", [], "ignored", [("x-amz-copy-source", "/bucket/source"), ("x-amz-metadata-directive", "REPLACE")])?
+        assert copy.request.route.op is .CopyObject && copy.request.source.bucket == "bucket" && copy.request.source.key == "source"
+        assert copy.request.source.replace_metadata && !copy.consumes_body
+        let ranged = decode_header_case(.Get, "key", [], "", [("Range", "bytes=2-5")])?
+        assert ranged.request.route.op is .GetObject && ranged.request.range_header == "bytes=2-5" && !ranged.consumes_body
+        let conditional = decode_header_case(.Get, "key", [], "", [("If-None-Match", "\"etag\"")])?
+        assert conditional.request.conditions.source_if_none_match == "\"etag\""
+        let copy_condition = decode_header_case(.Put, "key", [], "", [("x-amz-copy-source", "/bucket/source"), ("x-amz-copy-source-If-Match", "\"src\"")])?
+        assert copy_condition.request.conditions.source_if_match == "\"src\""
+
+        let tagged = decode_header_case(.Put, "key", [], "", [("x-amz-tagging", "a=b")])
+        match tagged {
+            .Err(resp) => assert resp.status == 501u16 && body_text(resp).contains("<Code>NotImplemented</Code>"),
+            .Ok(_) => assert false,
+        }
+        let override = decode_header_case(.Get, "key", [("response-content-type", "text/plain")], "", [])
+        match override {
+            .Err(resp) => assert resp.status == 501u16 && body_text(resp).contains("<Code>NotImplemented</Code>"),
+            .Ok(_) => assert false,
+        }
+        let marker = decode_header_case(.Get, "", [("acl", "1")], "", [])
+        match marker {
+            .Err(resp) => assert resp.status == 501u16,
+            .Ok(_) => assert false,
+        }
+        let cache_control = decode_header_case(.Put, "key", [], "", [("Cache-Control", "no-cache")])
+        match cache_control {
+            .Err(resp) => assert resp.status == 501u16 && body_text(resp).contains("Cache-Control object metadata is not supported"),
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "shared presigned cases cover get put head virtual host and time skew" {
+    provide { std.sys.Clock.Fixed } {
+        let config = test_signing_config()
+        let creds = credentials_for(config)
+        let now = std.time.wall_ns()
+        let url = presign_url_at(config, .Get, "bucket", "object", [], 300u64, now)
+        let get = wire_from_url(.Get, url.clone(), [("Range", "bytes=0-4")], "")?
+        let decoded_get = decode_request(get, creds, .PathOnly, "", "/bucket/object")?
+        assert decoded_get.request.route.op is .GetObject && decoded_get.request.range_header == "bytes=0-4"
+
+        let put_url = presign_url_at(config, .Put, "bucket", "object", [], 300u64, now)
+        let put = wire_from_url(.Put, put_url, [], "signed body")?
+        let decoded_put = decode_request(put, creds, .PathOnly, "", "/bucket/object")?
+        assert decoded_put.request.route.op is .PutObject && decoded_put.consumes_body
+
+        let head_url = presign_url_at(config, .Head, "bucket", "object", [], 300u64, now)
+        let head = wire_from_url(.Head, head_url, [], "")?
+        let decoded_head = decode_request(head, creds, .PathOnly, "", "/bucket/object")?
+        assert decoded_head.request.route.op is .HeadObject
+
+        let exp = presign_url_at(config, .Get, "bucket", "object", [], 300u64, now - 400i64 * 1_000_000_000i64)
+        let expired = wire_from_url(.Get, exp, [], "")?
+        match decode_request(expired, creds, .PathOnly, "", "/bucket/object") {
+            .Err(resp) => assert resp.status == 403u16 && body_text(resp).contains("<Code>AccessDenied</Code>"),
+            .Ok(_) => assert false,
+        }
+        let fut = presign_url_at(config, .Get, "bucket", "object", [], 300u64, now + 3600i64 * 1_000_000_000i64)
+        let future = wire_from_url(.Get, fut, [], "")?
+        match decode_request(future, creds, .PathOnly, "", "/bucket/object") {
+            .Err(resp) => assert resp.status == 403u16 && body_text(resp).contains("<Code>RequestTimeTooSkewed</Code>"),
+            .Ok(_) => assert false,
+        }
+
+        let virtual_cfg = test_signing_config()
+        virtual_cfg.virtual_hosted = true
+        let virtual_url = presign_url_at(virtual_cfg, .Get, "bucket", "object", [], 300u64, now)
+        let virtual_req = wire_from_url(.Get, virtual_url, [], "")?
+        let virtual_decoded = decode_request(virtual_req, creds, .AllowVirtualHost, "", "/object")?
+        assert virtual_decoded.request.bucket == "bucket" && virtual_decoded.request.key == "object"
+
+        // A signed x-amz header is authenticated, then refused by routing.
+        let tagged_url = presign_url_extra_at(config, .Put, "bucket", "object", [], 300u64, [("x-amz-tagging", "a=b")], now)
+        let tagged_req = wire_from_url(.Put, tagged_url, [("x-amz-tagging", "a=b")], "")?
+        match decode_request(tagged_req, creds, .PathOnly, "", "/bucket/object") {
+            .Err(resp) => assert resp.status == 501u16 && body_text(resp).contains("<Code>NotImplemented</Code>"),
+            .Ok(_) => assert false,
+        }
+        // An unsigned x-amz header is rejected during authentication.
+        let unsigned_req = wire_from_url(.Put, url, [("x-amz-tagging", "a=b")], "")?
+        match decode_request(unsigned_req, creds, .PathOnly, "", "/bucket/object") {
+            .Err(resp) => assert resp.status == 403u16 && body_text(resp).contains("<Code>AccessDenied</Code>"),
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "signed refusal vectors cover zero limits selectors versioning and checksums" {
+    provide { std.sys.Clock.Fixed } {
+        let listing = decode_header_case(.Get, "", [("list-type", "2"), ("max-keys", "0"), ("delimiter", "/")], "", [])?
+        let opts = parse_list_query(listing.request.bucket, listing.request.query)?
+        assert opts.max_keys == 0u64 && opts.delimiter == "/"
+        let conditional = decode_header_case(.Delete, "key", [], "", [("If-Match", "\"etag\"")])
+        match conditional {
+            .Err(resp) => assert resp.status == 501u16 && body_text(resp).contains("<Code>NotImplemented</Code>"),
+            .Ok(_) => assert false,
+        }
+        let versioned = decode_header_case(.Post, "", [("delete", "1")], "<Delete><Object><Key>a</Key><VersionId>v</VersionId></Object></Delete>", [])
+        match versioned {
+            .Err(resp) => assert resp.status == 400u16 && body_text(resp).contains("<Code>InvalidArgument</Code>"),
+            .Ok(_) => assert false,
+        }
+        let batch = decode_header_case(.Post, "", [("delete", "1")], "<Delete><Object><Key>a</Key></Object></Delete>", [])?
+        assert batch.request.route.op is .DeleteObjects && batch.request.delete_keys.len() == 1u64 && batch.request.delete_keys[0] == "a"
+        let conflict = decode_header_case(.Put, "key", [], "hello", [("x-amz-checksum-crc32", "a,b")])
+        match conflict {
+            .Err(resp) => assert resp.status == 400u16 && body_text(resp).contains("<Code>InvalidArgument</Code>"),
+            .Ok(_) => assert false,
+        }
+        let composite = decode_header_case(.Post, "key", [("uploads", "1")], "", [("x-amz-checksum-algorithm", "CRC32"), ("x-amz-checksum-type", "COMPOSITE")])
+        match composite {
+            .Err(resp) => assert resp.status == 501u16 && body_text(resp).contains("<Code>NotImplemented</Code>"),
+            .Ok(_) => assert false,
+        }
+        let bad_md5 = decode_header_case(.Post, "", [("delete", "1")], "<Delete><Object><Key>a</Key></Object></Delete>", [("Content-MD5", "AAAAAAAAAAAAAAAAAAAAAA==")])
+        match bad_md5 {
+            .Err(resp) => assert resp.status == 400u16 && body_text(resp).contains("<Code>BadDigest</Code>"),
+            .Ok(_) => assert false,
+        }
+        let good_md5 = decode_header_case(.Post, "", [("delete", "1")], "<Delete><Object><Key>a</Key></Object></Delete>", [("Content-MD5", "aFPqFnlCon58cZ4Qt7zwvQ==")])?
+        assert good_md5.request.content_md5 == "aFPqFnlCon58cZ4Qt7zwvQ=="
+    }
+}

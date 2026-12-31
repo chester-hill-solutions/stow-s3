@@ -1,0 +1,104 @@
+/// Checksum, condition, range and input validation vectors.
+namespace s3;
+
+test "checksum reference values match AWS encodings" {
+    let body: [u8] = std.bytes.of_str("hello")
+    assert compute_checksum("crc32", body) == Result<str, str>.Ok("NhCmhg==")
+    assert compute_checksum("CRC32C", body) == Result<str, str>.Ok("mnG7TA==")
+    assert compute_checksum("SHA1", body) == Result<str, str>.Ok("qvTGHdzF6KLavt4PO0gs2a6pQ00=")
+    assert compute_checksum("SHA256", body) == Result<str, str>.Ok("LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=")
+    assert compute_checksum("CRC64NVME", body) == Result<str, str>.Ok("M3eFcAZSQlc=")
+    assert compute_checksum("CRC64NVME", std.bytes.of_str("123456789")) == Result<str, str>.Ok("rosUhgp5mIg=")
+    assert compute_checksum("CRC64NVME", b"") == Result<str, str>.Ok("AAAAAAAAAAA=")
+    assert compute_checksum("BOGUS", body) is .Err(_)
+}
+
+test "crc64nvme slicing matches the bitwise oracle" {
+    assert crc64_nvme(b"") == 0u64
+    assert crc64_nvme(std.bytes.of_str("123456789")) == 0xae8b_1486_0a79_9888u64
+    let buf: Vec<u8> = Vec.new<u8>()
+    for i in 0..520u64 { buf.push(((i * 37u64 + 11u64) & 0xffu64).to_u8()) }
+    for length in 0..=buf.len() {
+        assert crc64_nvme(buf[0..length]) == crc64_nvme_bitwise(buf[0..length])
+    }
+}
+
+test "put and multipart checksum rules refuse malformed or mismatched claims" {
+    let body: [u8] = std.bytes.of_str("hello")
+    assert resolve_put_checksum(false, "crc32", "NhCmhg==", body) == Result<(str, str), Error>.Ok(("CRC32", "NhCmhg=="))
+    assert resolve_put_checksum(true, "sha1", "", body) is .Ok(_)
+    assert resolve_put_checksum(false, "crc32", "AAAA", body) is .Err(e) && e.code == "ChecksumMismatch"
+    assert resolve_put_checksum(false, "crc32", "", body) is .Err(e) && e.code == "ChecksumError"
+    assert resolve_put_checksum(false, "", "NhCmhg==", body) is .Err(e) && e.code == "ChecksumError"
+    assert resolve_put_checksum(true, "bogus", "", body) is .Err(e) && e.code == "ChecksumError"
+    assert resolve_multipart_checksum("", "", body) == Result<(str, str), Error>.Ok(("", ""))
+    assert resolve_multipart_checksum("CRC32", "", body) == Result<(str, str), Error>.Ok(("CRC32", "NhCmhg=="))
+    assert resolve_multipart_checksum("CRC32", "AAAA", body) is .Err(e) && e.code == "ChecksumMismatch"
+    assert resolve_multipart_checksum("BOGUS", "", body) is .Err(e) && e.code == "ChecksumError"
+}
+
+test "etag conditions honor weak, wildcard and precedence rules" {
+    let etag = "\"abc\""
+    assert etag_header_matches(etag, etag, false)
+    assert etag_header_matches("W/\"abc\"", etag, false) == false
+    assert etag_header_matches("W/\"abc\"", etag, true)
+    assert etag_header_matches("\"other\", *", etag, false)
+    assert etag_header_has_wildcard("*")
+    assert etag_header_has_wildcard("\"a\", *")
+    assert !etag_header_has_wildcard("\"a\"")
+    assert etag_equal("\"abc\"", "abc")
+    assert check_write_preconditions(etag, "", true, etag).is_ok()
+    assert check_write_preconditions("\"other\"", "", true, etag) is .Err(e) && e.code == "PreconditionFailed"
+    assert check_write_preconditions(etag, "", false, etag) is .Err(_)
+    assert check_write_preconditions("", "*", true, etag) is .Err(_)
+    assert check_write_preconditions("", "*", false, etag).is_ok()
+    assert parse_http_date_ns("Thu, 01 Jan 1970 00:00:00 GMT") == Option<i64>.Some(0i64)
+    assert parse_http_date_ns("not a date") is .None
+    let opts = default_copy_options()
+    opts.source_if_match = etag.clone()
+    assert object_condition(opts, etag, "2026-01-01T00:00:00Z") is .Satisfied
+    opts.source_if_none_match = etag.clone()
+    assert object_condition(opts, etag, "2026-01-01T00:00:00Z") is .NotModified
+    opts.source_if_match = "\"stale\""
+    assert object_condition(opts, etag, "2026-01-01T00:00:00Z") is .Failed
+    let dated = default_copy_options()
+    dated.source_if_unmodified_since = "Wed, 01 Jan 2025 00:00:00 GMT"
+    assert object_condition(dated, etag, "2026-01-01T00:00:00Z") is .Failed
+    dated.source_if_unmodified_since = "Thu, 01 Jan 2026 00:00:01 GMT"
+    assert object_condition(dated, etag, "2026-01-01T00:00:00Z") is .Satisfied
+    let checked = default_copy_options()
+    checked.source_if_modified_since = "Thu, 01 Jan 2026 00:00:00 GMT"
+    assert object_condition(checked, etag, "2026-01-01T00:00:00Z") is .NotModified
+    assert check_copy_source_conditions(opts, etag, "2026-01-01T00:00:00Z") is .Err(_)
+    assert check_copy_source_conditions(default_copy_options(), etag, "2026-01-01T00:00:00Z").is_ok()
+}
+
+test "byte ranges parse half-open windows and refuse unsatisfiable requests" {
+    assert parse_range("bytes=2-5", 10u64) == Option<(u64, u64)>.Some((2u64, 6u64))
+    assert parse_range("bytes=-3", 10u64) == Option<(u64, u64)>.Some((7u64, 10u64))
+    assert parse_range("bytes=9-", 10u64) == Option<(u64, u64)>.Some((9u64, 10u64))
+    assert parse_range("bytes=0-9", 10u64) == Option<(u64, u64)>.Some((0u64, 10u64))
+    assert parse_range("bytes=8-9999", 10u64) == Option<(u64, u64)>.Some((8u64, 10u64))
+    assert parse_range("bytes=20-", 10u64) is .None
+    assert parse_range("bytes=10-12", 10u64) is .None
+    assert parse_range("bytes=-0", 10u64) is .None
+    assert parse_range("bytes=0-", 0u64) is .None
+    assert parse_range("bytes=5-2", 10u64) is .None
+    assert parse_range("items=0-1", 10u64) is .None
+    assert parse_range("bytes=a-b", 10u64) is .None
+}
+
+test "bucket and key validation preserves S3 naming rules" {
+    assert validate_bucket_name("valid-bucket.name").is_ok()
+    assert validate_bucket_name("ab") is .Err(e) && e.code == "InvalidBucketName"
+    assert validate_bucket_name("UPPER") is .Err(e) && e.code == "InvalidBucketName"
+    assert validate_bucket_name("192.168.1.1") is .Err(e) && e.code == "InvalidBucketName"
+    assert validate_bucket_name("xn--punycode") is .Err(e) && e.code == "InvalidBucketName"
+    assert validate_bucket_name("double..dot") is .Err(e) && e.code == "InvalidBucketName"
+    assert validate_key("object").is_ok()
+    assert validate_key("") is .Err(e) && e.code == "InvalidKey"
+    assert validate_key("bad\u{0}key") is .Err(_)
+    let long = ""
+    for _ in 0..1025u64 { long.push("x") }
+    assert validate_key(long) is .Err(e) && e.code == "InvalidKey"
+}
