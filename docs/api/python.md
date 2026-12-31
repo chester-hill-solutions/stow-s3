@@ -56,7 +56,7 @@ with with_session() as session:
 
 
 ```python
-__version__ = '0.5.0-rc.6'
+__version__ = '0.5.0-rc.7'
 ```
 
 ## adopt_workspace_handoff
@@ -125,10 +125,10 @@ Returns: `dict[str, str]`.
 
 ## checkpoint_workspace
 
-
+Capture or preview a workspace checkpoint.
 
 ```python
-def checkpoint_workspace(id: str, *, registry_dir: str | None=None, team: str | None=None, parent: str | None=None, max_bytes: int | None=None, max_files: int | None=None, include_sensitive: bool=False) -> WorkspaceJSON:
+def checkpoint_workspace(id: str, *, registry_dir: str | None=None, team: str | None=None, parent: str | None=None, max_bytes: int | None=None, max_files: int | None=None, include_sensitive: bool=False, portable: bool=False, request_key: str | None=None, resolve: bool=False, timeout: str | None=None, preview: bool=False, exclude: Sequence[str]=()) -> WorkspaceCheckpointOutput:
 ```
 
 | Parameter | Type | Required | Default | Meaning |
@@ -140,8 +140,14 @@ def checkpoint_workspace(id: str, *, registry_dir: str | None=None, team: str | 
 | `max_bytes` | `int \| None` | No | None | Maximum managed object bytes; zero means unlimited. |
 | `max_files` | `int \| None` | No | None | Maximum files accepted by the archive operation. |
 | `include_sensitive` | `bool` | No | False | Explicitly permit paths rejected by the sensitive-filename filter. |
+| `portable` | `bool` | No | False |  |
+| `request_key` | `str \| None` | No | None | Unique persisted request identity for capture or save recovery. |
+| `resolve` | `bool` | No | False |  |
+| `timeout` | `str \| None` | No | None |  |
+| `preview` | `bool` | No | False |  |
+| `exclude` | `Sequence[str]` | No | () |  |
 
-Returns: `WorkspaceJSON`.
+Returns: `WorkspaceCheckpointOutput`.
 
 ## collect_workspaces
 

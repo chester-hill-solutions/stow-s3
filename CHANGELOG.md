@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.5.0-rc.7 (candidate)
+
+- Carry the pinned HTTP 507 response mappings in standard Blood application
+  builds so stock boto3/botocore clients receive typed
+  `507 InsufficientStorage` responses for automatic-Expect empty PUTs on both
+  plain and workspace listeners.
+- Refuse an entire DeleteObjects batch with `400 InvalidArgument` when any
+  object selects a VersionId, before mutating or deleting unversioned keys.
+- Include the post-RC6 protocol cleanup: HEAD ranges, explicit zero listing
+  limits, strict unsupported marker/header refusal, remote-only If-Match
+  checks, portable checkpoint preview/exclusion and client checkpoint controls.
+- Add the explicit `make blood-pkg-fetch` cache prerequisite, complete the
+  WASM export verifier, remove retired Go SDK site claims and refresh the API
+  reference. No stable, npm or PyPI publication changed.
+
+See the [candidate notes](docs/releases/v0.5.0-rc.7.md) for compatibility,
+qualification limits and recovery guidance. Stable remains `0.4.4`.
+
 ## 0.5.0-rc.6 (unreleased)
 
 - Report a confirmed local commit when mirror delivery fails. Return an error

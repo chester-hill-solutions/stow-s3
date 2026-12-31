@@ -40,7 +40,7 @@ const saved = await checkpointWorkspace({ id: String(task.workspace_id) });
 
 ## Symbols
 
-[adoptWorkspaceHandoff](#adoptworkspacehandoff) · [applyWorkspaceDelta](#applyworkspacedelta) · [checkpointWorkspace](#checkpointworkspace) · [collectWorkspaces](#collectworkspaces) · [createWorkspaceDelta](#createworkspacedelta) · [decodeWorkspaceJSON](#decodeworkspacejson) · [destroyWorkspace](#destroyworkspace) · [diffWorkspaces](#diffworkspaces) · [exportWorkspaceCheckpoint](#exportworkspacecheckpoint) · [handoffWorkspace](#handoffworkspace) · [importWorkspaceCheckpoint](#importworkspacecheckpoint) · [listWorkspaces](#listworkspaces) · [prepareWorkspace](#prepareworkspace) · [pruneWorkspaces](#pruneworkspaces) · [restoreWorkspaceCheckpoint](#restoreworkspacecheckpoint) · [resumeWorkspace](#resumeworkspace) · [ResumeWorkspaceOptions](#resumeworkspaceoptions) · [runWorkspaceCommand](#runworkspacecommand) · [ServedWorkspace](#servedworkspace) · [serveWorkspace](#serveworkspace) · [ServeWorkspaceOptions](#serveworkspaceoptions) · [WorkspaceAdoptOptions](#workspaceadoptoptions) · [WorkspaceApplyOptions](#workspaceapplyoptions) · [WorkspaceArchiveOptions](#workspacearchiveoptions) · [WorkspaceCheckpointOptions](#workspacecheckpointoptions) · [WorkspaceDeltaOptions](#workspacedeltaoptions) · [WorkspaceJSON](#workspacejson)
+[adoptWorkspaceHandoff](#adoptworkspacehandoff) · [applyWorkspaceDelta](#applyworkspacedelta) · [checkpointWorkspace](#checkpointworkspace) · [collectWorkspaces](#collectworkspaces) · [createWorkspaceDelta](#createworkspacedelta) · [decodeWorkspaceJSON](#decodeworkspacejson) · [destroyWorkspace](#destroyworkspace) · [diffWorkspaces](#diffworkspaces) · [exportWorkspaceCheckpoint](#exportworkspacecheckpoint) · [handoffWorkspace](#handoffworkspace) · [importWorkspaceCheckpoint](#importworkspacecheckpoint) · [listWorkspaces](#listworkspaces) · [prepareWorkspace](#prepareworkspace) · [pruneWorkspaces](#pruneworkspaces) · [restoreWorkspaceCheckpoint](#restoreworkspacecheckpoint) · [resumeWorkspace](#resumeworkspace) · [ResumeWorkspaceOptions](#resumeworkspaceoptions) · [runWorkspaceCommand](#runworkspacecommand) · [ServedWorkspace](#servedworkspace) · [serveWorkspace](#serveworkspace) · [ServeWorkspaceOptions](#serveworkspaceoptions) · [WorkspaceAdoptOptions](#workspaceadoptoptions) · [WorkspaceApplyOptions](#workspaceapplyoptions) · [WorkspaceArchiveOptions](#workspacearchiveoptions) · [WorkspaceCheckpoint](#workspacecheckpoint) · [WorkspaceCheckpointOptions](#workspacecheckpointoptions) · [WorkspaceCheckpointPreview](#workspacecheckpointpreview) · [WorkspaceCheckpointRequest](#workspacecheckpointrequest) · [WorkspaceDeltaOptions](#workspacedeltaoptions) · [WorkspaceJSON](#workspacejson)
 
 ## adoptWorkspaceHandoff
 
@@ -75,14 +75,17 @@ Returns: `Promise<Readonly<Record<string, unknown>>>`.
 Capture an immutable checkpoint of paused writers.
 
 ```ts
-checkpointWorkspace(options: WorkspaceCheckpointOptions): Promise<Readonly<Record<string, unknown>>>
+checkpointWorkspace(options: WorkspaceCheckpointOptions & { preview: true; }): Promise<WorkspaceCheckpointPreview>
+checkpointWorkspace(options: WorkspaceCheckpointOptions & { requestKey: string; }): Promise<WorkspaceCheckpointRequest>
+checkpointWorkspace(options: WorkspaceCheckpointOptions & { preview?: false | undefined; requestKey?: undefined; }): Promise<WorkspaceCheckpoint>
+checkpointWorkspace(options: WorkspaceCheckpointOptions): Promise<WorkspaceCheckpointPreview | WorkspaceCheckpointRequest | WorkspaceCheckpoint>
 ```
 
 | Parameter | Type | Required | Default | Meaning |
 | --- | --- | --- | --- | --- |
 | `options` | `WorkspaceCheckpointOptions` | Yes | — | Configuration for this operation; the parameter type lists the accepted settings. |
 
-Returns: `Promise<Readonly<Record<string, unknown>>>`.
+Returns: `Promise<WorkspaceCheckpointPreview | WorkspaceCheckpointRequest | WorkspaceCheckpoint>`.
 
 ## collectWorkspaces
 
@@ -443,31 +446,143 @@ interface WorkspaceArchiveOptions {
 | `maxFiles` | `number \| undefined` | Yes | Maximum files accepted by the archive operation. |
 | `includeSensitive` | `boolean \| undefined` | Yes | Explicitly permit paths rejected by the sensitive-filename filter. |
 
+## WorkspaceCheckpoint
+
+
+
+```ts
+interface WorkspaceCheckpoint  extends CheckpointCounts {
+  readonly version: 1 | 2;
+  readonly checkpoint_id: string;
+  readonly workspace_id: string;
+  readonly created: string;
+  readonly parent_checkpoint_id?: string | undefined;
+  readonly excluded_sensitive_paths?: readonly string[] | undefined;
+}
+```
+
+| Field | Type | Optional | Description |
+| --- | --- | --- | --- |
+| `version` | `1 \| 2` | No |  |
+| `checkpoint_id` | `string` | No |  |
+| `workspace_id` | `string` | No |  |
+| `created` | `string` | No |  |
+| `parent_checkpoint_id` | `string \| undefined` | Yes |  |
+| `excluded_sensitive_paths` | `readonly string[] \| undefined` | Yes |  |
+| `files` | `number` | No |  |
+| `bytes` | `number` | No | Current managed object payload bytes. |
+| `objects` | `number \| undefined` | Yes | Objects returned by the listing or persistence snapshot. |
+
 ## WorkspaceCheckpointOptions
 
 
 
 ```ts
-interface WorkspaceCheckpointOptions {
+interface WorkspaceCheckpointOptions  extends WorkspaceArchiveOptions {
   readonly id: string;
-  readonly registryDir?: string | undefined;
-  readonly team?: string | undefined;
   readonly parent?: string | undefined;
-  readonly maxBytes?: number | undefined;
-  readonly maxFiles?: number | undefined;
-  readonly includeSensitive?: boolean | undefined;
+  readonly portable?: boolean | undefined;
+  readonly requestKey?: string | undefined;
+  readonly timeout?: string | undefined;
+  readonly resolve?: boolean | undefined;
+  readonly preview?: boolean | undefined;
+  readonly exclude?: readonly string[] | undefined;
 }
 ```
 
 | Field | Type | Optional | Description |
 | --- | --- | --- | --- |
 | `id` | `string` | No | Stable identity of this workspace, file stage, revision or immutable record. |
+| `parent` | `string \| undefined` | Yes | Optional parent checkpoint identity. |
+| `portable` | `boolean \| undefined` | Yes |  |
+| `requestKey` | `string \| undefined` | Yes | Unique persisted request identity for capture or save recovery. |
+| `timeout` | `string \| undefined` | Yes |  |
+| `resolve` | `boolean \| undefined` | Yes | Lookup only. |
+| `preview` | `boolean \| undefined` | Yes |  |
+| `exclude` | `readonly string[] \| undefined` | Yes |  |
 | `registryDir` | `string \| undefined` | Yes | Native registry directory for workspace metadata. |
 | `team` | `string \| undefined` | Yes | Registry team partition; it is not an authorization identity. |
-| `parent` | `string \| undefined` | Yes | Optional parent checkpoint identity. |
 | `maxBytes` | `number \| undefined` | Yes | Maximum managed object bytes; zero means unlimited. |
 | `maxFiles` | `number \| undefined` | Yes | Maximum files accepted by the archive operation. |
 | `includeSensitive` | `boolean \| undefined` | Yes | Explicitly permit paths rejected by the sensitive-filename filter. |
+
+## WorkspaceCheckpointPreview
+
+
+
+```ts
+interface WorkspaceCheckpointPreview  extends WorkspaceJSON {
+  readonly preview: true;
+  readonly version: 1 | 2;
+  readonly profile: "files" | "portable";
+  readonly truncated: boolean;
+  readonly bytes: number;
+  readonly max_files: number;
+  readonly max_bytes: number;
+  readonly include_sensitive: boolean;
+  readonly workspace_max_checkpoints: number;
+  readonly workspace_max_checkpoint_bytes: number;
+  readonly registry_max_checkpoints: number;
+  readonly registry_max_checkpoint_bytes: number;
+  readonly file_count: number;
+  readonly files: readonly { path: string; size: number; }[];
+  readonly payload_count: number;
+  readonly object_count: number;
+  readonly objects: readonly { bucket: string; key: string; size: number; metadata_count: number; }[];
+  readonly bucket_count: number;
+  readonly buckets: readonly string[];
+  readonly primary_bucket?: string | undefined;
+  readonly working_directory?: string | undefined;
+  readonly excluded_count: number;
+  readonly excluded: readonly string[];
+  readonly exclude: readonly string[];
+  readonly omissions: readonly string[];
+}
+```
+
+| Field | Type | Optional | Description |
+| --- | --- | --- | --- |
+| `preview` | `true` | No |  |
+| `version` | `1 \| 2` | No |  |
+| `profile` | `"files" \| "portable"` | No |  |
+| `truncated` | `boolean` | No | Whether additional matching objects remain. |
+| `bytes` | `number` | No | Current managed object payload bytes. |
+| `max_files` | `number` | No |  |
+| `max_bytes` | `number` | No |  |
+| `include_sensitive` | `boolean` | No |  |
+| `workspace_max_checkpoints` | `number` | No |  |
+| `workspace_max_checkpoint_bytes` | `number` | No |  |
+| `registry_max_checkpoints` | `number` | No |  |
+| `registry_max_checkpoint_bytes` | `number` | No |  |
+| `file_count` | `number` | No |  |
+| `files` | `readonly { path: string; size: number; }[]` | No |  |
+| `payload_count` | `number` | No |  |
+| `object_count` | `number` | No |  |
+| `objects` | `readonly { bucket: string; key: string; size: number; metadata_count: number; }[]` | No | Objects returned by the listing or persistence snapshot. |
+| `bucket_count` | `number` | No |  |
+| `buckets` | `readonly string[]` | No | Buckets to create before startup resolves, or buckets returned by inspection. |
+| `primary_bucket` | `string \| undefined` | Yes |  |
+| `working_directory` | `string \| undefined` | Yes |  |
+| `excluded_count` | `number` | No |  |
+| `excluded` | `readonly string[]` | No |  |
+| `exclude` | `readonly string[]` | No |  |
+| `omissions` | `readonly string[]` | No |  |
+
+## WorkspaceCheckpointRequest
+
+
+
+```ts
+interface WorkspaceCheckpointRequest  extends WorkspaceJSON {
+  readonly version: 1;
+  readonly result: { readonly outcome: "committed" | "not_found"; readonly replayed: boolean; readonly checkpoint: CheckpointCounts & { readonly version?: 1 | 2 | undefined; readonly id: string; readonly workspace_id: string; readonly parent_id: string; readonly created: string; readonly excluded: readonly string[] | null; }; };
+}
+```
+
+| Field | Type | Optional | Description |
+| --- | --- | --- | --- |
+| `version` | `1` | No |  |
+| `result` | `{ readonly outcome: "committed" \| "not_found"; readonly replayed: boolean; readonly checkpoint: CheckpointCounts & { readonly version?: 1 \| 2 \| undefined; readonly id: string; readonly workspace_id: string; readonly parent_id: string; readonly created: string; readonly excluded: readonly string[] \| null; }; }` | No |  |
 
 ## WorkspaceDeltaOptions
 

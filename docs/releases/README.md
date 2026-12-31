@@ -10,6 +10,7 @@ for verification and remaining publishing automation work.
 
 | Version | Notes |
 | --- | --- |
+| 0.5.0-rc.7 | [HTTP 507 mapping, versioned batch refusal and cleanup (candidate)](v0.5.0-rc.7.md) |
 | 0.5.0-rc.6 | [Safer retries, cache recovery and migration guidance (unreleased)](v0.5.0-rc.6.md) |
 | 0.5.0-rc.5 | [Offline store migration, checkpoint recovery and concurrent uploads (GitHub downloads only)](v0.5.0-rc.5.md) |
 | 0.5.0-rc.4 | [Blood release candidate (GitHub downloads only)](v0.5.0-rc.4.md) |
