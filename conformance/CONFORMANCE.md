@@ -45,6 +45,36 @@ both filesystem and memory backends for each binary. For the independent
 four-way corpus check in a clean checkout with Bun and Node installed, build
 both binaries and run `scripts/check-native-parity.sh --corpus`.
 
+### Post-RC6 native branch
+
+On `post-rc6/zero-go` the following rules take precedence over the
+[compatibility contract](../docs/contracts/compat-contract.md) for zero
+page sizes and tagging on PUT. Released builds retain their original contract.
+
+- HEAD evaluates read conditions before applying the same single-range
+  bounds as GET. For seven bytes, `bytes=1-2` returns 206, `Content-Length: 2`
+  and `Content-Range: bytes 1-2/7`. `bytes=50-60` returns 416 with
+  `Content-Range: bytes */7`. Neither sends a body. A cold ranged HEAD uses
+  upstream metadata without fetching the object. Workspace reads still
+  verify file contents to detect host edits.
+- V1 and V2 listings with explicit `MaxKeys=0` return an empty, untruncated
+  page without a next cursor, including with a delimiter. Missing buckets
+  still fail. Omission defaults to 1,000. Direct core callers retain the
+  zero-as-default convention.
+- Object tagging headers on writes and the six S3 response overrides
+  (`response-cache-control`, `response-content-disposition`,
+  `response-content-encoding`, `response-content-language`,
+  `response-content-type`, `response-expires`) return `501 NotImplemented`
+  before dispatch. Presigning does not enable these options.
+
+The four-way development run appends [six signed cases](corpus/native.json)
+to the 55 archive cases. Each run has 61 cases and 23 expected errors:
+20 existing errors plus one 416 and two 501 responses. This gives 244
+cases across the four combinations. The single-archive probe still uses
+55 cases and 20 expected errors. [Native checks](native/protocol_edges.py)
+also inspect HEAD bytes on the socket, workspace files, merged listings,
+mirror state and loopback origin traffic.
+
 ## Release qualification
 
 The archive gate requires the shared corpus, workspace, registry, six admission
