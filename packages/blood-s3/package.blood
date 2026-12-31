@@ -1,0 +1,19 @@
+/// S3 protocol and Signature Version 4 interface for Blood.
+/// Candidate for Blood's `pkg/s3`, a sibling of `pkg/http`. No storage engine.
+Package {
+    name: "s3"
+    toolchain: "0.0.26"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep {
+            name: "http"
+            source: .Git { url: "https://github.com/anomalyco/blood.git", tag: "v0.0.26", path: "pkg/http" }
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

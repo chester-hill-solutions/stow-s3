@@ -1,0 +1,82 @@
+/// Mutation XML parsing and refusal edges.
+namespace s3;
+
+test "Delete XML decodes entities and CDATA exactly once inside records" {
+    let body = "<s:Delete xmlns:s='ns'><s:Object><s:Key>A&#38;lt;<![CDATA[<B>]]>&#x1F600;</s:Key></s:Object></s:Delete>"
+    let doc = mutation_xml(std.bytes.of_str(body), "Delete") ?? MutationXml {}
+    assert doc.keys.len() == 1u64 && doc.keys[0] == "A&lt;<B>\u{1F600}"
+    assert !doc.quiet && !doc.versioned && !doc.guarded
+    let quiet = mutation_xml(std.bytes.of_str("<Delete><Object><Key>a</Key></Object><Quiet>true</Quiet></Delete>"), "Delete") ?? MutationXml {}
+    assert quiet.keys.len() == 1u64 && quiet.keys[0] == "a" && quiet.quiet
+    let false_quiet = mutation_xml(std.bytes.of_str("<Delete><Object><Key>a</Key></Object><Quiet>f</Quiet></Delete>"), "Delete") ?? MutationXml {}
+    assert !false_quiet.quiet
+}
+
+test "malformed mutation XML is refused rather than partially decoded" {
+    for text in [
+        "<Delete><Object></Delete>",
+        "<Delete><Quiet>???</Quiet></Delete>",
+        "<Delete></Delete><Delete/>",
+        "<Delete><!--x</Delete>",
+        "<Delete><Object><Key>&#xD800;</Key></Object></Delete>",
+        "<Delete><Object><Key>&#0;</Key></Object></Delete>",
+        "<Delete><Object><Key>&#x110000;</Key></Object></Delete>",
+        "<Delete><Object><Key>&amp</Key></Object></Delete>",
+        "<Delete><Object><Key>a</Key></Object>",
+        "<Delete><Other>x</Other></Delete>",
+        "<Delete><Object><Key>a</Key><Nested><Key>b</Key></Nested></Object></Delete>",
+        "<Other><Object><Key>a</Key></Object></Other>",
+        "trailing<Delete></Delete>",
+    ] {
+        assert mutation_xml(std.bytes.of_str(text), "Delete").is_none()
+    }
+    for text in [
+        "<Delete><Object><Key>a</Key><VersionId>v1</VersionId></Object></Delete>",
+        "<Delete><Object><Key>a</Key><VersionId/></Object></Delete>",
+    ] {
+        match parse_delete(std.bytes.of_str(text), "bucket") {
+            .Err(resp) => assert resp.status == 400u16 && body_text(resp).contains("<Code>InvalidArgument</Code>"),
+            .Ok(_) => assert false,
+        }
+    }
+    for text in [
+        "<Delete><Object><Key>a</Key><ETag>\"etag\"</ETag></Object></Delete>",
+        "<Delete><Object><Key>a</Key><LastModifiedTime>2026-01-01T00:00:00Z</LastModifiedTime></Object></Delete>",
+        "<Delete><Object><Key>a</Key><Size>1</Size></Object></Delete>",
+    ] {
+        match parse_delete(std.bytes.of_str(text), "bucket") {
+            .Err(resp) => assert resp.status == 501u16 && body_text(resp).contains("<Code>NotImplemented</Code>"),
+            .Ok(_) => assert false,
+        }
+    }
+    let long = ""
+    for _ in 0..1025u64 { long.push("x") }
+    let invalid = "<Delete><Object><Key>${long}</Key></Object></Delete>"
+    match parse_delete(std.bytes.of_str(invalid), "bucket") {
+        .Err(resp) => assert resp.status == 400u16 && body_text(resp).contains("<Code>InvalidArgument</Code>"),
+        .Ok(_) => assert false,
+    }
+    let ok = parse_delete(std.bytes.of_str("<Delete><Object><Key>a</Key></Object><Quiet>true</Quiet></Delete>"), "bucket")?
+    assert ok.keys.len() == 1u64 && ok.keys[0] == "a" && ok.quiet
+}
+
+test "CompleteMultipartUpload XML keeps part fields and checksum rules" {
+    let body = "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>\"etag-1\"</ETag><ChecksumCRC32>NhCmhg==</ChecksumCRC32></Part><Part><PartNumber>2</PartNumber><ETag>\"etag-2\"</ETag></Part></CompleteMultipartUpload>"
+    let doc = mutation_xml(std.bytes.of_str(body), "CompleteMultipartUpload") ?? MutationXml {}
+    assert doc.parts.len() == 2u64
+    assert doc.parts[0].part_number == 1u64 && doc.parts[0].etag == "\"etag-1\"" && doc.parts[0].checksum_algorithm == "CRC32" && doc.parts[0].checksum_value == "NhCmhg=="
+    assert doc.parts[1].part_number == 2u64 && doc.parts[1].etag == "\"etag-2\"" && doc.parts[1].checksum_algorithm == ""
+    for claim in [
+        "<ChecksumCRC32>AAAAAA==</ChecksumCRC32>",
+        "<ChecksumCRC32/>",
+        "<ChecksumBogus>NhCmhg==</ChecksumBogus>",
+        "<Checksumcrc32>NhCmhg==</Checksumcrc32>",
+        "<ChecksumCRC32>NhCmhg==</ChecksumCRC32><ChecksumCRC32>NhCmhg==</ChecksumCRC32>",
+    ] {
+        let text = body.replace("</Part>", "${claim}</Part>")
+        assert mutation_xml(std.bytes.of_str(text), "CompleteMultipartUpload").is_none()
+    }
+    let negative = mutation_xml(std.bytes.of_str("<CompleteMultipartUpload><Part><PartNumber>-1</PartNumber><ETag>e</ETag></Part></CompleteMultipartUpload>"), "CompleteMultipartUpload") ?? MutationXml {}
+    assert negative.parts[0].part_number == 0u64
+    assert mutation_xml(std.bytes.of_str("<CompleteMultipartUpload><Part><PartNumber>x</PartNumber><ETag>e</ETag></Part></CompleteMultipartUpload>"), "CompleteMultipartUpload").is_none()
+}

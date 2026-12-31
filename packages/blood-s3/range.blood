@@ -1,0 +1,38 @@
+/// Single-range request parsing with explicit empty and unsatisfiable cases.
+namespace s3;
+
+/// Parses a `bytes=` range against `total`. Returns a half-open interval.
+priv fn parse_range(spec: str, total: u64) -> Option<(u64, u64)> {
+    if !spec.starts_with("bytes=") {
+        return Option<(u64, u64)>.None
+    }
+    let rest: str = spec[6u64..spec.len()]
+    let dash: u64 = try { rest.find("-")? } catch { std.NotFound {} => return Option<(u64, u64)>.None }
+    let start_text: str = rest[0u64..dash]
+    let end_text: str = rest[dash + 1u64..rest.len()]
+    if start_text == "" {
+        let suffix: u64 = try { std.num.parse_u64(end_text)? }
+        catch { std.Malformed { .. } => return Option<(u64, u64)>.None, std.Overflow { .. } => return Option<(u64, u64)>.None }
+        if suffix == 0u64 || total == 0u64 {
+            return Option<(u64, u64)>.None
+        }
+        let length: u64 = if suffix > total { total } else { suffix }
+        return Option<(u64, u64)>.Some((total - length, total))
+    }
+    let start: u64 = try { std.num.parse_u64(start_text)? }
+    catch { std.Malformed { .. } => return Option<(u64, u64)>.None, std.Overflow { .. } => return Option<(u64, u64)>.None }
+    if start >= total {
+        return Option<(u64, u64)>.None
+    }
+    let end: u64 = if end_text == "" {
+        total
+    } else {
+        let parsed: u64 = try { std.num.parse_u64(end_text)? }
+        catch { std.Malformed { .. } => return Option<(u64, u64)>.None, std.Overflow { .. } => return Option<(u64, u64)>.None }
+        if parsed >= total { total } else { parsed + 1u64 }
+    }
+    if end <= start {
+        return Option<(u64, u64)>.None
+    }
+    Option<(u64, u64)>.Some((start, end))
+}

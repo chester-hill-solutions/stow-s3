@@ -1,0 +1,143 @@
+/// S3 bucket and object operations.
+namespace s3;
+
+pub fn list_buckets(client: Client) -> Result<ListBucketsResult, S3Error> needs { http.Client, std.sys.Clock } {
+    let resp = execute_signed(client.config, .Get, "", "", [], [], [])?
+    let resp = require_success(resp, "/")?
+    parse_list_buckets_xml(resp.body.view_of(), resp.status, "/")
+}
+
+pub fn create_bucket(client: Client, bucket: str) -> Result<(), S3Error> needs { http.Client, std.sys.Clock } {
+    let resp = execute_signed(client.config, .Put, bucket, "", [], [], [])?
+    let _ = require_success(resp, resource_of(bucket, ""))?
+    .Ok(())
+}
+
+pub fn head_bucket(client: Client, bucket: str) -> Result<(), S3Error> needs { http.Client, std.sys.Clock } {
+    let resp = execute_signed(client.config, .Head, bucket, "", [], [], [])?
+    match require_success(resp, resource_of(bucket, "")) {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err(with_missing_code(e, "NoSuchBucket")),
+    }
+}
+
+pub fn delete_bucket(client: Client, bucket: str) -> Result<(), S3Error> needs { http.Client, std.sys.Clock } {
+    let resp = execute_signed(client.config, .Delete, bucket, "", [], [], [])?
+    let _ = require_success(resp, resource_of(bucket, ""))?
+    .Ok(())
+}
+
+pub fn list_objects_v2(client: Client, bucket: str, options: ListObjectsV2Options = ListObjectsV2Options {}) -> Result<ListObjectsV2Result, S3Error> needs { http.Client, std.sys.Clock } {
+    let query: Vec<(str, str)> = [("list-type", "2")]
+    if options.prefix != "" { query.push(("prefix", options.prefix.clone())) }
+    if options.delimiter != "" { query.push(("delimiter", options.delimiter.clone())) }
+    if options.continuation_token != "" { query.push(("continuation-token", options.continuation_token.clone())) }
+    if options.start_after != "" { query.push(("start-after", options.start_after.clone())) }
+    if options.max_keys is .Some(limit) { query.push(("max-keys", "${limit}")) }
+    let resp = execute_signed(client.config, .Get, bucket, "", query, [], [])?
+    let resp = require_success(resp, resource_of(bucket, ""))?
+    parse_list_objects_xml(resp.body.view_of(), resp.status, resource_of(bucket, ""))
+}
+
+pub fn put_object(client: Client, bucket: str, key: str, move body: Vec<u8>, options: PutObjectOptions = PutObjectOptions {}) -> Result<PutObjectResult, S3Error> needs { http.Client, std.sys.Clock } {
+    let resource = resource_of(bucket, key)
+    let headers: Vec<(str, str)> = Vec.new<(str, str)>()
+    if options.content_type != "" { headers.push(("Content-Type", options.content_type.clone())) }
+    append_metadata_headers(mut headers, options.metadata)?
+    append_conditions(mut headers, options.if_match, options.if_none_match, "", "")
+    if options.content_md5 != "" { headers.push(("Content-MD5", options.content_md5.clone())) }
+    let (alg, value) = apply_checksum_headers(mut headers, options.checksum_algorithm, options.checksum_value, body.view_of())?
+    let resp = execute_signed(client.config, .Put, bucket, key, [], move body, headers)?
+    let resp = require_success(resp, resource)?
+    let (response_alg, response_value) = response_checksum(resp.headers)
+    .Ok(PutObjectResult {
+        etag: header_text(resp.headers, "etag"),
+        checksum_algorithm: if response_alg != "" { response_alg } else { alg },
+        checksum_value: if response_value != "" { response_value } else { value },
+    })
+}
+
+pub fn get_object(client: Client, bucket: str, key: str, options: GetObjectOptions = GetObjectOptions {}) -> Result<GetObjectResult, S3Error> needs { http.Client, std.sys.Clock } {
+    let resource = resource_of(bucket, key)
+    let headers: Vec<(str, str)> = Vec.new<(str, str)>()
+    if options.range != "" { headers.push(("Range", options.range.clone())) }
+    append_conditions(mut headers, options.if_match, options.if_none_match, options.if_modified_since, options.if_unmodified_since)
+    if options.checksum_mode { headers.push(("x-amz-checksum-mode", "ENABLED")) }
+    let resp = execute_signed(client.config, .Get, bucket, key, [], [], headers)?
+    let resp = require_success(resp, resource)?
+    let etag = header_text(resp.headers, "etag")
+    let content_type = header_text(resp.headers, "content-type")
+    let content_range = header_text(resp.headers, "content-range")
+    let last_modified = header_text(resp.headers, "last-modified")
+    let metadata = response_metadata(resp.headers)
+    let (checksum_algorithm, checksum_value) = response_checksum(resp.headers)
+    let content_length = header_u64(resp.headers, "content-length", resp.body.len())
+    let body = resp.body
+    .Ok(GetObjectResult {
+        body, etag, content_type, content_length, content_range, last_modified,
+        metadata, checksum_algorithm, checksum_value,
+    })
+}
+
+pub fn head_object(client: Client, bucket: str, key: str, options: HeadObjectOptions = HeadObjectOptions {}) -> Result<HeadObjectResult, S3Error> needs { http.Client, std.sys.Clock } {
+    let resource = resource_of(bucket, key)
+    let headers: Vec<(str, str)> = Vec.new<(str, str)>()
+    if options.range != "" { headers.push(("Range", options.range.clone())) }
+    append_conditions(mut headers, options.if_match, options.if_none_match, options.if_modified_since, options.if_unmodified_since)
+    if options.checksum_mode { headers.push(("x-amz-checksum-mode", "ENABLED")) }
+    let resp = execute_signed(client.config, .Head, bucket, key, [], [], headers)?
+    let resp = match require_success(resp, resource) {
+        .Ok(resp) => resp,
+        .Err(e) => return .Err(with_missing_code(e, "NoSuchKey")),
+    }
+    let etag = header_text(resp.headers, "etag")
+    let content_type = header_text(resp.headers, "content-type")
+    let content_range = header_text(resp.headers, "content-range")
+    let last_modified = header_text(resp.headers, "last-modified")
+    let metadata = response_metadata(resp.headers)
+    let (checksum_algorithm, checksum_value) = response_checksum(resp.headers)
+    let content_length = header_u64(resp.headers, "content-length", 0u64)
+    let accept_ranges = header_text(resp.headers, "accept-ranges")
+    .Ok(HeadObjectResult {
+        etag, content_type, content_length, content_range, last_modified,
+        metadata, checksum_algorithm, checksum_value, accept_ranges,
+    })
+}
+
+pub fn delete_object(client: Client, bucket: str, key: str) -> Result<(), S3Error> needs { http.Client, std.sys.Clock } {
+    let resp = execute_signed(client.config, .Delete, bucket, key, [], [], [])?
+    let _ = require_success(resp, resource_of(bucket, key))?
+    .Ok(())
+}
+
+pub fn delete_objects(client: Client, bucket: str, keys: Vec<str>, options: DeleteObjectsOptions = DeleteObjectsOptions {}) -> Result<DeleteObjectsResult, S3Error> needs { http.Client, std.sys.Clock } {
+    let resource = resource_of(bucket, "")
+    let xml = build_delete_objects_xml(keys, options.quiet)
+    let headers: Vec<(str, str)> = [("Content-Type", "application/xml")]
+    if options.content_md5 != "" { headers.push(("Content-MD5", options.content_md5.clone())) }
+    let resp = execute_signed(client.config, .Post, bucket, "", [("delete", "")], std.bytes.of_str(xml), headers)?
+    let resp = require_success(resp, resource)?
+    let result = parse_delete_objects_xml(resp.body.view_of(), resp.status, resource)?
+    result.quiet = options.quiet
+    .Ok(move result)
+}
+
+pub fn copy_object(client: Client, source_bucket: str, source_key: str, dest_bucket: str, dest_key: str, options: CopyObjectOptions = CopyObjectOptions {}) -> Result<CopyObjectResult, S3Error> needs { http.Client, std.sys.Clock } {
+    let resource = resource_of(dest_bucket, dest_key)
+    let headers: Vec<(str, str)> = Vec.new<(str, str)>()
+    let source_path = "/${uri_encode(source_bucket, true)}/${uri_encode(source_key, false)}"
+    headers.push(("x-amz-copy-source", source_path))
+    if options.source_if_match != "" { headers.push(("x-amz-copy-source-if-match", options.source_if_match.clone())) }
+    if options.source_if_none_match != "" { headers.push(("x-amz-copy-source-if-none-match", options.source_if_none_match.clone())) }
+    if options.source_if_modified_since != "" { headers.push(("x-amz-copy-source-if-modified-since", options.source_if_modified_since.clone())) }
+    if options.source_if_unmodified_since != "" { headers.push(("x-amz-copy-source-if-unmodified-since", options.source_if_unmodified_since.clone())) }
+    let replace = options.replace_metadata || options.content_type != "" || !options.metadata.is_empty()
+    if replace {
+        headers.push(("x-amz-metadata-directive", "REPLACE"))
+        if options.content_type != "" { headers.push(("Content-Type", options.content_type.clone())) }
+        append_metadata_headers(mut headers, options.metadata)?
+    }
+    let resp = execute_signed(client.config, .Put, dest_bucket, dest_key, [], [], headers)?
+    let resp = require_success(resp, resource)?
+    parse_copy_result_xml(resp.body.view_of(), resp.status, resource)
+}

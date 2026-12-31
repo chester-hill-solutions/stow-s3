@@ -1,0 +1,171 @@
+/// Strict S3 operation selection, route and query validation.
+namespace s3;
+
+priv fn body_text(resp: http.Response) -> str {
+    match resp.body {
+        .Text(text) => text.clone(),
+        .Bytes(bytes) => std.text.from_utf8_lossy(bytes),
+        .Empty => "",
+        .SizedEmpty(_) => "",
+    }
+}
+
+priv fn expect_selector_error(method: http.Method, query: str, bucket: str, key: str, status: u16, code: str) {
+    match selectors(method, query, bucket, key) {
+        .Err(resp) => {
+            assert resp.status == status
+            assert body_text(resp).contains("<Code>${code}</Code>")
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+priv fn expect_route_error(req: http.Request, query: str, bucket: str, key: str, status: u16, code: str) {
+    match route(req, query, bucket, key) {
+        .Err(resp) => {
+            assert resp.status == status
+            assert body_text(resp).contains("<Code>${code}</Code>")
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+test "selectors accept one operation marker and refuse ambiguity" {
+    let ok = selectors(.Get, "", "bucket", "key")?
+    assert ok.marker is .Default && ok.part_number == 0u64 && ok.upload_id == ""
+    let list = selectors(.Get, "list-type=2&prefix=a%2Fb", "bucket", "")?
+    assert list.marker is .ListV2
+    let upload = selectors(.Put, "partNumber=7&uploadId=u", "bucket", "key")?
+    assert upload.marker is .Upload && upload.part_number == 7u64 && upload.upload_id == "u"
+    let uploads = selectors(.Post, "uploads=", "bucket", "key")?
+    assert uploads.marker is .Uploads
+    let batch = selectors(.Post, "delete", "bucket", "")?
+    assert batch.marker is .Batch
+    let location = selectors(.Get, "location", "bucket", "")?
+    assert location.marker is .Location
+
+    expect_selector_error(.Get, "uploads=1&delete=1", "bucket", "", 400u16, "InvalidArgument")
+    expect_selector_error(.Get, "uploadId=a&uploadId=b", "bucket", "key", 400u16, "InvalidArgument")
+    expect_selector_error(.Get, "uploadid=a", "bucket", "key", 400u16, "InvalidArgument")
+    expect_selector_error(.Get, "uploadId=", "bucket", "key", 404u16, "NoSuchUpload")
+    expect_selector_error(.Get, "uploadId=u", "bucket", "", 404u16, "NoSuchUpload")
+    expect_selector_error(.Get, "partNumber=0&uploadId=u", "bucket", "key", 400u16, "InvalidArgument")
+    expect_selector_error(.Get, "partNumber=10001&uploadId=u", "bucket", "key", 400u16, "InvalidArgument")
+    expect_selector_error(.Get, "partNumber=1&partNumber=2&uploadId=u", "bucket", "key", 400u16, "InvalidArgument")
+    expect_selector_error(.Get, "list-type=1", "bucket", "", 400u16, "InvalidArgument")
+    expect_selector_error(.Get, "versionId=v1", "bucket", "key", 400u16, "InvalidArgument")
+    expect_selector_error(.Get, "a=%ZZ", "bucket", "", 400u16, "InvalidArgument")
+    expect_selector_error(.Get, "x=y;z", "bucket", "", 400u16, "InvalidArgument")
+}
+
+test "unsupported markers and checksum query parameters are explicit refusals" {
+    for query in ["acl", "policy", "tagging", "versioning", "versions", "cors", "lifecycle",
+                  "response-content-type", "response-cache-control", "response-expires", "x-amz-tagging"] {
+        expect_selector_error(.Get, query, "bucket", "", 501u16, "NotImplemented")
+        expect_selector_error(.Put, query, "bucket", "key", 501u16, "NotImplemented")
+    }
+    expect_selector_error(.Put, "x-amz-checksum-crc32=NhCmhg%3D%3D", "bucket", "key", 501u16, "NotImplemented")
+    expect_selector_error(.Post, "x-amz-checksum-algorithm=CRC32", "bucket", "key", 501u16, "NotImplemented")
+    expect_selector_error(.Put, "content-md5=x", "bucket", "key", 501u16, "NotImplemented")
+    expect_selector_error(.Put, "x-amz-trailer=x", "bucket", "key", 501u16, "NotImplemented")
+    // GET/HEAD may carry checksum mode/query hints without becoming a claim.
+    let get = selectors(.Get, "x-amz-checksum-crc32=NhCmhg%3D%3D", "bucket", "key")?
+    assert get.marker is .Default
+    let head = selectors(.Head, "x-amz-checksum-mode=ENABLED", "bucket", "key")?
+    assert head.marker is .Default
+}
+
+test "route maps methods and markers to the operation table" {
+    let get_root = build_wire_request(.Get, "/", "localhost", [], "")?
+    assert route(get_root, "", "", "")?.op is .ListBuckets
+    let head_bucket = build_wire_request(.Head, "/bucket", "localhost", [], "")?
+    assert route(head_bucket, "", "bucket", "")?.op is .HeadBucket
+    let get_bucket = build_wire_request(.Get, "/bucket", "localhost", [], "")?
+    assert route(get_bucket, "", "bucket", "")?.op is .ListObjects
+    let put_bucket = build_wire_request(.Put, "/bucket", "localhost", [], "")?
+    assert route(put_bucket, "", "bucket", "")?.op is .CreateBucket
+    let delete_bucket = build_wire_request(.Delete, "/bucket", "localhost", [], "")?
+    assert route(delete_bucket, "", "bucket", "")?.op is .DeleteBucket
+    let get_object = build_wire_request(.Get, "/bucket/key", "localhost", [], "")?
+    assert route(get_object, "", "bucket", "key")?.op is .GetObject
+    let put_object = build_wire_request(.Put, "/bucket/key", "localhost", [], "")?
+    assert route(put_object, "", "bucket", "key")?.op is .PutObject
+    let copy = build_wire_request(.Put, "/bucket/key", "localhost", [("x-amz-copy-source", "/bucket/source")], "")?
+    assert route(copy, "", "bucket", "key")?.op is .CopyObject
+    let upload = build_wire_request(.Put, "/bucket/key", "localhost", [], "")?
+    let upload_route = route(upload, "partNumber=1&uploadId=u", "bucket", "key")?
+    assert upload_route.op is .UploadPart && upload_route.upload_id == "u" && upload_route.part_number == 1u64
+    let head_upload = build_wire_request(.Head, "/bucket/key", "localhost", [], "")?
+    assert route(head_upload, "uploadId=u", "bucket", "key")?.op is .HeadObject
+    let delete_upload = build_wire_request(.Delete, "/bucket/key", "localhost", [], "")?
+    assert route(delete_upload, "uploadId=u", "bucket", "key")?.op is .AbortUpload
+    let complete = build_wire_request(.Post, "/bucket/key", "localhost", [], "")?
+    assert route(complete, "uploadId=u", "bucket", "key")?.op is .CompleteUpload
+    let create_upload = build_wire_request(.Post, "/bucket/key", "localhost", [], "")?
+    assert route(create_upload, "uploads=1", "bucket", "key")?.op is .CreateUpload
+    let v2 = build_wire_request(.Get, "/bucket", "localhost", [], "")?
+    assert route(v2, "list-type=2", "bucket", "")?.op is .ListObjects
+    let location = build_wire_request(.Get, "/bucket", "localhost", [], "")?
+    assert route(location, "location", "bucket", "")?.op is .BucketLocation
+    let uploads = build_wire_request(.Get, "/bucket", "localhost", [], "")?
+    assert route(uploads, "uploads=1", "bucket", "")?.op is .ListUploads
+    let batch = build_wire_request(.Post, "/bucket", "localhost", [], "")?
+    assert route(batch, "delete", "bucket", "")?.op is .DeleteObjects
+    let batch_delete = build_wire_request(.Delete, "/bucket", "localhost", [], "")?
+    expect_route_error(batch_delete, "delete", "bucket", "", 501u16, "NotImplemented")
+    let bad_root = build_wire_request(.Post, "/", "localhost", [], "")?
+    expect_route_error(bad_root, "", "", "", 400u16, "InvalidRequest")
+    let bad_object = build_wire_request(.Post, "/bucket/key", "localhost", [], "")?
+    expect_route_error(bad_object, "", "bucket", "key", 405u16, "MethodNotAllowed")
+    let incompatible = build_wire_request(.Post, "/bucket", "localhost", [], "")?
+    expect_route_error(incompatible, "uploads=1", "bucket", "", 400u16, "InvalidArgument")
+}
+
+test "route refuses unsupported headers before handlers run" {
+    let tagged = build_wire_request(.Put, "/bucket/key", "localhost", [("x-amz-tagging", "a=b")], "")?
+    expect_route_error(tagged, "", "bucket", "key", 501u16, "NotImplemented")
+    let tagged_copy = build_wire_request(.Put, "/bucket/key", "localhost", [("x-amz-tagging-directive", "REPLACE")], "")?
+    expect_route_error(tagged_copy, "", "bucket", "key", 501u16, "NotImplemented")
+    let copy_on_get = build_wire_request(.Get, "/bucket/key", "localhost", [("x-amz-copy-source", "/bucket/source")], "")?
+    expect_route_error(copy_on_get, "", "bucket", "key", 400u16, "InvalidArgument")
+    let ranged_copy = build_wire_request(.Put, "/bucket/key", "localhost", [("x-amz-copy-source-range", "bytes=0-1")], "")?
+    expect_route_error(ranged_copy, "", "bucket", "key", 501u16, "NotImplemented")
+    let multipart_copy = build_wire_request(.Put, "/bucket/key", "localhost", [("x-amz-copy-source", "/bucket/source")], "")?
+    expect_route_error(multipart_copy, "uploadId=u", "bucket", "key", 501u16, "NotImplemented")
+    let kms = build_wire_request(.Put, "/bucket/key", "localhost", [("x-amz-server-side-encryption", "aws:kms")], "")?
+    expect_route_error(kms, "", "bucket", "key", 400u16, "InvalidArgument")
+    for name in ["Cache-Control", "Content-Disposition", "Content-Encoding", "Content-Language", "Expires"] {
+        let req = build_wire_request(.Put, "/bucket/key", "localhost", [(name.clone(), "value")], "")?
+        expect_route_error(req, "", "bucket", "key", 501u16, "NotImplemented")
+    }
+    let conditional_delete = build_wire_request(.Delete, "/bucket/key", "localhost", [("If-Match", "\"etag\"")], "")?
+    expect_route_error(conditional_delete, "", "bucket", "key", 501u16, "NotImplemented")
+    let conditional_complete = build_wire_request(.Post, "/bucket/key", "localhost", [("If-None-Match", "*")], "")?
+    expect_route_error(conditional_complete, "uploadId=u", "bucket", "key", 501u16, "NotImplemented")
+}
+
+test "list query parsing keeps explicit zero max-keys and validates tokens" {
+    let zero = parse_list_query("bucket", "list-type=2&max-keys=0&delimiter=%2F")?
+    assert zero.max_keys == 0u64 && zero.delimiter == "/" && zero.prefix == ""
+    let clamped = parse_list_query("bucket", "max-keys=5000")?
+    assert clamped.max_keys == 1000u64
+    let fallback = parse_list_query("bucket", "max-keys=not-a-number")?
+    assert fallback.max_keys == 1000u64
+    let decoded = parse_list_query("bucket", "list-type=2&prefix=a%2Fb&continuation-token=token&start-after=z")?
+    assert decoded.prefix == "a/b" && decoded.continuation_token == "token" && decoded.start_after == "z"
+    let v1 = parse_list_query("bucket", "marker=m%20n")?
+    assert v1.continuation_token == "m n" && v1.max_keys == 1000u64
+    match parse_list_query("bucket", "list-type=2&continuation-token=a%00b") {
+        .Err(resp) => {
+            assert resp.status == 400u16
+            assert body_text(resp).contains("<Code>InvalidArgument</Code>")
+        },
+        .Ok(_) => assert false,
+    }
+    let long = ""
+    for _ in 0..1025u64 { long.push("x") }
+    match parse_list_query("bucket", "list-type=2&continuation-token=${long}") {
+        .Err(resp) => assert resp.status == 400u16,
+        .Ok(_) => assert false,
+    }
+}

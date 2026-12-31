@@ -1,0 +1,158 @@
+/// S3 status, error XML, dates and metadata header helpers.
+namespace s3;
+
+priv const XML_DECL: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+priv const S3_XMLNS: str = "http://s3.amazonaws.com/doc/2006-03-01/"
+
+priv fn xml_escape(text: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..text.len() {
+        let c: u8 = text.byte(i)
+        if c == 38u8 {
+            out.push_str("&amp;")
+        } else if c == 60u8 {
+            out.push_str("&lt;")
+        } else if c == 62u8 {
+            out.push_str("&gt;")
+        } else if c == 34u8 {
+            out.push_str("&quot;")
+        } else if c == 39u8 {
+            out.push_str("&apos;")
+        } else if c == 13u8 {
+            // XML parsers normalize literal carriage returns to line feeds.
+            out.push_str("&#13;")
+        } else {
+            out.push_byte(c)
+        }
+    }
+    std.text.from_utf8_lossy(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn http_date(timestamp: str) -> str {
+    let ts: std.time.Timestamp = try { std.time.parse_rfc3339(timestamp)? }
+    catch { std.Malformed { .. } => return timestamp.clone() }
+    let dt: std.time.DateTime = std.time.utc(ts)
+    std.time.format_civil(dt, "%a, %d %b %Y %H:%M:%S GMT")
+}
+
+priv fn metadata_header(name: str) -> str {
+    if name.starts_with("x-amz-meta-") { name.clone() } else { "x-amz-meta-${name}" }
+}
+
+priv fn error_response(status: u16, code: str, message: str, resource: str) -> http.Response {
+    let body: str = XML_DECL
+    body.push("\n<Error><Code>")
+    body.push(xml_escape(code))
+    body.push("</Code><Message>")
+    body.push(xml_escape(message))
+    body.push("</Message><Resource>")
+    body.push(xml_escape(resource))
+    body.push("</Resource></Error>")
+    http.Response.text(status, body).with_content_type("application/xml")
+}
+
+priv fn error_status(code: str) -> u16 {
+    if code == "BucketNotFound" || code == "ObjectNotFound" || code == "UploadNotFound" ||
+        code == "NoSuchUpload" || code == "NoSuchBucket" || code == "NoSuchKey" || code == "SaveRequestNotFound" {
+        return 404u16
+    }
+    if code == "BucketExists" || code == "BucketNotEmpty" || code == "OperationAborted" {
+        return 409u16
+    }
+    if code == "PreconditionFailed" || code == "SaveConflict" || code == "SaveRequestConflict" {
+        return 412u16
+    }
+    if code == "AccessDenied" || code == "SignatureDoesNotMatch" || code == "RequestTimeTooSkewed" {
+        return 403u16
+    }
+    if code == "InvalidArgument" || code == "InvalidBucketName" || code == "InvalidKey" || code == "InvalidPart" ||
+        code == "EntityTooSmall" || code == "ChecksumMismatch" || code == "InvalidUpload" || code == "InvalidSaveRequest" ||
+        code == "MalformedXML" || code == "InvalidRequest" || code == "BadDigest" {
+        return 400u16
+    }
+    if code == "InvalidUploadMarker" { return 400 }
+    if code == "MethodNotAllowed" { return 405 }
+    if code == "InvalidRange" { return 416 }
+    if code == "BadGateway" { return 502 }
+    if code == "ChecksumTypeUnsupported" || code == "NotImplemented" { return 501u16 }
+    if code == "ChecksumError" {
+        return 400u16
+    }
+    if code == "SlowDown" || code == "ServiceUnavailable" { return 503u16 }
+    500u16
+}
+
+priv fn s3_error_code(code: str) -> str {
+    if code == "IoError" || code == "CorruptState" { return "InternalError" }
+    if code == "BucketNotFound" { return "NoSuchBucket" }
+    if code == "ObjectNotFound" { return "NoSuchKey" }
+    if code == "BucketExists" { return "BucketAlreadyOwnedByYou" }
+    if code == "InvalidBucketName" { return "InvalidBucketName" }
+    if code == "InvalidKey" || code == "InvalidUploadMarker" || code == "ChecksumError" { return "InvalidArgument" }
+    if code == "UploadNotFound" || code == "NoSuchUpload" { return "NoSuchUpload" }
+    if code == "EntityTooSmall" { return "EntityTooSmall" }
+    if code == "InvalidPart" { return "InvalidPart" }
+    if code == "ChecksumMismatch" { return "BadDigest" }
+    if code == "ChecksumTypeUnsupported" { return "NotImplemented" }
+    if code == "PreconditionFailed" { return "PreconditionFailed" }
+    code.clone()
+}
+
+/// Maps a package error to its S3 XML error response.
+priv fn error_to_response(e: Error, resource: str) -> http.Response {
+    error_response(error_status(e.code), s3_error_code(e.code), e.message, resource)
+}
+
+priv fn resource_of(bucket: str, key: str) -> str {
+    if bucket == "" {
+        return "/"
+    }
+    if key == "" {
+        return "/${bucket.clone()}"
+    }
+    "/${bucket.clone()}/${key.clone()}"
+}
+
+priv fn with_checksum_header(move resp: http.Response, algorithm: str, value: str) -> http.Response {
+    if algorithm == "" || value == "" {
+        return resp
+    }
+    let alg: str = std.text.lower(algorithm)
+    resp.with_header("x-amz-checksum-${alg}", value)
+}
+
+priv fn with_read_validators(move resp: http.Response, etag: str, last_modified: str) -> http.Response {
+    if etag != "" { resp = resp.with_header("ETag", etag) }
+    if last_modified != "" { resp = resp.with_header("Last-Modified", http_date(last_modified)) }
+    resp
+}
+
+/// Generic response metadata for object reads and headers.
+priv struct ResponseMeta {
+    pub content_type: str,
+    pub size: u64,
+    pub etag: str,
+    pub last_modified: str,
+    pub metadata: Vec<MetaPair>,
+    pub checksum_algorithm: str,
+    pub checksum_value: str,
+}
+
+priv fn meta_headers(status: u16, move body: Vec<u8>, meta: ResponseMeta, is_head: bool, include_checksum: bool) -> http.Response {
+    let resp: http.Response = if is_head {
+        http.Response { status, content_type: "", headers: "", body: .SizedEmpty(meta.size) }
+    } else {
+        http.Response.bytes(status, move body)
+    }
+    let ct: str = if meta.content_type != "" { meta.content_type.clone() } else { DEFAULT_CONTENT_TYPE }
+    resp = resp.with_content_type(ct)
+    resp = with_read_validators(move resp, meta.etag, meta.last_modified)
+    resp = resp.with_header("Accept-Ranges", "bytes")
+    for i in 0..meta.metadata.len() {
+        resp = resp.with_header(metadata_header(meta.metadata[i].key), meta.metadata[i].value.clone())
+    }
+    if include_checksum {
+        resp = with_checksum_header(move resp, meta.checksum_algorithm, meta.checksum_value)
+    }
+    resp
+}

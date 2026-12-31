@@ -1,0 +1,186 @@
+/// Request target, copy, metadata, checksum and header validation.
+namespace s3;
+
+priv fn raw_header(name: str, value: str) -> RawHeader {
+    RawHeader { name: name.clone(), value: value.clone() }
+}
+
+priv fn expect_decode_copy_error(req: http.Request, headers: Vec<RawHeader>, status: u16, code: str) {
+    match decode_copy(req, headers, "/bucket/key") {
+        .Err(resp) => {
+            assert resp.status == status
+            assert body_text(resp).contains("<Code>${code}</Code>")
+        },
+        .Ok(_) => assert false,
+    }
+}
+
+test "targets decode literal separators before percent decoding" {
+    let (bucket, key) = parse_object_path("/my-bucket/dir/a%20b.txt")
+    assert bucket == "my-bucket" && key == "dir/a b.txt"
+    assert parse_object_path("my-bucket/key") == ("", "")
+    assert parse_target("/bucket%2Fobject", .None).is_err()
+    assert parse_target("/bucket/%ff", .None).is_err()
+    assert parse_target("/bucket/bad%ZZ", .None).is_err()
+    let encoded = parse_target("/bucket/a%20b%2520%2Fc", .None)?
+    assert encoded.0 == "bucket" && encoded.1 == "a b%20/c"
+    let virtual_target = parse_target("/a%20b%2520%2Fc", .Some("bucket"))?
+    assert virtual_target.0 == "bucket" && virtual_target.1 == "a b%20/c"
+    assert query_get("list-type=2&prefix=a%2Fb&x=1+2", "prefix") is .Some("a/b")
+    assert query_get("list-type=2&prefix=a%2Fb&x=1+2", "x") is .Some("1 2")
+    assert query_get("uploads", "uploads") is .Some("")
+    assert query_get("a=1", "missing") is .None
+    assert query_u64("a=12", "a", 7u64) == 12u64
+    assert query_u64("a=bad", "a", 7u64) == 7u64
+    assert bucket_from_virtual_host("bucket.localhost:9000") is .Some("bucket")
+    assert bucket_from_virtual_host("bucket.example.com") is .None
+    assert bucket_from_virtual_host("bucket.127.0.0.1") is .Some("bucket")
+    assert bucket_from_base_host("bucket.example.test:9000", "example.test") is .Some("bucket")
+    assert bucket_from_base_host("a.b.example.test", "example.test") is .None
+    assert bucket_from_base_host("example.test", "example.test") is .None
+    assert bucket_from_base_host("bucket.example.test", "") is .None
+    assert parse_copy_source("/bucket/dir/a%20b+%2520") == ("bucket", "dir/a b+%20")
+    assert parse_copy_source("invalid") == ("invalid", "")
+    assert parse_copy_source("INVALID") == ("", "")
+}
+
+test "copy source parsing validates ambiguity, versioning and metadata directive" {
+    let req = build_wire_request(.Put, "/bucket/key", "localhost", [("x-amz-copy-source", "/src-bucket/dir/a%20b"), ("x-amz-metadata-directive", "replace")], "")?
+    let copy = decode_copy(req, scan_headers(req), "/bucket/key")?
+    assert copy.bucket == "src-bucket" && copy.key == "dir/a b" && copy.replace_metadata
+    let missing = build_wire_request(.Put, "/bucket/key", "localhost", [], "")?
+    expect_decode_copy_error(missing, scan_headers(missing), 400u16, "InvalidArgument")
+    let versioned = build_wire_request(.Put, "/bucket/key", "localhost", [("x-amz-copy-source", "/src/key?versionId=1")], "")?
+    expect_decode_copy_error(versioned, scan_headers(versioned), 400u16, "InvalidArgument")
+    let ambiguous = build_wire_request(.Put, "/bucket/key", "localhost", [("x-amz-copy-source", "/src/key"), ("x-amz-copy-source", "/src/other")], "")?
+    expect_decode_copy_error(ambiguous, scan_headers(ambiguous), 400u16, "InvalidArgument")
+    let bad_directive = build_wire_request(.Put, "/bucket/key", "localhost", [("x-amz-copy-source", "/src/key"), ("x-amz-metadata-directive", "MERGE")], "")?
+    expect_decode_copy_error(bad_directive, scan_headers(bad_directive), 400u16, "InvalidArgument")
+    let dest_condition = build_wire_request(.Put, "/bucket/key", "localhost", [("If-Match", "\"etag\""), ("x-amz-copy-source", "/src/key")], "")?
+    expect_decode_copy_error(dest_condition, scan_headers(dest_condition), 501u16, "NotImplemented")
+    let dest_none = build_wire_request(.Put, "/bucket/key", "localhost", [("If-None-Match", "*"), ("x-amz-copy-source", "/src/key")], "")?
+    expect_decode_copy_error(dest_none, scan_headers(dest_none), 501u16, "NotImplemented")
+}
+
+test "metadata extraction strips one prefix and enforces size and conflicts" {
+    let headers: Vec<RawHeader> = [
+        raw_header("x-amz-meta-owner", "ada"),
+        raw_header("x-amz-meta-owner", "ada"),
+        raw_header("x-amz-meta-x-amz-meta-nested", "v"),
+        raw_header("content-type", "text/plain"),
+    ]
+    let pairs = extract_metadata(headers)?
+    assert pairs.len() == 2u64
+    assert pairs[0].key == "owner" && pairs[0].value == "ada"
+    assert pairs[1].key == "x-amz-meta-x-amz-meta-nested" && pairs[1].value == "v"
+    let conflict: Vec<RawHeader> = [raw_header("x-amz-meta-owner", "ada"), raw_header("x-amz-meta-owner", "grace")]
+    assert extract_metadata(conflict) is .Err(e) && e.code == "InvalidArgument"
+    let empty_key: Vec<RawHeader> = [raw_header("x-amz-meta-", "v")]
+    assert extract_metadata(empty_key) is .Err(e) && e.code == "InvalidArgument"
+    let oversized: Vec<RawHeader> = [raw_header("x-amz-meta-blob", std.text.join(Vec.filled<str>(2050u64, "x"), ""))]
+    assert extract_metadata(oversized) is .Err(e) && e.code == "InvalidArgument"
+}
+
+test "checksum header scanning refuses conflicts and accepts one declared claim" {
+    let headers: Vec<RawHeader> = [
+        raw_header("x-amz-sdk-checksum-algorithm", "crc32"),
+        raw_header("x-amz-checksum-crc32", "NhCmhg=="),
+        raw_header("x-amz-checksum-type", "full_object"),
+        raw_header("content-md5", "XUFAKrxLKna5cZ2REBfFkg=="),
+    ]
+    let claim = checksum_headers(headers, .PutObject) ?? ChecksumHeaders { algorithm: "", value: "", kind: "", md5: "" }
+    assert claim.algorithm == "CRC32" && claim.value == "NhCmhg==" && claim.kind == "FULL_OBJECT" && claim.md5 == "XUFAKrxLKna5cZ2REBfFkg=="
+    let inferred = checksum_headers([raw_header("x-amz-checksum-sha256", "LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=")], .PutObject) ?? ChecksumHeaders { algorithm: "", value: "", kind: "", md5: "" }
+    assert inferred.algorithm == "SHA256"
+    let mode_only = checksum_headers([raw_header("x-amz-checksum-mode", "ENABLED")], .GetObject) ?? ChecksumHeaders { algorithm: "", value: "", kind: "", md5: "" }
+    assert mode_only.algorithm == "" && mode_only.value == ""
+    let conflict: Vec<RawHeader> = [raw_header("x-amz-checksum-algorithm", "CRC32"), raw_header("x-amz-checksum-sha256", "x")]
+    assert checksum_headers(conflict, .PutObject) is .None
+    let duplicate: Vec<RawHeader> = [raw_header("x-amz-checksum-crc32", "a"), raw_header("x-amz-checksum-crc32", "b")]
+    assert checksum_headers(duplicate, .PutObject) is .None
+    let two_declared: Vec<RawHeader> = [raw_header("x-amz-sdk-checksum-algorithm", "CRC32"), raw_header("x-amz-checksum-algorithm", "CRC32")]
+    assert checksum_headers(two_declared, .PutObject) is .None
+    assert checksum_headers([raw_header("x-amz-checksum-algorithm", "BOGUS")], .PutObject) is .None
+    assert checksum_headers([raw_header("x-amz-checksum-crc32", "")], .PutObject) is .None
+    assert checksum_headers([raw_header("x-amz-checksum-crc32", "a,b")], .PutObject) is .None
+    assert checksum_headers([raw_header("x-amz-trailer", "x-amz-checksum-crc32")], .PutObject) is .None
+    assert checksum_headers([raw_header("content-md5", "a"), raw_header("content-md5", "b")], .PutObject) is .None
+    assert checksum_headers([raw_header("content-md5", "")], .PutObject) is .None
+    assert checksum_headers([raw_header("x-amz-checksum-mode", "ENABLED")], .PutObject) is .None
+}
+
+test "checksum admission applies operation rules and content-md5 verification" {
+    let body: [u8] = std.bytes.of_str("hello")
+    let valid_md5 = header_from_claim("XUFAKrxLKna5cZ2REBfFkg==")
+    let composite = header_from_claim("")
+    composite.kind = "COMPOSITE"
+    composite.algorithm = "CRC32"
+    match admit_checksums(.CreateUpload, composite, body, "/bucket/key") {
+        .Some(resp) => assert resp.status == 501u16 && body_text(resp).contains("<Code>NotImplemented</Code>"),
+        .None => assert false,
+    }
+    let copy_claim = header_from_claim("NhCmhg==")
+    copy_claim.algorithm = "CRC32"
+    match admit_checksums(.CopyObject, copy_claim, body, "/bucket/key") {
+        .Some(resp) => assert resp.status == 501u16,
+        .None => assert false,
+    }
+    let create_value = header_from_claim("NhCmhg==")
+    create_value.algorithm = "CRC32"
+    match admit_checksums(.CreateUpload, create_value, body, "/bucket/key") {
+        .Some(resp) => assert resp.status == 400u16 && body_text(resp).contains("<Code>InvalidArgument</Code>"),
+        .None => assert false,
+    }
+    let full = header_from_claim("")
+    full.kind = "FULL_OBJECT"
+    full.algorithm = "CRC32"
+    assert admit_checksums(.CreateUpload, full, body, "/bucket/key") is .None
+    let unexpected = header_from_claim("")
+    unexpected.algorithm = "CRC32"
+    match admit_checksums(.GetObject, unexpected, body, "/bucket/key") {
+        .Some(resp) => assert resp.status == 400u16,
+        .None => assert false,
+    }
+    assert admit_checksums(.CompleteUpload, valid_md5, body, "/bucket/key") is .None
+    let bad_md5 = header_from_claim("AAAAAAAAAAAAAAAAAAAAAA==")
+    match admit_checksums(.CompleteUpload, bad_md5, body, "/bucket/key") {
+        .Some(resp) => assert resp.status == 400u16 && body_text(resp).contains("<Code>BadDigest</Code>"),
+        .None => assert false,
+    }
+    let bad_delete = header_from_claim("AAAAAA==")
+    bad_delete.algorithm = "CRC32"
+    match admit_checksums(.DeleteObjects, bad_delete, body, "/bucket/key") {
+        .Some(resp) => assert resp.status == 400u16 && body_text(resp).contains("<Code>BadDigest</Code>"),
+        .None => assert false,
+    }
+    let bad_base64 = header_from_claim("invalid!")
+    match check_content_md5(bad_base64.md5, body, "/bucket/key") {
+        .Some(resp) => assert resp.status == 400u16 && body_text(resp).contains("<Code>InvalidArgument</Code>"),
+        .None => assert false,
+    }
+    assert check_content_md5("", body, "/bucket/key") is .None
+}
+
+priv fn header_from_claim(md5: str) -> ChecksumHeaders {
+    ChecksumHeaders { algorithm: "", value: "", kind: "", md5: md5.clone() }
+}
+
+test "request conditions and part parameters read exact headers and query names" {
+    let req = build_wire_request(.Put, "/bucket/other", "localhost", [
+        ("If-Match", "\"a\""), ("If-None-Match", "*"),
+        ("x-amz-copy-source-If-Match", "\"src\""), ("x-amz-copy-source-If-Unmodified-Since", "Thu, 01 Jan 2026 00:00:00 GMT"),
+    ], "")?
+    let conditions = request_conditions(req, "")
+    assert conditions.source_if_match == "\"a\"" && conditions.source_if_none_match == "*"
+    let copy_conditions = request_conditions(req, "x-amz-copy-source-")
+    assert copy_conditions.source_if_match == "\"src\"" && copy_conditions.source_if_unmodified_since == "Thu, 01 Jan 2026 00:00:00 GMT"
+    assert part_parameter("", "max-parts", 1, 1000, 1000) is .Some(1000)
+    assert part_parameter("max-parts=5", "max-parts", 1, 1000, 1000) is .Some(5)
+    assert part_parameter("part-number-marker=0", "part-number-marker", 0, 10000, 9) is .Some(0)
+    assert part_parameter("max-parts=0", "max-parts", 1, 1000, 1000) is .None
+    assert part_parameter("max-parts=1001", "max-parts", 1, 1000, 1000) is .None
+    assert part_parameter("max-parts=x", "max-parts", 1, 1000, 1000) is .None
+    assert part_parameter("max-parts=1&max-parts=2", "max-parts", 1, 1000, 1000) is .None
+    assert header(req, "If-Match") == "\"a\"" && header_present(req, "If-Match")
+    assert header(req, "missing") == "" && !header_present(req, "missing")
+}
