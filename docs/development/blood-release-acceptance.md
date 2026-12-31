@@ -675,31 +675,69 @@ Report overload honestly. A failed rate target blocks that claim; it does not ju
 
 ## Candidate qualification
 
-1. **Cross-interface tests.** Freeze the reviewed commit and run Blood tests, check, lint, native builds, C ABI, Go unit and race suites.
-   Run [`make test-blood`](../../Makefile#L43-L54), including plain HTTP, memory, filesystem and embedded runtime.
-   Repeat the black-box tests with `STOW_BLOOD_APP` and the CLI contract with `STOW_CONTRACT_BINARY` pointing to the extracted executable.
+These instructions cover a successor on `post-rc6/zero-go`. The RC5
+investigation above and the frozen RC6 archives have separate identities.
+The development binary still reports the RC6 version. Record its source
+commit and tree, target, compiler, archive SHA-256 and extracted executable
+SHA-256. A version string alone cannot identify the bytes under test.
+
+1. **Cross-interface tests.** Freeze the reviewed commit. Use Blood 0.0.26
+   and the [native gates](../../conformance/CONFORMANCE.md#native-conformance):
+   run `make build`, `make lint`, `make test`, `make test-conformance` and
+   `make test-restart` independently. Keep `make test-blood` for the private
+   ABI fixtures and process checks. Include plain HTTP, memory, filesystem
+   and embedded runtime. On Linux [native CI](../../scripts/check-native-ci.sh)
+   also requires ThreadSanitizer, real reader expiry and all 244 signed
+   combinations. To repeat just the corpus, build both applications and run
+   `scripts/check-native-parity.sh --corpus` without SDK `node_modules`.
+   The [checkout runner](../../conformance/native/suite.py) rejects retired
+   external binary selectors. Use the archive runner below for packaged bytes.
    Record the resolved binary path and digest. Treat a skipped required suite or a run against another installed binary as missing evidence.
    Retest 512 conditional competitors, 32 forced restarts, signal drain, migration, multipart continuation, policy and outbox recovery.
    Run standards, generated-output, API, docs, coverage, version and artifact checks. Require no unexplained skips or stale test results.
-2. **Consumers.** Use `INTERFACES.md` to account for the seven RC5 commands (`serve`, `doctor`, `migrate`, `mcp`, `prewarm`, `workspace`, `site`) and 17 workspace verbs.
-   Include `ui` as an eighth command only for builds containing Explorer.
+2. **Consumers.** Check all nine commands (`serve`, `doctor`, `bind-outbox`,
+   `migrate`, `mcp`, `prewarm`, `workspace`, `site`, `ui`) and 17 workspace
+   verbs against the executable. Use disposable local stores for `bind-outbox`.
    Include version and doctor, static preview, admin health/status/inspect/metrics, signed clients, and object/workspace MCP over supported transports.
-   Test all nine JS exports, Python, Go and MCP Apps. For MCP Apps, check rendering and attachment in a supported host separately from protocol replies.
+   Test all nine JS exports, Python and MCP Apps. Run the shared workspace
+   contract through the native executable and both client wrappers. Check
+   [client checkpoint recovery](../../conformance/CONFORMANCE.md#client-checkpoint-controls)
+   with the original request options after dropping a successful reply.
+   Repeat handoff after removing the disposable sender. Distinguish checkout
+   results from those obtained with installed clients.
+   For MCP Apps, check rendering and attachment in a supported host separately from protocol replies.
    Verify Chromium persistence and reopen.
    The 1 GiB IndexedDB project with 100 edits qualifies JavaScript storage only. Test WASM and external hosts independently.
    A repeated range read can come from cache after collection. In a separate persistence check, close the browser, reopen the same profile with the cache disabled,
    and compare retained documents and shared asset bytes with the originals. Include a deliberately unreferenced chunk to confirm that collection ran.
 3. **Rehearsal.** Verify `publishPackages: false` in [release policy](../../scripts/release-policy.json).
-   Run the [release workflow](../../.github/workflows/release.yml) on a branch with the explicit matching version.
+   Check the local plan with `RELEASE_VERSION` set to the package version and
+   `node scripts/release-plan.mjs`. Only after separate authorization, run the
+   [release workflow](../../.github/workflows/release.yml) on a branch with the explicit matching version.
    Confirm the resolved plan skips package publication and the live-provider job. Record those exclusions.
    Verify checksums, versions, clean consumers and the exact archives for Linux and macOS on x64 and ARM64.
    Test real packaged entry points outside the checkout. Keep `v0.4.4`, RC4, RC5, npm, PyPI and the live website unchanged.
+   On each host use the [archive gate](../../conformance/CONFORMANCE.md#release-qualification)
+   with the extracted candidate and both checksum-pinned readers. Account
+   for all 30 selectors, including any documented Darwin filename waiver.
+   Require `scripts/check-native-parity.sh --shipment` to pass on the same
+   executable. Separately run `scripts/check-native-parity.sh --qualify`
+   with the absolute archive path for [native safety and reader expiry](../../conformance/native/qualification.py).
+   Check versioned batch refusal on all four storage paths and
+   run the [empty PUT probe](../../conformance/native/empty_put.py) with
+   stock boto3 on both listeners. Require eight typed 507 results across
+   the four targets. Confirm the refused key stayed absent and the same
+   client immediately replaced and read back an existing object. Exclude
+   the [local diagnostic patch](blood-http507.md) from release evidence.
 4. **Upgrade and rollback.** Stop every reader and writer. Preserve the original, executable and untouched backup.
    Run `stow-s3 migrate --from COPY --to NEW` on a separate stopped 0.4.4 copy. Require siblings and a nonexistent destination.
    Verify the [migration limits and refusals](../guides/filesystem-store.md#move-a-044-store-to-blood): 512 MiB per record or part including framing,
    1 MiB per upload manifest, 1,024 open uploads and 2,048 bytes of user metadata including names.
    Refuse mixed layouts, capacity bindings, guarded saves, retained receipts and recovery holds.
-   Repeat `scripts/sibling.mjs` with source hashes before and after. Interrupt publication and race a competing destination.
+   Use the [historical reader checks](../../conformance/native/historical.py)
+   and [stopped-store fixture](../../conformance/native/stores.py) to
+   compare source snapshots before and after. Retain the sibling-destination
+   check from the RC5 investigation package. Interrupt publication and race a competing destination.
    If a destination exists after failure, preserve it for inspection. Use a fresh name for another attempt.
    Before accepting writes, reopen read-only and compare metadata, checksums, bytes, composite ETags and active uploads.
    Verify multipart bodies independently where original part boundaries are unavailable.
