@@ -31,12 +31,17 @@ def stored_version(root):
 
 
 def version(client, expected, revision, *, content_type="application/octet-stream", sha=True):
+    body, _ = read_version(client, expected, revision, content_type=content_type, sha=sha)
+    return hashlib.sha256(body).hexdigest()
+
+
+def read_version(client, expected, revision, *, content_type="application/octet-stream", sha=True):
     body, meta = get(client, KEY, bucket="bucket", ChecksumMode="ENABLED")
     require(body == expected and meta["Metadata"] == {"revision": revision}
             and meta["ContentType"] == content_type
             and (meta.get("ChecksumSHA256") == checksum(expected) if sha else "ChecksumSHA256" not in meta),
             f"{revision}: unexpected read {hashlib.sha256(body).hexdigest()} {meta.get('Metadata')}")
-    return hashlib.sha256(body).hexdigest()
+    return body, meta
 
 
 def edit(client, status):

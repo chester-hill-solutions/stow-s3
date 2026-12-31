@@ -100,7 +100,18 @@ it or rule out intervening changes.
 
 ### Workflows available today
 
-**Native:** A new online PUT is a new save. With B current, `If-Match: eA`
+**Native:** A signed read-through GET of remote A returns its bytes and
+ETag `eA`. The cache holds a copy, but the working store still has no local
+object. A PUT with that exact `If-Match: eA` therefore returns
+`412 PreconditionFailed`. The mirror makes no upstream request. After
+offline reopen the cached bytes and `eA` remain available.
+
+The mirror can persist a prepared intent before checking the local
+condition. On this refusal it removes the intent. Journal counters can
+advance, so the journal can differ even though no local revision was
+published and no prepared or pending delivery remains.
+
+A new online PUT is a new save. With B current, `If-Match: eA`
 failed locally; `If-Match: eB` passed. The mirror used its own recorded `eA`
 upstream. Only the test inspected private version IDs to distinguish the
 two local saves of B. After C replaced B, `eB` failed locally. In a separate

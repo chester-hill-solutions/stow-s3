@@ -2,10 +2,11 @@
 
 from botocore.exceptions import ClientError
 
+from checkpoints import snapshot
 from concurrency import loopback_proxy
 from native_process import server
-from readback import local_pair, stored_meta
-from reconnect import A, B, C, KEY, TARGET, fields, version
+from readback import admin, local_pair, stored_meta
+from reconnect import A, B, C, KEY, TARGET, fields, read_version, version
 from stores import require, s3_client
 
 
@@ -16,7 +17,13 @@ def refuse_local(client, validator):
         require(error.response["ResponseMetadata"]["HTTPStatusCode"] == 412
                 and error.response["Error"]["Code"] == "PreconditionFailed", str(error))
     else:
-        raise AssertionError("stale local validator accepted")
+        raise AssertionError("unmatched local validator accepted")
+
+
+def check_unpublished(client, root, before):
+    view = admin(client)
+    require(not view["outbox_prepared"] and not view["outbox_entries"], "unexpected mirror work")
+    require(snapshot(root / "data") == before, "remote-only PUT changed the working store")
 
 
 def check_publication(binary, root):
@@ -34,11 +41,23 @@ def check_publication(binary, root):
         remote.create_bucket(Bucket="bucket")
         e_a = remote.put_object(**TARGET, **fields(A, "A"))["ETag"]
         with local_pair(binary, pair, root) as client:
-            version(client, A, "A")
+            before = snapshot(root / "data")
+            _, meta = read_version(client, A, "A")
+            cached = meta["ETag"]
+            require(cached == e_a, "wrong remote-only read or validator")
         require(calls == [("GET", "/bucket/" + KEY, None, None)], str(calls))
         calls.clear()
+        with local_pair(binary, pair, root, mirror=True) as client:
+            check_unpublished(client, root, before)
+            refuse_local(client, cached)
+            check_unpublished(client, root, before)
+        version(remote, A, "A")
         with local_pair(binary, pair, root, mirror=True, flags=("--offline",)) as client:
-            version(client, A, "A")
+            check_unpublished(client, root, before)
+            _, meta = read_version(client, A, "A")
+            require(meta["ETag"] == cached, "lost cached bytes or validator on reopen")
+            require(not calls, f"remote-only refusal contacted origin: {calls}")
+            print(f"PASS remote-only If-Match {cached}=412 working=unchanged outstanding=0 calls=0 cache=reopened")
             saved = client.put_object(**TARGET, **fields(B, "B"))
             require(saved["ResponseMetadata"]["HTTPStatusCode"] == 200, "offline save failed")
             e_b = saved["ETag"]
