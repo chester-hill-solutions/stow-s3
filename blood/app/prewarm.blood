@@ -61,7 +61,7 @@ pub fn prewarm_parse_keys(flag_value: str, keys_file: str) -> Result<Vec<str>, s
         for part in parts {
             let key: str = std.text.trim(part)
             if key == "" { continue }
-            if key.contains("*") || key.contains("?") || key.contains("[") || key.contains("]") {
+            if key_is_pattern(key) {
                 return Result<Vec<str>, str>.Err("key \"${key}\" looks like a pattern; prewarm takes exact keys, not globs")
             }
             let duplicate: bool = false
@@ -134,6 +134,10 @@ pub fn run_prewarm(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.
     let cache = try { cache_from_env()? } catch {
         cli.Usage { message, .. } => { std.sys.Stdio.eprintln("prewarm: ${message}"); return 1u8 },
     }
+    if !cache.keep_keys.is_empty() && opts.bucket != config.bucket_filter {
+        std.sys.Stdio.eprintln("prewarm: --bucket must match the STOW_CACHE_KEEP_KEYS bucket")
+        return 1u8
+    }
     let offline: bool = opts.offline.unwrap_or(cache.offline)
     if !offline && !UpstreamConfig.configured(config) {
         std.sys.Stdio.eprintln("prewarm: prewarm needs an upstream (set STOW_*, S3_*, or AWS_* env vars); pass --offline to read the cache without one")
@@ -156,7 +160,7 @@ pub fn run_prewarm(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.
     let cache_lock = lock_dir(cache_dir)
     if cache_lock < 0 { std.sys.Stdio.eprintln("prewarm: cache directory is already in use"); return 1u8 }
     defer unlock_dir(cache_lock)
-    let rt = match RunthroughRuntime.open(config, cache_dir, cache.max_bytes.to_u64(), cache.max_objects.to_u64(), cache.ttl_ns, offline, cache.revalidate) {
+    let rt = match RunthroughRuntime.open(config, cache_dir, cache.max_bytes.to_u64(), cache.max_objects.to_u64(), cache.ttl_ns, offline, cache.revalidate, cache.keep_keys) {
         .Ok(value) => value,
         .Err(e) => { std.sys.Stdio.eprintln("prewarm: ${e.message}"); return 1u8 },
     }
@@ -170,8 +174,8 @@ pub fn run_prewarm(args: Vec<str>, start: u64) -> u8 needs { std.sys.Stdio, std.
             return 1u8
         }
     }
-    // Defer eviction until the whole set is fetched, then report only what
-    // survived the limits. The same read path handles revalidation and bypass.
+    // Report only surviving bodies. With a keep list, each fill must fit
+    // immediately so interrupted batches cannot strand an oversized set.
     runthrough_hold_evictions(mut rt)
     let reasons: Vec<str> = []
     for key in keys {

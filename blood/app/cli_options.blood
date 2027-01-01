@@ -47,6 +47,7 @@ priv fn random_credentials_key(byte_count: u64) -> str needs { std.sys.Random } 
 /// setting must never silently enable access to a live provider.
 priv struct CacheOptions {
     directory: str = "",
+    keep_keys: Vec<str> = [],
     max_bytes: i64 = 0,
     max_objects: i64 = 0,
     ttl_ns: i64 = 0,
@@ -72,6 +73,39 @@ priv fn cache_limit_env(name: str) -> i64 needs { std.sys.Env } fails { cli.Usag
     n
 }
 
+priv fn key_is_pattern(key: str) -> bool {
+    key.contains("*") || key.contains("?") || key.contains("[") || key.contains("]")
+}
+
+priv fn cache_keep_keys() -> Vec<str> needs { std.sys.Env } fails { cli.Usage } {
+    let .Some(raw) = std.sys.Env.var("STOW_CACHE_KEEP_KEYS") else { return [] }
+    let bucket = std.sys.Env.var("STOW_BUCKET").unwrap_or("")
+    let alias = std.sys.Env.var("S3_BUCKET").unwrap_or("")
+    if (bucket != "" && alias != "" && bucket != alias) ||
+        validate_bucket_name(if bucket != "" { bucket } else { alias }).is_err() {
+        fail cli.refuse("STOW_CACHE_KEEP_KEYS requires one valid bucket: set STOW_BUCKET or S3_BUCKET without conflicts")
+    }
+    if raw == "" || raw.len() > 8192 {
+        fail cli.refuse("STOW_CACHE_KEEP_KEYS requires 1 to 8192 bytes")
+    }
+    for i in 0..raw.len() {
+        if raw.byte(i) < 32 || raw.byte(i) == 127 {
+            fail cli.refuse("STOW_CACHE_KEEP_KEYS cannot contain control characters")
+        }
+    }
+    let keys: Vec<str> = []
+    for key in raw.split(",") {
+        if keys.len() >= 64 || keys.contains(key) {
+            fail cli.refuse("STOW_CACHE_KEEP_KEYS allows at most 64 keys and no duplicates")
+        }
+        if validate_key(key).is_err() || key.trim() != key || key.starts_with("#") || key_is_pattern(key) {
+            fail cli.refuse("STOW_CACHE_KEEP_KEYS requires comma-separated exact keys (1-1024 bytes each, no padding, comments or globs)")
+        }
+        keys.push(key.clone())
+    }
+    keys
+}
+
 priv fn cache_from_env() -> CacheOptions needs { std.sys.Env } fails { cli.Usage } {
     let policy = upstream_env_first(["STOW_POLICY"])
     if policy != "" && policy != "readThroughCache" && policy != "mirrorWrites" {
@@ -83,6 +117,7 @@ priv fn cache_from_env() -> CacheOptions needs { std.sys.Env } fails { cli.Usage
     let revalidate = std.text.lower(upstream_env_first(["STOW_CACHE"])) != "revalidate-never"
     CacheOptions {
         directory: upstream_env_first(["STOW_CACHE_DIR"]),
+        keep_keys: cache_keep_keys()?,
         max_bytes: cache_limit_env("STOW_CACHE_MAX_BYTES")?,
         max_objects: cache_limit_env("STOW_CACHE_MAX_OBJECTS")?,
         ttl_ns: cache_limit_env("STOW_CACHE_TTL")?,
@@ -229,6 +264,9 @@ priv fn parse_serve_options(args: Vec<str>) -> CliOptions needs { std.sys.Env, s
     let prefix = upstream_env_first(["STOW_UPSTREAM_WATCH_PREFIX"])
     if prefix != "" { options.upstream_watch_prefixes.push(prefix) }
     apply_serve_flags(mut options, args, env_mode)?
+    if !options.cache.keep_keys.is_empty() && (options.mode != "run-through" || options.read_only) {
+        fail cli.refuse("STOW_CACHE_KEEP_KEYS requires --mode run-through without --read-only")
+    }
     check_watch_options(options)?
     if options.read_only { options.allow_live_writes = false }
     configure_credentials(mut options)

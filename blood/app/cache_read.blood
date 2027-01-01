@@ -134,6 +134,9 @@ priv fn rt_resolve_source(mut rt: RunthroughRuntime, bucket: str, key: str, need
                     // HEAD can outlast the remaining TTL. Only a 404 proves absence.
                     let absent = e.code == "ObjectNotFound"
                     if !absent && !(expires > 0 && expires <= std.time.wall_ns()) {
+                        // Retention is not proof of freshness. Leave the bytes
+                        // for explicit offline use, but surface validation failure.
+                        if rt_kept(rt, index) { return .Err(e) }
                         return rt_cache_hit(mut rt, index, need_body)
                     }
                     rt_remove_entry(mut rt, bucket, key)?

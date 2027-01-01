@@ -136,7 +136,7 @@ priv fn make_runtime(cli: CliOptions, shared: std.sync.Shared<std.sync.Mutex<Sto
         return Result<std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, str>.Err(err)
     }
     let offline: bool = cli.cache.offline
-    match RunthroughRuntime.open(config, cli.cache.directory, cli.cache.max_bytes.to_u64(), cli.cache.max_objects.to_u64(), cli.cache.ttl_ns, offline, cli.cache.revalidate) {
+    match RunthroughRuntime.open(config, cli.cache.directory, cli.cache.max_bytes.to_u64(), cli.cache.max_objects.to_u64(), cli.cache.ttl_ns, offline, cli.cache.revalidate, cli.cache.keep_keys) {
         .Ok(rt) => {
             rt.allow_live_writes = cli.allow_live_writes
             rt.policy = cli.cache.policy.clone()
