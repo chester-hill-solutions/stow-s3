@@ -1,12 +1,15 @@
 #!/bin/bash
-# Linux CI: only the selected executables enter PATH from hosted tool directories.
+# Ubuntu may install Go alongside ordinary system tools. Admit names, never directories.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/native-ci.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 mkdir "$work/tools" "$work/tmp"
 fail() { echo "native-ci: $*" >&2; exit 1; }
-for tool in node bun uv clang ld.lld; do
+for tool in node bun uv clang ld.lld \
+  bash sh env make git patch tar gzip openssl cc gcc as ld ar ranlib nm objdump strip \
+  basename cat chmod cmp cp dirname find grep head ln mkdir mktemp mv realpath rm \
+  sed sha256sum tail tee uname; do
   path=$(type -P "$tool") || fail "missing required executable: $tool"
   # LLD selects the ELF driver by argv[0]. Never invoke its resolved 'lld' path.
   ln -s "$path" "$work/tools/$tool"
@@ -28,7 +31,7 @@ blood=${BLOOD:-$HOME/.blood/toolchains/v$pin/blood}
 blood=$(realpath -e "$blood")
 
 # Drop exported shell functions, BASH_ENV, language overrides and credentials.
-env -i HOME="$HOME" PATH="$work/tools:/usr/bin:/bin" BLOOD="$blood" "${libs[@]}" \
+env -i HOME="$HOME" PATH="$work/tools" BLOOD="$blood" "${libs[@]}" \
   XDG_CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}" \
   RUNNER_TEMP="$work" TMPDIR="$work/tmp" /bin/bash -eu -o pipefail -s -- "$pin" <<'BUILD'
 scripts/export-native.sh --checkout

@@ -19,21 +19,33 @@ test("native CI diagnoses missing LLD and preserves tool names in a clean enviro
   }
   for (const name of ["node", "bun", "clang"]) tool(name, "exit 0");
   tool("blood", "echo 'blood 0.0.26'");
-  tool("go", "exit 1");
+  // Simulate Ubuntu shipping Go in the same directory as ordinary system tools.
+  const system = join(root, "usr/bin");
+  mkdirSync(system, { recursive: true });
+  for (const name of ["go", "gofmt", "gccgo", "git"]) symlinkSync("/usr/bin/git", join(system, name));
   tool("python3", "exit 42");
   tool("python3.12", "echo '3.12 fixture'");
   tool("uv", `
     [[ $1 == venv && -z \${STOW_POISON:-} && $LD_LIBRARY_PATH == "$HOME/lib" ]]
     [[ $(realpath "$(command -v python3)") == "$HOME/bin/python3.12" ]]
     [[ $(realpath "$(command -v python3.12)") == "$HOME/bin/python3.12" ]]
-    if command -v go; then exit 1; fi
+    [[ $PATH == "$RUNNER_TEMP/tools" ]]
+    for name in go gofmt gccgo; do
+      if command -v "$name"; then exit 1; fi
+    done
+    for name in bash sh env git make cc as ld ar objdump openssl patch tar find sha256sum node bun clang ld.lld; do
+      [[ -x "$PATH/$name" ]] || { echo "missing $name"; exit 1; }
+    done
+    /usr/bin/python3 -IB -c 'import os, sys; sys.path.insert(0, "conformance/native")
+from native_process import child_env
+assert child_env()["PATH"] == os.environ["RUNNER_TEMP"] + "/tools"'
     ld.lld --version
     exit 37`);
-  const run = () => spawnSync("/bin/bash", ["scripts/check-native-ci.sh"], {
-    env: { HOME: root, RUNNER_TEMP: root, PATH: bin, pythonLocation: root, BLOOD: join(bin, "blood"), STOW_POISON: "1" },
+  const run = (PATH = `${bin}:${system}:/usr/bin:/bin`) => spawnSync("/bin/bash", ["scripts/check-native-ci.sh"], {
+    env: { HOME: root, RUNNER_TEMP: root, PATH, pythonLocation: root, BLOOD: join(bin, "blood"), STOW_POISON: "1" },
     encoding: "utf8",
   });
-  const absent = run();
+  const absent = run(bin);
   assert.notEqual(absent.status, 0);
   assert.match(absent.stderr, /ld\.lld/);
   tool("lld", `[[ \${0##*/} == ld.lld && $1 == --version ]] && echo "LLD 18"`);
