@@ -19,6 +19,9 @@ class AdmissionTests(unittest.TestCase):
             (503, None, busy, 200, AssertionError),
             (503, "2", busy, 200, AssertionError),
             (503, "1", b"unavailable", 200, AssertionError),
+            (503, "1", b"<Error><Code>Other</Code><!--<Code>SlowDown</Code>--></Error>", 200, AssertionError),
+            (503, "1", b"<Error><Code>SlowDown</Code><Code>Other</Code></Error>", 200, AssertionError),
+            (503, "1", b"<Code>SlowDown</Code>", 200, AssertionError),
             (500, "1", busy, 200, AssertionError),
         ):
             with self.subTest(code=code, delay=delay, body=body, expected=expected), \
@@ -72,7 +75,7 @@ class AdmissionTests(unittest.TestCase):
 
     def test_health_waits_through_valid_slow_down_then_accepts(self):
         replies = [
-            Response(503, {"retry-after": "1"}, b"<Code>SlowDown</Code>"),
+            Response(503, {"retry-after": "1"}, b"<Error><Code>SlowDown</Code></Error>"),
             Response(200, {}, b"ok"),
         ]
         with patch("admission.wire", side_effect=lambda *args, **kwargs: nullcontext((None, None, replies.pop(0)))) as wire:

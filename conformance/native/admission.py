@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from http.client import parse_headers
 from urllib.parse import urlsplit
+from xml.etree import ElementTree
 
 from listeners import listener
 
@@ -58,8 +59,13 @@ def wire(endpoint, tls, method, path, headers="", body=""):
 
 
 def assert_slow_down(response, context):
+    try:
+        error = ElementTree.fromstring(response.body)
+    except (ElementTree.ParseError, LookupError, ValueError) as exc:
+        raise AssertionError(f"{context}: expected SlowDown, got {response}") from exc
     if (response.status != 503 or response.headers.get("retry-after") != "1"
-            or b"<Code>SlowDown</Code>" not in response.body):
+            or error.tag != "Error" or len(error.findall("Code")) != 1
+            or error.findtext("Code") != "SlowDown"):
         raise AssertionError(f"{context}: expected SlowDown, got {response}")
 
 
