@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import {readFileSync, readdirSync} from 'node:fs';
+import {execFileSync} from 'node:child_process';
 import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {isDeepStrictEqual} from 'node:util';
@@ -38,12 +39,15 @@ export function livePlan(provider, event, ref, packageVersion, required) {
   return provider === 'auto' ? all : [provider];
 }
 
-export function verifyReceipts(receipts, commit, run, attempt, version) {
+export function verifyReceipts(receipts, commit, run, attempt, version, binarySha256) {
   const positiveId = value => typeof value === 'string' && /^[1-9]\d*$/.test(value);
   if (typeof commit !== 'string' || !/^[a-f0-9]{40}$/.test(commit) || !positiveId(run) || !positiveId(attempt)) {
     throw new Error('expected the full release commit, workflow run ID and attempt');
   }
   const profiles = profilesFor(version);
+  if (version === stable && (typeof binarySha256 !== 'string' || !/^[a-f0-9]{64}$/.test(binarySha256))) {
+    throw new Error('expected the Linux amd64 executable SHA-256');
+  }
   if (!Array.isArray(receipts) || receipts.length !== profiles.length) {
     throw new Error(`${profiles.length === 2 ? 'two' : 'three'} provider receipts are required`);
   }
@@ -53,6 +57,7 @@ export function verifyReceipts(receipts, commit, run, attempt, version) {
     if (version === stable) {
       expected.release_version = version;
       expected.endpoint_class = endpoints[profile];
+      expected.binary_sha256 = binarySha256;
     }
     if (!isDeepStrictEqual(receipt, expected)) {
       throw new Error(`missing verified ${profile} receipt for this commit and workflow attempt`);
@@ -81,7 +86,19 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       if (receipt?.profile !== profile) throw new Error(`wrong receipt file for ${profile}`);
       return receipt;
     });
-    verifyReceipts(receipts, commit, env.GITHUB_RUN_ID, env.GITHUB_RUN_ATTEMPT, version);
+    let binarySha256;
+    if (version === stable) {
+      // Manual qualification establishes agreement only. Both tag checks
+      // independently read the executable from the downloaded release archive.
+      if (env.GITHUB_EVENT_NAME === 'workflow_dispatch' && env.GITHUB_REF === 'refs/heads/post-rc6/zero-go') {
+        binarySha256 = receipts[0].binary_sha256;
+      } else {
+        binarySha256 = execFileSync('python3', ['-ESB', 'conformance/native/live_artifact.py',
+          join(directory, '..', 'stow-linux-amd64.tar.gz')], {encoding: 'utf8'}).trim();
+      }
+    }
+    verifyReceipts(receipts, commit, env.GITHUB_RUN_ID, env.GITHUB_RUN_ATTEMPT, version, binarySha256);
+    if (binarySha256) console.log(`Linux amd64 executable SHA-256: ${binarySha256}`);
     console.log(`Verified ${profiles.join(', ')} for ${version} at ${commit}, run ${env.GITHUB_RUN_ID} attempt ${env.GITHUB_RUN_ATTEMPT}`);
   }
 }

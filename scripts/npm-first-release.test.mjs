@@ -93,8 +93,7 @@ test("preflight never publishes; first exception cannot enable OIDC or future li
   await assert.rejects(() => runFirstPlan([], "--dry-run", { publish, authorize: publish }), /explicit interactive/);
   await assert.rejects(() => runFirstPlan([], "--publish", { publish, authorize: () => { throw Error("not approved"); } }), /not approved/);
   assert.equal(await oidcMain(["node", "script", "--check", ...tarballs], { lookup: () => null, publish, log: quiet }), 0);
-  await assert.rejects(() => oidcMain(["node", "script", ...tarballs], { publish }), /disabled by release policy/);
-  assert.equal(JSON.parse(readFileSync(new URL("./release-policy.json", import.meta.url))).publishPackages, false);
+  await assert.rejects(() => oidcMain(["node", "script", ...tarballs], { publish, lookup: assert.fail }), /artifact version differs/);
   assert.deepEqual(readReadiness(), before);
   const workflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
   assert.match(workflow, /Require executed provider evidence[\s\S]*check-live-receipts\.mjs/);

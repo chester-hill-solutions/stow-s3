@@ -23,6 +23,7 @@ from unittest.mock import patch
 from botocore.exceptions import ClientError, HTTPClientError
 
 from cleanup import CleanupError, cleanup_live, verify_empty_prefix
+from identity import digest as sha256_digest, read as read_identity_file
 from native_process import server
 from stores import get, require, s3_client, store
 
@@ -32,6 +33,16 @@ TRUE_VALUES = {"1", "true", "yes", "on"}
 
 class LiveProviderError(RuntimeError):
     """A bounded live qualification invariant was not met."""
+
+
+def verify_binary_identity(binary: Path, expected: str) -> str:
+    """Fail closed if the selected executable is not the attested regular file."""
+    if binary.is_symlink() or not binary.is_file() or not os.access(binary, os.X_OK):
+        raise LiveProviderError("STOW_BLOOD_APP must be an executable file")
+    actual = sha256_digest(read_identity_file(binary))
+    if actual != expected:
+        raise LiveProviderError("STOW_BLOOD_APP SHA-256 does not match STOW_CONFORMANCE_BINARY_SHA256")
+    return actual
 
 
 def enabled(name: str) -> bool:
@@ -158,6 +169,13 @@ def parse_settings() -> dict:
     binary = Path(binary_raw)
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise LiveProviderError("STOW_BLOOD_APP must be an executable file")
+    binary_sha256 = ""
+    if version == "0.5.0":
+        if binary.is_symlink():
+            raise LiveProviderError("STOW_BLOOD_APP must be a non-symlink executable file")
+        binary_sha256 = os.environ.get("STOW_CONFORMANCE_BINARY_SHA256", "")
+        if not re.fullmatch(r"[0-9a-f]{64}", binary_sha256):
+            raise LiveProviderError("STOW_CONFORMANCE_BINARY_SHA256 must be 64 lowercase hexadecimal characters")
 
     return {
         "release": release,
@@ -169,6 +187,7 @@ def parse_settings() -> dict:
         "region": os.environ.get("STOW_REGION", "us-east-1").strip() or "us-east-1",
         "addressing_style": addressing_style, "blood_addressing": blood_addressing,
         "binary": binary.resolve(), "receipt": os.environ.get("STOW_CONFORMANCE_RECEIPT", "").strip(),
+        "binary_sha256": binary_sha256,
     }
 
 
@@ -323,6 +342,8 @@ def run_qualification(settings: dict) -> None:
         except FileNotFoundError:
             pass
 
+    if settings["release"]:
+        verify_binary_identity(binary, settings["binary_sha256"])
     with tempfile.TemporaryDirectory(prefix="stow-live-provider-") as directory, live_client(settings) as remote:
         base = Path(directory)
         created: dict[str, str] = {}
@@ -398,6 +419,9 @@ def run_qualification(settings: dict) -> None:
                 raise cleanup_error
             verify_empty_prefix(remote, bucket, prefix)
 
+    if settings["release"]:
+        verify_binary_identity(binary, settings["binary_sha256"])
+
     if receipt is not None:
         payload = {
             **settings["release"],
@@ -405,6 +429,8 @@ def run_qualification(settings: dict) -> None:
             "scope": SCOPE, "commit": os.environ.get("GITHUB_SHA", ""),
             "run": os.environ.get("GITHUB_RUN_ID", ""), "attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),
         }
+        if settings["release"]:
+            payload["binary_sha256"] = settings["binary_sha256"]
         receipt.parent.mkdir(parents=True, exist_ok=True)
         temporary = receipt.with_name(receipt.name + ".tmp")
         temporary.write_text(json.dumps(payload, separators=(",", ":")))

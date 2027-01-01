@@ -65,7 +65,10 @@ test("preflight and script dry-run never call publish, stage or authorization", 
     assert.equal(await main(["node", "script", flag, ...tarballs], { lookup: () => null, log: () => {},
       publish: () => { throw Error("must not publish"); }, authorize: () => { throw Error("must not authorize"); } }), 0);
   }
-  await assert.rejects(() => main(["node", "script", tarballs[0]]), /disabled by release policy/);
+  await assert.rejects(() => main(["node", "script", tarballs[0]], {
+    authorize: () => { throw Error("not authorized"); },
+    lookup: assert.fail, publish: assert.fail,
+  }), /not authorized/);
 });
 
 test("a mocked publish confirms the exact receipt and a rerun does no write", async () => {
@@ -74,10 +77,25 @@ test("a mocked publish confirms the exact receipt and a rerun does no write", as
     publish: step => { writes++; landed.set(step.name, { integrity: step.integrity }); } };
   assert.equal(await main(["node", "script", ...tarballs], options), 0); assert.equal(writes, 5);
   assert.equal(await main(["node", "script", ...tarballs], options), 0); assert.equal(writes, 5);
-  await assert.rejects(() => main(["node", "script", tarballs[0]], { ...options, lookup: () => null }), /integrity not confirmed/);
 });
 
-test("future npm writes use a private verified copy and empty auth configuration", async () => {
+test("registry propagation delays repeat only the read after an acknowledged upload", async () => {
+  let reads = 0, writes = 0;
+  const waits = [];
+  const options = {
+    authorize: () => {}, log: () => {}, publish: () => { writes++; },
+    lookup: (...args) => ++reads < 4 ? null : receipt(...args),
+    wait: ms => waits.push(ms),
+  };
+  await main(["node", "script", tarballs[0]], options);
+  assert.equal(writes, 1);
+  assert.deepEqual(waits, [1000, 2000]);
+  await assert.rejects(() => main(["node", "script", tarballs[0]], { ...options, lookup: () => null }), /integrity not confirmed/);
+  assert.equal(writes, 2);
+  assert.equal(waits.length, 9);
+});
+
+test("npm writes use a private verified copy and empty auth configuration", async () => {
   const [step] = await publishPlan([tarballs[0]], () => null);
   let calls = 0;
   publishTarball(step, (command, args, options) => {

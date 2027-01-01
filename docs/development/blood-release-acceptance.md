@@ -761,13 +761,18 @@ SHA-256. A version string alone cannot identify the bytes under test.
    and the intended tag point to that exact commit. Rebuild and recheck
    changed build tooling. A later documentation commit has a different SHA
    even when the program is identical.
-2. Keep the tag publication block and `publishPackages: false` while
-   preparing. A `release.yml` branch rehearsal supplies no live evidence.
+2. The 0.5.0 approval permits one push attempt for `v0.5.0` after a
+   successful `release.yml` rehearsal on `post-rc6/zero-go`. The rehearsal
+   exercises the packaged Linux amd64 executable without live access.
+   For the tag run, restrict `cloudflare-r2` and `custom` to the exact
+   **tag** before installing temporary settings. Remove them and restore
+   both environments after the run. No other tag or rerun is approved.
    The [receipt check](../../scripts/check-live-receipts.mjs) requires AWS S3,
    Cloudflare R2 and custom S3, with one approved exception: stable `0.5.0`
    omits AWS S3, which remains unverified. It requires exactly two verified
    receipts, R2 and Railway, with `release_version=0.5.0`, full commit SHA,
-   run ID, attempt and `mirror-write-readback-conflict-retry-cleanup` scope.
+   run ID, attempt, `binary_sha256` of the packaged Linux amd64 executable
+   and `mirror-write-readback-conflict-retry-cleanup` scope.
    Earlier local results and receipts from another attempt cannot qualify.
 
    For the authorized branch qualification, use [Live conformance](../../.github/workflows/live.yml)

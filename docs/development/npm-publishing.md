@@ -5,10 +5,18 @@ The five public Stow packages are published at 0.4.4:
 `-linux-arm64` and `-linux-x64` carriers. Public installation is verified.
 Historical GitHub Packages receipts describe a separate registry.
 
-`scripts/release-policy.json` still selects `publishPackages: false`.
+`scripts/release-policy.json` permits registry publication for 0.5.0 only.
 The 0.4.4 and 0.3.7 updates used separately authorized interactive publications.
 The five GitHub Actions connections are pending their first successful
-publish. Automated publication and PyPI publication remain disabled.
+publish. Only the first push attempt for `v0.5.0` can publish, after the
+tagged provider checks and the consumer matrix pass. A branch rehearsal
+performs anonymous metadata checks and dry provider checks. It publishes
+nothing. PyPI is excluded even if a repository variable changes.
+
+After each acknowledged npm upload, check the exact public integrity.
+Retry only a missing version for up to 91 seconds of backoff. Stop on a
+conflict or an unconfirmed upload and reconcile the registry before any
+further action. Never repeat the live run without new consent.
 
 ## Published 0.4.4
 

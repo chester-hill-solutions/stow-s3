@@ -110,7 +110,9 @@ test("future npm publication uses npmjs OIDC without a legacy token or added per
   assert.match(publishingJob, /node-version: 24\n\s+registry-url: https:\/\/registry\.npmjs\.org\n\s+package-manager-cache: false/);
   assert.match(step("Require release account setup"), /node scripts\/check-npm-publish-readiness\.mjs/);
   assert.doesNotMatch(step("Require release account setup"), /warning|REHEARSING|NPM_READY/);
-  assert.match(workflow, /permissions:\n  contents: write\n  id-token: write/);
+  assert.match(workflow, /^permissions:\n  contents: read\n\n/m);
+  assert.doesNotMatch(workflow.slice(0, workflow.indexOf("  release:")), /id-token: write|contents: write/);
+  assert.match(publishingJob, /permissions:\n      contents: write\n      id-token: write/);
   assert.doesNotMatch(workflow, /packages: write|npm stage|npm trust/);
 });
 
@@ -147,12 +149,16 @@ test("the native consumer tests the downloaded server without a local Blood buil
   assert.match(manifest, /require_tests \.\/conformance\/bloodapp TestBloodServeGlobalConcurrencyLimitAcrossShards TestBloodServeAdmissionWhileReadingBody TestBloodServeRequestSizeBeforeAuth TestBloodServeAdmissionUntilResponseDrain TestBloodServeSharedDownloadBudget TestBloodServeDownloadSelectionUnderPressure\n/);
 });
 
-test("tag publication fails before any native artifact can be published", () => {
-  const release = workflow.split("\n  release:\n")[1];
-  const block = step("Block publication pending native qualification");
-  assert.match(block, /if: startsWith\(github.ref, 'refs\/tags\/v'\)/);
-  assert.match(block, /exit 1/);
-  assert.ok(release.indexOf(block) >= 0 && release.indexOf(block) < release.indexOf("Download native artifacts"));
+test("only the approved push can publish, once, with PyPI held", () => {
+  const block = step("Limit release to the approved tag or branch rehearsal");
+  assert.match(block, /case "\$GITHUB_EVENT_NAME:\$GITHUB_REF:\$GITHUB_RUN_ATTEMPT" in\s+push:refs\/tags\/v0\.5\.0:1\|workflow_dispatch:refs\/heads\/post-rc6\/zero-go:\*\) ;;\s+\*\) .*exit 1/);
+  assert.ok(workflow.indexOf(block) < workflow.indexOf("Resolve release plan"));
+  for (const job of ["live_gate", "release"]) {
+    const gate = workflow.split(`\n  ${job}:\n`)[1].split("\n    if: ")[1].split("\n")[0];
+    assert.match(gate, /github.ref == 'refs\/tags\/v0.5.0' && github.event_name == 'push' && github.run_attempt == '1'/);
+  }
+  assert.match(step("Record PyPI publishing status"), /version != '0.5.0' && vars.STOW_PUBLISH_PYPI \|\| 'false'/);
+  assert.ok(workflow.indexOf("Require executed provider evidence") < workflow.indexOf("Publish platform packages"));
 });
 
 test("packed migration uses pinned public readers on the native consumer matrix", () => {

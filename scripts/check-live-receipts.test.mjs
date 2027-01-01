@@ -1,4 +1,5 @@
 import {execFileSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
 import {mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -10,11 +11,12 @@ const receipt = profile => ({
   profile, provider: profile, status: 'verified', scope: VERIFIED_SCOPE, commit, run: '410', attempt: '2',
 });
 const standard = () => ['aws-s3', 'cloudflare-r2', 'custom'].map(receipt);
+const digest = 'd'.repeat(64);
 const release = () => [
-  {...receipt('cloudflare-r2'), release_version: '0.5.0', endpoint_class: 'cloudflare-r2'},
-  {...receipt('custom'), release_version: '0.5.0', endpoint_class: 'railway'},
+  {...receipt('cloudflare-r2'), binary_sha256: digest, release_version: '0.5.0', endpoint_class: 'cloudflare-r2'},
+  {...receipt('custom'), binary_sha256: digest, release_version: '0.5.0', endpoint_class: 'railway'},
 ];
-const verify = (input, version) => verifyReceipts(input, commit, '410', '2', version);
+const verify = (input, version) => verifyReceipts(input, commit, '410', '2', version, digest);
 
 test('only exact 0.5.0 accepts the two versioned R2 and Railway receipts', () => {
   verify(release().reverse(), '0.5.0');
@@ -24,7 +26,7 @@ test('only exact 0.5.0 accepts the two versioned R2 and Railway receipts', () =>
   for (const version of ['0.4.4', '0.5.0-rc.6', '0.5.0+build.1', '0.5.1', '1.0.0-beta.1']) {
     verify(standard().reverse(), version);
     assert.throws(() => verify(release(), version));
-    for (const field of ['release_version', 'endpoint_class']) {
+    for (const field of ['release_version', 'endpoint_class', 'binary_sha256']) {
       for (const value of [release()[1][field], null, ...(field === 'release_version' ? [version] : [])]) {
         const input = standard();
         input[2][field] = value;
@@ -46,13 +48,13 @@ test('the gate requires an explicit normalized release version', () => {
 
 test('both 0.5.0 receipts bind the exact version and endpoint class to their profile', () => {
   for (const index of [0, 1]) {
-    for (const field of ['release_version', 'endpoint_class']) {
+    for (const field of ['release_version', 'endpoint_class', 'binary_sha256']) {
       const input = release();
       delete input[index][field];
       assert.throws(() => verify(input, '0.5.0'));
     }
     for (const change of [
-      {release_version: '0.5.1'}, {release_version: '0.5.0-rc.1'}, {release_version: 'v0.5.0'},
+      {binary_sha256: 'c'.repeat(64)}, {release_version: '0.5.1'}, {release_version: '0.5.0-rc.1'}, {release_version: 'v0.5.0'},
       {release_version: ['0.5.0']}, {release_version: null}, {endpoint_class: 'custom'},
       {endpoint_class: release()[1 - index].endpoint_class},
     ]) {
@@ -97,7 +99,8 @@ for (const [version, receipts] of [['0.5.0', release], ['0.5.1', standard]]) {
     const write = (name, row) => writeFileSync(join(dir, name), JSON.stringify(row));
     const cli = (args, env = {}) => execFileSync(process.execPath,
       ['scripts/check-live-receipts.mjs', dir, commit, ...args], {
-        env: {GITHUB_RUN_ID: '410', GITHUB_RUN_ATTEMPT: '2', ...env}, stdio: 'pipe',
+        env: {GITHUB_RUN_ID: '410', GITHUB_RUN_ATTEMPT: '2', GITHUB_EVENT_NAME: 'workflow_dispatch',
+          GITHUB_REF: 'refs/heads/post-rc6/zero-go', ...env}, stdio: 'pipe',
       });
     for (const row of receipts()) write(`${row.profile}.json`, row);
     cli([version]);
@@ -124,6 +127,49 @@ for (const [version, receipts] of [['0.5.0', release], ['0.5.1', standard]]) {
     assert.throws(() => cli([version]), 'renamed receipt');
   });
 }
+
+test('stable evidence binds both receipts to the validated release executable', t => {
+  const root = mkdtempSync(join(tmpdir(), 'stow-artifact-'));
+  t.after(() => rmSync(root, {recursive: true, force: true}));
+  const dir = join(root, 'live-receipts');
+  mkdirSync(dir);
+  const app = join(root, 'stow-s3');
+  const archive = join(root, 'stow-linux-amd64.tar.gz');
+  const binary = Buffer.alloc(64);
+  binary.set([127, 69, 76, 70, 2, 1]);
+  binary[16] = 3;
+  binary[18] = 62;
+  const sha = createHash('sha256').update(binary).digest('hex');
+  const pack = () => {
+    writeFileSync(app, binary, {mode: 0o755});
+    execFileSync('tar', ['-czf', archive, '-C', root, 'stow-s3', 'LICENSE', 'README.md']);
+  };
+  for (const name of ['LICENSE', 'README.md']) writeFileSync(join(root, name), '');
+  const rows = release().map(row => ({...row, binary_sha256: sha}));
+  const check = () => execFileSync(process.execPath, ['scripts/check-live-receipts.mjs', dir, commit, '0.5.0'], {
+    env: {PATH: process.env.PATH, GITHUB_RUN_ID: '410', GITHUB_RUN_ATTEMPT: '2',
+      GITHUB_EVENT_NAME: 'push', GITHUB_REF: 'refs/tags/v0.5.0'}, stdio: 'pipe',
+  });
+  for (const row of rows) writeFileSync(join(dir, `${row.profile}.json`), JSON.stringify(row));
+  assert.throws(check, 'missing archive');
+  pack();
+  assert.match(check().toString(), new RegExp(sha));
+  const staged = join(root, 'live');
+  const stage = () => execFileSync('python3', ['-ESB', 'conformance/native/live_artifact.py', archive,
+    '--stage', staged], {stdio: 'pipe'});
+  assert.equal(stage().toString().trim(), sha);
+  assert.deepEqual(readFileSync(staged), binary);
+  assert.throws(stage, 'must not overwrite a staged executable');
+  binary[63] = 1;
+  pack();
+  assert.throws(check, 'both receipts match each other but differ from the archive');
+  binary[18] = 183;
+  pack();
+  assert.throws(check, /wrong ELF/);
+  for (const invalid of [undefined, '', sha.toUpperCase(), sha.slice(1), [sha]]) {
+    assert.throws(() => verifyReceipts(rows, commit, '410', '2', '0.5.0', invalid));
+  }
+});
 
 test('the two-environment matrix is confined to the approved branch and stable release tag', () => {
   const branch = 'refs/heads/post-rc6/zero-go';
@@ -161,8 +207,8 @@ test('live dispatch verifies both outputs together; release rehearsal cannot sel
   assert.match(live, /cancel-in-progress: false/);
   assert.doesNotMatch(live, /contents: write|id-token: write|continue-on-error:/);
   assert.match(workflow, /live_gate:[^]+?if: needs.plan.outputs.publish_packages == 'true'[^]+?dry_run: \${{ github.event_name != 'push' }}/);
-  assert.match(workflow, /provider: \${{ github.event_name == 'push' && needs.plan.outputs.version == '0.5.0' && 'stable-0.5.0' \|\| 'auto' }}/);
-  assert.match(workflow, /Block publication pending native qualification[^]+?exit 1[^]+?Require executed provider evidence/);
+  assert.match(workflow, /provider: \${{ needs.plan.outputs.version == '0.5.0' && 'stable-0.5.0' \|\| 'auto' }}/);
+  assert.match(workflow, /Limit release to the approved tag or branch rehearsal[^]+?exit 1[^]+?Require executed provider evidence/);
   assert.match(workflow, /VERSION: \${{ needs.plan.outputs.version }}\s+run: \|\s+test "\$GITHUB_REF" = "refs\/tags\/v\$VERSION"\s+node scripts\/check-live-receipts.mjs dist\/live-receipts "\$GITHUB_SHA" "\$VERSION"/);
 });
 
@@ -198,15 +244,25 @@ test('live profiles build the pinned native CLI before synthetic and live checks
   const names = steps.map(step => step.split('\n')[0]);
   const start = names.indexOf('Set up Blood');
   assert.ok(start > names.indexOf('Resolve live provider'));
-  const gated = steps.slice(start, start + 4);
+  const gated = steps.slice(start, start + 5);
   for (const step of gated) assert.match(step, /if: steps\.provider\.outputs\.active == 'true'/);
   assert.match(gated[0], /uses: \.\/\.github\/actions\/setup-blood/);
   assert.match(gated[1], /run: make build/);
-  assert.match(gated[2], /make test-loopback/);
+  for (const step of gated.slice(0, 2)) assert.match(step, /!inputs\.release_archive/);
+  assert.match(gated[2], /&& inputs\.release_archive/);
+  assert.equal(live.match(/name: attempt-\${{ github.run_attempt }}-stow-linux-amd64/g).length, 2);
+  assert.match(gated[3], /live_artifact\.py dist\/stow-linux-amd64\.tar\.gz --stage "\$app"[^]+install -Dm500 "\$app" bin\/stow-s3/);
+  assert.match(gated[3], /make -o build test-loopback[^]+sha256sum --check[^]+STOW_BLOOD_APP=\$app[^]+STOW_CONFORMANCE_BINARY_SHA256=\$sha/);
+  assert.doesNotMatch(gated[4], /STOW_BLOOD_APP:|make build/);
+  const release = readFileSync('.github/workflows/release.yml', 'utf8');
+  assert.match(release, /live_gate:\s+name: Live provider gate\s+needs: \[plan, build, test, consumer\]/);
+  assert.match(release, /NATIVE_PREFIX: attempt-\${{ github.run_attempt }}-stow-/);
+  assert.match(release, /release_archive: \${{ needs.plan.outputs.version == '0.5.0' }}\s+require_configured: true/);
+  assert.equal(release.match(/env\.NATIVE_PREFIX/g).length, 3);
   assert.doesNotMatch(live, /setup-go|with-frozen-bridge/);
-  assert.doesNotMatch(gated[2], /secrets\.|STOW_CONFORMANCE_DISPOSABLE/);
-  assert.match(gated[3], /live-provider\.sh test/);
-  assert.match(gated[3], /STOW_CONFORMANCE_DISPOSABLE: \${{ env\.STOW_CONFORMANCE_DRY_RUN == 'false' && '1' \|\| '0' }}/);
+  assert.doesNotMatch(gated[3], /secrets\.|STOW_CONFORMANCE_DISPOSABLE/);
+  assert.match(gated[4], /live-provider\.sh test/);
+  assert.match(gated[4], /STOW_CONFORMANCE_DISPOSABLE: \${{ env\.STOW_CONFORMANCE_DRY_RUN == 'false' && '1' \|\| '0' }}/);
   assert.match(live, /workflow_dispatch:\s+inputs:\s+native_readback:[^]+?type: boolean\s+default: false/);
   assert.doesNotMatch(live.split('workflow_dispatch:')[0], /native_readback/);
   assert.match(live, /EXECUTED: \${{ steps.live.outputs.executed }}/);

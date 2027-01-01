@@ -27,7 +27,7 @@ test("all five source and packed manifests identify npmjs, public access and the
   }
 });
 
-test("recorded npm grants expire independently of the publication hold", () => {
+test("pending npm grants expire independently of release policy", () => {
   const record = readReadiness();
   const deadlines = PACKAGE_NAMES.map(name => {
     const entry = record.packages[name];
@@ -37,7 +37,6 @@ test("recorded npm grants expire independently of the publication hold", () => {
   const first = Math.min(...deadlines);
   assert.doesNotThrow(() => assertReadiness(record, first - 1));
   assert.throws(() => assertReadiness(record, first), /two days/);
-  assert.equal(JSON.parse(readFileSync(new URL("./release-policy.json", import.meta.url))).publishPackages, false);
 });
 
 test("readiness CLI respects the live validation window", () => {

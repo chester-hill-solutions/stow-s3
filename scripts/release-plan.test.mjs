@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import {test} from "node:test";
-import {releasePlan} from "./release-plan.mjs";
+import {releasePlan,publicationChoice} from "./release-plan.mjs";
 
+test("publication approval cannot carry over to a new version or prerelease",()=>{
+  const policy={publishPackages:true,version:"0.5.0"};
+  assert.equal(publicationChoice(policy,"0.5.0"),true);
+  for(const version of ["0.5.1","0.5.0-rc.7","v0.5.0"]) assert.throws(()=>publicationChoice(policy,version),/exact version/);
+  assert.throws(()=>publicationChoice({publishPackages:true},"0.5.0"),/exact version/);
+  assert.equal(publicationChoice({publishPackages:false},"0.5.1"),false);
+});
 const candidate={version:"v0.3.0",packageVersion:"0.3.0",publishPackages:false,notes:"Release notes"};
 test("downloads-only policy explicitly disables registry publication",()=>{
   assert.deepEqual(releasePlan(candidate),{version:"0.3.0",publishPackages:false,notesFile:"docs/releases/v0.3.0.md"});

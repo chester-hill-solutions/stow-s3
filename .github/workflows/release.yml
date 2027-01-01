@@ -14,10 +14,11 @@ on:
         type: string
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 env:
+  # A partial rerun cannot qualify an earlier attempt's native build.
+  NATIVE_PREFIX: attempt-${{ github.run_attempt }}-stow-
   # github.ref_name is the tag on a release, so stripping the leading v gives the
   # version that every artifact has to agree on. A rehearsal runs on a branch,
   # where the ref name is not a version at all, hence the input above.
@@ -34,6 +35,12 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Limit release to the approved tag or branch rehearsal
+        run: |
+          case "$GITHUB_EVENT_NAME:$GITHUB_REF:$GITHUB_RUN_ATTEMPT" in
+            push:refs/tags/v0.5.0:1|workflow_dispatch:refs/heads/post-rc6/zero-go:*) ;;
+            *) echo "::error::Unapproved release ref, event or attempt"; exit 1 ;;
+          esac
       - name: Check release versions
         run: node scripts/check-version.mjs
       - name: Resolve release plan
@@ -200,7 +207,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: stow-${{ matrix.os }}-${{ matrix.arch }}
+          name: ${{ env.NATIVE_PREFIX }}${{ matrix.os }}-${{ matrix.arch }}
           path: stow-${{ matrix.os }}-${{ matrix.arch }}.tar.gz
           if-no-files-found: error
 
@@ -227,7 +234,7 @@ jobs:
           node-version: 24
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: stow-${{ matrix.target }}
+          name: ${{ env.NATIVE_PREFIX }}${{ matrix.target }}
           path: dist/native
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -331,24 +338,27 @@ jobs:
 
   live_gate:
     name: Live provider gate
-    needs: plan
+    needs: [plan, build, test, consumer]
     # Registry publication retains the existing executed-provider requirement.
     # Downloads-only releases make no live-provider claim and skip this job.
-    if: needs.plan.outputs.publish_packages == 'true' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+    if: needs.plan.outputs.publish_packages == 'true' && ((github.ref == 'refs/tags/v0.5.0' && github.event_name == 'push' && github.run_attempt == '1') || github.event_name == 'workflow_dispatch')
     uses: ./.github/workflows/live.yml
     with:
       dry_run: ${{ github.event_name != 'push' }}
-      provider: ${{ github.event_name == 'push' && needs.plan.outputs.version == '0.5.0' && 'stable-0.5.0' || 'auto' }}
-      require_configured: ${{ github.event_name == 'push' }}
-    secrets: inherit
+      provider: ${{ needs.plan.outputs.version == '0.5.0' && 'stable-0.5.0' || 'auto' }}
+      release_archive: ${{ needs.plan.outputs.version == '0.5.0' }}
+      require_configured: true
 
   release:
+    permissions:
+      contents: write
+      id-token: write
     name: Release${{ github.event_name == 'workflow_dispatch' && ' rehearsal (publishes nothing)' || '' }}
     needs: [plan, build, test, consumer, live_gate]
     runs-on: ubuntu-latest
     # A skipped live-provider job is allowed only by the explicit downloads-only
     # plan. All build, test and packed-consumer jobs must still succeed.
-    if: always() && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch') && needs.plan.result == 'success' && needs.build.result == 'success' && needs.test.result == 'success' && needs.consumer.result == 'success' && (needs.plan.outputs.publish_packages == 'false' || needs.live_gate.result == 'success')
+    if: always() && ((github.ref == 'refs/tags/v0.5.0' && github.event_name == 'push' && github.run_attempt == '1') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/post-rc6/zero-go')) && needs.plan.result == 'success' && needs.build.result == 'success' && needs.test.result == 'success' && needs.consumer.result == 'success' && (needs.plan.outputs.publish_packages == 'false' || needs.live_gate.result == 'success')
     steps:
       # This job runs scripts out of the tree, not just artifacts. Packing the
       # platform packages calls scripts/pack-platform-package.mjs, and the
@@ -357,15 +367,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Block publication pending native qualification
-        if: startsWith(github.ref, 'refs/tags/v')
-        run: |
-          echo "::error::Publication disabled pending native scenario, provider and platform qualification."
-          exit 1
       - name: Download native artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: "stow-*"
+          pattern: "${{ env.NATIVE_PREFIX }}*"
           path: dist
           merge-multiple: true
       - name: Download verified npm package
@@ -520,7 +525,7 @@ jobs:
       # would only be able to fail a job that has already published, which is the
       # half-done release this workflow already avoids at the PyPI step.
       - name: Refuse to publish what nobody can install
-        if: startsWith(github.ref, 'refs/tags/v') && needs.plan.outputs.publish_packages == 'true'
+        if: needs.plan.outputs.publish_packages == 'true'
         run: node scripts/check-publish-visibility.mjs
 
       # Everything from here to the end of the job publishes. Each step says so.
@@ -540,7 +545,7 @@ jobs:
       - name: Record PyPI publishing status
         id: pypi
         env:
-          STOW_PUBLISH_PYPI: ${{ vars.STOW_PUBLISH_PYPI }}
+          STOW_PUBLISH_PYPI: ${{ needs.plan.outputs.version != '0.5.0' && vars.STOW_PUBLISH_PYPI || 'false' }}
           PUBLISH_PACKAGES: ${{ needs.plan.outputs.publish_packages }}
         run: |
           set -euo pipefail

@@ -2170,12 +2170,22 @@ Require Cloudflare R2 and Railway's S3 endpoint to pass conditional mirror
 creation, readback, conflict refusal, retry and verified cleanup under
 disposable prefixes. Both receipts must identify the exact revision, run
 and attempt. A branch run cannot satisfy a later tag run. A new live run
-requires its own authorization. Keep publication disabled.
+requires its own authorization.
+
+**Branch result.** [Run 53184500178](https://github.com/chester-hill-solutions/stow-s3/actions/runs/53184500178)
+passed both profiles at `cb46b2f3`, attempt 1. Independent listings found
+both test prefixes empty. The operator removed temporary credentials and
+restored the two environments.
+
+**Stable release decision.** The owner authorized the `v0.5.0` tag after
+a successful final rehearsal, one fresh tag-only R2 and Railway qualification,
+four GitHub archives and five public npm packages. Use the tagged Linux amd64
+archive for both providers and verify the executable digest on both receipts.
+Stop on any failed gate. No PyPI, website, main or Aboiteau changes.
 
 The [five npm grants](npm-publishing.md#future-oidc-requirements) await
 their first successful OIDC publishes. The earliest window closes January 3
-at 18:36 UTC. Renew expired grants before use. PyPI, stable promotion,
-website deployment, main and Aboiteau adoption remain separate decisions.
+at 18:36 UTC. Renew expired grants before use.
 
 #### Independent decisions
 

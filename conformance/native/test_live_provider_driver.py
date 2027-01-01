@@ -1,5 +1,6 @@
 """Fail-closed controls for the bounded live-provider qualification driver."""
 
+import hashlib
 import json
 import os
 import tempfile
@@ -42,6 +43,8 @@ class LiveProviderDriverTests(unittest.TestCase):
             binary.chmod(0o700)
             env = dict(BASE, STOW_BLOOD_APP=str(binary))
             env.update(extra or {})
+            if env.get("STOW_CONFORMANCE_RELEASE_VERSION") == "0.5.0":
+                env.setdefault("STOW_CONFORMANCE_BINARY_SHA256", hashlib.sha256(b"#!/bin/sh\n").hexdigest())
             for name in clear:
                 env.pop(name, None)
             with patch.dict(os.environ, env, clear=True):
@@ -108,6 +111,45 @@ class LiveProviderDriverTests(unittest.TestCase):
                 self.settings(dict(R2, STOW_UPSTREAM_ADDRESSING=value))
         self.assertEqual(self.settings(R2, clear=("STOW_UPSTREAM_ADDRESSING",))["addressing_style"], "path")
 
+    def test_release_binary_identity_is_required_and_verified(self):
+        for value in (None, "", "A" * 64, "0" * 63, "g" * 64):
+            extra = dict(RAILWAY)
+            if value is not None:
+                extra["STOW_CONFORMANCE_BINARY_SHA256"] = value
+            with self.subTest(value=value), self.assertRaisesRegex(LiveProviderError, "STOW_CONFORMANCE_BINARY_SHA256"):
+                self.settings(extra, clear=("STOW_CONFORMANCE_BINARY_SHA256",) if value is None else ())
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "stow"
+            binary.write_text("#!/bin/sh\n")
+            binary.chmod(0o700)
+            settings = self.settings(dict(RAILWAY, STOW_BLOOD_APP=str(binary), STOW_CONFORMANCE_BINARY_SHA256="0" * 64))
+            with patch.object(driver, "live_client") as client, self.assertRaisesRegex(LiveProviderError, "does not match"):
+                driver.run_qualification(settings)
+            client.assert_not_called()
+
+    def test_release_binary_rejects_symlink_and_non_executable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "stow"
+            binary.write_text("#!/bin/sh\n")
+            binary.chmod(0o700)
+            link = Path(directory) / "link"
+            link.symlink_to(binary)
+            common = dict(BASE, **RAILWAY, STOW_CONFORMANCE_BINARY_SHA256=hashlib.sha256(b"#!/bin/sh\n").hexdigest())
+            with patch.dict(os.environ, dict(common, STOW_BLOOD_APP=str(link)), clear=True):
+                with self.assertRaisesRegex(LiveProviderError, "non-symlink"):
+                    parse_settings()
+            binary.chmod(0o600)
+            with patch.dict(os.environ, dict(common, STOW_BLOOD_APP=str(binary)), clear=True):
+                with self.assertRaisesRegex(LiveProviderError, "executable file"):
+                    parse_settings()
+
+    def test_general_mode_accepts_symlinked_executable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            link = Path(directory) / "python"
+            link.symlink_to("/bin/sh")
+            with patch.dict(os.environ, dict(BASE, STOW_BLOOD_APP=str(link)), clear=True):
+                self.assertTrue(parse_settings()["binary"].is_file())
+
     def test_release_prefix_is_exact_before_normalization(self):
         for config in (R2, RAILWAY):
             for prefix in ("conformance/live", "conformance/live/"):
@@ -136,7 +178,8 @@ class LiveProviderDriverTests(unittest.TestCase):
                     self.settings(dict(config, STOW_ENDPOINT=endpoint))
 
     def test_occupied_key_is_never_taken_over_by_cleanup(self):
-        with patch.object(driver, "live_client") as client, patch.object(driver, "cleanup_live") as delete, \
+        with patch.object(driver, "verify_binary_identity", return_value="0" * 64), \
+                patch.object(driver, "live_client") as client, patch.object(driver, "cleanup_live") as delete, \
                 patch.object(driver, "verify_empty_prefix", side_effect=CleanupError("occupied")):
             remote = client.return_value.__enter__.return_value
             remote.head_object.return_value = {"ETag": '"somebody-else"'}
@@ -160,6 +203,10 @@ class LiveProviderDriverTests(unittest.TestCase):
                     for name in ("live_client", "prepare_local_bucket", "require_absent", "inspect_outbox",
                                  "readback", "put_competitor", "store"):
                         stack.enter_context(patch.object(driver, name))
+                    binary = Path(directory) / "candidate"
+                    binary.write_bytes(b"#!/bin/sh\n")
+                    binary.chmod(0o700)
+                    settings["binary"] = binary
                     delete = stack.enter_context(patch.object(driver, "cleanup_live"))
                     stack.enter_context(patch.object(driver, "get", return_value=(None, {})))
                     server = stack.enter_context(patch.object(driver, "local_server"))
@@ -175,8 +222,22 @@ class LiveProviderDriverTests(unittest.TestCase):
                     expected = {"profile": settings["profile"], "provider": settings["provider"], "status": "verified",
                                 "scope": driver.SCOPE, "commit": "", "run": "", "attempt": ""}
                     if kind:
-                        expected.update(release_version="0.5.0", endpoint_class=kind)
+                        expected.update(release_version="0.5.0", endpoint_class=kind,
+                                        binary_sha256=settings["binary_sha256"])
                     self.assertEqual(json.loads(receipt.read_text()), expected)
+                    if kind:
+                        local.put_object.side_effect = [success, conflict, success]
+                        verify.reset_mock()
+
+                        def replace_after_cleanup(*_):
+                            if verify.call_count == 2:
+                                binary.write_bytes(b"replaced")
+
+                        verify.side_effect = replace_after_cleanup
+                        with self.assertRaisesRegex(LiveProviderError, "does not match"):
+                            driver.run_qualification(settings)
+                        self.assertFalse(receipt.exists())
+                        binary.write_bytes(b"#!/bin/sh\n")
                     local.put_object.side_effect = [success, conflict, success]
                     verify.side_effect = [None, CleanupError("prefix still occupied")]
                     with self.assertRaises(CleanupError):
