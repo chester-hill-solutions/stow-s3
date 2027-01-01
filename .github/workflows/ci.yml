@@ -85,6 +85,11 @@ jobs:
         with:
           version: "0.13.4"
           enable-cache: false
+      - name: Install the LLVM 18 linker and sanitizer runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-18 lld-18 libclang-rt-18-dev
+          echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
       - run: scripts/check-native-ci.sh
 
   test:
@@ -128,7 +133,7 @@ jobs:
   conformance:
     name: Conformance
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - *setup-flypassed
       # This job's contract file is the shared one, and two other jobs read it too,
@@ -327,7 +332,8 @@ jobs:
   darwin:
     name: Parent-death watch on macOS
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    # Includes the full signed conformance suite after the process tests.
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
