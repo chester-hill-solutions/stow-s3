@@ -110,7 +110,9 @@ pub fn rebuild_indexes(mut s: StoreState) {
         s.bucket_index.insert(name, bi)
         s.buckets[bi].object_index.clear()
         s.buckets[bi].upload_index.clear()
+        s.buckets[bi].committed_bytes = .Some(0)
         for oi in 0..s.buckets[bi].objects.len() {
+            s.buckets[bi].committed_bytes = changed_bytes(s.buckets[bi].committed_bytes, 0, s.buckets[bi].objects[oi].meta.size)
             let key: str = s.buckets[bi].objects[oi].meta.key.clone()
             s.buckets[bi].object_index.insert(key, oi)
         }
@@ -123,6 +125,8 @@ pub fn rebuild_indexes(mut s: StoreState) {
 }
 
 priv fn put_object_entry(mut s: StoreState, bi: u64, existing_idx: Option<u64>, move entry: ObjectEntry) {
+    let previous = if existing_idx is .Some(index) { s.buckets[bi].objects[index].meta.size } else { 0u64 }
+    s.buckets[bi].committed_bytes = changed_bytes(s.buckets[bi].committed_bytes, previous, entry.meta.size)
     if existing_idx is .Some(oi) {
         remember_object(mut s, bi, oi)
         s.buckets[bi].objects[oi] = entry
@@ -139,9 +143,9 @@ priv fn remove_object_at(mut s: StoreState, bi: u64, oi: u64) {
         return
     }
     remember_object(mut s, bi, oi)
-    let removed_key: str = s.buckets[bi].objects[oi].meta.key.clone()
-    let _ = try { s.buckets[bi].objects.swap_remove(oi)? } catch { std.NotFound { .. } => return }
-    let _ = std.SecureMap.remove(mut s.buckets[bi].object_index, removed_key)
+    let removed = try { s.buckets[bi].objects.swap_remove(oi)? } catch { std.NotFound { .. } => return }
+    s.buckets[bi].committed_bytes = changed_bytes(s.buckets[bi].committed_bytes, removed.meta.size, 0)
+    let _ = std.SecureMap.remove(mut s.buckets[bi].object_index, removed.meta.key)
     if oi < s.buckets[bi].objects.len() {
         let moved_key: str = s.buckets[bi].objects[oi].meta.key.clone()
         s.buckets[bi].object_index.insert(moved_key, oi)

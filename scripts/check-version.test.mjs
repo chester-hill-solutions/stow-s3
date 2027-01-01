@@ -7,6 +7,7 @@ import {
   readinessProtocolProblems,
   readinessCapabilitySets,
   optionalLockProblems,
+  ownershipProblems,
   versionProblems,
 } from "./check-version.mjs";
 
@@ -16,7 +17,6 @@ import {
 // so the failure this covers is a pattern that quietly stops matching.
 
 const all = (version) => ({
-  goVersion: version,
   bloodVersion: version,
   packageVersion: version,
   pythonProjectVersion: version,
@@ -25,15 +25,6 @@ const all = (version) => ({
 
 test("four agreeing versions pass", () => {
   assert.deepEqual(versionProblems(all("0.2.0")), []);
-});
-
-// The case the gate has to survive: the Go constant is renamed or reformatted and
-// the regex no longer matches. A gate that treats "could not read it" as "it agrees"
-// is worse than no gate, because the skew it exists to catch ships silently.
-test("an unreadable Go version is a failure, not agreement", () => {
-  const problems = versionProblems({ ...all("0.2.0"), goVersion: undefined });
-  assert.equal(problems.length, 1);
-  assert.match(problems[0], /declares no version/);
 });
 
 test("an unreadable pyproject version is a failure", () => {
@@ -53,12 +44,12 @@ test("a missing __version__ is named as missing", () => {
 test("an npm skew is reported", () => {
   const problems = versionProblems({ ...all("0.2.0"), packageVersion: "0.1.0" });
   assert.equal(problems.length, 1);
-  assert.match(problems[0], /internal\/version=0\.2\.0, packages\/stow-s3=0\.1\.0/);
+  assert.match(problems[0], /blood\/app\/admin_cors\.blood=0\.2\.0, packages\/stow-s3=0\.1\.0/);
 });
 
 test("a PyPI skew is reported", () => {
   const problems = versionProblems({ ...all("0.2.0"), pythonProjectVersion: "0.1.0" });
-  // The pyproject skew against Go, and the __version__ that still says 0.2.0.
+  // The pyproject skew against Blood, and the __version__ that still says 0.2.0.
   assert.equal(problems.length, 2);
   assert.ok(problems.some((p) => /packages\/stow-s3-py=0\.1\.0/.test(p)));
   assert.ok(problems.some((p) => /does not match pyproject/.test(p)));
@@ -68,7 +59,6 @@ test("a PyPI skew is reported", () => {
 // is the case where a report of only the first would waste a round trip.
 test("every disagreement is reported, not just the first", () => {
   const problems = versionProblems({
-    goVersion: "0.2.0",
     bloodVersion: "0.2.0",
     packageVersion: "0.1.0",
     pythonProjectVersion: "0.1.0",
@@ -80,7 +70,6 @@ test("every disagreement is reported, not just the first", () => {
 // Two empty versions are not two "missing" reports, and neither is agreement.
 test("nothing found anywhere is still a failure", () => {
   const problems = versionProblems({
-    goVersion: undefined,
     packageVersion: undefined,
     pythonProjectVersion: undefined,
     pythonInitVersion: undefined,
@@ -281,4 +270,29 @@ test("missing or mismatched root optional dependency edges are rejected", () => 
     delete lock.packages[""].optionalDependencies[name];
     assert.ok(optionalLockProblems(nativeOptional, lock).some((problem) => problem.includes(name)));
   }
+});
+
+test("the native version anchors the client and compatibility checks", () => {
+  assert.match(versionProblems({ ...all("1"), bloodVersion: undefined })[0], /STOW_VERSION/);
+  assert.equal(versionProblems({ ...all("1"), bloodVersion: "2" }).length, 2);
+});
+
+test("ownership checks require both markers to agree", () => {
+  const markers = { bloodMarker: ".stow-owner", tsMarker: ".stow-owner" };
+  assert.deepEqual(ownershipProblems(markers), []);
+  for (const key of Object.keys(markers)) {
+    for (const value of [undefined, ".other"]) {
+      assert.ok(ownershipProblems({ ...markers, [key]: value }).length);
+    }
+  }
+});
+
+test("filtered exports still enforce the native versions and ownership marker", () => {
+  const versions = all("1");
+  const markers = { bloodMarker: ".stow-owner", tsMarker: ".stow-owner" };
+  assert.deepEqual(versionProblems(versions), []);
+  assert.deepEqual(ownershipProblems(markers), []);
+  assert.ok(versionProblems({ ...versions, packageVersion: "2" }).length);
+  assert.ok(ownershipProblems({ ...markers, tsMarker: ".other" }).length);
+  assert.ok(ownershipProblems({ ...markers, bloodMarker: undefined }).length);
 });

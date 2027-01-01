@@ -1,16 +1,12 @@
-"""Runs conformance/workspace/cases.json through the Python wrapper.
+"""Shared runner for conformance/workspace/cases.json.
 
-The case file is the contract. This module is a driver for it and nothing more: if
-a judgement about what a verb returns lives here, it is a fact about the wrapper
-rather than about the contract, and the other two drivers cannot see it.
+The case file is the contract. Invocation is replaceable; setup and judgement stay
+shared so a second driver can exercise a different interface without cloning the
+contract's assertions.
 
-Every verb goes through the exported wrapper rather than through subprocess
-directly. That is the whole point. The wrapper is a veneer over the same binary
-the Go driver runs, and a veneer that mistranslates a document is invisible to any
-test that skips it -- which is how this wrapper shipped the same bug as the
-TypeScript one: ``handoff --output`` prints nothing, and both decoded stdout
-anyway, so a caller asking for a path got a JSON parse error instead of the
-document it had just asked for.
+By default verbs go through the exported Python wrapper. A caller may provide an
+``invoke(run, step)`` function to exercise another surface against the same setup,
+judgement, and case file.
 """
 
 from __future__ import annotations
@@ -24,12 +20,14 @@ import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 # _MISSING and _parse_indexes are re-exported for the matcher tests rather than
 # used here: the runner reads declared values through _lookup_declared and never
 # needs to know how a path is resolved.
 from workspace_contract_matchers import (
+    Problem,
+    _describe,
     _check_field,
     _lookup_declared,
     _lookup_field,
@@ -37,39 +35,10 @@ from workspace_contract_matchers import (
     _parse_indexes,  # noqa: F401  re-exported for the matcher tests
     _same_json,
 )
-from stow_s3 import (
-    serve_workspace,
-    adopt_workspace_handoff,
-    apply_workspace_delta,
-    checkpoint_workspace,
-    collect_workspaces,
-    prune_workspaces,
-    create_workspace_delta,
-    destroy_workspace,
-    diff_workspaces,
-    handoff_workspace,
-    list_workspaces,
-    prepare_workspace,
-    resume_workspace,
-)
-
 CONTRACT_PATH = Path(__file__).resolve().parents[3] / "conformance" / "workspace" / "cases.json"
 CAPTURE_PATTERN = re.compile(r"\{\{([A-Za-z0-9_]+)\}\}")
 RETURNS_FILE = "file"
 REGISTRY_A = "a"
-CAPTURE_PATTERN = re.compile(r"\{\{([A-Za-z0-9_]+)\}\}")
-
-
-@dataclass
-class Problem:
-    """One thing the wrapper did that the contract does not allow."""
-
-    step: str
-    field: str
-    message: str
-
-    def __str__(self) -> str:
-        return f"  {self.step}\n    {self.field} {self.message}"
 
 
 @dataclass
@@ -107,8 +76,16 @@ def load_contract() -> dict[str, Any]:
     return json.loads(CONTRACT_PATH.read_text())
 
 
-def run_contract(contract: dict[str, Any]) -> list[Problem]:
-    """Run every step in order and return everything the wrapper got wrong.
+def run_contract(
+    contract: dict[str, Any],
+    *,
+    invoke: Callable[[Run, dict[str, Any]], Any] | None = None,
+) -> list[Problem]:
+    """Run every step in order and return everything the driver got wrong.
+
+    ``invoke`` replaces only the normal verb invocation. It receives the shared
+    run and original step; local ``noop`` and ``read`` steps, manifest creation,
+    judgement, captures, and refusal handling stay in this runner.
 
     The run stops at the first failing step: the steps share a registry and a work
     directory, so continuing past a failure reports one missing workspace as a dozen
@@ -123,7 +100,7 @@ def run_contract(contract: dict[str, Any]) -> list[Problem]:
             for step in contract["steps"]:
                 if run.problems:
                     break
-                _run_step(run, step)
+                _run_step(run, step, invoke=invoke)
         return run.problems
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -154,7 +131,12 @@ def _isolated_home(work: Path) -> Iterator[None]:
                 os.environ[name] = value
 
 
-def _run_step(run: Run, step: dict[str, Any]) -> None:
+def _run_step(
+    run: Run,
+    step: dict[str, Any],
+    *,
+    invoke: Callable[[Run, dict[str, Any]], Any] | None = None,
+) -> None:
     verb = step["verb"]
     try:
         if verb == "noop":
@@ -164,8 +146,10 @@ def _run_step(run: Run, step: dict[str, Any]) -> None:
         if verb == "read":
             _judge(run, step, _read_tree(run, step["root"]))
             return
-        _judge(run, step, _invoke(run, step))
-        _judge_document_fields(run, step)
+        result = (invoke if invoke is not None else _invoke)(run, step)
+        _judge(run, step, result)
+        if step.get("fail") is None:
+            _judge_document_fields(run, step)
     except ContractError:
         raise
     except Exception as error:  # noqa: BLE001 - a refusal is an expected outcome
@@ -176,13 +160,31 @@ def _run_step(run: Run, step: dict[str, Any]) -> None:
 
 
 def _invoke(run: Run, step: dict[str, Any]) -> Any:
+    # Keep wrapper imports off the module-load path so another driver can reuse
+    # this contract machinery without importing or calling the Python wrapper.
+    from stow_s3 import (
+        adopt_workspace_handoff,
+        apply_workspace_delta,
+        checkpoint_workspace,
+        collect_workspaces,
+        create_workspace_delta,
+        destroy_workspace,
+        diff_workspaces,
+        handoff_workspace,
+        list_workspaces,
+        prepare_workspace,
+        prune_workspaces,
+        resume_workspace,
+        serve_workspace,
+    )
+
     args = _resolve_args(run, step)
     registry_dir = _registry_dir_for(run, step)
     team = step.get("team")
     verb = step["verb"]
 
     if verb == "prepare":
-        return _prepare(run, step)
+        return prepare_workspace(str(write_manifest(run, step)))
     if verb == "checkpoint":
         return checkpoint_workspace(
             args["id"],
@@ -229,7 +231,7 @@ def _invoke(run: Run, step: dict[str, Any]) -> Any:
         with serve_workspace(args["id"], registry_dir=_registry_dir_for(run, step), team=step.get("team")) as serving:
             return serving.ready
     if verb == "resume":
-        return resume_workspace(handoff=args["handoff"])
+        return resume_workspace(handoff=args["handoff"], registry_dir=registry_dir)
     if verb == "list":
         return list_workspaces(
             registry_dir=_registry_dir_for(run, step),
@@ -276,7 +278,8 @@ def _registry_dir_for(run: Run, step: dict[str, Any]) -> str | None:
     return None
 
 
-def _prepare(run: Run, step: dict[str, Any]) -> Any:
+def write_manifest(run: Run, step: dict[str, Any]) -> Path:
+    """Materialize a prepare step's declared inputs and return its manifest path."""
     spec = step.get("manifest")
     if spec is None:
         raise ContractError(f"step {step['id']!r}: prepare has no manifest")
@@ -299,7 +302,7 @@ def _prepare(run: Run, step: dict[str, Any]) -> Any:
             }
         )
     )
-    return prepare_workspace(str(manifest_path))
+    return manifest_path
 
 
 def _apply_writes(run: Run, step: dict[str, Any]) -> None:
@@ -435,6 +438,11 @@ def _work_path(run: Run, name: str) -> Path:
 
 
 def _judge(run: Run, step: dict[str, Any], result: Any) -> None:
+    if step.get("fail") is not None:
+        run.problems.append(
+            Problem(step["id"], "refusal", "the operation succeeded, but the contract says it must be refused")
+        )
+        return
     if step.get("alsoWritten") is not None:
         _judge_also_written(run, step, result)
     for name in sorted(step.get("expect") or {}):
@@ -486,13 +494,3 @@ def _judge_refusal(run: Run, step: dict[str, Any], error: Exception) -> None:
                 message=f"the refusal does not say {wanted!r}.\n{message}",
             )
         )
-
-
-def _describe(error: Exception) -> str:
-    """The child's stderr, which is where the refusal text a step asserts on lives."""
-    stderr = getattr(error, "stderr", None)
-    if isinstance(stderr, bytes):
-        stderr = stderr.decode(errors="replace")
-    if isinstance(stderr, str) and stderr.strip():
-        return f"{error}\n{stderr}"
-    return str(error)

@@ -51,25 +51,25 @@ Five high-priority and four medium-priority defects were reproduced. Severity he
 
 **H1 — Delta application can overwrite its immutable base through an unchecked path.**
 
-In [delta_apply.go](../../../pkg/stow/delta_apply.go), `ApplyDelta` validates version and per-file preconditions, then `applyDeltaWrite` joins `change.Path` onto its staging directory without using the existing checkpoint path validator. Staging is inside the base checkpoint. An added path of `../../files/edit.txt` escapes staging and overwrites the base checkpoint's file. The probe changed the base from `before` to `pwned!`, and `ApplyDelta` returned success. Key locations: lines 45, 52, and 123.
+In [delta_apply.go](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/pkg/stow/delta_apply.go), `ApplyDelta` validates version and per-file preconditions, then `applyDeltaWrite` joins `change.Path` onto its staging directory without using the existing checkpoint path validator. Staging is inside the base checkpoint. An added path of `../../files/edit.txt` escapes staging and overwrites the base checkpoint's file. The probe changed the base from `before` to `pwned!`, and `ApplyDelta` returned success. Key locations: lines 45, 52, and 123.
 
 This is currently a public Go API issue; the delta command/remote transport is not exposed. Repair the application boundary before exposing portable deltas through additional clients: validate paths and document structure before any write, contain filesystem operations, verify content, and reuse the archive/checkpoint validation rules.
 
 **H2 — Copy operations bypass upstream conflict detection.**
 
-In [outbox_adapter.go](../../../internal/runthrough/outbox_adapter.go), line 114 records upstream state only for `OutboxPut`. Copy and multipart completion enqueue other operation types but eventually use the same propagation function. A reproduced sequence read an upstream key, let a second writer change it, then copied a local source over that key. The operation returned success and upstream contained `agent copy`, replacing `device update`.
+In [outbox_adapter.go](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/runthrough/outbox_adapter.go), line 114 records upstream state only for `OutboxPut`. Copy and multipart completion enqueue other operation types but eventually use the same propagation function. A reproduced sequence read an upstream key, let a second writer change it, then copied a local source over that key. The operation returned success and upstream contained `agent copy`, replacing `device update`.
 
 The multipart preparation path has the same missing condition by inspection, and delete propagation has no upstream version condition. The copy case is the directly reproduced evidence. The compatibility contract's general concurrent-write claim needs an operation-by-operation implementation and test matrix.
 
 **H3 — A successful first write discards the provenance needed to protect the next edit.**
 
-[adapter.go](../../../internal/runthrough/adapter.go), line 251, deletes the cache index entry after a local write. That entry also holds the observed upstream ETag. A later read comes from the authoritative local store. The next write therefore consults the current upstream state rather than retaining the state the local version was based on.
+[adapter.go](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/runthrough/adapter.go), line 251, deletes the cache index entry after a local write. That entry also holds the observed upstream ETag. A later read comes from the authoritative local store. The next write therefore consults the current upstream state rather than retaining the state the local version was based on.
 
 Reproduction: read original, write `agent first` successfully, read again, let another writer publish `device update`, then write `agent second`. The second edit returned success and overwrote the device update. Persist provenance independently of cache residency and advance it coherently after successful propagation. Cover repeated edits, eviction, and restart.
 
 **H4 — A failed upstream write leaves committed local data outside runtime quota accounting.**
 
-[objects.go](../../../internal/runtime/objects.go), line 53, returns on a store error before updating usage. The run-through adapter can return an upstream error after committing locally. These are incompatible interpretations of the store result.
+[objects.go](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/runtime/objects.go), line 53, returns on a store error before updating usage. The run-through adapter can return an upstream error after committing locally. These are incompatible interpretations of the store result.
 
 With `MaxObjects=1`, the probe forced upstream writes to fail. The first local object existed while runtime usage reported `{Bytes:0 Objects:0}`. A second distinct object was also committed locally instead of being rejected for exceeding the quota. This affects the advertised bounded-storage guarantee during provider failures. Define and handle local-commit outcomes across the runtime/adapter boundary, including copy, delete, and multipart mutations.
 
@@ -83,15 +83,15 @@ A real `resume_workspace` call against the successfully prepared CLI workspace r
 
 **M1 — Delta serialization silently drops all file content.**
 
-[delta.go](../../../pkg/stow/delta.go), line 97, marks `Content` as `json:"-"`; `EncodeDelta` at line 268 simply marshals that struct. `CreateDelta → EncodeDelta → DecodeDelta → ApplyDelta` fails with `delta carries no content for "edit.txt"`. The lack of a CLI transport is already documented; the public codec itself is also incomplete. Pin a complete round trip before presenting it as transferable.
+[delta.go](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/pkg/stow/delta.go), line 97, marks `Content` as `json:"-"`; `EncodeDelta` at line 268 simply marshals that struct. `CreateDelta → EncodeDelta → DecodeDelta → ApplyDelta` fails with `delta carries no content for "edit.txt"`. The lack of a CLI transport is already documented; the public codec itself is also incomplete. Pin a complete round trip before presenting it as transferable.
 
 **M2 — Delta content reads do not verify the promised digest.**
 
-`attach` in [delta.go](../../../pkg/stow/delta.go), line 208, checks file length but not SHA-256, despite its comment. `ReadCheckpointFile` has the same size-only behavior. Replacing a target checkpoint file with different bytes of the same length caused `CreateDelta` to accept and carry the forged content. Application also does not validate supplied content against the declared target digest. Reuse the digest verification already present in archive/capture paths and test same-length corruption.
+`attach` in [delta.go](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/pkg/stow/delta.go), line 208, checks file length but not SHA-256, despite its comment. `ReadCheckpointFile` has the same size-only behavior. Replacing a target checkpoint file with different bytes of the same length caused `CreateDelta` to accept and carry the forged content. Application also does not validate supplied content against the declared target digest. Reuse the digest verification already present in archive/capture paths and test same-length corruption.
 
 **M3 — Delta application loses executable-bit changes.**
 
-[delta_apply.go](../../../pkg/stow/delta_apply.go), line 127, uses `os.WriteFile` with the target mode after the old file has already been copied into staging. On an existing file, that argument does not change its permissions. A valid delta changing `run.sh` from `0644` to `0755` produced a checkpoint still recording `0644`. Apply the mode explicitly and include metadata in conflict validation.
+[delta_apply.go](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/pkg/stow/delta_apply.go), line 127, uses `os.WriteFile` with the target mode after the old file has already been copied into staging. On an existing file, that argument does not change its permissions. A valid delta changing `run.sh` from `0644` to `0755` produced a checkpoint still recording `0644`. Apply the mode explicitly and include metadata in conflict validation.
 
 **M4 — TypeScript handoff-to-file reports failure after successfully writing the handoff.**
 
@@ -110,7 +110,7 @@ The strongest engineering choices are worth preserving:
 
 The weaknesses are chiefly between layers and between consecutive operations. A method may return an error after committing; the next layer assumes it did not commit. A cache index doubles as provenance storage. A wrapper mocks away the resolver's real type. A new artifact format bypasses the older format's validation. These relationships deserve more test attention than another structural ratchet.
 
-The cache improvement also has a narrower result than its test commentary claims. [cache_policy.go](../../../internal/runthrough/cache_policy.go), lines 145–149 and 188, still walks the entire index and sorts candidates on every bounded-cache refresh. The new test measures backend listing rows and therefore correctly proves that those reads are gone. It does not prove that refresh cost stops growing with cache depth. Incremental counters and eviction ordering remain distinct work if larger measured workloads justify them.
+The cache improvement also has a narrower result than its test commentary claims. [cache_policy.go](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/runthrough/cache_policy.go), lines 145–149 and 188, still walks the entire index and sorts candidates on every bounded-cache refresh. The new test measures backend listing rows and therefore correctly proves that those reads are gone. It does not prove that refresh cost stops growing with cache depth. Incremental counters and eviction ordering remain distinct work if larger measured workloads justify them.
 
 Tracked source scale was approximately 22,000 Go lines excluding tests, 4,300 TypeScript lines, and 1,400 Python lines, plus roughly 27,300 test lines across those languages. There were 29 Markdown documents under `docs/`, totaling about 10,700 lines. These counts include comments and describe maintenance surface, not quality. The core is large enough that overlapping plans and duplicated guarantee prose now have a tangible maintenance cost.
 

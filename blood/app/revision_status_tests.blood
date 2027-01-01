@@ -1,0 +1,47 @@
+namespace stow_blood;
+
+priv layer RevisionClock(at: i64): std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: at } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+test "revision status checks live held evidence, expiry and forgetting without pruning" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Process.Test, RevisionClock(1) } {
+        let config = pub_observe_config()
+        let rt = RunthroughRuntime.open(config, "/cache", 0, 0, 0, true, false)?
+        let s = load_state("filesystem", "/data")?
+        assert create_bucket(mut s, "bucket").is_ok()
+        assert persist_state(mut s).is_ok()
+        let book = pub_fixture(config, 1)
+        book.pair = pub_pair(s, rt.cache_dir)
+        book.receipts[0].state = "held"
+        book.receipts[0].fingerprint = pub_fingerprint(book, book.receipts[0])
+        assert pub_save(mut rt, book)
+        let req = test_request(.GetObject, "bucket", "key")
+        req.publish_date = "19700101T000000Z"
+        req.publish_id = book.slot.clone()
+        req.publish_destination = book.destination.clone()
+        req.publish_revision = book.receipts[0].revision.clone()
+        provide { RejectDownload } {
+            assert revision_status(rt, s, req).status == 503
+        }
+        provide { CallerOwnedReplies } {
+            let live = response_text(revision_status(rt, s, req))
+            assert live.contains("\"readability\":\"retained\"") && live.contains("\"delivery\":\"unknown\"")
+            req.publish_date = "19700102T000000Z"
+            provide { RevisionClock(PUB_DAY + 1) } {
+                let expired = response_text(revision_status(rt, s, req))
+                assert expired.contains("\"commit\":\"confirmed\"") && expired.contains("\"readability\":\"unavailable\"")
+                assert !expired.contains("sha256")
+            }
+            req.publish_date = "19700109T000000Z"
+            provide { RevisionClock(8 * PUB_DAY + 1) } {
+                assert revision_status(rt, s, req).status == 404
+            }
+            assert std.bytes.eq(std.sys.Fs.read(rt.outbox_path)?, rt.outbox_bytes)
+            assert rt.publications == pub_encode(book)
+        }
+    }
+}

@@ -131,6 +131,16 @@ priv struct CacheAdmission {
     swaps: Vec<u64> = [],
     victims: Vec<(str, str, str)> = [],
     discard: bool = false,
+    bypass: bool = false,
+}
+
+priv fn rt_kept(rt: RunthroughRuntime, index: u64) -> bool {
+    let e: view CacheEntry = rt.entries[index]
+    e.bucket == rt.upstream.bucket_filter && rt.keep_keys.contains(e.key)
+}
+
+priv fn rt_over_limit(rt: RunthroughRuntime, count: u64, bytes: u64) -> bool {
+    (rt.max_objects > 0 && count > rt.max_objects) || (rt.max_bytes > 0 && bytes > rt.max_bytes)
 }
 
 priv fn rt_plan_victim(rt: RunthroughRuntime, mut plan: CacheAdmission, fill: Option<(u64, u64)>, position: u64, j: u64) -> Result<(), StoreError> needs { std.sys.Fs } {
@@ -149,7 +159,8 @@ priv fn rt_plan_victim(rt: RunthroughRuntime, mut plan: CacheAdmission, fill: Op
 /// under pressure; replay them on the real index after durable success.
 priv fn rt_eviction_plan(rt: RunthroughRuntime, fill: Option<(u64, u64)>, now: i64) -> Result<CacheAdmission, StoreError> needs { std.sys.Fs } {
     let plan = CacheAdmission {}
-    if rt.evictions_held != 0 || (rt.max_bytes == 0 && rt.max_objects == 0 && rt.ttl_ns == 0) {
+    let keeping = rt.keep_keys.len() != 0
+    if (!keeping && rt.evictions_held != 0) || (rt.max_bytes == 0 && rt.max_objects == 0 && rt.ttl_ns == 0) {
         return .Ok(move plan)
     }
     let count = rt.entries.len()
@@ -157,7 +168,11 @@ priv fn rt_eviction_plan(rt: RunthroughRuntime, fill: Option<(u64, u64)>, now: i
     if fill.is_some() && slot == count { count += 1 }
     let bytes = size
     let expired = false
-    if rt.max_bytes > 0 || rt.ttl_ns > 0 {
+    // Reserve the incoming slot once, excluding its prior version. If even
+    // removing every unselected row cannot make it fit, prune nothing.
+    let minimum = if fill.is_some() { 1u64 } else { 0u64 }
+    let minimum_bytes = size
+    if keeping || rt.max_bytes > 0 || rt.ttl_ns > 0 {
         for i in 0..rt.entries.len() {
             if i == slot { continue }
             let deadline = rt.entries[i].expires_ns
@@ -165,11 +180,18 @@ priv fn rt_eviction_plan(rt: RunthroughRuntime, fill: Option<(u64, u64)>, now: i
                 expired = true
             } else {
                 bytes = std.u64.saturating_add(bytes, rt.entries[i].meta.size)
+                if keeping && rt_kept(rt, i) {
+                    minimum += 1
+                    minimum_bytes = std.u64.saturating_add(minimum_bytes, rt.entries[i].meta.size)
+                }
             }
         }
     }
-    if !expired && (rt.max_objects == 0 || count <= rt.max_objects) &&
-        (rt.max_bytes == 0 || bytes <= rt.max_bytes) { return .Ok(move plan) }
+    if keeping && rt_over_limit(rt, minimum, minimum_bytes) {
+        if fill.is_some() { return .Ok(CacheAdmission { bypass: true }) }
+        return .Err(StoreError { code: "InvalidArgument", message: "STOW_CACHE_KEEP_KEYS: retained bodies exceed cache limits; raise limits or remove keys" })
+    }
+    if !expired && !rt_over_limit(rt, count, bytes) { return .Ok(move plan) }
 
     // Use the first minimum in the projected swap order, including ties.
     let slots: Vec<u64> = []
@@ -182,12 +204,13 @@ priv fn rt_eviction_plan(rt: RunthroughRuntime, fill: Option<(u64, u64)>, now: i
             let _ = slots.swap_remove(i) ?? return .Err(rt_unproved_body())
         } else { i += 1 }
     }
-    while (rt.max_bytes > 0 && bytes > rt.max_bytes) || (rt.max_objects > 0 && slots.len() > rt.max_objects) {
-        let oldest: u64 = 0
+    while rt_over_limit(rt, slots.len(), bytes) {
+        let oldest = slots.len()
         let time = std.i64.MAX
         for k in 0..slots.len() {
+            if keeping && (slots[k] == slot || rt_kept(rt, slots[k])) { continue }
             let access = if slots[k] == slot { now } else { rt.entries[slots[k]].accessed_ns }
-            if access < time {
+            if oldest == slots.len() || access < time {
                 oldest = k
                 time = access
             }
@@ -210,6 +233,7 @@ priv fn rt_fill_cache(mut rt: RunthroughRuntime, bucket: str, key: str, entry: O
     }
     let now_ns: i64 = std.time.wall_ns()
     let plan = rt_eviction_plan(rt, .Some((prior.unwrap_or(rt.entries.len()), entry.meta.size)), now_ns)?
+    if plan.bypass { return rt_remove_entry(mut rt, bucket, key) }
     if rt.cache.create_bucket(bucket) is .Err(e) && e.code != "BucketExists" { return .Err(e) }
     let opts: PutOptions = PutOptions.default()
     opts.content_type = entry.meta.content_type.clone()
@@ -224,6 +248,12 @@ priv fn rt_fill_cache(mut rt: RunthroughRuntime, bucket: str, key: str, entry: O
     }
     let item = cache_entry(entry.meta, stored, now_ns, rt.ttl_ns)
     item.has_origin = true
+    if bucket == rt.upstream.bucket_filter && rt.keep_keys.contains(key) {
+        for scope in mut rt.watch_scopes {
+            if !scope.scan_active || scope.bucket != bucket || !key.starts_with(scope.prefix) || scope.refreshed.contains(key) { continue }
+            if rt_watch_seen(scope.pending, key) { scope.refreshed.push(key.clone()) }
+        }
+    }
     match prior {
         .Some(i) => rt.entries[i] = move item,
         .None => rt.entries.push(move item),

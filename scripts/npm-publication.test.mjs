@@ -27,11 +27,35 @@ test("all five source and packed manifests identify npmjs, public access and the
   }
 });
 
-test("default readiness and policy remain disabled, without treating account ownership as proof", () => {
-  assert.throws(() => assertReadiness(readReadiness(), now), /not ready/);
+test("pending npm grants expire independently of release policy", () => {
+  const record = ready();
+  const deadlines = PACKAGE_NAMES.map(name => {
+    const entry = record.packages[name];
+    assert.equal(entry.oidcPublishVerified, false);
+    return Date.parse(entry.trustCreatedAt) + 48 * 60 * 60 * 1000;
+  });
+  const first = Math.min(...deadlines);
+  assert.doesNotThrow(() => assertReadiness(record, first - 1));
+  assert.throws(() => assertReadiness(record, first), /two days/);
+});
+
+test("all five recorded publishers passed their first OIDC publication", () => {
+  const record = readReadiness();
+  for (const name of PACKAGE_NAMES) assert.equal(record.packages[name].oidcPublishVerified, true);
+  assert.doesNotThrow(() => assertReadiness(record, Date.parse("2027-01-04T00:00:00Z")));
+});
+
+test("readiness CLI respects the live validation window", () => {
+  const record = readReadiness();
+  const started = Date.now();
   const result = spawnSync(process.execPath, ["scripts/check-npm-publish-readiness.mjs"], { encoding: "utf8" });
-  assert.notEqual(result.status, 0); assert.match(result.stderr, /not confirmed/);
-  assert.equal(JSON.parse(readFileSync(new URL("./release-policy.json", import.meta.url))).publishPackages, false);
+  if (result.status === 0) {
+    assertReadiness(record, started);
+    assert.match(result.stdout, /assertions are confirmed/);
+  } else {
+    assert.throws(() => assertReadiness(record), /two days/);
+    assert.match(result.stderr, /two days/);
+  }
 });
 
 test("every package needs explicit public, trust and direct-publish readiness", () => {

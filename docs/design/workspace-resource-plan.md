@@ -68,9 +68,9 @@ simply open a second live workspace handle. Existing MCP fixtures hold a workspa
 while testing checkpoint tools, which does not prove a second file attachment.
 Reuse `LookupWorkspace` for resolution and rooted reads for confinement, then
 settle how an attachment prevents collection if the original caller exits.
-Relevant source: [OpenWorkspace](../../pkg/stow/workspace.go),
-[session lock](../../internal/storage/workspace/session.go),
-[collection](../../internal/storage/workspace/registry.go) and
+Relevant source: [OpenWorkspace](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/pkg/stow/workspace.go),
+[session lock](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/storage/workspace/session.go),
+[collection](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/storage/workspace/registry.go) and
 MCP fixture (`internal/mcpstorage/server_test.go`).
 
 ## Orchestration pattern and team
@@ -329,11 +329,11 @@ remote assets. CLI and plain resources must remain useful without the App UI.
 
 | Concern | Reuse | Required extension |
 | --- | --- | --- |
-| Directory and bucket over the same bytes | [Workspace](../../pkg/stow/workspace.go), [workspace store](../../internal/storage/workspace/objects.go), [facade](../../pkg/stow/workspace_facade.go) | A scoped read attachment that can coexist with a caller using the directory. |
-| Confined reads | [Rooted reads](../../internal/storage/workspace/rooted_reads.go), existing root/symlink tests | Apply confinement to traversal, metadata, previews and checkpoint payload access. |
+| Directory and bucket over the same bytes | [Workspace](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/pkg/stow/workspace.go), [workspace store](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/storage/workspace/objects.go), [facade](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/pkg/stow/workspace_facade.go) | A scoped read attachment that can coexist with a caller using the directory. |
+| Confined reads | [Rooted reads](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/storage/workspace/rooted_reads.go), existing root/symlink tests | Apply confinement to traversal, metadata, previews and checkpoint payload access. |
 | Workspace MCP | Server (`blood/app/mcp_workspace.blood`), capture/inspection/handoff adapters | File resources, resource-only profile, lifecycle and explicit feature negotiation. |
 | Object MCP | Object server (`blood/app/mcp.blood`), browser (`blood/app/browser.html.gz`) | Share transport/UI utilities where semantics match; preserve distinct backends and limits. |
-| Safe writes | [Runtime managed saves](../../internal/runtime/guarded_save.go), durable native receipts | Workspace qualification under W02; an object-store token cannot be reused as a workspace token. |
+| Safe writes | [Runtime managed saves](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/runtime/guarded_save.go), durable native receipts | Workspace qualification under W02; an object-store token cannot be reused as a workspace token. |
 | Access control | Existing authority, resource policy and W04 enforcement work | Audit workspace file/list/checkpoint paths and enforce host-selected exposure before disclosure. |
 | Saved files and transfer | Checkpoint capture, archive, restore and adoption | Authorized checkpoint read view, retained lifetime, destination references and bounded range reads. |
 | Change notices | W08 durable observation and W09 readiness plans | Optional MCP invalidation adapter after those prerequisites qualify. |
@@ -1095,24 +1095,24 @@ The independently reviewed [native file-save contract](../contracts/workspace-ed
 locks the owning-instance, quota, index and conservative recovery decisions. Workspace
 `Store` lacks `GuardedWriteStore` and `SaveRequestStore`; the runtime correctly
 refuses managed saves on that backend. Reuse the semantics in
-[guarded_save.go](../../internal/runtime/guarded_save.go) and
-[save_requests.go](../../internal/storage/save_requests.go), with filesystem
+[guarded_save.go](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/runtime/guarded_save.go) and
+[save_requests.go](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/storage/save_requests.go), with filesystem
 receipt tests as an oracle. The filesystem store's object journal is not a
 workspace path journal and must not be attached wholesale.
 
-[Workspace PutObject](../../internal/storage/workspace/objects.go) checks ordinary
+[Workspace PutObject](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/storage/workspace/objects.go) checks ordinary
 preconditions under a per-instance mutex, replaces file bytes and then saves its
 index. It supplies neither an atomic cross-client basis comparison nor durable
-request resolution. [Workspace resource reads](../../pkg/stow/workspace_read.go)
+request resolution. [Workspace resource reads](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/pkg/stow/workspace_read.go)
 return no managed-save basis. Session liveness, shared read attachments and rooted
 atomic replacement do not fence arbitrary host writers. These are established
 capability gaps, not newly reproduced corruption failures.
 
-The [rooted atomic writer](../../internal/rooted/mutations.go) can be reused, but
+The [rooted atomic writer](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/rooted/mutations.go) can be reused, but
 bare path publication can leave object listing ETags stale: capture walks the
-filesystem, while listing uses the [natural object index](../../internal/storage/workspace/list_rooted.go).
+filesystem, while listing uses the [natural object index](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/storage/workspace/list_rooted.go).
 The contract must include index coherence and post-publication index failure.
-[ResumeWith](../../pkg/stow/resume.go) opens the owning workspace and takes an
+[ResumeWith](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/pkg/stow/resume.go) opens the owning workspace and takes an
 exclusive session; it is not a read-style attachment beside an existing writer.
 The frozen contract chooses an editor on the existing owning Workspace and a
 workspace-file-scoped Runtime admission method. It shares the existing Instance

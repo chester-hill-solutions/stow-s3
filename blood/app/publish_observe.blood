@@ -1,0 +1,63 @@
+/// Bounded, signed read used only to establish publication provenance.
+namespace stow_blood;
+
+priv fn pub_observe_error(message: str) -> StoreError {
+    StoreError { code: "UpstreamError", message: message.clone() }
+}
+
+/// Only the native Error shape is qualified. A bare or wrong-resource
+/// 404 (including a missing bucket) is never a create reservation.
+priv fn pub_observe_nosuchkey(body: [u8], expected: str) -> bool {
+    let raw = std.text.from_utf8_slice(body) ?? return false
+    let text = raw.trim()
+    let doc = if text.starts_with(XML_DECL) { text[XML_DECL.len()..text.len()].trim() } else { text }
+    let prefix = "<Error><Code>NoSuchKey</Code><Message>"
+    let suffix = "</Message><Resource>${xml_escape(expected)}</Resource></Error>"
+    if !doc.starts_with(prefix) || !doc.ends_with(suffix) || doc.len() < prefix.len() + suffix.len() { return false }
+    let message = doc[prefix.len()..doc.len() - suffix.len()]
+    !message.contains("<") && !message.contains(">") && xml_unescape(message).is_some()
+}
+
+priv fn pub_observe(config: UpstreamConfig, bucket: str, key: str) -> Result<Option<ObjectEntry>, StoreError> needs { DownloadWindow, http.Client, std.sys.Clock } {
+    // Like a cold GET, charge the full response bound before fetching.
+    if !DownloadWindow.reserve(PUB_LIMIT) {
+        return .Err(StoreError { code: "SlowDown", message: "download capacity in use" })
+    }
+    let extra: Vec<(str, str)> = [("x-amz-checksum-mode", "ENABLED")]
+    let spec = sign_upstream_request_extra(config, http.Method.Get, bucket, key, [], [], extra)
+    let resp = upstream_execute(move spec, PUB_LIMIT)?
+    if resp.body.len() > PUB_LIMIT { return .Err(pub_observe_error("observation too large")) }
+    if resp.status == 404u16 {
+        if pub_observe_nosuchkey(resp.body.view_of(), resource_of(bucket, key)) {
+            return .Ok(.None)
+        }
+        return .Err(pub_observe_error("upstream 404 was not an exact NoSuchKey response"))
+    }
+    if resp.status != 200u16 {
+        return .Err(pub_observe_error("upstream returned HTTP ${resp.status}"))
+    }
+    if !resp.headers.get_all("content-range").is_empty() {
+        return .Err(pub_observe_error("unexpected range on complete upstream read"))
+    }
+    let lengths = resp.headers.get_all("content-length")
+    if lengths.len() > 1u64 { return .Err(pub_observe_error("ambiguous upstream content length")) }
+    let raw_len = header_text(resp.headers, "content-length")
+    if raw_len != "" {
+        let declared = std.num.parse_u64(std.text.trim(raw_len)) ?? return .Err(pub_observe_error("invalid upstream content length"))
+        if declared != resp.body.len() { return .Err(pub_observe_error("truncated upstream response body")) }
+    }
+    let meta = upstream_meta_from_headers(bucket, key, resp.headers, resp.body.len().to_i64())
+    let seen: Set<str> = Set.new()
+    for h in resp.headers.entries() {
+        let name = std.text.ascii_lower_str(h.name)
+        if name.starts_with("x-amz-meta-") || name == "content-type" || name.starts_with("x-amz-checksum-") {
+            let field = if name.starts_with("x-amz-checksum-") { "checksum" } else { name.clone() }
+            if !seen.insert(field) { return .Err(pub_observe_error("ambiguous representation")) }
+        }
+    }
+    if seen.contains("checksum") && (meta.checksum_value == "" ||
+        resolve_put_checksum(false, meta.checksum_algorithm, meta.checksum_value, resp.body).is_err()) {
+        return .Err(pub_observe_error("unverified checksum"))
+    }
+    .Ok(.Some(ObjectEntry { data: move resp.body, meta }))
+}

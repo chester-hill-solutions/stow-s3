@@ -21,10 +21,10 @@ exposes missing behavior or needs a small consumer-owned progress record.
 | Partial download | GET supports byte ranges, partial-content responses and conditional read validators. | Retain verified local bytes and object identity; request the remaining range with an unchanged-object condition and validate the response. |
 | Persistent storage | On-disk backends can reopen retained state. | Reconnect to the same retained store using current credentials. Memory-backed or deleted temporary stores cannot retain an upload across server restart. |
 
-Relevant implementations are [filesystem multipart](../../internal/storage/fs/fs_multipart.go),
-[workspace multipart](../../internal/storage/workspace/multipart.go),
-[S3 multipart handlers](../../internal/s3api/handlers_multipart.go), and
-[object GET](../../internal/s3api/handlers_bucket.go). The
+Relevant implementations are [filesystem multipart](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/storage/fs/fs_multipart.go),
+[workspace multipart](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/storage/workspace/multipart.go),
+[S3 multipart handlers](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/s3api/handlers_multipart.go), and
+[object GET](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/s3api/handlers_bucket.go). The
 [compatibility contract](../contracts/compat-contract.md) documents range and multipart limits.
 
 These mechanisms are not proof that every SDK's high-level upload/download

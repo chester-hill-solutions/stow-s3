@@ -14,12 +14,13 @@ These S3 tests need an endpoint. Docker adds a daemon; mocks do not prove the
 protocol. Stow is one command, no daemon, loopback-only, data in one directory.
 
 ```sh
-npm install @chester-hill-solutions/stow-s3@0.4.4   # includes the native binary
+npm install @chester-hill-solutions/stow-s3@0.5.1   # includes the matching native binary
 npx stow-doctor                                # verify the install
 ```
 
-npm serves 0.4.4 and its matching native carrier. Or download a release binary and put `stow-s3` on PATH. Ask once; if the answer
-is no, keep the suite mocked with the protocol gap recorded, or bind-mount a
+For CLI use, download the [v0.5.1 native archive](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.5.1),
+verify its checksum and put `stow-s3` on PATH. Python is source-only.
+AWS S3 remains unverified. Ask once; if the answer is no, keep the suite mocked with the protocol gap recorded, or bind-mount a
 directory and checkpoint by hand.
 
 ## A workspace in three verbs
@@ -53,7 +54,7 @@ no daemon, no credentials beyond the generated pair the readiness line prints.
 
 ## Version scope
 
-These notes describe the **0.4.4 native build**, available on GitHub and npm.
+These notes describe the **v0.5.1 stable Blood-native build**, available on GitHub and npm.
 
 ## Limits worth knowing
 

@@ -5,20 +5,22 @@ A session starts a local server, returns its endpoint and credentials, and stops
 
 ## Install
 
-The Python package is not yet published to PyPI. v0.4.4 ships native binaries
-as [GitHub downloads](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4).
+The Python client is source-only and is not published to PyPI. The current
+v0.5.1 native executables are available as
+[GitHub release downloads](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.5.1).
 Install the Python client from a source checkout. From the repository root:
 
 ```sh
-make build
+make blood-pkg-fetch && make build
 export STOW_BIN="$PWD/bin/stow-s3"
 python3 -m pip install -e 'packages/stow-s3-py[boto3]'
 ```
 
 `boto3` is optional. Omit the extra if you supply another S3 client.
-Use `STOW_BIN` to select the built native server.
+The source client checks `STOW_BIN`, then `bin/stow-s3` in a Stow source
+checkout, then `stow-s3` on `PATH`. Set `STOW_BIN` for a relocated source tree.
 <!-- repo-only:start -->
-See the [release notes](../../docs/releases/v0.4.4.md) for current distribution and compatibility.
+See the [v0.5.1 release notes](../../docs/releases/v0.5.1.md) for current distribution and compatibility.
 <!-- repo-only:end -->
 
 ## Use
@@ -87,6 +89,10 @@ with with_session() as session:
 A session does not inherit `STOW_*`, `S3_*` or `AWS_*` from your shell, so a
 stray credential cannot silently turn a local test into one that writes to a real
 bucket.
+
+Sessions inherit an explicit `GOGC` like other ordinary environment variables.
+They no longer set it for the Blood server. The deprecated `SESSION_GOGC`
+constant remains available with its original value of `"50"`.
 
 Credentials never appear on the child's stdout. They arrive over a versioned
 readiness channel, and a client that does not understand the protocol version

@@ -1,11 +1,70 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { defaults, validateConfig, scenarios, options } from "../packages/stow-s3/scripts/performance/options.mjs";
 import { Histogram, Measurements } from "../packages/stow-s3/scripts/performance/metrics.mjs";
 import { runLoad } from "../packages/stow-s3/scripts/performance/load.mjs";
-import { cpuSeconds } from "../packages/stow-s3/scripts/performance/resources.mjs";
+import { cpuSeconds, sourceMetadata } from "../packages/stow-s3/scripts/performance/resources.mjs";
 import { summarizeRuns, chart } from "../packages/stow-s3/scripts/performance/report.mjs";
+
+test("manual performance profiles build with Blood and preserve native smoke checks and artifacts", async () => {
+  const read = path => readFile(new URL(`../${path}`, import.meta.url), "utf8");
+  const workflow = await read(".github/workflows/performance.yml");
+  const make = await read("Makefile");
+  assert.match(workflow, /^on:\n  workflow_dispatch:\n[\s\S]*?default: smoke\n +options: \[smoke, local\]/m);
+  assert.match(workflow, /permissions:\n  contents: read\n\njobs:/);
+  assert.match(workflow, /os: \[ubuntu-latest, macos-latest\]/);
+  assert.doesNotMatch(workflow, /setup-go|\.go-version|\bgo\b|benchmark-embedded/i);
+  assert.doesNotMatch(make, /benchmark-embedded/);
+  const setup = workflow.indexOf("uses: ./.github/actions/setup-blood");
+  const checkout = workflow.indexOf("uses: actions/checkout@");
+  assert.ok(checkout >= 0 && setup > checkout);
+  for (const [profile, suffix] of [["smoke", "-smoke"], ["local", ""]]) {
+    const target = `benchmark-performance${suffix}`;
+    assert.ok(workflow.indexOf(`if: inputs.profile == '${profile}'\n        run: make ${target} PERF_OUT=.cache/performance/ci`) > setup);
+    const recipe = make.split(`\n${target}: build\n`)[1].split("\n\n")[0];
+    const args = suffix ? "--smoke" : '--config "$(PERF_CONFIG)"';
+    assert.ok(recipe.endsWith(`node packages/stow-s3/scripts/benchmark-performance.mjs ${args} --out "$(PERF_OUT)"`));
+  }
+  assert.match(make, /benchmark-performance-smoke: build\n\tnode --test scripts\/performance\.test\.mjs packages\/stow-s3\/scripts\/performance\/\*\.test\.mjs\n/);
+  assert.match(workflow, /if: always\(\)\n +uses: actions\/upload-artifact@[a-f0-9]{40}[\s\S]*path: \.cache\/performance\/ci\n +include-hidden-files: true\n +if-no-files-found: error/);
+});
+
+test("native source metadata accepts only a successful Stow version without Go", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "stow metadata "));
+  const binary = join(dir, "selected binary");
+  const path = process.env.PATH;
+  t.after(async () => { process.env.PATH = path; await rm(dir, { recursive: true, force: true }); });
+  await writeFile(join(dir, "git"), `#!/bin/sh
+case "$*" in
+  "rev-parse HEAD") echo revision ;;
+  "status --porcelain") echo ' M changed' ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 });
+  process.env.PATH = dir;
+  const probe = async (body) => {
+    const script = `#!/bin/sh\n[ "$#" = 1 ] && [ "$1" = --version ] || exit 2\n${body}\n`;
+    await writeFile(binary, script, { mode: 0o700 });
+    return script;
+  };
+  for (const version of ["0.4.4", "0.5.0-rc.6"]) {
+    const script = await probe(`echo 'stow-s3 ${version}'`);
+    assert.deepEqual(await sourceMetadata(binary), {
+      commit: "revision", dirty: true, dirtyFiles: ["M changed"],
+      binaryBuild: `stow-s3 ${version}\n`, binarySha256: createHash("sha256").update(script).digest("hex"),
+    });
+  }
+  for (const bad of ["exit 0", "echo other 0.4.4", "echo stow-s3 invalid", "echo stow-s3 1.2.3-rc..6",
+    "echo stow-s3 1.2.3; echo extra", "echo stow-s3 1.2.3 >&2", "echo stow-s3 1.2.3; exit 1"]) {
+    await probe(bad);
+    await assert.rejects(sourceMetadata(binary));
+  }
+});
 
 test("histograms preserve sample counts and bounded percentile error", () => {
   const histogram = new Histogram();

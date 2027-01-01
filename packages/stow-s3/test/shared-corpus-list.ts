@@ -88,6 +88,7 @@ async function runListPaging(
     assert.ok(expected, `missing expected list page ${index + 1}`);
     const page = await send(cursor);
     assertListPage(page, expected, index, version);
+    if (testCase.maxKeys === 0) assert.equal(page.nextCursor, undefined);
     assertCursor?.(page, expected, index);
     if (index < pages.length - 1) {
       assert.ok(page.nextCursor, `page ${index + 1} needs a cursor for the next page`);
@@ -104,6 +105,7 @@ export async function runListObjects(client: S3Client, testCase: CorpusCase): Pr
   await runListPaging(testCase, testCase.continuationToken, "v2", async (cursor) => {
     const output = await client.send(new ListObjectsV2Command({ ...listInput(testCase), ContinuationToken: cursor }));
     assert.equal(output.$metadata.httpStatusCode, 200);
+    if (testCase.maxKeys === 0) assert.equal(output.MaxKeys, 0);
     return toListPage(output, output.NextContinuationToken, output.KeyCount);
   });
 }
@@ -116,6 +118,7 @@ export async function runListObjectsV1(client: S3Client, testCase: CorpusCase): 
   await runListPaging(testCase, testCase.marker, "v1", async (cursor) => {
     const output = await client.send(new ListObjectsCommand({ ...listInput(testCase), Marker: cursor }));
     assert.equal(output.$metadata.httpStatusCode, 200);
+    if (testCase.maxKeys === 0) assert.equal(output.MaxKeys, 0);
     // No keyCount: ListObjects (V1) does not return one, and leaving it undefined
     // is what tells the driver not to assert it.
     const nextCursor = output.NextMarker ?? (output.IsTruncated ? output.Contents?.at(-1)?.Key : undefined);

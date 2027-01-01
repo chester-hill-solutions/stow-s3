@@ -30,7 +30,7 @@ repeated twice normally and under race, with no skips:
 ## Change and results
 
 The production change is one return statement in
-[filesystem multipart completion](../../internal/storage/fs/fs_multipart.go).
+[filesystem multipart completion](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/storage/fs/fs_multipart.go).
 After successful object publication, cleanup failure returns the existing object
 metadata together with `storage.CommittedError` wrapping the original cleanup
 error. Earlier publication failures retain their existing behavior. Runtime's

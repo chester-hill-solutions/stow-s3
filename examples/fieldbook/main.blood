@@ -1,0 +1,438 @@
+namespace fieldbook;
+
+priv const ID: str = "0123456789abcdef0123456789abcdef"
+
+priv fn request(action: str, revision: str, destination: str, operation: Option<str> = .None, object: Option<str> = .None) -> Option<http.Request> needs { std.sys.Clock } {
+    let id = operation.clone().unwrap_or(ID.clone())
+    let cfg = stow_blood.UpstreamConfig.disabled()
+    cfg.endpoint = "https://localhost"
+    cfg.access_key = "reader"
+    cfg.secret_key = "app-secret"
+    let query: Vec<(str, str)> = []
+    let method = http.Method.Get
+    let key = "draft"
+    let body = ""
+    if object is .Some(name) { key = name.clone() }
+    else if action == "too-large" {
+        method = .Put
+        for _ in 0..65 { body.push("X") }
+    } else if action == "save-B" || action == "save-C" {
+        method = .Put
+        body = if action == "save-B" { "B" } else { "C" }
+    } else if action == "fill-large" { key = "large" }
+    else if action == "fill-map" || action == "read-map" || action == "keep-map" { key = "map.bin" }
+    else if action == "fill-legend" || action == "read-legend" || action == "keep-legend" || action == "pressure" { key = "legend.bin" }
+    else if action == "working" || action == "publication" {
+        method = .Post
+        query.push(("stow-revision", "status"))
+        query.push(("revision", revision.clone()))
+        if action == "publication" {
+            query.push(("id", id.clone()))
+            query.push(("destination", destination.clone()))
+        }
+    } else if (action == "status" || action == "read") && operation.is_some() {
+        method = .Post
+        query.push(("stow-publish", action.clone()))
+        query.push(("id", id.clone()))
+    } else if action == "select" || action == "send" || action == "denied" || action == "changed" || action == "no-consent" {
+        method = .Post
+        query.push(("stow-publish", if action == "select" { "select" } else { "send" }))
+        query.push(("id", id.clone()))
+        if action == "select" {
+            query.push(("revision", revision.clone()))
+            query.push(("destination", destination.clone()))
+        }
+    } else if action != "online" && action != "current" { return .None }
+    let spec = stow_blood.sign_upstream_request(cfg, method, "bucket", key, query, std.bytes.of_str(body))
+    // Sign canonical sorted pairs; send the required M39/M40 wire order.
+    let target = "/bucket/${key}"
+    for i in 0..query.len() {
+        target.push(if i == 0 { "?" } else { "&" })
+        target.push("${query[i].0}=${query[i].1}")
+    }
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("${http.method_name(method)} ${target} HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${body.len()}\r\n")
+    for h in spec.headers {
+        if action != "denied" || h.0 != "Authorization" { rx.push_str("${h.0}: ${h.1}\r\n") }
+    }
+    rx.push_str("\r\n")
+    rx.push_str(body)
+    let scan: u64 = 0
+    match http.next_request(rx.view_of(), mut scan, 4096) {
+        .Whole { req: wire } => .Some(http.Request.from_wire(wire, move rx)),
+        _ => .None,
+    }
+}
+
+// Catalog reads require existing Fieldbook stores, never initialization or recovery.
+priv fn ready(path: str) -> bool needs { std.sys.Fs } {
+    let dir = std.sys.Fs.lstat(path) ?? return false
+    if !(dir.kind is .Dir) { return false }
+    for file in ["state.json", "buckets", ".stow-owner"] {
+        let entry = std.sys.Fs.lstat("${path}/${file}") ?? return false
+        if !(entry.kind is .File) { return false }
+    }
+    for file in [".save-pending.json", "parts/.stow-publication"] {
+        let .Ok(false) = stow_blood.store_entry_exists("${path}/${file}") else { return false }
+    }
+    true
+}
+
+// An offline GET can initialize missing provenance. Require this fixture's
+// earlier positive observation, even when its cached bytes have been evicted.
+priv fn observed(rt: stow_blood.RunthroughRuntime, key: str) -> bool {
+    let identity = std.bytes.Bytes.new()
+    identity.push_str("bucket")
+    identity.push_byte(0u8)
+    identity.push_str(key)
+    for (name, etag, absent, unknown) in rt.provenance {
+        if std.bytes.eq(identity.view_of(), name) { return !absent && !unknown && etag != "" }
+    }
+    false
+}
+
+priv fn source_at(args: Vec<str>, index: u64) -> str {
+    if index >= args.len() { return "missing" }
+    match args[index] {
+        "cache" => "cache",
+        "retained" => "retained",
+        _ => "invalid",
+    }
+}
+
+@derive(std.Json)
+priv struct Item {
+    key: str,
+    source: str,
+    outcome: str,
+}
+
+@derive(std.Json)
+priv struct Readiness {
+    ready: bool,
+    items: Vec<Item>,
+}
+
+priv fn report(move items: Vec<Item>, code: u8) -> u8 needs { std.sys.Stdio } {
+    if code > 1 {
+        for i in 0..items.len() { items[i].outcome = "unchecked" }
+    }
+    let line = std.json.encode(Readiness { ready: code == 0, items: move items })
+    std.sys.Stdio.write_out(std.bytes.of_str("${line}\n")) ?? return 13
+    code
+}
+
+priv fn object_get(key: str) -> Option<http.Request> needs { std.sys.Clock } {
+    request("get", "", "", .None, .Some(key.clone()))
+}
+
+priv fn open_pair(data: str, cache: str, upstream: stow_blood.UpstreamConfig, selected: str, protected: bool, offline: bool, count: u64)
+    -> Result<(stow_blood.Store, stow_blood.RunthroughRuntime), u8>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    if protected && (!ready(data) || !ready(cache)) { return .Err(5) }
+    let .Ok(store) = stow_blood.Store.open_filesystem(data) else { return .Err(5) }
+    let .Ok(false) = store.over_quota(stow_blood.new_quota_usage(), 4096, 4) else { return .Err(5) }
+    if selected != "" {
+        let .Err(missing) = store.head_object("bucket", selected) else { return .Err(5) }
+        if missing.code != "ObjectNotFound" { return .Err(5) }
+    }
+    if protected || (count == 2 && ready(cache)) {
+        // Runtime open reconciles its limits. Refuse excess before it can evict.
+        let .Ok(existing) = provide { CatalogFiles } { stow_blood.Store.open_filesystem(cache) } else { return .Err(7) }
+        let .Ok(false) = existing.over_quota(stow_blood.new_quota_usage(), 4096, count) else { return .Err(7) }
+    }
+    let .Ok(rt) = stow_blood.RunthroughRuntime.open(upstream, cache, 4096, count, 0, offline, false) else { return .Err(7) }
+    .Ok((move store, move rt))
+}
+
+priv fn directory_lock(path: str, existing: bool) -> i32 needs { std.sys.Fs } {
+    if existing { provide { CatalogFiles } { stow_blood.lock_dir(path) } }
+    else { stow_blood.lock_dir(path) }
+}
+
+priv fn run(args: Vec<str>, profile: Budget, offline: bool, mut items: Vec<Item>, mut result: stow_blood.SyncReport) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio, http.Client } {
+    let budget = profile.clone()
+    let custom = !budget.entries.is_empty()
+    let action = args[3]
+    let filling = custom && action == "fixture-fill"
+    let upstream = stow_blood.UpstreamConfig.disabled()
+    upstream.endpoint = args[1].clone()
+    upstream.access_key = if action == "changed" { "different" } else { "origin" }
+    upstream.secret_key = "synthetic"
+    upstream.bucket_filter = "bucket"
+    // Only literal loopback ports from the synthetic test harness are accepted.
+    let prefix = "http://127.0.0.1:"
+    if !upstream.endpoint.starts_with(prefix) || stow_blood.upstream_config_error(upstream) != "" { return 2 }
+    let port = upstream.endpoint[prefix.len()..]
+    let number = std.num.parse_u64(port) ?? return 2
+    if number == 0 || number > 65535 || port != "${number}" { return 2 }
+    let route: Vec<str> = ["stow-s3-v1", upstream.endpoint.clone(), "us-east-1", "bucket", "path", "origin"]
+    let digest = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(std.json.encode(route))))
+    if args[2] != digest { return 2 }
+    // One operation at a time. Budget for a full cold GET before dispatch.
+    if http.CLIENT_DEFAULT_MAX_RESPONSE_BYTES > 8_388_608 { return 2 }
+    let catalog = action == "catalog"
+    let capturing = (custom && action == "capture") || (budget.bucket != "bucket" && (action == "keep-map" || action == "keep-legend"))
+    let recovering = action == "recover-read" || action == "recover-send"
+    let syncing = action == "sync" || recovering
+    let protected = custom || syncing || catalog || capturing || action == "readiness"
+    let checking = action == "readiness"
+    if checking && !custom && (args.len() != 6 || source_at(args, 4) == "invalid" || source_at(args, 5) == "invalid") { return 2 }
+    if catalog && (args.len() != 6 || source_at(args, 4) == "invalid" || expected(budget, args[5]).is_err()) { return 2 }
+    if !custom && args.len() == 5 && !lower_hex(args[4], 32) { return 2 }
+    let revision = if args.len() == 5 { args[4].clone() } else { "" }
+    if syncing {
+        if recovering {
+            if args[8] != std.enc.hex_str(std.crypto.sha256("B")) { return 2 }
+        } else if args.len() != 8 { return 2 }
+        if args[4] != "draft" || !lower_hex(args[5], 32) || !lower_hex(args[6], 32) ||
+            !lower_hex(args[7], 32) || args[5] == args[6] { return 2 }
+        result.working.revision = args[5].clone()
+        result.publication.revision = args[6].clone()
+        result.id = args[7].clone()
+        result.destination = digest.clone()
+    }
+    let pending = if checking || syncing || (custom && !capturing && !filling) { Option.None<http.Request> }
+        else if custom { object_get(args[4]) }
+        else if catalog { object_get(args[5]) }
+        else { request(action, revision, args[2]) }
+    if !custom && !checking && !syncing && pending is .None { return 9 }
+    let data = "${args[0]}/data"
+    let cache = "${args[0]}/cache"
+    let fd = directory_lock(data, protected)
+    if fd < 0 { return 3 }
+    defer stow_blood.unlock_dir(fd)
+    let cache_fd = directory_lock(cache, protected)
+    if cache_fd < 0 { return 4 }
+    defer stow_blood.unlock_dir(cache_fd)
+    let private_path = "${args[0]}/kept"
+    let need_private = false
+    for item in items { if item.source == "retained" { need_private = true } }
+    if custom && (need_private || (!checking && !filling)) && !bind_profile(mut budget, args[0], digest) { return 6 }
+    let private_lock = if need_private {
+        let .Ok(lock) = lock_private(private_path) else { return 6 }
+        lock
+    } else { -1i32 }
+    defer stow_blood.unlock_dir(private_lock)
+    let selected = if custom && args.len() >= 5 { args[4].clone() }
+        else if capturing { if action == "keep-map" { "map.bin" } else { "legend.bin" } }
+        else if catalog { args[5].clone() } else { "" }
+    let opened = if protected {
+        provide { CatalogFiles } { open_pair(data, cache, upstream, selected, true, !filling, if custom { 10 } else { 2 }) }
+    } else {
+        open_pair(data, cache, upstream, selected, false, offline, if action == "pressure" { 1 } else { 2 })
+    }
+    let (store, rt) = match move opened { .Ok(pair) => move pair, .Err(code) => return code }
+    // This dedicated pair never creates ordinary propagation intents.
+    if !rt.outbox.is_empty() { return 8 }
+    if action != "changed" && rt.outbox_destination != "" && rt.outbox_destination != digest { return 8 }
+    if protected && rt.outbox_destination != digest { return 8 }
+    if !filling && selected != "" && !observed(rt, selected) { return 8 }
+    if custom && !checking && !filling {
+        for item in budget.entries {
+            let .Err(missing) = store.head_object("bucket", item.key) else { return 5 }
+            if missing.code != "ObjectNotFound" || !observed(rt, item.key) { return 8 }
+        }
+        if !capturing { return report_kept(args, budget, .Err(refusal("NoCache"))) }
+    }
+    if catalog {
+        if args[4] == "retained" { return report_kept(args, budget, .Err(refusal("NoCache"))) }
+    }
+    // Either online fixture may be the first one prepared.
+    if action == "fill-map" || action == "fill-legend" {
+        if store.head_bucket("bucket") is .Err(e) {
+            if e.code != "BucketNotFound" || store.create_bucket("bucket").is_err() { return 6 }
+        }
+    }
+    let state = stow_blood.Store.shared(move store)
+    defer std.sync.Shared.release_mutex<stow_blood.StoreState>(move state)
+    // Two negative controls grant consent while withholding other requirements.
+    rt.allow_live_writes = action == "send" || action == "denied" || action == "changed"
+    let runtime = std.sync.Shared.new_mutex<stow_blood.RunthroughRuntime>(move rt)
+    defer std.sync.Shared.release_mutex<stow_blood.RunthroughRuntime>(move runtime)
+    let config = stow_blood.StowAppConfig.default()
+    config.mode = "run-through"
+    config.trust_loopback_admin = false
+    config.max_request_bytes = 64
+    config.max_bytes = 4096
+    config.max_objects = 4
+    let creds = stow_blood.Credentials { access_key: "reader", secret_key: "app-secret", signing_region: "us-east-1" }
+    if recovering { return recover(args, state, creds, config, runtime, mut result) }
+    if syncing { return if inquire(state, creds, config, runtime, mut result).is_some() { 0 } else { 1 } }
+    if checking {
+        let kept: Option<stow_blood.Store> = if need_private {
+            let .Ok(owner) = open_private(private_path, budget) else { return 6 }
+            .Some(move owner)
+        } else { .None }
+        // All entries share one period of data, cache and (if selected) private ownership.
+        for i in 0..items.len() {
+            let key = items[i].key.clone()
+            let local = state.with_mutex(|mut s: stow_blood.StoreState| -> str {
+                match stow_blood.head_object(s, "bucket", key) {
+                    .Ok(_) => "local_override",
+                    .Err(e) => if e.code == "ObjectNotFound" { "" } else { "unverified" },
+                }
+            })
+            if local != "" { items[i].outcome = local; continue }
+            let known = runtime.with_mutex(|mut r: stow_blood.RunthroughRuntime| -> bool { observed(r, key) })
+            if !known { items[i].outcome = "unobserved"; continue }
+            if items[i].source == "retained" {
+                let .Some(owner) = kept else { return 6 }
+                items[i].outcome = if verified_private(owner, budget, key).is_err() { "unverified" } else { "verified" }
+                continue
+            }
+            let .Some(get) = object_get(key) else { return 9 }
+            let reply = stow_blood.handle_stow_http(state, creds, config, runtime, mut get)
+            items[i].outcome = if reply.status != 200 { "http_${reply.status}" }
+                else if verified_cache(budget, key, get, reply).is_err() { "unverified" }
+                else { "verified" }
+        }
+        if items.is_empty() { return 2 }
+        for item in items { if item.outcome != "verified" { return 1 } }
+        return 0
+    }
+    let .Some(req) = move pending else { return 9 }
+    let resp = if capturing {
+        provide { CatalogFiles } { stow_blood.handle_stow_http(state, creds, config, runtime, mut req) }
+    } else { stow_blood.handle_stow_http(state, creds, config, runtime, mut req) }
+    if filling { return if verified_cache(budget, args[4], req, resp).is_ok() { 0 } else { 1 } }
+    if capturing || catalog || action == "keep-map" || action == "keep-legend" {
+        let key = if catalog { args[5].clone() } else if custom { args[4].clone() }
+            else if action == "keep-map" { "map.bin" } else { "legend.bin" }
+        return report_kept(args, budget, verified_cache(budget, key, req, resp))
+    }
+    let rev = ""
+    let header = "x-stow-revision: "
+    for h in resp.headers.lines() {
+        if h.starts_with(header) { rev = h[header.len()..].trim().clone() }
+    }
+    let text = match resp.body {
+        .Bytes(bytes) => {
+            if bytes.len() > 4096 { return 12 }
+            std.text.from_utf8(bytes) ?? return 10
+        },
+        .Text(value) => {
+            if value.len() > 4096 { return 12 }
+            value.clone()
+        },
+        .Empty => "",
+        _ => return 11,
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str("${resp.status}|${rev}|${text}\n")) ?? return 13
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let raw = std.os.args()
+        if !raw.is_empty() && raw[0] == "--collection" {
+            if raw.len() < 6 || raw.len() > 8 { return 2 }
+            let .Some(profile) = collection(raw[1]) else { return 2 }
+            let args = raw.slice(2, raw.len())
+            let fixture = false
+            if !collection_args(args, profile, fixture) { return 2 }
+            if args[3] == "fixture-fill" {
+                let items: Vec<Item> = []
+                let result = blank()
+                provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), std.tasks.PoolTasks } {
+                    let .Ok(item) = expected(profile, args[4]) else { return 2 }
+                    provide { FixtureLimit(item.size) } {
+                        return run(args, profile, false, mut items, mut result)
+                    }
+                }
+            }
+            return collection_main(args, profile)
+        }
+        let .Some(budget) = budget_for(raw) else { return 2 }
+        let args = if budget.bucket == "bucket" { move raw } else { raw.slice(3, raw.len()) }
+        let checking = args.len() >= 4 && args[3] == "readiness"
+        let items: Vec<Item> = []
+        let result = blank()
+        if args.len() >= 4 && (args[3] == "recover-read" || args[3] == "recover-send") {
+            if budget.bucket != "bucket" || !recovery_args(args) { return 2 }
+            if args[3] == "recover-read" {
+                provide { CatalogFiles, http.Client.Stub(http.ClientStubConfig.empty()) } {
+                    return run(args, budget, true, mut items, mut result)
+                }
+            }
+            provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), std.tasks.PoolTasks } {
+                return run(args, budget, true, mut items, mut result)
+            }
+        }
+        if args.len() >= 4 && args[3] == "sync" {
+            if budget.bucket != "bucket" { return sync_line(result, 2) }
+            provide { CatalogFiles, http.Client.Stub(http.ClientStubConfig.empty()) } {
+                let code = run(args, budget, true, mut items, mut result)
+                if http.ClientStubCtrl.request_count() != 0 { return sync_line(blank(), 9) }
+                return sync_line(result, code)
+            }
+        }
+        if !checking && args.len() >= 2 && (args[1] == "init" || args[1] == "inspect" || args[1] == "read" ||
+            args[1] == "resolve" || args[1] == "release") {
+            if args.len() != 2 && args.len() != 4 { return 2 }
+            return report_kept(args, budget, .Err(refusal("NoCache")))
+        }
+        if args.len() < 4 { return 2 }
+        let action = args[3]
+        if checking {
+            for key in ["map.bin", "legend.bin"] {
+                let source = source_at(args, 4 + items.len())
+                items.push(Item { key: key.clone(), source, outcome: "unchecked" })
+            }
+            provide { CatalogFiles, http.Client.Stub(http.ClientStubConfig.empty()) } {
+                let code = run(args, budget, true, mut items, mut result)
+                if http.ClientStubCtrl.request_count() != 0 { return report(move items, 9) }
+                return report(move items, code)
+            }
+        }
+        if args.len() > 6 || (args.len() == 6 && action != "catalog") { return 2 }
+        if action == "status" { return 2 }
+        let keeping = action == "keep-map" || action == "keep-legend"
+        if keeping && args.len() != 5 { return 2 }
+        if action == "catalog" || (action == "publication" && budget.bucket == "bucket") {
+            provide { CatalogFiles, http.Client.Stub(http.ClientStubConfig.empty()) } { return run(args, budget, true, mut items, mut result) }
+        }
+        if budget.bucket != "bucket" && !keeping { return 2 }
+        if keeping {
+            provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+                let code = run(args, budget, true, mut items, mut result)
+                if http.ClientStubCtrl.request_count() != 0 { return 9 }
+                return code
+            }
+        }
+        if action == "pressure" || action == "too-large" || action.starts_with("read-") || action.starts_with("save-") || action == "working" || action == "current" {
+            provide { http.Client.Stub(http.ClientStubConfig.empty()) } { run(args, budget, true, mut items, mut result) }
+        } else {
+            provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), std.tasks.PoolTasks } { run(args, budget, false, mut items, mut result) }
+        }
+    }
+}
+
+// Store open can otherwise bind a legacy snapshot or finish interrupted
+// publication. Permit reads and existing lock files only on this path.
+priv layer CatalogFiles: std.sys.Fs needs { std.sys.Fs } {
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        if !(std.sys.Fs.lstat(path)?.kind is .Dir) { fail std.sys.io(.Denied, "existing directory required") }
+    }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if how is .ReadWriteCreateNoFollow || how is .ReadWriteCreate {
+            if !path.ends_with(".lock") || !(std.sys.Fs.lstat(path)?.kind is .File) {
+                fail std.sys.io(.Denied, "existing lock required")
+            }
+        } else if !(how is .Read || how is .ReadNonBlockNoFollow) {
+            fail std.sys.io(.Denied, "catalog read")
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    fn open_mode_os(_path: std.path.OsPath, _how: std.sys.OpenHow, _mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, "catalog read")
+    }
+    fn rename_os(_from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, "catalog read")
+    }
+    fn link_os(_from: std.path.OsPath, _to: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, "catalog read")
+    }
+    fn remove(_path: str) fails { std.sys.IoError } { fail std.sys.io(.Denied, "catalog read") }
+    ..
+}

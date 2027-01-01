@@ -13,14 +13,76 @@ export interface ResumeWorkspaceOptions {
   readonly registryDir?: string;
 }
 
-export interface WorkspaceCheckpointOptions {
+export interface WorkspaceCheckpointOptions extends WorkspaceArchiveOptions {
   readonly id: string;
-  readonly registryDir?: string;
-  readonly team?: string;
   readonly parent?: string;
-  readonly maxBytes?: number;
-  readonly maxFiles?: number;
-  readonly includeSensitive?: boolean;
+  readonly portable?: boolean;
+  /** Pair with a positive native duration. Reuse only for the same selection. */
+  readonly requestKey?: string;
+  readonly timeout?: string;
+  /** Lookup only. A missing receipt returns result.outcome === "not_found". */
+  readonly resolve?: boolean;
+  readonly preview?: boolean;
+  readonly exclude?: readonly string[];
+}
+
+interface CheckpointCounts extends WorkspaceJSON {
+  readonly files: number;
+  readonly bytes: number;
+  readonly objects?: number;
+}
+
+export interface WorkspaceCheckpoint extends CheckpointCounts {
+  readonly version: 1 | 2;
+  readonly checkpoint_id: string;
+  readonly workspace_id: string;
+  readonly created: string;
+  readonly parent_checkpoint_id?: string;
+  readonly excluded_sensitive_paths?: readonly string[];
+}
+
+export interface WorkspaceCheckpointRequest extends WorkspaceJSON {
+  readonly version: 1;
+  readonly result: {
+    readonly outcome: "committed" | "not_found";
+    readonly replayed: boolean;
+    readonly checkpoint: CheckpointCounts & {
+      readonly version?: 1 | 2;
+      readonly id: string;
+      readonly workspace_id: string;
+      readonly parent_id: string;
+      readonly created: string;
+      readonly excluded: readonly string[] | null;
+    };
+  };
+}
+
+export interface WorkspaceCheckpointPreview extends WorkspaceJSON {
+  readonly preview: true;
+  readonly version: 1 | 2;
+  readonly profile: "files" | "portable";
+  readonly truncated: boolean;
+  readonly bytes: number;
+  readonly max_files: number;
+  readonly max_bytes: number;
+  readonly include_sensitive: boolean;
+  readonly workspace_max_checkpoints: number;
+  readonly workspace_max_checkpoint_bytes: number;
+  readonly registry_max_checkpoints: number;
+  readonly registry_max_checkpoint_bytes: number;
+  readonly file_count: number;
+  readonly files: readonly { path: string; size: number }[];
+  readonly payload_count: number;
+  readonly object_count: number;
+  readonly objects: readonly { bucket: string; key: string; size: number; metadata_count: number }[];
+  readonly bucket_count: number;
+  readonly buckets: readonly string[];
+  readonly primary_bucket?: string;
+  readonly working_directory?: string;
+  readonly excluded_count: number;
+  readonly excluded: readonly string[];
+  readonly exclude: readonly string[];
+  readonly omissions: readonly string[];
 }
 
 export interface WorkspaceArchiveOptions {
@@ -215,15 +277,84 @@ export function applyWorkspaceDelta(options: WorkspaceApplyOptions): Promise<Wor
   return runWorkspaceCommand(args);
 }
 
-export function checkpointWorkspace(options: WorkspaceCheckpointOptions): Promise<WorkspaceJSON> {
+// Node replaces lone UTF-16 surrogates in argv, which could alias a different request or path.
+function validArgument(value: string): boolean {
+  return !value.includes("\0") && Buffer.from(value).toString() === value;
+}
+
+function appendSelection(args: string[], paths: readonly string[] = []): void {
+  if (!Array.isArray(paths) || paths.length > 64) throw new TypeError("expected up to 64 exclusions");
+  const seen = new Set<string>();
+  let bytes = 0;
+  for (const path of paths) {
+    if (typeof path !== "string" || !path || !validArgument(path) || seen.has(path)) {
+      throw new TypeError("expected distinct nonempty exclusion paths");
+    }
+    const size = Buffer.byteLength(path);
+    bytes += size;
+    if (size > 1024 || bytes > 8192) throw new RangeError("checkpoint exclusions exceed byte limits");
+    seen.add(path);
+    args.push("--exclude", path);
+  }
+}
+
+function appendRequest(args: string[], { requestKey, timeout, resolve, preview }: Pick<WorkspaceCheckpointOptions, "requestKey" | "timeout" | "resolve" | "preview">): void {
+  if (requestKey === undefined) {
+    if (resolve || timeout !== undefined) throw new TypeError("resolve and timeout require a requestKey");
+    return;
+  }
+  if (preview) throw new TypeError("preview cannot use a requestKey");
+  if (typeof requestKey !== "string" || !requestKey || requestKey.trim() !== requestKey ||
+      !validArgument(requestKey) || Buffer.byteLength(requestKey) > 256) {
+    throw new TypeError("invalid checkpoint requestKey");
+  }
+  // Native validation owns duration syntax, precision and overflow.
+  const duration = typeof timeout === "string" ? timeout.trim() : "";
+  if (!duration || duration.startsWith("-") || !validArgument(duration)) {
+    throw new TypeError("expected a CLI timeout string");
+  }
+  args.push(`--request-key=${requestKey}`, "--timeout", duration);
+  appendBooleanFlag(args, "--resolve", resolve);
+}
+
+// Node includes argv in execFile errors. Preserve status and diagnostics without
+// exposing the request key through message, stack, cmd or spawnargs.
+function redactRequest(error: unknown, key: string): void {
+  if (!(error instanceof Error)) return;
+  const redact = (text: string) => text.replaceAll(`--request-key=${key}`, "--request-key=[redacted]");
+  for (const field of ["message", "stack", "cmd", "spawnargs"]) {
+    const value: unknown = Reflect.get(error, field);
+    if (typeof value === "string") Reflect.set(error, field, redact(value));
+    if (Array.isArray(value)) Reflect.set(error, field, value.map(redact));
+  }
+}
+
+export function checkpointWorkspace(options: WorkspaceCheckpointOptions & { preview: true }): Promise<WorkspaceCheckpointPreview>;
+export function checkpointWorkspace(options: WorkspaceCheckpointOptions & { requestKey: string }): Promise<WorkspaceCheckpointRequest>;
+export function checkpointWorkspace(options: WorkspaceCheckpointOptions & { preview?: false; requestKey?: undefined }): Promise<WorkspaceCheckpoint>;
+export function checkpointWorkspace(options: WorkspaceCheckpointOptions): Promise<WorkspaceCheckpoint | WorkspaceCheckpointRequest | WorkspaceCheckpointPreview>;
+export async function checkpointWorkspace(options: WorkspaceCheckpointOptions): Promise<WorkspaceJSON> {
+  const { requestKey, timeout, resolve, preview, portable, includeSensitive } = options;
   const args = ["checkpoint", "--id", options.id];
+  for (const flag of [portable, resolve, preview, includeSensitive]) {
+    if (flag !== undefined && typeof flag !== "boolean") throw new TypeError("expected a boolean checkpoint flag");
+  }
   appendFlag(args, "--registry-dir", options.registryDir);
   appendFlag(args, "--team", options.team);
   appendFlag(args, "--parent", options.parent);
   appendFlag(args, "--max-bytes", options.maxBytes);
   appendFlag(args, "--max-files", options.maxFiles);
-  appendBooleanFlag(args, "--include-sensitive", options.includeSensitive);
-  return runWorkspaceCommand(args);
+  appendBooleanFlag(args, "--include-sensitive", includeSensitive);
+  appendBooleanFlag(args, "--portable", portable);
+  appendBooleanFlag(args, "--preview", preview);
+  appendSelection(args, options.exclude);
+  appendRequest(args, { requestKey, timeout, resolve, preview });
+  try {
+    return await runWorkspaceCommand(args);
+  } catch (error) {
+    if (requestKey !== undefined) redactRequest(error, requestKey);
+    throw error;
+  }
 }
 
 export function diffWorkspaces(

@@ -49,6 +49,8 @@ export interface CorpusExpectation {
 export interface CorpusCase {
  continuationToken?: string;
  method?: string;
+  tagging?: string;
+  responseContentType?: string;
  virtualHost?: boolean;
  signingOffsetSeconds?: number;
   multipartFailure?: string;

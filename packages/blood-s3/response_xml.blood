@@ -1,0 +1,306 @@
+/// S3 XML result builders independent of any storage engine.
+namespace s3;
+
+priv struct ObjectSummary {
+    pub key: str,
+    pub etag: str,
+    pub size: u64,
+    pub last_modified: str = "",
+}
+
+priv struct ListPage {
+    pub objects: Vec<ObjectSummary> = [],
+    pub common_prefixes: Vec<str> = [],
+    pub is_truncated: bool = false,
+    pub continuation_token: str = "",
+    pub next_continuation_token: str = "",
+    pub key_count: u64 = 0,
+}
+
+priv struct PartSummary {
+    pub part_number: u64,
+    pub last_modified: str,
+    pub etag: str,
+    pub size: u64,
+}
+
+priv struct ListPartsPage {
+    pub parts: Vec<PartSummary> = [],
+    pub part_number_marker: u64 = 0,
+    pub next_part_number_marker: u64 = 0,
+    pub max_parts: u64 = 1000,
+    pub is_truncated: bool = false,
+}
+
+priv struct UploadSummary {
+    pub key: str,
+    pub upload_id: str,
+    pub initiated: str,
+}
+
+priv struct ListUploadsPage {
+    pub uploads: Vec<UploadSummary> = [],
+    pub common_prefixes: Vec<str> = [],
+    pub prefix: str = "",
+    pub delimiter: str = "",
+    pub key_marker: str = "",
+    pub upload_id_marker: str = "",
+    pub next_key_marker: str = "",
+    pub next_upload_id_marker: str = "",
+    pub max_uploads: u64 = 0,
+    pub is_truncated: bool = false,
+}
+
+priv fn json_bool(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+priv fn list_display(value: str, encode_url: bool) -> str {
+    if encode_url {
+        return uri_encode(value, false)
+    }
+    value.clone()
+}
+
+priv fn print_object_xml(meta: ObjectSummary, encode_url: bool) -> str {
+    let out: str = "<Key>"
+    out.push(xml_escape(list_display(meta.key, encode_url)))
+    out.push("</Key>")
+    if meta.last_modified != "" {
+        out.push("<LastModified>")
+        out.push(xml_escape(meta.last_modified))
+        out.push("</LastModified>")
+    }
+    out.push("<ETag>")
+    out.push(xml_escape(meta.etag))
+    out.push("</ETag><Size>")
+    out.push("${meta.size}")
+    out.push("</Size><StorageClass>STANDARD</StorageClass>")
+    out
+}
+
+priv fn list_buckets_xml(owner_id: str, owner_display: str, buckets: Vec<(str, str)>) -> str {
+    let out: str = XML_DECL
+    out.push("\n<ListAllMyBucketsResult xmlns=\"${S3_XMLNS}\"><Owner><ID>")
+    out.push(xml_escape(owner_id))
+    out.push("</ID><DisplayName>")
+    out.push(xml_escape(owner_display))
+    out.push("</DisplayName></Owner><Buckets>")
+    for i in 0..buckets.len() {
+        out.push("<Bucket><Name>")
+        out.push(xml_escape(buckets[i].0))
+        out.push("</Name><CreationDate>")
+        out.push(buckets[i].1)
+        out.push("</CreationDate></Bucket>")
+    }
+    out.push("</Buckets></ListAllMyBucketsResult>")
+    out
+}
+
+priv fn list_objects_xml(bucket: str, result: ListPage, prefix: str, delimiter: str, max_keys: u64, v2: bool, marker: str, encode_url: bool) -> str {
+    let out: str = XML_DECL
+    out.push("\n<ListBucketResult xmlns=\"${S3_XMLNS}\"><Name>")
+    out.push(xml_escape(bucket))
+    out.push("</Name><Prefix>")
+    out.push(xml_escape(list_display(prefix, encode_url)))
+    if v2 {
+        out.push("</Prefix><KeyCount>")
+        out.push("${result.key_count}")
+        out.push("</KeyCount>")
+    } else {
+        out.push("</Prefix><Marker>")
+        out.push(xml_escape(list_display(marker, encode_url)))
+        out.push("</Marker>")
+    }
+    if delimiter != "" {
+        out.push("<Delimiter>")
+        out.push(xml_escape(list_display(delimiter, encode_url)))
+        out.push("</Delimiter>")
+    }
+    out.push("<MaxKeys>")
+    out.push("${max_keys}")
+    out.push("</MaxKeys><IsTruncated>")
+    out.push(json_bool(result.is_truncated))
+    out.push("</IsTruncated>")
+    if v2 {
+        // V2 clients echo tokens verbatim, even when displayed keys are URL-encoded.
+        if result.continuation_token != "" {
+            out.push("<ContinuationToken>")
+            out.push(xml_escape(result.continuation_token))
+            out.push("</ContinuationToken>")
+        }
+        if result.next_continuation_token != "" {
+            out.push("<NextContinuationToken>")
+            out.push(xml_escape(result.next_continuation_token))
+            out.push("</NextContinuationToken>")
+        }
+    } else if result.is_truncated && delimiter != "" && result.next_continuation_token != "" {
+        out.push("<NextMarker>")
+        out.push(xml_escape(list_display(result.next_continuation_token, encode_url)))
+        out.push("</NextMarker>")
+    }
+    if encode_url {
+        out.push("<EncodingType>url</EncodingType>")
+    }
+    for i in 0..result.objects.len() {
+        out.push("<Contents>")
+        out.push(print_object_xml(result.objects[i], encode_url))
+        out.push("</Contents>")
+    }
+    for i in 0..result.common_prefixes.len() {
+        out.push("<CommonPrefixes><Prefix>")
+        out.push(xml_escape(list_display(result.common_prefixes[i], encode_url)))
+        out.push("</Prefix></CommonPrefixes>")
+    }
+    out.push("</ListBucketResult>")
+    out
+}
+
+priv fn copy_result_xml(etag: str, last_modified: str) -> str {
+    let out: str = XML_DECL
+    out.push("\n<CopyObjectResult xmlns=\"${S3_XMLNS}\"><LastModified>")
+    out.push(xml_escape(last_modified))
+    out.push("</LastModified><ETag>")
+    out.push(xml_escape(etag))
+    out.push("</ETag></CopyObjectResult>")
+    out
+}
+
+priv fn initiate_multipart_xml(bucket: str, key: str, upload_id: str) -> str {
+    let out: str = XML_DECL
+    out.push("\n<InitiateMultipartUploadResult xmlns=\"${S3_XMLNS}\"><Bucket>")
+    out.push(xml_escape(bucket))
+    out.push("</Bucket><Key>")
+    out.push(xml_escape(key))
+    out.push("</Key><UploadId>")
+    out.push(xml_escape(upload_id))
+    out.push("</UploadId></InitiateMultipartUploadResult>")
+    out
+}
+
+priv struct MultipartCompleteDocument {
+    bucket: str,
+    key: str,
+    etag: str,
+    checksum_algorithm: str = "",
+    checksum_value: str = "",
+}
+
+priv fn complete_multipart_xml(doc: MultipartCompleteDocument) -> str {
+    let out: str = XML_DECL
+    out.push("\n<CompleteMultipartUploadResult xmlns=\"${S3_XMLNS}\"><Location>/")
+    out.push(xml_escape(doc.bucket))
+    out.push("/")
+    out.push(xml_escape(doc.key))
+    out.push("</Location><Bucket>")
+    out.push(xml_escape(doc.bucket))
+    out.push("</Bucket><Key>")
+    out.push(xml_escape(doc.key))
+    out.push("</Key><ETag>")
+    out.push(xml_escape(doc.etag))
+    out.push("</ETag>")
+    if doc.checksum_algorithm != "" {
+        let alg = normalize_algorithm(doc.checksum_algorithm)
+        if alg == "CRC32" {
+            out.push("<ChecksumCRC32>${xml_escape(doc.checksum_value)}</ChecksumCRC32>")
+        } else if alg == "CRC32C" {
+            out.push("<ChecksumCRC32C>${xml_escape(doc.checksum_value)}</ChecksumCRC32C>")
+        } else if alg == "CRC64NVME" {
+            out.push("<ChecksumCRC64NVME>${xml_escape(doc.checksum_value)}</ChecksumCRC64NVME>")
+        } else if alg == "SHA1" {
+            out.push("<ChecksumSHA1>${xml_escape(doc.checksum_value)}</ChecksumSHA1>")
+        } else if alg == "SHA256" {
+            out.push("<ChecksumSHA256>${xml_escape(doc.checksum_value)}</ChecksumSHA256>")
+        }
+        out.push("<ChecksumType>FULL_OBJECT</ChecksumType>")
+    }
+    out.push("</CompleteMultipartUploadResult>")
+    out
+}
+
+priv fn list_parts_xml(bucket: str, key: str, upload_id: str, page: ListPartsPage) -> str {
+    let out: str = XML_DECL
+    out.push("\n<ListPartsResult xmlns=\"${S3_XMLNS}\"><Bucket>")
+    out.push(xml_escape(bucket))
+    out.push("</Bucket><Key>")
+    out.push(xml_escape(key))
+    out.push("</Key><UploadId>")
+    out.push(xml_escape(upload_id))
+    out.push("</UploadId><PartNumberMarker>")
+    out.push("${page.part_number_marker}")
+    out.push("</PartNumberMarker><NextPartNumberMarker>")
+    out.push("${page.next_part_number_marker}")
+    out.push("</NextPartNumberMarker><MaxParts>")
+    out.push("${page.max_parts}")
+    out.push("</MaxParts><IsTruncated>")
+    out.push(json_bool(page.is_truncated))
+    out.push("</IsTruncated>")
+    for i in 0..page.parts.len() {
+        out.push("<Part><PartNumber>")
+        out.push("${page.parts[i].part_number}")
+        out.push("</PartNumber><LastModified>")
+        out.push(xml_escape(page.parts[i].last_modified))
+        out.push("</LastModified><ETag>")
+        out.push(xml_escape(page.parts[i].etag))
+        out.push("</ETag><Size>")
+        out.push("${page.parts[i].size}")
+        out.push("</Size></Part>")
+    }
+    out.push("</ListPartsResult>")
+    out
+}
+
+priv fn list_uploads_xml(bucket: str, result: ListUploadsPage) -> str {
+    let out: str = XML_DECL
+    out.push("\n<ListMultipartUploadsResult xmlns=\"${S3_XMLNS}\">")
+    out.push("<Bucket>${xml_escape(bucket)}</Bucket>")
+    out.push("<KeyMarker>${xml_escape(result.key_marker)}</KeyMarker>")
+    out.push("<UploadIdMarker>${xml_escape(result.upload_id_marker)}</UploadIdMarker>")
+    out.push("<NextKeyMarker>${xml_escape(result.next_key_marker)}</NextKeyMarker>")
+    out.push("<NextUploadIdMarker>${xml_escape(result.next_upload_id_marker)}</NextUploadIdMarker>")
+    out.push("<Prefix>${xml_escape(result.prefix)}</Prefix>")
+    out.push("<Delimiter>${xml_escape(result.delimiter)}</Delimiter>")
+    out.push("<MaxUploads>${result.max_uploads}</MaxUploads>")
+    out.push("<IsTruncated>${json_bool(result.is_truncated)}</IsTruncated>")
+    for upload in result.uploads {
+        out.push("<Upload><Key>${xml_escape(upload.key)}</Key>")
+        out.push("<UploadId>${xml_escape(upload.upload_id)}</UploadId>")
+        out.push("<Initiated>${xml_escape(upload.initiated)}</Initiated></Upload>")
+    }
+    for prefix in result.common_prefixes {
+        out.push("<CommonPrefixes><Prefix>${xml_escape(prefix)}</Prefix></CommonPrefixes>")
+    }
+    out.push("</ListMultipartUploadsResult>")
+    out
+}
+
+priv fn delete_result_xml(deleted: Vec<str>) -> str {
+    let out: str = XML_DECL
+    out.push("\n<DeleteResult xmlns=\"${S3_XMLNS}\">")
+    for i in 0..deleted.len() {
+        out.push("<Deleted><Key>")
+        out.push(xml_escape(deleted[i]))
+        out.push("</Key></Deleted>")
+    }
+    out.push("</DeleteResult>")
+    out
+}
+
+priv fn bucket_location_response() -> http.Response {
+    let body: str = XML_DECL
+    body.push("\n<LocationConstraint xmlns=\"${S3_XMLNS}\"></LocationConstraint>")
+    http.Response.text(200u16, body).with_content_type("application/xml")
+}
+
+priv fn part_response(etag: str, alg: str, value: str) -> http.Response {
+    let resp = http.Response.empty(200u16).with_header("ETag", etag)
+    if alg != "" && value != "" {
+        return resp.with_header("x-amz-checksum-${std.text.lower(alg)}", value)
+    }
+    resp
+}
+
+priv fn delete_response(keys: Vec<str>, quiet: bool) -> http.Response {
+    let xml = if quiet { delete_result_xml([]) } else { delete_result_xml(keys) }
+    http.Response.text(200, move xml).with_content_type("application/xml")
+}

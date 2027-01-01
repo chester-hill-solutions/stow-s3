@@ -8,7 +8,39 @@ const packageRoot = join(root, "packages/stow-s3");
 const outputRoot = join(packageRoot, "dist");
 
 const wasmName = "stow-runtime.wasm";
-const wasmExports = ["memory", "blood_alloc", "blood_free", "stow_open", "stow_open_host", "stow_dispatch"];
+
+// The current host ABI exported by blood/wasm/package.blood. The older list stopped
+// at stow_dispatch while the runtime moved to stow_dispatch_v1 and added the v1
+// condition, version and writer-version exports.
+export const WASM_EXPORTS = [
+  "memory",
+  "blood_alloc",
+  "blood_free",
+  "stow_open",
+  "stow_open_host",
+  "stow_dispatch",
+  "stow_dispatch_v1",
+  "stow_check_conditions_v1",
+  "stow_close_consumed_version",
+  "stow_host_writer_version",
+];
+
+// The export decision is a pure function of the module's export names so a test can
+// exercise a missing export without building a compiler artifact.
+export function missingWasmExports(exported) {
+  const present = exported instanceof Set ? exported : new Set(exported);
+  return WASM_EXPORTS.filter((name) => !present.has(name));
+}
+
+export function wasmExportProblems(exported) {
+  return missingWasmExports(exported).map((name) => `${wasmName} is missing required export ${name}`);
+}
+
+export function wasmProblems(bytes) {
+  if (!WebAssembly.validate(bytes)) return [`${wasmName} is not valid WebAssembly`];
+  const exported = WebAssembly.Module.exports(new WebAssembly.Module(bytes)).map((entry) => entry.name);
+  return wasmExportProblems(exported);
+}
 
 function digestTree(directory) {
   const hash = createHash("sha256");
@@ -30,27 +62,30 @@ function digestTree(directory) {
 // byte-for-byte comparison for generated TypeScript/JavaScript and validate the
 // WASM artifact structurally instead; the WASM tests exercise a fresh build.
 function validWasm(path) {
-  const bytes = readFileSync(path);
-  if (!WebAssembly.validate(bytes)) return false;
-  const exported = new Set(WebAssembly.Module.exports(new WebAssembly.Module(bytes)).map((entry) => entry.name));
-  return wasmExports.every((name) => exported.has(name));
+  return wasmProblems(readFileSync(path)).length === 0;
 }
 
-// The first digest has to be taken before anything regenerates dist, or it is a
-// digest of a fresh build and the comparison below becomes a build against
-// itself — which passes for a committed artifact that no source produces.
-const committed = digestTree(outputRoot);
-const committedWasmValid = validWasm(join(outputRoot, wasmName));
-execFileSync("npm", ["run", "build"], { cwd: packageRoot, stdio: "inherit" });
-const rebuilt = digestTree(outputRoot);
-const freshWasmValid = validWasm(join(outputRoot, wasmName));
-if (committed !== rebuilt) {
-  throw new Error(
-    "the committed generated output does not match a fresh build of this tree; " +
-      "regenerate it and commit the result, or find out what changed",
-  );
+function main() {
+  // The first digest has to be taken before anything regenerates dist, or it is a
+  // digest of a fresh build and the comparison below becomes a build against
+  // itself — which passes for a committed artifact that no source produces.
+  const committed = digestTree(outputRoot);
+  const committedWasmValid = validWasm(join(outputRoot, wasmName));
+  execFileSync("npm", ["run", "build"], { cwd: packageRoot, stdio: "inherit" });
+  const rebuilt = digestTree(outputRoot);
+  const freshWasmValid = validWasm(join(outputRoot, wasmName));
+  if (committed !== rebuilt) {
+    throw new Error(
+      "the committed generated output does not match a fresh build of this tree; " +
+        "regenerate it and commit the result, or find out what changed",
+    );
+  }
+  if (!committedWasmValid || !freshWasmValid) {
+    throw new Error("the packaged stow-runtime.wasm is missing, invalid, or missing required exports");
+  }
+  console.log("Generated package output matches a fresh build of this tree");
 }
-if (!committedWasmValid || !freshWasmValid) {
-  throw new Error("the packaged stow-runtime.wasm is missing, invalid, or missing required exports");
+
+if (process.argv[1] && import.meta.url.endsWith(process.argv[1].split("/").pop())) {
+  main();
 }
-console.log("Generated package output matches a fresh build of this tree");

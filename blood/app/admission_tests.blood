@@ -161,7 +161,7 @@ test "serve announcements select the actual IPv4 address and bound port" {
             let options = parse_serve_options(["serve", "--host", pair.0.clone(), "--port=0", "--memory"])?
             let .Some(addr) = parse_ipv4_bits(options.host) else { assert false; return }
             let host = std.sys.Ipv4Addr.from_bits(addr).text()
-            assert announce_ready(options, host, 42123, "https")
+            assert announce_ready(options, host, 42123, "https", startup_banner(options))
             let text = std.sys.Stdio.Capture.stdout_text()?
             assert text.contains("STOW_READY endpoint=https://${pair.1}:42123 ")
             assert text.contains("stow listening on https://${host}:42123 ")
@@ -228,4 +228,50 @@ test "port discovery must succeed before advertising a listener" {
             assert probe.with_mutex(|mut state: PortProbe| -> bool { state.lookups == 2 && state.closes == 2 })
         }
     }
+}
+
+test "signed part validation binds the ETag to the accepted replacement" {
+    provide { CallerOwnedReplies, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs } {
+        let s = Store.shared(Store.open_filesystem("data")?)
+        assert dispatch_local(s, StowAppConfig.default(), test_request(.CreateBucket, "bucket", "")).status == 200
+        let started = checksum_exchange(s, .Post, [("uploads", "1")], "", [])
+        assert started.status == 200
+        let id = response_text(started).split("<UploadId>")[1].split("</UploadId>")[0].clone()
+        let part: Vec<(str, str)> = [("partNumber", "1"), ("uploadId", id.clone())]
+        let hello = ("content-md5", "XUFAKrxLKna5cZ2REBfFkg==")
+        let empty = ("content-md5", "1B2M2Y8AsgTpgAmY7PhCfg==")
+        assert checksum_exchange(s, .Put, part, "old", []).status == 200
+        let changed = checksum_exchange(s, .Put, part, "hello", [hello.clone(), ("x-amz-checksum-crc32", "NhCmhg==")])
+        assert changed.status == 200 && changed.header("ETag") == .Some(etag_for(b"hello"))
+        let bad = checksum_exchange(s, .Put, part, "", [hello])
+        assert bad.status == 400 && response_text(bad).contains("<Code>BadDigest</Code>")
+        let rejected = checksum_exchange(s, .Put, part, "", [empty.clone(), ("x-amz-checksum-crc32", "NhCmhg==")])
+        assert rejected.status == 400
+        assert response_text(checksum_exchange(s, .Get, [("uploadId", id.clone())], "", [])).contains("5d41402abc4b2a76b9719d911017c592")
+        let replaced = checksum_exchange(s, .Put, part, "", [empty])
+        assert replaced.status == 200 && replaced.header("ETag") == .Some(etag_for(b""))
+        std.sync.Shared.release_mutex(move s)
+        let reopened = Store.open_filesystem("data")?
+        let upload = reopened.get_multipart_upload(id)?
+        assert upload.parts.len() == 1 && upload.parts[0].size == 0 && upload.parts[0].etag == etag_for(b"")
+    }
+}
+
+test "batch deletion rejects version selectors by presence after parsing the entire document" {
+    let plain = "<Object><Key>current</Key></Object>"
+    for selector in ["<VersionId>old</VersionId>", "<VersionId/>", "<VersionId></VersionId>",
+                     "<s:VersionId />", "<VersionId> </VersionId>", "<Size>1</Size><VersionId/>"] {
+        let record = "<s:Object><s:Key>other</s:Key>${selector}</s:Object>"
+        for items in ["$plain$record", "$record$plain"] {
+            let body = "<s:Delete xmlns:s='urn:s3'>$items<Quiet>true</Quiet></s:Delete>"
+            let .Err(reply) = delete_request(std.bytes.of_str(body), "bucket") else { assert false; return }
+            assert reply.status == 400 && response_text(reply).contains("<Code>InvalidArgument</Code>")
+        }
+    }
+    let broken = "<Delete><Object><Key>a</Key><VersionId/></Object><Object></Delete>"
+    let .Err(bad) = delete_request(std.bytes.of_str(broken), "bucket") else { assert false; return }
+    assert response_text(bad).contains("<Code>MalformedXML</Code>")
+    let literal = "<Delete><!-- <VersionId/> --><Object><Key>&lt;VersionId/&gt;</Key></Object></Delete>"
+    let .Ok(doc) = delete_request(std.bytes.of_str(literal), "bucket") else { assert false; return }
+    assert doc.keys.len() == 1 && doc.keys[0] == "<VersionId/>"
 }

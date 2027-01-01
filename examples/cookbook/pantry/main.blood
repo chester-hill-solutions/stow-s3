@@ -1,0 +1,113 @@
+/// Local shopping lists from Crowdsource Cookbook Markdown.
+namespace pantry;
+
+priv const BOOK: str = "recipes"
+
+priv fn error(code: str) -> stow_blood.StoreError {
+    stow_blood.StoreError { code: code.clone(), message: code.clone() }
+}
+
+priv fn ingredients(data: Vec<u8>) -> Result<str, stow_blood.StoreError> {
+    let text = std.text.from_utf8(data) ?? return .Err(error("InvalidRecipe"))
+    let list = ""
+    let collecting = false
+    for line in text.lines() {
+        let item = line.trim()
+        if item.starts_with("#") { collecting = item == "## Ingredients" }
+        if collecting && item.starts_with("- ") {
+            list.push("- [ ] ")
+            list.push(item[2..].trim())
+            list.push("\n")
+        }
+    }
+    if list == "" { return .Err(error("InvalidRecipe")) }
+    .Ok(move list)
+}
+
+priv fn edition(mut book: stow_blood.Store, args: Vec<str>) -> Result<str, stow_blood.StoreError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let key = args[2]
+    let data = std.sys.Fs.read(args[3]) ?? return .Err(error("InputError"))
+    let opts = stow_blood.PutOptions.default()
+    opts.content_type = "text/markdown"
+    opts.request_key = args[5].clone()
+    opts.guard_present = true
+    opts.guard_absent = args[4] == "absent"
+    if !opts.guard_absent { opts.guard_fingerprint = args[4].clone() }
+
+    // Despite its name this is a read: it also checks the original meaning.
+    let prior = book.replay_save_request(BOOK, key, data, opts)?
+    if prior.found {
+        if prior.error_code != "" { return .Err(error(prior.error_code)) }
+        if prior.outcome != "committed" || !prior.has_meta || prior.meta.bucket != BOOK ||
+            prior.meta.key != key || prior.meta.version_id == "" {
+            return .Err(error("unknown"))
+        }
+        return .Ok("committed ${prior.meta.version_id}\n")
+    }
+    if args[1] == "resolve" { return .Err(error("unknown")) }
+    let projection = stow_blood.quota_target(BOOK, key, .Some(data.len()))
+    if book.over_quota(move projection, MAX_BYTES, MAX_RECIPES)? { return .Err(error("QuotaExceeded")) }
+    let _ = ingredients(data)?
+    let saved = book.put_object(BOOK, key, data, opts)?
+    .Ok("committed ${saved.version_id}\n")
+}
+
+priv fn run(args: Vec<str>) -> Result<str, stow_blood.StoreError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let book = stow_blood.Store.open_filesystem(args[0])?
+    let command = args[1]
+    if command == "init" && args.len() == 2 {
+        book.create_bucket(BOOK)?
+        return .Ok("ready\n")
+    }
+    if (command == "save" || command == "resolve") && args.len() == 6 {
+        return edition(mut book, args)
+    }
+    if command == "shop" && args.len() >= 3 {
+        let list = ""
+        for i in 2..args.len() {
+            let entry = book.get_object(BOOK, args[i])?
+            list.push(ingredients(entry.data)?)
+        }
+        return .Ok(move list)
+    }
+    if (command == "status" && args.len() == 3) || (command == "show" && (args.len() == 3 || args.len() == 4)) {
+        let entry = book.get_object(BOOK, args[2])?
+        let guard = stow_blood.object_fingerprint(entry.meta, entry.data)
+        if command == "show" {
+            if args.len() == 4 && args[3] != guard { return .Err(error("SaveConflict")) }
+            return .Ok(std.text.from_utf8(entry.data) ?? return .Err(error("InvalidRecipe")))
+        }
+        return .Ok("${entry.meta.version_id} $guard ${entry.meta.etag}\n")
+    }
+    .Err(error("Usage: DIR init | show KEY [GUARD] | status KEY | shop KEY... | save/resolve KEY FILE BASIS REQUEST"))
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 2 || args[0] == "" {
+            std.sys.Stdio.eprintln("Usage: pantry DIR COMMAND [arguments]")
+            return 2
+        }
+        let planned = meal_command(args[1])
+        if planned {
+            let .Ok(true) = stow_blood.store_entry_exists("${args[0]}/.stow.lock") else {
+                std.sys.Stdio.eprintln("MealUnavailable")
+                return 1
+            }
+        }
+        let fd = stow_blood.lock_dir(args[0])
+        if fd < 0 { std.sys.Stdio.eprintln("LockUnavailable"); return 1 }
+        defer stow_blood.unlock_dir(fd)
+        let result = if planned { meal(args) } else { run(args) }
+        match move result {
+            .Err(e) => { std.sys.Stdio.eprintln(e.code); 1 },
+            .Ok(text) => {
+                std.sys.Stdio.write_out(std.bytes.of_str(text)) ?? return 1
+                0
+            },
+        }
+    }
+}

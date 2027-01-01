@@ -1,0 +1,127 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "head-range-partial",
+      "operation": "signedRequest",
+      "bucket": "contract-edge",
+      "key": "item",
+      "method": "HEAD",
+      "range": "bytes=1-2",
+      "setup": [
+        {
+          "key": "item",
+          "body": "1234567"
+        }
+      ],
+      "expect": {
+        "status": 206,
+        "contentRange": "bytes 1-2/7",
+        "bodyLength": 2
+      }
+    },
+    {
+      "id": "head-range-unsatisfiable",
+      "operation": "signedRequest",
+      "bucket": "contract-edge",
+      "key": "item",
+      "method": "HEAD",
+      "range": "bytes=50-60",
+      "setup": [
+        {
+          "key": "item",
+          "body": "1234567"
+        }
+      ],
+      "expect": {
+        "status": 416,
+        "contentRange": "bytes */7"
+      }
+    },
+    {
+      "id": "list-v1-zero",
+      "operation": "listObjectsV1",
+      "bucket": "contract-edge",
+      "maxKeys": 0,
+      "delimiter": "/",
+      "setup": [
+        {
+          "key": "item",
+          "body": "1234567"
+        },
+        {
+          "key": "dir/child",
+          "body": "x"
+        }
+      ],
+      "expect": {
+        "status": 200,
+        "contents": [],
+        "commonPrefixes": [],
+        "keyCount": 0,
+        "isTruncated": false
+      }
+    },
+    {
+      "id": "list-v2-zero",
+      "operation": "listObjectsV2",
+      "bucket": "contract-edge",
+      "maxKeys": 0,
+      "delimiter": "/",
+      "setup": [
+        {
+          "key": "item",
+          "body": "1234567"
+        },
+        {
+          "key": "dir/child",
+          "body": "x"
+        }
+      ],
+      "expect": {
+        "status": 200,
+        "contents": [],
+        "commonPrefixes": [],
+        "keyCount": 0,
+        "isTruncated": false
+      }
+    },
+    {
+      "id": "tagged-put-refused",
+      "operation": "signedRequest",
+      "bucket": "contract-edge",
+      "method": "PUT",
+      "key": "item",
+      "body": "changed",
+      "tagging": "a=b",
+      "setup": [
+        {
+          "key": "item",
+          "body": "1234567"
+        }
+      ],
+      "expect": {
+        "status": 501,
+        "errorCode": "NotImplemented"
+      }
+    },
+    {
+      "id": "response-override-refused",
+      "operation": "signedRequest",
+      "bucket": "contract-edge",
+      "method": "GET",
+      "key": "item",
+      "responseContentType": "text/plain",
+      "setup": [
+        {
+          "key": "item",
+          "body": "1234567"
+        }
+      ],
+      "expect": {
+        "status": 501,
+        "errorCode": "NotImplemented"
+      }
+    }
+  ]
+}

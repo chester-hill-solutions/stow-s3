@@ -1,0 +1,108 @@
+/// Multipart client operation tests against the S3 HTTP stub fixture.
+namespace s3;
+
+test "multipart create upload complete and abort requests preserve subresource markers" {
+    let initiate = "<InitiateMultipartUploadResult><Bucket>bucket</Bucket><Key>key</Key><UploadId>upload-1</UploadId></InitiateMultipartUploadResult>"
+    let stub = http.ClientStubConfig.empty().with_default_reply(http.StubReply.Ok { status: 200, body: std.bytes.of_str(initiate) })
+    provide { http.Client.Stub(move stub), std.sys.Clock.Fixed } {
+        let create_options = CreateMultipartUploadOptions {
+            content_type: "text/plain", metadata: [MetadataEntry { key: "owner", value: "ada" }],
+            checksum_algorithm: "CRC32", checksum_type: "FULL_OBJECT",
+        }
+        let created = test_client().create_multipart_upload("bucket", "key", create_options)?
+        let create_req = http.ClientStubCtrl.requests()[0]
+        assert create_req.method == .Post && create_req.url == "http://localhost:9000/bucket/key?uploads="
+        assert create_req.headers.get("content-type") == .Some("text/plain")
+        assert create_req.headers.get("x-amz-meta-owner") == .Some("ada")
+        assert create_req.headers.get("x-amz-checksum-algorithm") == .Some("CRC32")
+        assert create_req.headers.get("x-amz-checksum-type") == .Some("FULL_OBJECT")
+        assert created.bucket == "bucket" && created.key == "key" && created.upload_id == "upload-1"
+
+        let part_headers = test_headers([("ETag", "\"part-1\""), ("x-amz-checksum-crc32", "NhCmhg==")])?
+        let part_reply = http.StubReply.Ok { status: 200, headers: part_headers, body: [] }
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.set_default_reply(.Some(move part_reply))
+        let part_options = UploadPartOptions { checksum_algorithm: "crc32", checksum_value: "", content_md5: "" }
+        let part = test_client().upload_part("bucket", "key", "upload-1", 1u64, std.bytes.of_str("hello"), part_options)?
+        let part_req = http.ClientStubCtrl.requests()[0]
+        assert part_req.method == .Put && part_req.url == "http://localhost:9000/bucket/key?partNumber=1&uploadId=upload-1"
+        assert part_req.headers.get("x-amz-checksum-crc32") == .Some("NhCmhg==")
+        assert request_body_bytes(part_req) == std.bytes.of_str("hello")
+        assert part.etag == "\"part-1\"" && part.checksum_algorithm == "CRC32" && part.checksum_value == "NhCmhg=="
+        http.ClientStubCtrl.clear_requests()
+        assert test_client().upload_part("bucket", "key", "upload-1", 0u64, std.bytes.of_str("bad")) is .Err(e) && e.code == "InvalidArgument"
+        assert http.ClientStubCtrl.request_count() == 0u64
+        assert test_client().upload_part("bucket", "key", "", 1u64, std.bytes.of_str("bad")) is .Err(e) && e.code == "InvalidArgument"
+
+        let complete = "<CompleteMultipartUploadResult><Location>/bucket/key</Location><Bucket>bucket</Bucket><Key>key</Key><ETag>&quot;done&quot;</ETag><ChecksumCRC32>NhCmhg==</ChecksumCRC32><ChecksumType>FULL_OBJECT</ChecksumType></CompleteMultipartUploadResult>"
+        let complete_reply = http.StubReply.Ok { status: 200, headers: http.ClientHeaders.new(), body: std.bytes.of_str(complete) }
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.set_default_reply(.Some(move complete_reply))
+        let parts: Vec<CompletedPart> = [
+            CompletedPart { part_number: 1u64, etag: "\"part-1\"", checksum_algorithm: "CRC32", checksum_value: "NhCmhg==" },
+            CompletedPart { part_number: 2u64, etag: "\"part-2\"" },
+        ]
+        let complete_options = CompleteMultipartUploadOptions { checksum_algorithm: "CRC32", checksum_value: "NhCmhg==", checksum_type: "FULL_OBJECT" }
+        let done = test_client().complete_multipart_upload("bucket", "key", "upload-1", parts, complete_options)?
+        let complete_req = http.ClientStubCtrl.requests()[0]
+        assert complete_req.method == .Post && complete_req.url == "http://localhost:9000/bucket/key?uploadId=upload-1"
+        assert complete_req.headers.get("content-type") == .Some("application/xml")
+        assert complete_req.headers.get("x-amz-sdk-checksum-algorithm") == .Some("CRC32")
+        assert complete_req.headers.get("x-amz-checksum-type") == .Some("FULL_OBJECT")
+        let xml = std.text.from_utf8_lossy(request_body_bytes(complete_req))
+        assert xml == "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>&quot;part-1&quot;</ETag><ChecksumCRC32>NhCmhg==</ChecksumCRC32></Part><Part><PartNumber>2</PartNumber><ETag>&quot;part-2&quot;</ETag></Part></CompleteMultipartUpload>"
+        assert done.location == "/bucket/key" && done.etag == "\"done\"" && done.checksum_algorithm == "CRC32" && done.checksum_type == "FULL_OBJECT"
+
+        let abort_reply = http.StubReply.Ok { status: 204, headers: http.ClientHeaders.new(), body: [] }
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.set_default_reply(.Some(move abort_reply))
+        assert test_client().abort_multipart_upload("bucket", "key", "upload-1").is_ok()
+        assert http.ClientStubCtrl.requests()[0].method == .Delete && http.ClientStubCtrl.requests()[0].url == "http://localhost:9000/bucket/key?uploadId=upload-1"
+        assert test_client().abort_multipart_upload("bucket", "key", "") is .Err(e) && e.code == "InvalidArgument"
+    }
+}
+
+test "multipart listing parses parts uploads prefixes and pagination" {
+    let parts_body = "<?xml version=\"1.0\"?><ListPartsResult><Bucket>bucket</Bucket><Key>key</Key><UploadId>upload-1</UploadId><PartNumberMarker>0</PartNumberMarker><NextPartNumberMarker>2</NextPartNumberMarker><MaxParts>2</MaxParts><IsTruncated>true</IsTruncated><Part><PartNumber>1</PartNumber><LastModified>2026-01-01T00:00:00Z</LastModified><ETag>&quot;p1&quot;</ETag><Size>5</Size></Part></ListPartsResult>"
+    let stub = http.ClientStubConfig.empty().with_default_reply(http.StubReply.Ok { status: 200, body: std.bytes.of_str(parts_body) })
+    provide { http.Client.Stub(move stub), std.sys.Clock.Fixed } {
+        let options = ListPartsOptions { part_number_marker: Option<u64>.Some(0u64), max_parts: Option<u64>.Some(2u64) }
+        let page = test_client().list_parts("bucket", "key", "upload-1", options)?
+        let req = http.ClientStubCtrl.requests()[0]
+        assert req.method == .Get && req.url == "http://localhost:9000/bucket/key?max-parts=2&part-number-marker=0&uploadId=upload-1"
+        assert page.bucket == "bucket" && page.key == "key" && page.upload_id == "upload-1"
+        assert page.part_number_marker == 0u64 && page.next_part_number_marker == 2u64 && page.max_parts == 2u64 && page.is_truncated
+        assert page.parts.len() == 1u64 && page.parts[0].part_number == 1u64 && page.parts[0].etag == "\"p1\"" && page.parts[0].size == 5u64
+        assert test_client().list_parts("bucket", "key", "", options) is .Err(e) && e.code == "InvalidArgument"
+
+        let uploads_body = "<ListMultipartUploadsResult><Bucket>bucket</Bucket><KeyMarker>k0</KeyMarker><UploadIdMarker>u0</UploadIdMarker><NextKeyMarker>k1</NextKeyMarker><NextUploadIdMarker>u1</NextUploadIdMarker><Prefix>p/</Prefix><Delimiter>/</Delimiter><MaxUploads>3</MaxUploads><IsTruncated>true</IsTruncated><Upload><Key>p/key</Key><UploadId>upload-2</UploadId><Initiated>2026-01-01T00:00:00Z</Initiated></Upload><CommonPrefixes><Prefix>p/dir/</Prefix></CommonPrefixes></ListMultipartUploadsResult>"
+        let uploads_reply = http.StubReply.Ok { status: 200, headers: http.ClientHeaders.new(), body: std.bytes.of_str(uploads_body) }
+        http.ClientStubCtrl.clear_requests()
+        http.ClientStubCtrl.set_default_reply(.Some(move uploads_reply))
+        let upload_options = ListMultipartUploadsOptions {
+            prefix: "p/", delimiter: "/", key_marker: "k0", upload_id_marker: "u0",
+            max_uploads: Option<u64>.Some(3u64),
+        }
+        let uploads = test_client().list_multipart_uploads("bucket", upload_options)?
+        let upload_req = http.ClientStubCtrl.requests()[0]
+        assert upload_req.method == .Get
+        assert upload_req.url.contains("?delimiter=%2F&key-marker=k0&max-uploads=3&prefix=p%2F&upload-id-marker=u0&uploads=")
+        assert uploads.bucket == "bucket" && uploads.prefix == "p/" && uploads.max_uploads == 3u64 && uploads.is_truncated
+        assert uploads.uploads.len() == 1u64 && uploads.uploads[0].upload_id == "upload-2"
+        assert uploads.common_prefixes[0] == "p/dir/"
+    }
+}
+
+test "multipart error responses and validation surface typed S3 errors" {
+    let xml = "<Error><Code>NoSuchUpload</Code><Message>multipart upload not found</Message><Resource>/bucket/key</Resource></Error>"
+    let stub = http.ClientStubConfig.empty().with_default_reply(http.StubReply.Ok { status: 404, headers: http.ClientHeaders.new(), body: std.bytes.of_str(xml) })
+    provide { http.Client.Stub(move stub), std.sys.Clock.Fixed } {
+        let failed = test_client().upload_part("bucket", "key", "missing", 1u64, std.bytes.of_str("body"))
+        let .Err(error) = failed else { assert false; return }
+        assert error.status == 404u16 && error.code == "NoSuchUpload"
+        assert error.message == "multipart upload not found" && error.resource == "/bucket/key"
+        assert test_client().upload_part("bucket", "key", "missing", 1u64, std.bytes.of_str("x"), UploadPartOptions { checksum_algorithm: "BOGUS" }) is .Err(e) && e.code == "InvalidArgument"
+        let done = test_client().complete_multipart_upload("bucket", "key", "missing", [], CompleteMultipartUploadOptions { checksum_value: "AAAA", checksum_algorithm: "" })
+        assert done is .Err(e) && e.code == "InvalidArgument"
+    }
+}

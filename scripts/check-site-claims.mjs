@@ -41,19 +41,27 @@ export const SITE_TEXT_FILES = [
   ),
 ];
 
-// Keep the published npm and Go paths plus source installation for Python and contributors.
+// Keep the published npm path plus source installation for Python and contributors.
 export const REQUIRED_COMMANDS = [
   "npm install @chester-hill-solutions/stow-s3",
   "git clone https://github.com/chester-hill-solutions/stow-s3",
-  "go get github.com/chester-hill-solutions/stow-s3/pkg/stow",
 ];
 
-// Short forms that must never appear anywhere. A bare `/pkg/stow` is the one that
-// shipped: it reads like a path fragment of the real module path, so it looks right
-// in a code listing and resolves to nothing.
+// Retired Go SDK marketing and short forms that must never appear anywhere. The
+// public Go SDK is retired; only frozen historical documents keep its inventory.
+// A bare `/pkg/stow` is the one that shipped and reads like a path fragment of the
+// old module path, so it looks right in a code listing and resolves to nothing.
 export const FORBIDDEN = [
-  { needle: "go get /pkg/stow", why: "not a module path; the full path is required" },
-  { needle: "go get pkg/stow", why: "not a module path; the full path is required" },
+  {
+    needle: "go get github.com/chester-hill-solutions/stow-s3/pkg/stow",
+    why: "the Go SDK is retired; the site must not advertise a Go install",
+  },
+  { needle: "go get /pkg/stow", why: "the Go SDK is retired; the site must not advertise a Go install" },
+  { needle: "go get pkg/stow", why: "the Go SDK is retired; the site must not advertise a Go install" },
+  { needle: "Go module", why: "the Go SDK is retired; the site must not advertise a Go module" },
+  { needle: "Embedded Go", why: "the Go SDK is retired; the embedded profile is WebAssembly" },
+  { needle: "Go runtime", why: "the Go SDK is retired; the current embedded profile is WebAssembly" },
+  { needle: "Go embedded", why: "the Go SDK is retired; the embedded profile is WebAssembly" },
   { needle: "Backend: memory", why: "does not compile; the constant is stow.BackendMemory" },
   { needle: "@chs/stow", why: "not a published package name" },
 ];
@@ -115,8 +123,9 @@ export function largestPublishedBinary(repoRoot) {
     const out = join(dir, "stow-s3");
     const blood = process.env.BLOOD ?? join(homedir(), ".blood", "bin", "blood");
     const built = spawnSync(
-      blood,
-      ["build", "stow_blood.main", "--release", "--opt", "z", "--lto", "full", "-o", out],
+      "python3",
+      ["-I", join(repoRoot, "scripts/http507.py"), "--compiler", blood, "--",
+        "build", "stow_blood.main", "--release", "--opt", "z", "--lto", "full", "-o", out],
       { cwd: join(repoRoot, "blood"), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
     );
     if (built.status !== 0 || !existsSync(out)) return undefined;

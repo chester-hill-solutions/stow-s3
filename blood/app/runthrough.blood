@@ -7,8 +7,10 @@ pub struct RunthroughRuntime {
     pub revalidate: bool,
     pub allow_live_writes: bool,
     pub policy: str,
+    pub publications: str = "",
     pub outbox_path: str,
     pub outbox_owner: str = "",
+    pub outbox_destination: str = "",
     pub outbox_bytes: Vec<u8>,
     pub outbox: Vec<OutboxEntry>,
     pub outbox_seq: u64,
@@ -21,6 +23,7 @@ pub struct RunthroughRuntime {
     pub max_bytes: u64,
     pub max_objects: u64,
     pub ttl_ns: i64,
+    priv keep_keys: Set<str>,
     pub entries: Vec<CacheEntry>,
     pub hits: u64,
     pub misses: u64,
@@ -72,6 +75,7 @@ priv fn rt_new(move cache: Store) -> RunthroughRuntime {
         max_bytes: 0u64,
         max_objects: 0u64,
         ttl_ns: 0i64,
+        keep_keys: Set.new<str>(),
         entries: Vec.new<CacheEntry>(),
         hits: 0u64,
         misses: 0u64,
@@ -85,7 +89,7 @@ priv fn rt_new(move cache: Store) -> RunthroughRuntime {
     }
 }
 
-pub fn RunthroughRuntime.open(config: UpstreamConfig, cache_dir: str, max_bytes: u64, max_objects: u64, ttl_ns: i64, offline: bool, revalidate: bool) -> Result<RunthroughRuntime, StoreError> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } {
+pub fn RunthroughRuntime.open(config: UpstreamConfig, cache_dir: str, max_bytes: u64, max_objects: u64, ttl_ns: i64, offline: bool, revalidate: bool, keep_keys: Vec<str> = []) -> Result<RunthroughRuntime, StoreError> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } {
     let cache = Store.open_filesystem(cache_dir)?
     let outbox_path: str = std.path.join(cache_dir, "outbox.json")
     let .Some(bytes) = op_locked_read(outbox_path) else { return .Err(StoreError { code: "IoError", message: "unreadable or empty outbox journal" }) }
@@ -99,6 +103,7 @@ pub fn RunthroughRuntime.open(config: UpstreamConfig, cache_dir: str, max_bytes:
     rt.max_bytes = max_bytes
     rt.max_objects = max_objects
     rt.ttl_ns = ttl_ns
+    for key in keep_keys { let _ = rt.keep_keys.insert(key.clone()) }
     rt.outbox_path = outbox_path
     rt.outbox_bytes = bytes
     rt.outbox_owner = rt_owner()
@@ -220,7 +225,7 @@ priv fn rt_snapshot_rows(rt: RunthroughRuntime, sel: InspectSelection, probe: (u
         })
     }
     snapshot.outbox_entries = rt.outbox.clone()
-    snapshot.outbox_last_error = rt.outbox_last_error.clone()
+    snapshot.outbox_last_error = if op_hold(rt) != "" { op_hold(rt) } else { rt.outbox_last_error.clone() }
     snapshot.watch_last_error = rt.watch_last_error.clone()
     snapshot
 }
@@ -275,7 +280,7 @@ priv fn runthrough_list_page(rt: RunthroughRuntime, bucket: str, opts: ListOptio
     if runthrough_watch_page(rt, bucket, opts) is .Some(watched) {
         return .Ok(rt_merge_pages(move watched, rt_cached_page(rt, bucket, opts, std.time.wall_ns()), opts))
     }
-    if rt.offline { return .Ok(rt_cached_page(rt, bucket, opts, std.time.wall_ns())) }
+    if rt.offline || op_hold(rt) != "" { return .Ok(rt_cached_page(rt, bucket, opts, std.time.wall_ns())) }
     let failure = StoreError { code: "BadGateway", message: "Upstream listing failed or made no progress; retry the listing" }
     // A provider group may contain only deleted children. Request raw keys
     // while a matching tombstone exists and project groups after filtering.

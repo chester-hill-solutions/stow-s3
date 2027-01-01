@@ -1,0 +1,211 @@
+/// Client configuration, transport, error mapping and shared header helpers.
+namespace s3;
+
+priv fn client_signing_config(config: Config) -> SigningConfig {
+    SigningConfig {
+        endpoint: config.endpoint.clone(),
+        access_key: config.credentials.access_key.clone(),
+        secret_key: config.credentials.secret_key.clone(),
+        session_token: config.credentials.session_token.clone(),
+        signing_region: config.r#region.clone(),
+        virtual_hosted: config.addressing is .VirtualHost,
+    }
+}
+
+priv fn invalid_config(message: str) -> S3Error {
+    S3Error { status: 0u16, code: "InvalidConfig", message: message.clone(), resource: "" }
+}
+
+priv fn validate_config(config: Config) -> Option<S3Error> {
+    let endpoint = std.text.trim(config.endpoint)
+    if endpoint == "" { return .Some(invalid_config("endpoint is required")) }
+    if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
+        return .Some(invalid_config("endpoint must be an absolute http:// or https:// URL"))
+    }
+    if std.text.trim(config.r#region) == "" { return .Some(invalid_config("region is required")) }
+    if std.text.trim(config.credentials.access_key) == "" { return .Some(invalid_config("access key is required")) }
+    if std.text.trim(config.credentials.secret_key) == "" { return .Some(invalid_config("secret key is required")) }
+    .None
+}
+
+priv fn status_code(status: u16) -> str {
+    match status {
+        400u16 => "InvalidArgument",
+        403u16 => "AccessDenied",
+        404u16 => "NotFound",
+        409u16 => "Conflict",
+        412u16 => "PreconditionFailed",
+        416u16 => "InvalidRange",
+        501u16 => "NotImplemented",
+        503u16 => "ServiceUnavailable",
+        _ => "HttpError",
+    }
+}
+
+priv fn header_text(headers: http.ClientHeaders, name: str) -> str {
+    match headers.get(name) {
+        .Some(value) => value,
+        .None => "",
+    }
+}
+
+priv fn header_u64(headers: http.ClientHeaders, name: str, fallback: u64) -> u64 {
+    let raw = header_text(headers, name).trim()
+    if raw == "" { return fallback }
+    try { std.num.parse_u64(raw)? }
+    catch { std.Malformed { .. } => fallback, std.Overflow { .. } => fallback }
+}
+
+priv fn response_checksum(headers: http.ClientHeaders) -> (str, str) {
+    let candidates: Vec<(str, str)> = [
+        ("CRC64NVME", "x-amz-checksum-crc64nvme"),
+        ("CRC32", "x-amz-checksum-crc32"),
+        ("CRC32C", "x-amz-checksum-crc32c"),
+        ("SHA1", "x-amz-checksum-sha1"),
+        ("SHA256", "x-amz-checksum-sha256"),
+    ]
+    for candidate in candidates {
+        let value = header_text(headers, candidate.1)
+        if value != "" { return (candidate.0.clone(), value) }
+    }
+    ("", "")
+}
+
+priv fn response_metadata(headers: http.ClientHeaders) -> Vec<MetadataEntry> {
+    let out: Vec<MetadataEntry> = Vec.new<MetadataEntry>()
+    let entries: [http.ClientHeader] = headers.entries()
+    for entry in entries {
+        let lower: str = std.text.ascii_lower_str(entry.name)
+        if lower.starts_with("x-amz-meta-") {
+            out.push(MetadataEntry {
+                key: stored_metadata_key(lower),
+                value: std.text.from_utf8_lossy(entry.value),
+            })
+        }
+    }
+    out
+}
+
+priv fn append_metadata_headers(mut headers: Vec<(str, str)>, entries: Vec<MetadataEntry>) -> Result<(), S3Error> {
+    for entry in entries {
+        if entry.key == "" || entry.key.contains("\r") || entry.key.contains("\n") {
+            return .Err(S3Error { status: 0u16, code: "InvalidArgument", message: "invalid metadata key", resource: "" })
+        }
+        if entry.value.contains("\r") || entry.value.contains("\n") {
+            return .Err(S3Error { status: 0u16, code: "InvalidArgument", message: "invalid metadata value", resource: "" })
+        }
+        headers.push(("x-amz-meta-${entry.key}", entry.value.clone()))
+    }
+    .Ok(())
+}
+
+priv struct ConditionValues {
+    if_match: str = "",
+    if_none_match: str = "",
+    if_modified_since: str = "",
+    if_unmodified_since: str = "",
+}
+
+priv fn append_conditions(mut headers: Vec<(str, str)>, values: ConditionValues) {
+    if values.if_match != "" { headers.push(("If-Match", values.if_match.clone())) }
+    if values.if_none_match != "" { headers.push(("If-None-Match", values.if_none_match.clone())) }
+    if values.if_modified_since != "" { headers.push(("If-Modified-Since", values.if_modified_since.clone())) }
+    if values.if_unmodified_since != "" { headers.push(("If-Unmodified-Since", values.if_unmodified_since.clone())) }
+}
+
+/// Applies checksum headers for a request carrying bytes. A declared algorithm
+/// with no value is computed locally; a supplied value is sent unchanged.
+priv fn apply_checksum_headers(mut headers: Vec<(str, str)>, algorithm: str, value: str, data: [u8]) -> Result<(str, str), S3Error> {
+    if algorithm == "" && value == "" { return .Ok(("", "")) }
+    if algorithm == "" {
+        return .Err(S3Error { status: 0u16, code: "InvalidArgument", message: "checksum algorithm is required with a checksum value", resource: "" })
+    }
+    let alg = normalize_algorithm(algorithm)
+    if !checksum_supported(alg) {
+        return .Err(S3Error { status: 0u16, code: "InvalidArgument", message: "unsupported checksum algorithm", resource: "" })
+    }
+    let resolved = if value != "" {
+        value.clone()
+    } else {
+        match compute_checksum(alg, data) {
+            .Ok(sum) => sum,
+            .Err(message) => return .Err(S3Error { status: 0u16, code: "InvalidArgument", message, resource: "" }),
+        }
+    }
+    headers.push(("x-amz-sdk-checksum-algorithm", alg.clone()))
+    headers.push(("x-amz-checksum-${std.text.lower(alg)}", resolved.clone()))
+    .Ok((alg, resolved))
+}
+
+priv fn apply_checksum_declaration(mut headers: Vec<(str, str)>, algorithm: str, kind: str) -> Result<str, S3Error> {
+    if algorithm == "" && kind != "" {
+        return .Err(S3Error { status: 0u16, code: "InvalidArgument", message: "checksum type requires an algorithm", resource: "" })
+    }
+    if algorithm == "" { return .Ok("") }
+    let alg = normalize_algorithm(algorithm)
+    if !checksum_supported(alg) {
+        return .Err(S3Error { status: 0u16, code: "InvalidArgument", message: "unsupported checksum algorithm", resource: "" })
+    }
+    headers.push(("x-amz-checksum-algorithm", alg.clone()))
+    if kind != "" {
+        let normalized_kind = normalize_algorithm(kind)
+        headers.push(("x-amz-checksum-type", normalized_kind))
+    }
+    .Ok(alg)
+}
+
+priv fn execute_signed(config: Config, method: http.Method, bucket: str, key: str, query: Vec<(str, str)>, move body: Vec<u8>, extra: Vec<(str, str)>) -> Result<http.ClientResponse, S3Error> needs { http.Client, std.sys.Clock } {
+    if validate_config(config) is .Some(e) { return .Err(e) }
+    let spec = sign_request_client_at(client_signing_config(config), method, bucket, key, query, move body, extra, std.time.wall_ns())
+    let req = http.ClientRequest.new(spec.method, spec.url)
+    if config.max_response_bytes > 0u64 {
+        req = req.with_max_response_bytes(config.max_response_bytes)
+    }
+    for h in spec.headers {
+        req = try { req.with_header(h.0, h.1)? }
+        catch { _ => return .Err(S3Error { status: 0u16, code: "InvalidArgument", message: "invalid request header generated by client", resource: "" }) }
+    }
+    if spec.body.len() > 0u64 {
+        req = req.with_bytes_body(move spec.body)
+    }
+    let response = try { http.Client.execute(req)? }
+    catch { err => return .Err(S3Error { status: 0u16, code: "ClientError", message: err.describe(), resource: "" }) }
+    .Ok(move response)
+}
+
+priv fn require_success(move resp: http.ClientResponse, resource: str) -> Result<http.ClientResponse, S3Error> {
+    if resp.status >= 200u16 && resp.status < 300u16 {
+        return .Ok(move resp)
+    }
+    match parse_error_xml(resp.body.view_of(), resp.status, resource) {
+        .Some(e) => .Err(move e),
+        .None => .Err(S3Error {
+            status: resp.status,
+            code: status_code(resp.status),
+            message: "S3 returned HTTP ${resp.status}",
+            resource: resource.clone(),
+        }),
+    }
+}
+
+priv fn with_missing_code(e: S3Error, code: str) -> S3Error {
+    let out = S3Error { status: e.status, code: code.clone(), message: e.message.clone(), resource: e.resource.clone() }
+    if e.status == 404u16 { return out }
+    out
+}
+
+priv fn presign_client_url(config: Config, method: http.Method, bucket: str, key: str, expires_seconds: u64) -> Result<str, S3Error> needs { std.sys.Clock } {
+    if validate_config(config) is .Some(e) { return .Err(e) }
+    if expires_seconds == 0u64 || expires_seconds > 604800u64 {
+        return .Err(S3Error { status: 0u16, code: "InvalidArgument", message: "expires_seconds must be between 1 and 604800", resource: "" })
+    }
+    match validate_bucket_name(bucket) {
+        .Err(e) => return .Err(S3Error { status: 0u16, code: e.code.clone(), message: e.message.clone(), resource: "" }),
+        .Ok(_) => {},
+    }
+    match validate_key(key) {
+        .Err(e) => return .Err(S3Error { status: 0u16, code: e.code.clone(), message: e.message.clone(), resource: resource_of(bucket, key) }),
+        .Ok(_) => {},
+    }
+    .Ok(presign_url(client_signing_config(config), method, bucket, key, [], expires_seconds))
+}

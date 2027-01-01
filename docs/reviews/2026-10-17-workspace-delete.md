@@ -30,7 +30,7 @@ entry points exercise the same real index failure.
 
 ## Change and results
 
-Only [workspace objects](../../internal/storage/workspace/objects.go) changes in
+Only [workspace objects](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/storage/workspace/objects.go) changes in
 production. After a successful unlink and in-memory index update, index save
 failure uses the existing `storage.CommittedError` helper. Batch deletion includes
 the committed key before returning the first error. The underlying rename error

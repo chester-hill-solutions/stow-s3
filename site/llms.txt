@@ -1,15 +1,15 @@
 # Stow
 
 > Embeddable object storage for applications, tests and ephemeral workloads.
-> One object model through an in-process Go/WASM runtime or a native S3
+> One object model through an in-process WebAssembly runtime or a native S3
 > endpoint, with portable workspaces and browser persistence when you need them.
 
 Stow is an Apache 2.0 object engine with native S3 HTTP compatibility and a
 WebAssembly profile. Prepared filesystem workspaces support checkpoints,
 comparison, and portable handoff. The browser profile offers IndexedDB
 persistence, retained file stages, undo/redo, and explicit conditional sync
-through host-supplied networking. Embedded Go and Node WASM runtimes need no
-HTTP listener. Native run-through mode adds an S3 read-through cache with
+through host-supplied networking. Embedded Node and browser WebAssembly runtimes
+need no HTTP listener. Native run-through mode adds an S3 read-through cache with
 prewarming, cache limits, TTL, and explicit offline operation. WASM enables
 embedding in compatible hosts; edge platform integrations need qualification.
 Stow owns storage; the host owns execution and sandbox enforcement.
@@ -30,6 +30,20 @@ backoff, and stops on remote conflicts or an unknown upstream baseline. Recovery
 checks the remote ETag, content type, metadata, and requested checksum before
 acknowledging an attempted write. Retry and discard require the admin token.
 
+## Stable v0.5.1
+
+The [v0.5.1 release notes](/docs/releases/v0.5.1/) cover the Blood-native
+server, CLI, MCP and WebAssembly runtime. The mirror checks cover Cloudflare
+R2 and Railway S3. AWS S3 remains unverified.
+
+- [Upgrade from 0.4.4](/docs/filesystem-store/#move-a-044-store-to-blood):
+  stop readers and writers, preserve the executable and untouched backup,
+  then migrate a separate copy to a new directory. Never downgrade in place.
+- [Keep selected keys offline](/docs/run-through/#keep-selected-keys-offline):
+  set `STOW_BUCKET` and `STOW_CACHE_KEEP_KEYS` for prewarm and serve on
+  every start. Verify the cache before disconnecting. Use `--offline` for
+  unexpired copies. Eviction protection does not extend the TTL.
+
 ## v0.4.4
 
 The native patch fixes IndexedDB pagination and byte identity and applies S3
@@ -45,8 +59,7 @@ checksums, and make workspace edit refusals say what to do next. The v0.4.3 nati
 ## v0.4.2: dependency maintenance
 
 [v0.4.2 notes](/docs/releases/v0.4.2/) cover AWS SDK and lint updates and
-download-recovery qualification. Automated registry publication and PyPI
-publication remain disabled.
+download-recovery qualification.
 
 ## v0.4.1 patch
 
@@ -62,7 +75,6 @@ or resumable-transfer SDK. Python is source-only.
 managed file saves and selected immutable checkpoint reads on Linux and macOS,
 x64 and ARM64. Download the native release or build from source using the
 [getting-started guide](/docs/getting-started/#use-mcp-workspace-files).
-The v0.4.4 npm distribution includes these profiles. Python remains source-only and PyPI publication is disabled.
 
 - [MCP workspace files](/docs/workspace-resources/): scoped directory pages and bounded working-file reads.
 - [Managed file saves](/docs/workspace-file-saves/): observed-token comparison, retained receipts and uncertain-reply recovery.
@@ -73,7 +85,7 @@ checks do not establish compatibility with every model provider or App host.
 
 ## Start here
 
-- [API reference](/docs/api/): public Go, TypeScript and Python declarations, methods, defaults and errors.
+- [API reference](/docs/api/): public TypeScript and Python declarations, methods, defaults and errors.
 
 - [Browser file history and sync](/docs/browser-file-history/):
   local commit, undo/redo, conditional writes, recovery, and limits.
@@ -92,25 +104,23 @@ checks do not establish compatibility with every model provider or App host.
   writing a launcher.
 - [Task manifest guide](/docs/task-manifests/): manifest fields, lifecycle, checkpoints, archives, and isolation limits.
 - [Full reference](/docs/reference/):
-  the full reference, including the CLI, the Go runtime, and the WebAssembly
-  profile.
+  the full reference, including the CLI and the WebAssembly profile.
 
 ## Install
 
 ```bash
-npm install @chester-hill-solutions/stow-s3@0.4.4
-go get github.com/chester-hill-solutions/stow-s3/pkg/stow
+npm install @chester-hill-solutions/stow-s3@0.5.1
 ```
 
-The npm package includes its native binary for Linux or macOS on x64 or ARM64.
+The npm package includes its native binary for Linux (glibc 2.34+) and macOS 15+ on x64 or ARM64.
 It needs no source build or `STOW_BIN` override. Use WSL on Windows.
 Remove any old scope override to `npm.pkg.github.com`.
 
 Native binaries are distributed through the
-[v0.4.4 GitHub release](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4).
+[v0.5.1 GitHub release](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.5.1).
 Verify the archive with `SHA256SUMS.txt` and run `stow-s3 --version`.
 
-The Python client is not yet published to PyPI. Build a source checkout with
-`make build`, set `STOW_BIN="$PWD/bin/stow-s3"`, then install
+The Python client is not yet published to PyPI. In a v0.5.1 checkout with Blood 0.0.26,
+run `make blood-pkg-fetch` and `make build`, export `STOW_BIN="$PWD/bin/stow-s3"`, then install
 `pip install -e "packages/stow-s3-py[boto3]"`.
 If the binary cannot be found or run, `stow-s3 doctor` reports the affected side.

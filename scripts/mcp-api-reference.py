@@ -3,6 +3,7 @@ import json
 import os
 import selectors
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -51,7 +52,8 @@ blood = os.environ.get("BLOOD", str(Path.home() / ".blood" / "bin" / "blood"))
 with tempfile.TemporaryDirectory(prefix="stow-api-docs-") as directory:
     root = Path(directory)
     binary = root / "stow-s3"
-    subprocess.run([blood, "build", "stow_blood.main", "--dev", "-o", str(binary)], cwd=repo / "blood", check=True, capture_output=True)
+    subprocess.run([sys.executable, "-I", str(repo / "scripts/http507.py"), "--compiler", blood, "--",
+                    "build", "stow_blood.main", "--dev", "-o", str(binary)], cwd=repo / "blood", check=True, capture_output=True)
     objects = catalog(binary, ["--object-dir", str(root / "objects"), "--bucket", "docs", "--create-bucket", "--browser"])
     (root / "seed.txt").write_text("API fixture\n")
     manifest = root / "task.json"

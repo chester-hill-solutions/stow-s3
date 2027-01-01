@@ -33,7 +33,7 @@ import {
   resumeWorkspace,
 } from "../src/workspace.js";
 import { documentFor } from "./workspace-contract-alterations.js";
-import { checkField, lookupField, sameJSON } from "./workspace-contract-matchers.js";
+import { describe, checkField, lookupField, sameJSON } from "./workspace-contract-matchers.js";
 import type { ContractExpectation, JsonValue } from "./workspace-contract-matchers.js";
 
 const execFileAsync = promisify(execFile);
@@ -235,7 +235,7 @@ async function invoke(run: Run, step: ContractStep): Promise<JsonValue> {
     case "serve":
       return serveForContract(required("id"), registryDirFor(run, step, registryDir), team);
     case "resume":
-      return resumeWorkspace({ handoffPath: required("handoff") });
+      return resumeWorkspace({ handoffPath: required("handoff"), registryDir });
     case "list":
       return listWorkspaces({
         registryDir: registryDirFor(run, step, registryDir),
@@ -380,6 +380,10 @@ export function workPath(run: Run, name: string): string {
 }
 
 async function judge(run: Run, step: ContractStep, result: JsonValue): Promise<void> {
+  if (step.fail !== undefined) {
+    run.problems.push({ step: step.id, field: "refusal", message: "expected refusal, command succeeded" });
+    return;
+  }
   if (step.alsoWritten !== undefined) {
     await judgeAlsoWritten(run, step, result);
   }
@@ -484,16 +488,6 @@ function judgeRefusal(run: Run, step: ContractStep, error: unknown): void {
       message: `the refusal does not say ${JSON.stringify(wanted)}.\n${message}`,
     });
   }
-}
-
-function describe(error: unknown): string {
-  if (error instanceof Error) {
-    // execFile's error carries the child's stderr in its message, and the refusal
-    // text a step asserts on lives there rather than on the error's own message.
-    const stderr = (error as { stderr?: string }).stderr ?? "";
-    return stderr.trim() === "" ? error.message : `${error.message}\n${stderr}`;
-  }
-  return String(error);
 }
 
 export { resolveStowBinary, execFileAsync };

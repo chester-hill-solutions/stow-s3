@@ -170,7 +170,8 @@ priv fn mcpwc_create_or_resolve(registry: str, wid: str, max_bytes_cfg: i64, max
         request_id: cp_id, request_digest: digest_hex, options_digest: options_hex, deadline: deadline_ns,
     }
     match wc_capture(registry, wid, record, opts) {
-        .Ok(manifest) => mcpwc_capture_result(manifest, false, "committed"),
+        .Ok(.Committed(manifest)) => mcpwc_capture_result(manifest, false, "committed"),
+        .Ok(.Preview(_)) => mcpw_error_result("unavailable", "checkpoint was not committed"),
         .Err(error) => match error {
             .Cancelled => mcpwc_cancel_response(),
             .Root(e) => mcpw_error_result("unavailable", e),

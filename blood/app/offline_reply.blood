@@ -1,0 +1,58 @@
+/// Interpret only direct replies from handle_stow_http, paired with the
+/// original signed path-style request. Authentication stays in the handler.
+namespace stow_blood;
+
+priv fn offline_refusal() -> StoreError { fail_code("Unverified", "offline reply mismatch") }
+
+priv fn offline_target(o: OfflineObject, req: http.Request) -> bool {
+    let path = "/${o.bucket}/${uri_encode(o.key, false)}"
+    if bucket_from_virtual_host(header(req, "Host")).is_some() { return false }
+    std.bytes.eq(http.Request.path(req), std.bytes.of_str(path)) && header(req, "Authorization") != "" &&
+        http.Request.body_bytes(req).len() == 0
+}
+
+priv fn reply_bytes(o: OfflineObject, reply: http.Response, revision: Option<str>) -> Result<Vec<u8>, StoreError> {
+    if reply.status != 200 || reply.content_type != o.content_type || reply.headers.len() > 16384 {
+        return .Err(offline_refusal())
+    }
+    let .Bytes(data) = reply.body else { return .Err(offline_refusal()) }
+    if data.len() != o.size { return .Err(offline_refusal()) }
+    let meta = empty_meta()
+    meta.bucket = o.bucket.clone()
+    meta.key = o.key.clone()
+    meta.size = data.len()
+    meta.content_type = reply.content_type.clone()
+    let seen_revision = false
+    let seen_etag = false
+    for line in reply.headers.lines() {
+        let name = std.text.ascii_lower_str(line)
+        if name.starts_with("x-amz-meta-") {
+            let colon = line.find(":") ?? return .Err(offline_refusal())
+            if colon <= 11 || meta.metadata.len() >= o.metadata.len() { return .Err(offline_refusal()) }
+            meta.metadata.push(MetaPair { key: line[11..colon].clone(), value: line[colon + 1..].trim().clone() })
+        } else if name.starts_with("x-amz-checksum-") {
+            if meta.checksum_algorithm != "" || line.trim() != "x-amz-checksum-sha256: ${o.sha256}" { return .Err(offline_refusal()) }
+            meta.checksum_algorithm = "SHA256"
+            meta.checksum_value = o.sha256.clone()
+        } else if name.starts_with("x-stow-revision:") {
+            let .Some(version) = revision else { return .Err(offline_refusal()) }
+            if seen_revision || line.trim() != "x-stow-revision: ${version}" { return .Err(offline_refusal()) }
+            seen_revision = true
+        } else if name.starts_with("etag:") && revision.is_some() {
+            if seen_etag || line.trim() != "ETag: ${etag_for(data)}" { return .Err(offline_refusal()) }
+            seen_etag = true
+        } else if name.starts_with("content-") || name.starts_with("x-amz-") { return .Err(offline_refusal()) }
+    }
+    if revision.is_some() && (!seen_revision || !seen_etag) { return .Err(offline_refusal()) }
+    o.verify(data, meta)?
+    .Ok(data.clone())
+}
+
+/// The caller holds the pair locks, checks local overrides and provenance,
+/// and dispatches the GET offline. A wire SHA-256 is mandatory on this path.
+pub fn verified_cache_get(o: OfflineObject, req: http.Request, reply: http.Response) -> Result<Vec<u8>, StoreError> {
+    o.validate()?
+    if !(o.checksum is .Sha256) || !(req.head.method is .Get) || !offline_target(o, req) ||
+        http.Request.query(req).len() != 0 || header_present(req, "Range") { return .Err(offline_refusal()) }
+    reply_bytes(o, reply, .None)
+}

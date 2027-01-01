@@ -1,0 +1,172 @@
+/// Trusted offline expectations. Caller owns the Store exclusively from open
+/// through verification and any mutation. No lock acquisition or implicit saves.
+namespace stow_blood;
+
+@derive(Copy)
+pub enum StoredChecksum { Absent, Sha256 }
+
+pub struct OfflineObject {
+    pub bucket: str,
+    pub key: str,
+    pub size: u64,
+    pub content_type: str,
+    pub metadata: Vec<MetaPair>,
+    /// Independent standard padded base64 SHA-256, even for .Absent.
+    pub sha256: str,
+    pub checksum: StoredChecksum,
+}
+
+pub struct OfflineEdition {
+    pub object: OfflineObject,
+    pub version: str,
+}
+
+@derive(Copy)
+pub struct RetentionBudget {
+    pub count: u64,
+    pub bytes: u64,
+}
+
+pub struct OfflineReadiness {
+    pub ready: bool,
+    pub verified: Vec<bool>,
+}
+
+priv fn unverified() -> StoreError { fail_code("Unverified", "offline representation mismatch") }
+
+priv fn offline_text(text: str) -> bool {
+    if text.is_empty() || text.len() > 256 || text.trim() != text { return false }
+    for i in 0..text.len() {
+        if text.byte(i) < 32 || text.byte(i) > 126 { return false }
+    }
+    true
+}
+
+/// Validate before any Store access, including for typed callers bypassing a CLI.
+pub fn OfflineObject.validate(o: OfflineObject) -> Result<(), StoreError> {
+    validate_bucket_name(o.bucket)?
+    validate_key(o.key)?
+    if o.size == 0 || o.size > 1_048_576 || !offline_text(o.content_type) || o.metadata.len() > 16 ||
+        o.sha256.len() != 44 { return .Err(unverified()) }
+    let digest = std.enc.base64_decode_vec(std.bytes.of_str(o.sha256), .Standard) ?? return .Err(unverified())
+    if digest.len() != 32 || std.enc.base64_str(digest, .Standard) != o.sha256 { return .Err(unverified()) }
+    let names: Set<str> = Set.new()
+    for p in o.metadata {
+        if p.key.is_empty() || p.key.len() > 64 || p.key.starts_with("x-amz-") ||
+            !names.insert(p.key.clone()) || !offline_text(p.value) { return .Err(unverified()) }
+        for i in 0..p.key.len() {
+            let c = p.key.byte(i)
+            if !(c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 45 || c == 95 || c == 46) {
+                return .Err(unverified())
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Full body and complete attributes; no digest inferred from stored metadata.
+pub fn OfflineObject.verify(o: OfflineObject, data: [u8], meta: ObjectMeta) -> Result<(), StoreError> {
+    o.validate()?
+    if meta.bucket != o.bucket || meta.key != o.key || meta.size != o.size || data.len != o.size ||
+        meta.content_type != o.content_type || meta.metadata.len() != o.metadata.len() { return .Err(unverified()) }
+    if o.checksum is .Sha256 {
+        if meta.checksum_algorithm != "SHA256" || meta.checksum_value != o.sha256 { return .Err(unverified()) }
+    } else if meta.checksum_algorithm != "" || meta.checksum_value != "" { return .Err(unverified()) }
+    for wanted in o.metadata {
+        let found = for pair in meta.metadata {
+            if pair.key == wanted.key && pair.value == wanted.value { break true }
+        } else { false }
+        if !found { return .Err(unverified()) }
+    }
+    let _ = resolve_put_checksum(false, "SHA256", o.sha256, data)?
+    .Ok(())
+}
+
+priv fn valid_edition(e: OfflineEdition) -> Result<(), StoreError> {
+    e.object.validate()?
+    if e.version.len() != 32 { return .Err(unverified()) }
+    for i in 0..32 {
+        let c = e.version.byte(i)
+        if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { return .Err(unverified()) }
+    }
+    .Ok(())
+}
+
+/// Returns an owned buffer only for this exact local generation.
+pub fn Store.read_edition(s: Store, e: OfflineEdition) -> Result<Vec<u8>, StoreError> needs { std.sys.Fs } {
+    valid_edition(e)?
+    let o = e.object
+    let meta = s.head_object(o.bucket, o.key)?
+    if meta.version_id != e.version { return .Err(fail_code("Stale", "generation changed")) }
+    if meta.size != o.size { return .Err(unverified()) }
+    let bytes = s.verified_window(o.bucket, o.key, 0, o.size)?
+    o.verify(bytes, meta)?
+    .Ok(move bytes)
+}
+
+/// One Store, distinct identities, results in input order. Discard each body
+/// before reading the next; unavailable items do not short-circuit siblings.
+pub fn Store.offline_readiness(s: Store, editions: Vec<OfflineEdition>) -> Result<OfflineReadiness, StoreError> needs { std.sys.Fs } {
+    if editions.is_empty() || editions.len() > 64 { return .Err(unverified()) }
+    let seen: Set<str> = Set.new()
+    let total: u64 = 0
+    for e in editions {
+        valid_edition(e)?
+        total += e.object.size
+        if total > 8_388_608 || !seen.insert("${e.object.bucket}/${e.object.key}") { return .Err(unverified()) }
+    }
+    let result = OfflineReadiness { ready: true, verified: [] }
+    for e in editions {
+        let ok = s.read_edition(e).is_ok()
+        result.verified.push(ok)
+        if !ok { result.ready = false }
+    }
+    .Ok(move result)
+}
+
+priv fn retention_request(o: OfflineObject, id: str) -> Result<(), StoreError> {
+    o.validate()?
+    if !(o.checksum is .Sha256) { return .Err(unverified()) }
+    validate_request_key(id)
+}
+
+/// The receipt alone cannot establish that the retained generation still exists.
+pub fn Store.resolve_retained(s: Store, o: OfflineObject, id: str) -> Result<str, StoreError> needs { std.sys.Fs } {
+    retention_request(o, id)?
+    let receipt = s.resolve_save_request(o.bucket, o.key, id)?
+    if !receipt.found || receipt.outcome != "committed" || !receipt.has_meta ||
+        receipt.meta.bucket != o.bucket || receipt.meta.key != o.key { return .Err(fail_code("Unknown", "no confirmed save")) }
+    let e = OfflineEdition { object: o.clone(), version: receipt.meta.version_id.clone() }
+    let data = s.read_edition(e)?
+    o.verify(data, receipt.meta)?
+    .Ok(move e.version)
+}
+
+/// Create only. Replay the same meaning before projecting whole-Store usage.
+pub fn Store.retain(mut s: Store, o: OfflineObject, data: Vec<u8>, id: str, budget: RetentionBudget)
+    -> Result<str, StoreError> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    retention_request(o, id)?
+    if budget.count == 0 || budget.bytes == 0 || data.len() != o.size { return .Err(unverified()) }
+    let _ = resolve_put_checksum(false, "SHA256", o.sha256, data)?
+    let opts = PutOptions.default()
+    opts.content_type = o.content_type.clone()
+    opts.metadata = o.metadata.clone()
+    opts.checksum_algorithm = "SHA256"
+    opts.checksum_value = o.sha256.clone()
+    opts.guard_present = true
+    opts.guard_absent = true
+    opts.request_key = id.clone()
+    let prior = s.replay_save_request(o.bucket, o.key, data, opts)?
+    if prior.error_code != "" { return .Err(fail_code(prior.error_code, "save request refused")) }
+    let usage = if prior.found { new_quota_usage() } else { quota_target(o.bucket, o.key, .Some(o.size)) }
+    if s.over_quota(move usage, budget.bytes, budget.count)? { return .Err(fail_code("Full", "retention budget exceeded")) }
+    if !prior.found { let _ = s.put_object(o.bucket, o.key, data, opts)? }
+    s.resolve_retained(o, id)
+}
+
+/// Caller keeps exclusive ownership throughout. Never delete by digest alone.
+pub fn Store.release_retained(mut s: Store, e: OfflineEdition) -> Result<(), StoreError> needs { std.sys.Fs } {
+    if !(e.object.checksum is .Sha256) { return .Err(unverified()) }
+    let _ = s.read_edition(e)?
+    s.delete_object(e.object.bucket, e.object.key)
+}

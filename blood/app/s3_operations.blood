@@ -67,21 +67,28 @@ priv fn op_delete_bucket(mut s: StoreState, bucket: str) -> http.Response needs 
 
 priv fn list_options(bucket: str, query: str) -> Result<ListOptions, http.Response> {
     let v2 = query_str(query, "list-type") == "2"
-    let raw = query_u64(query, "max-keys", 0)
+    let raw = query_u64(query, "max-keys", 1000)
     let token = query_str(query, if v2 { "continuation-token" } else { "marker" })
     if v2 && token != "" && validate_key(token).is_err() {
         return .Err(error_response(400, "InvalidArgument", "Invalid continuation token", resource_of(bucket, "")))
     }
     .Ok(ListOptions {
         prefix: query_str(query, "prefix"), delimiter: query_str(query, "delimiter"),
-        continuation_token: token, max_keys: if raw == 0 || raw > 1000 { 1000 } else { raw },
+        continuation_token: token, max_keys: if raw > 1000 { 1000 } else { raw },
         start_after: query_str(query, "start-after"),
     })
 }
 
+// Core callers use zero for the default. Only the HTTP API has an explicit empty page.
+priv fn local_list_page(s: StoreState, bucket: str, opts: ListOptions) -> Result<ListResult, StoreError> {
+    if opts.max_keys != 0 { return list_objects(s, bucket, opts) }
+    let _ = head_bucket(s, bucket)?
+    .Ok(paginate_objects([], opts))
+}
+
 priv fn op_list_objects(s: StoreState, bucket: str, query: str) -> http.Response {
     let opts = match list_options(bucket, query) { .Ok(v) => v, .Err(resp) => return resp }
-    match list_objects(s, bucket, opts) {
+    match local_list_page(s, bucket, opts) {
         .Ok(result) => list_response(bucket, query, opts, result),
         .Err(e) => store_error_response(e, resource_of(bucket, "")),
     }
@@ -125,9 +132,10 @@ priv fn op_copy_object(mut s: StoreState, info: S3Request) -> LocalResult needs 
 
 priv fn op_upload_part(mut s: StoreState, move info: S3Request) -> http.Response needs { std.sys.Clock, std.sys.Fs } {
     let resource = resource_of(info.bucket, info.key)
-    if check_content_md5(info.content_md5, info.body.view_of(), resource) is .Some(resp) { return resp }
-    if check_part_checksum(info.checksum_algorithm, info.checksum_value, info.body.view_of(), resource) is .Some(resp) { return resp }
-    match upload_part(mut s, info.route.upload_id, info.route.part_number, PutPayload.into_vec(move info.body)) {
+    let body = move info.body
+    if check_md5_digest(info.content_md5, resource, || -> [u8; 16] { body.part_digest() }) is .Some(resp) { return resp }
+    if check_part_checksum(info.checksum_algorithm, info.checksum_value, body.view_of(), resource) is .Some(resp) { return resp }
+    match upload_part_payload(mut s, info.route.upload_id, info.route.part_number, move body) {
         .Ok(part) => {
             match persist_or_error(mut s) {
                 .Some(err_resp) => err_resp,
@@ -162,7 +170,11 @@ priv fn op_put_object(state: std.sync.Shared<std.sync.Mutex<StoreState>>, config
         if quota_violation(config, s, info.bucket, info.key, size) is .Some(resp) { return LocalResult { response: resp } }
         if check_md5_digest(info.content_md5, resource, || -> [u8; 16] { put.md5() }) is .Some(resp) { return LocalResult { response: resp } }
         match publish_prepared_object(mut s, info.bucket, info.key, move put) {
-            .Ok(meta) => LocalResult { publication: .Confirmed, response: with_checksum_header(http.Response.empty(200).with_header("ETag", meta.etag), meta) },
+            .Ok(meta) => {
+                let response = with_checksum_header(http.Response.empty(200).with_header("ETag", meta.etag), meta)
+                if config.mode == "run-through" && s.kind == "filesystem" { response = response.with_header("x-stow-revision", meta.version_id) }
+                LocalResult { publication: .Confirmed, response }
+            },
             .Err(e) => local_failure(s, store_error_response(e, resource)),
         }
     })

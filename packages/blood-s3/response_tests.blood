@@ -1,0 +1,109 @@
+/// Error, status, date, metadata and XML response builders.
+namespace s3;
+
+test "error XML and status mapping cover protocol and domain errors" {
+    let mapped = error_to_response(fail_code("BucketNotFound", "missing"), "/bucket")
+    assert mapped.status == 404u16
+    assert body_text(mapped).contains("<Code>NoSuchBucket</Code>")
+    assert body_text(error_to_response(fail_code("ObjectNotFound", "missing"), "/bucket/key")).contains("<Code>NoSuchKey</Code>")
+    assert error_to_response(fail_code("PreconditionFailed", "x"), "/").status == 412u16
+    let digest = error_to_response(fail_code("ChecksumMismatch", "x"), "/")
+    assert digest.status == 400u16 && body_text(digest).contains("<Code>BadDigest</Code>")
+    assert error_to_response(fail_code("AccessDenied", "x"), "/").status == 403u16
+    assert error_to_response(fail_code("SignatureDoesNotMatch", "x"), "/").status == 403u16
+    assert error_to_response(fail_code("RequestTimeTooSkewed", "x"), "/").status == 403u16
+    assert error_to_response(fail_code("InvalidRange", "x"), "/").status == 416u16
+    assert error_to_response(fail_code("MalformedXML", "x"), "/").status == 400u16
+    assert error_to_response(fail_code("NotImplemented", "x"), "/").status == 501u16
+    assert error_to_response(fail_code("IoError", "x"), "/").status == 500u16
+    assert error_to_response(fail_code("IoError", "x"), "/").status == 500u16 && body_text(error_to_response(fail_code("IoError", "x"), "/")).contains("<Code>InternalError</Code>")
+    let escaped = error_response(400u16, "InvalidArgument", "a < b & c", "/bucket/a&b")
+    let text = body_text(escaped)
+    assert text.contains("<Resource>/bucket/a&amp;b</Resource>")
+    assert text.contains("<Message>a &lt; b &amp; c</Message>")
+}
+
+test "date, metadata and validator helpers preserve header formatting" {
+    assert xml_escape("a<b>&\"'") == "a&lt;b&gt;&amp;&quot;&apos;"
+    assert xml_escape("a\r\nb") == "a&#13;\nb"
+    assert http_date("1970-01-01T00:00:00Z") == "Thu, 01 Jan 1970 00:00:00 GMT"
+    assert http_date("not-a-time") == "not-a-time"
+    assert metadata_header("owner") == "x-amz-meta-owner"
+    assert metadata_header("x-amz-meta-owner") == "x-amz-meta-owner"
+    let meta = ResponseMeta {
+        content_type: "text/plain", size: 5u64, etag: "\"etag\"",
+        last_modified: "1970-01-01T00:00:00Z",
+        metadata: [MetaPair { key: "owner", value: "ada" }],
+        checksum_algorithm: "CRC32", checksum_value: "NhCmhg==",
+    }
+    let resp = meta_headers(200u16, std.bytes.of_str("hello"), meta, false, true)
+    assert resp.status == 200u16
+    assert resp.headers.contains("ETag: \"etag\"")
+    assert resp.headers.contains("Last-Modified: Thu, 01 Jan 1970 00:00:00 GMT")
+    assert resp.headers.contains("x-amz-meta-owner: ada")
+    assert resp.headers.contains("x-amz-checksum-crc32: NhCmhg==")
+    assert resp.headers.contains("Accept-Ranges: bytes")
+    let head_meta = ResponseMeta {
+        content_type: "", size: 5u64, etag: "", last_modified: "",
+        metadata: [], checksum_algorithm: "", checksum_value: "",
+    }
+    let head = meta_headers(206u16, [], head_meta, true, false)
+    assert head.content_type == "application/octet-stream"
+    assert !head.headers.contains("ETag")
+    assert with_checksum_header(http.Response.empty(200u16), "", "").headers == ""
+}
+
+test "list and multipart XML builders keep tokens, escaping and checksums" {
+    let page = ListPage {
+        objects: [
+            ObjectSummary { key: "a b&<", etag: "\"e1\"", size: 4u64, last_modified: "2026-01-01T00:00:00Z" },
+            ObjectSummary { key: "plain", etag: "\"e2\"", size: 1u64 },
+        ],
+        common_prefixes: ["dir/"],
+        is_truncated: true,
+        continuation_token: "tok",
+        next_continuation_token: "next&tok",
+        key_count: 2u64,
+    }
+    let v2 = list_objects_xml("bucket", page, "pre<", "dir/", 2u64, true, "ignored", false)
+    assert v2.contains("<Name>bucket</Name>")
+    assert v2.contains("<KeyCount>2</KeyCount>")
+    assert v2.contains("<ContinuationToken>tok</ContinuationToken>")
+    assert v2.contains("<NextContinuationToken>next&amp;tok</NextContinuationToken>")
+    assert v2.contains("<Key>a b&amp;&lt;</Key>")
+    assert v2.contains("<CommonPrefixes><Prefix>dir/</Prefix></CommonPrefixes>")
+    assert v2.contains("<IsTruncated>true</IsTruncated>")
+    let encoded = list_objects_xml("bucket", ListPage { key_count: 1u64, objects: [ObjectSummary { key: "a b/c", etag: "\"e\"", size: 0u64, last_modified: "" }] }, "", "", 1u64, true, "", true)
+    assert encoded.contains("<EncodingType>url</EncodingType>")
+    assert encoded.contains("<Key>a%20b/c</Key>")
+    let v1 = list_objects_xml("bucket", ListPage { is_truncated: true, next_continuation_token: "next" }, "", "/", 1u64, false, "marker", false)
+    assert v1.contains("<Marker>marker</Marker>")
+    assert v1.contains("<NextMarker>next</NextMarker>")
+    let buckets = list_buckets_xml("owner&", "display<", [("b&", "2026-01-01T00:00:00Z")])
+    assert buckets.contains("<ID>owner&amp;</ID>")
+    assert buckets.contains("<Name>b&amp;</Name>")
+    let copy = copy_result_xml("\"etag\"", "2026-01-01T00:00:00Z")
+    assert copy.contains("<CopyObjectResult") && copy.contains("<ETag>&quot;etag&quot;</ETag>")
+    let initiated = initiate_multipart_xml("bucket", "key&", "upload")
+    assert initiated.contains("<UploadId>upload</UploadId>")
+    let completed = complete_multipart_xml(MultipartCompleteDocument { bucket: "bucket", key: "key", etag: "\"e\"", checksum_algorithm: "crc32", checksum_value: "NhCmhg==" })
+    assert completed.contains("<ChecksumCRC32>NhCmhg==</ChecksumCRC32>")
+    assert completed.contains("<ChecksumType>FULL_OBJECT</ChecksumType>")
+    let parts = list_parts_xml("bucket", "key", "upload", ListPartsPage {
+        parts: [PartSummary { part_number: 1u64, last_modified: "2026-01-01T00:00:00Z", etag: "\"e\"", size: 5u64 }],
+        part_number_marker: 0u64, next_part_number_marker: 1u64, max_parts: 1000u64, is_truncated: true,
+    })
+    assert parts.contains("<MaxParts>1000</MaxParts>") && parts.contains("<PartNumber>1</PartNumber>") && parts.contains("<IsTruncated>true</IsTruncated>")
+    let uploads = list_uploads_xml("bucket", ListUploadsPage {
+        uploads: [UploadSummary { key: "key", upload_id: "u", initiated: "2026-01-01T00:00:00Z" }],
+        common_prefixes: ["dir/"], prefix: "p", delimiter: "/", key_marker: "k", upload_id_marker: "u",
+        next_key_marker: "nk", next_upload_id_marker: "nu", max_uploads: 1000u64, is_truncated: false,
+    })
+    assert uploads.contains("<MaxUploads>1000</MaxUploads>") && uploads.contains("<UploadId>u</UploadId>")
+    assert delete_result_xml(["a&b"]).contains("<Key>a&amp;b</Key>")
+    assert delete_response(["a"], true).status == 200u16 && body_text(delete_response([], true)).contains("<DeleteResult")
+    assert part_response("\"e\"", "CRC32", "NhCmhg==").headers.contains("x-amz-checksum-crc32: NhCmhg==")
+    assert part_response("\"e\"", "", "").headers.contains("ETag: \"e\"")
+    let location = bucket_location_response()
+    assert location.status == 200u16 && body_text(location).contains("LocationConstraint")
+}

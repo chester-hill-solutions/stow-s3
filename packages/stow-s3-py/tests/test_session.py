@@ -32,28 +32,29 @@ needs_binary = pytest.mark.skipif(
 )
 
 
-def test_session_child_env_tightens_the_collector(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A session runs its own server with a tighter Go collector target."""
+def test_session_child_env_does_not_inject_legacy_collector_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The public compatibility constant is inert; ambient GOGC is not added."""
     monkeypatch.delenv("GOGC", raising=False)
-    assert build_child_env()["GOGC"] == SESSION_GOGC
-    assert SESSION_GOGC != "100", "a session that matches the Go default is not tuning anything"
+    assert "GOGC" not in build_child_env()
+    assert SESSION_GOGC == "50"
 
 
 def test_session_child_env_keeps_a_caller_chosen_collector(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An explicit GOGC in the environment outranks the session default."""
+    """An explicit GOGC value is passed through unchanged."""
     monkeypatch.setenv("GOGC", "400")
     assert build_child_env()["GOGC"] == "400"
+    assert build_child_env({"GOGC": "off"})["GOGC"] == "off"
 
 
-def test_session_child_env_still_strips_cloud_configuration(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Stripping ambient configuration must not take the collector target with it."""
+def test_session_child_env_strips_cloud_configuration_without_injecting_gogc(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cloud isolation remains intact and the legacy value is not injected."""
     monkeypatch.delenv("GOGC", raising=False)
     monkeypatch.setenv("S3_ENDPOINT_URL", "https://elsewhere.example")
     monkeypatch.setenv("AWS_PROFILE", "production")
     env = build_child_env()
     assert "S3_ENDPOINT_URL" not in env
     assert "AWS_PROFILE" not in env
-    assert env["GOGC"] == SESSION_GOGC
+    assert "GOGC" not in env
 
 boto3 = pytest.importorskip("boto3")
 

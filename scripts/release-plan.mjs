@@ -2,6 +2,13 @@ import {readFileSync} from "node:fs";
 import {resolve} from "node:path";
 import {pathToFileURL} from "node:url";
 
+export function publicationChoice(policy, version) {
+  if (policy.publishPackages === true && policy.version !== version) {
+    throw new Error("package publication requires an exact version approval");
+  }
+  return policy.publishPackages;
+}
+
 export function releasePlan({version,packageVersion,publishPackages,notes}) {
   const normalized=version?.replace(/^v/,"");
   if(!/^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/.test(normalized??"")) throw new Error("Release version must be explicit semver");
@@ -18,7 +25,7 @@ if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).hr
   const version=process.env.RELEASE_VERSION;
   const normalized=version?.replace(/^v/,"");
   if(!/^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/.test(normalized??"")) throw new Error("Release version must be explicit semver");
-  const plan=releasePlan({version,packageVersion:manifest.version,publishPackages:policy.publishPackages,
+  const plan=releasePlan({version,packageVersion:manifest.version,publishPackages:publicationChoice(policy,manifest.version),
     notes:readFileSync(resolve(root,`docs/releases/v${normalized}.md`),"utf8")});
   console.log(`version=${plan.version}\npublish_packages=${plan.publishPackages}\nnotes_file=${plan.notesFile}`);
 }

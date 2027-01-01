@@ -1,0 +1,160 @@
+namespace stow_blood;
+
+priv fn keep_fixture() -> RunthroughRuntime needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreError } {
+    let rt = offline_fixture()?
+    rt.outbox_path = "/cache/outbox.json"
+    rt.upstream.bucket_filter = "bucket"
+    let _ = rt.keep_keys.insert("key")
+    rt
+}
+
+test "cache keep checks scope and literal names without trimming" {
+    provide { std.sys.Env.Test } {
+        assert cache_keep_keys()?.is_empty()
+        std.sys.Env.TestControl.set("STOW_BUCKET", "bucket")
+        std.sys.Env.TestControl.set("S3_BUCKET", "bucket")
+        std.sys.Env.TestControl.set("STOW_CACHE_KEEP_KEYS", "a/b,cat dog,Cat dog")
+        assert cache_keep_keys()? == ["a/b", "cat dog", "Cat dog"]
+    }
+}
+
+test "cache keep protects the oldest body under byte and object pressure only in its bucket" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let rt = keep_fixture()?
+        let entry = rt.cache.get_object("bucket", "key")?
+        rt.max_bytes = 12
+        runthrough_cache_put(mut rt, "other", "key", entry)?
+        runthrough_cache_put(mut rt, "bucket", "warm", entry, true)?
+        assert rt.cache.head_object("other", "key") is .Err(e) && e.code == "ObjectNotFound"
+        assert rt.cache.head_object("bucket", "warm").is_ok()
+        rt.max_bytes = 0
+        rt.max_objects = 2
+        runthrough_cache_put(mut rt, "bucket", "next", entry)?
+        assert rt.entries.len() == 2 && rt.evictions == 2
+        assert rt.cache.head_object("bucket", "next").is_ok()
+        assert std.bytes.eq(rt.cache.get_object("bucket", "key")?.data, "abcdef")
+    }
+}
+
+test "cache keep allows expiry and explicit invalidation" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, RevisionClock(10) } {
+        let rt = keep_fixture()?
+        let entry = rt.cache.get_object("bucket", "key")?
+        rt.ttl_ns = 10
+        rt.entries[0].expires_ns = 10
+        rt_evict(mut rt)?
+        assert rt.entries.is_empty() && rt.cache.head_object("bucket", "key").is_err()
+        runthrough_cache_put(mut rt, "bucket", "key", entry)?
+        rt_invalidate_deletes(mut rt, "bucket", ["key"])?
+        assert rt.entries.is_empty() && rt.cache.head_object("bucket", "key").is_err()
+    }
+}
+
+test "cache keep enforces admission during nested holds and bypasses protected overcommit" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let rt = keep_fixture()?
+        let entry = rt.cache.get_object("bucket", "key")?
+        let _ = rt.keep_keys.insert("second")
+        let _ = rt.keep_keys.insert("third")
+        rt.max_objects = 2
+        runthrough_cache_put(mut rt, "bucket", "spare", entry)?
+        runthrough_hold_evictions(mut rt)
+        runthrough_hold_evictions(mut rt)
+        runthrough_cache_put(mut rt, "bucket", "second", entry, true)?
+        assert rt.entries.len() == 2 && rt.cache.head_object("bucket", "spare").is_err()
+        runthrough_release_evictions(mut rt)?
+        runthrough_cache_put(mut rt, "bucket", "third", entry)?
+        assert rt.entries.len() == 2 && rt.cache.head_object("bucket", "third").is_err()
+        runthrough_release_evictions(mut rt)?
+        assert rt.cache.head_object("bucket", "key").is_ok()
+        assert rt.cache.head_object("bucket", "second").is_ok()
+    }
+}
+
+test "cache keep bypass invalidates a stale protected replacement that no longer fits" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let rt = keep_fixture()?
+        let entry = rt.cache.get_object("bucket", "key")?
+        let _ = rt.keep_keys.insert("second")
+        rt.max_bytes = 12
+        runthrough_cache_put(mut rt, "bucket", "second", entry)?
+        entry.data = std.bytes.of_str("changed")
+        entry.meta.size = 7
+        entry.meta.etag = "new"
+        runthrough_cache_put(mut rt, "bucket", "key", entry)?
+        assert rt_entry_index(rt, "bucket", "key").is_none()
+        assert rt.cache.head_object("bucket", "key") is .Err(e) && e.code == "ObjectNotFound"
+        assert rt.cache.head_object("bucket", "second").is_ok()
+    }
+}
+
+test "cache keep rejects reopen over quota before pruning even unprotected bodies" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let rt = keep_fixture()?
+        let entry = rt.cache.get_object("bucket", "key")?
+        runthrough_cache_put(mut rt, "bucket", "spare", entry)?
+        runthrough_cache_put(mut rt, "bucket", "second", entry)?
+        let image = std.sys.Fs.read("/cache/state.json")?
+        let keep: Vec<str> = ["key", "second"]
+        assert RunthroughRuntime.open(rt.upstream, rt.cache_dir, 0, 1, 0, true, false, keep).is_err()
+        assert std.bytes.eq(image, std.sys.Fs.read("/cache/state.json")?)
+        let reopened = RunthroughRuntime.open(rt.upstream, rt.cache_dir, 0, 3, 0, true, false, keep)?
+        for key in ["key", "second", "spare"] {
+            assert std.bytes.eq(reopened.cache.get_object("bucket", key)?.data, entry.data)
+        }
+    }
+}
+
+test "cache keep refuses failed online revalidation and respects offline delete masks" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let rt = keep_fixture()?
+        rt.offline = false
+        rt.revalidate = true
+        assert runthrough_resolve(mut rt, "bucket", "key", true) is .Err(err) && err.code == "UpstreamError"
+        rt.offline = true
+        assert runthrough_resolve(mut rt, "bucket", "key", true)?.data == std.bytes.of_str("abcdef")
+        rt.outbox.push(std.json.decode<OutboxEntry>(r#"{"id":"1","operation":"delete","bucket":"bucket","key":"key"}"#)?)
+        assert outbox_persist(mut rt)
+        assert runthrough_resolve(mut rt, "bucket", "key", true) is .Err(e) && e.code == "ObjectNotFound"
+        assert rt_probe_cached(rt, 0).is_err()
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}
+
+test "cache keep orders a foreground fill against the watch page for its key" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let rt = keep_fixture()?
+        let _ = rt.keep_keys.insert("later")
+        assert rt_watch_add_scope(mut rt, "bucket", "")
+        rt.watch_scopes[0].scan_active = true
+        let opts = watch_test_options("")
+        opts.max_keys = 1
+        let last = watch_test_meta("later", "new", 1)
+        let page = paginate_objects([watch_test_meta("key", "old", 3), clone_meta(last)], opts)
+        assert page.is_truncated
+        runthrough_watch_apply_page(mut rt, "bucket", "", page, 100)
+        let fresh = rt.cache.get_object("bucket", "key")?
+        runthrough_cache_put(mut rt, "bucket", "key", fresh)?
+        runthrough_cache_put(mut rt, "bucket", "later", fresh)?
+        assert rt.entries.len() == 2
+        runthrough_watch_apply_page(mut rt, "bucket", "", paginate_objects([last], opts), 101)
+        assert rt.watch_scans == 1 && rt.entries.len() == 1
+        assert rt.cache.head_object("bucket", "key")?.size == 6
+        assert rt.cache.head_object("bucket", "later").is_err()
+    }
+}
+
+test "cache keep invalidates a changed watched body even when too large to prefetch" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let rt = keep_fixture()?
+        rt.max_bytes = 6
+        rt.watch_prefetch = true
+        assert rt_watch_add_scope(mut rt, "bucket", "")
+        rt.watch_scopes[0].scan_active = true
+        let page = paginate_objects([watch_test_meta("key", "new", 7)], watch_test_options(""))
+        runthrough_watch_apply_page(mut rt, "bucket", "", page, 100)
+        assert rt.watch_scans == 1 && rt.watch_deleted == 0 && rt.watch_changed == 1
+        assert rt.entries.is_empty() && rt.watch_prefetch_queue.is_empty()
+        assert rt.cache.head_object("bucket", "key").is_err()
+    }
+}

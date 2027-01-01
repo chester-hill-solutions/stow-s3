@@ -9,13 +9,7 @@
 // derived from it rather than written out, for exactly this reason — and this
 // gate asks the binary itself rather than reading its source.
 //
-// The surface comes from running the binary, not from parsing Go. An earlier
-// version of this file read the `switch os.Args[1]` and the workspaceVerbs map
-// with regular expressions, and every refactor that moved either would have
-// silently emptied the surface and turned the gate into a green light.
-// `workspace_contract_registry_test.go` already answers the same question for the
-// contract's own flag table, by running `workspace --help` and each verb's `-h`;
-// this is the same technique applied to the documents.
+// Probe the running CLI, as conformance/native/registry.py does.
 //
 // Two rules, both scoped to code:
 //
@@ -79,6 +73,7 @@ export const DOCS = [
   "docs/guides/run-through.md",
   "docs/guides/outbox.md",
   "examples/opencode/README.md",
+  "docs/development/blood-offline-sync.md",
   "docs/development/opencode-pilot-instructions.md",
 ];
 
@@ -116,7 +111,7 @@ export function commandSurface(binary) {
   const topLevel = run(binary, ["--help"]);
   const usage = topLevel.match(/commands:\n([\s\S]*?)(?:\n\n|$)/);
   if (!usage) throw new Error(`could not read the command list from ${BINARY} --help`);
-  for (const match of usage[1].matchAll(/^\s{2}([a-z][a-z0-9-]*)\s{2,}/gm)) commands.add(match[1]);
+  for (const match of usage[1].matchAll(/^  ([a-z][a-z0-9-]*)[ \t]+/gm)) commands.add(match[1]);
 
   const workspaceHelp = run(binary, ["workspace", "--help"]);
   const verbLine = workspaceHelp.match(/usage: stow-s3 workspace <([^>]+)>/);
@@ -165,14 +160,31 @@ export function commandSurface(binary) {
 // happens to be lying around, which would be the same class of problem as a
 // baseline edited without review.
 export function buildBinary() {
+  const blood = process.env.BLOOD ?? join(homedir(), ".blood", "bin", "blood");
+  if (!existsSync(blood)) {
+    const error = new Error(`Failed to spawn ${blood}: ENOENT`);
+    error.code = "ENOENT";
+    error.path = blood;
+    throw error;
+  }
   const dir = mkdtempSync(join(tmpdir(), "stow-docgate-"));
   const out = join(dir, BINARY);
-  const blood = process.env.BLOOD ?? join(homedir(), ".blood", "bin", "blood");
-  execFileSync(blood, ["build", "stow_blood.main", "--dev", "-o", out], {
-    cwd: join(root, "blood"),
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  return { path: out, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+  const cleanup = () => rmSync(dir, { recursive: true, force: true });
+  try {
+    execFileSync("python3", ["-I", join(root, "scripts/http507.py"), "--compiler", blood, "--",
+      "build", "stow_blood.main", "--dev", "-o", out], {
+      cwd: join(root, "blood"),
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  } catch (error) {
+    try {
+      cleanup();
+    } catch (cleanupError) {
+      error.cleanupError = cleanupError;
+    }
+    throw error;
+  }
+  return { path: out, cleanup };
 }
 
 // codeSpans returns the code in a document and nothing else: every fenced block

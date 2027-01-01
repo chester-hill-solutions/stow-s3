@@ -21,6 +21,7 @@ async function hashPayload(path, prefix = "") {
 await hashPayload("/src");
 if (payloadHash.digest("hex") !== source.payloadSha256) throw new Error("Uploaded source differs from the packed snapshot; use --no-gitignore for this sanitized context");
 const exec = (command, args, options = {}) => execFileSync(command, args, { stdio: "inherit", ...options });
+for (const key of Object.keys(process.env)) if (key.startsWith("GIT_")) delete process.env[key];
 const git = args => exec("git", ["-c", "user.name=Benchmark verification", "-c", "user.email=benchmark@localhost", ...args]);
 const current = "/tmp/current-baselines";
 await cp("scripts/baselines", current, { recursive: true });
@@ -57,14 +58,7 @@ const changed = [...new Set([...Object.keys(before), ...Object.keys(after)])].fi
 if (changed.some(name => name !== "stow-runtime.wasm")) throw new Error("Unexpected generated changes: " + changed.join(", "));
 await writeFile(join(out, "generated-change.json"), JSON.stringify({ before, after, changed }, null, 2) + "\n");
 await cp("docs/api", join(out, "api-reference"), {recursive:true});
-const quality = JSON.parse(execFileSync("go", ["run", "./tools/quality", "--json"], {encoding:"utf8"}));
-const qualityPath = "scripts/baselines/go-quality.json";
-const qualityBaseline = JSON.parse(await readFile(qualityPath, "utf8"));
-if (quality.counts["comment-lines"] > qualityBaseline.counts["comment-lines"]) throw new Error("Production comment count grew above its ratchet");
-qualityBaseline.counts["comment-lines"] = quality.counts["comment-lines"];
-await writeFile(qualityPath, JSON.stringify(qualityBaseline, null, 2) + "\n");
-await cp(qualityPath, join(out, "go-quality.json"));
-await writeFile(join(out, "go-quality-report.json"), JSON.stringify(quality, null, 2) + "\n");
+exec("make", ["test"]);
 exec("make", ["standards"]);
 exec("make", ["test-conformance"]);
 exec("make", ["test-node", "test-wasm"]);
@@ -79,8 +73,8 @@ for (const name of changed.filter(name=>name !== "stow-runtime.wasm")) {
   await cp(join("packages/stow-s3/dist", name), join(out, "sdk-generated", name));
 }
 await writeFile(join(out, "receipt.json"), JSON.stringify({ complete: true, finishedAt: new Date().toISOString(),
-  checks: ["make standards", "make test-conformance", "make test-node test-wasm", "make test-browser", "protobuf generated-source drift check", "Railway Chromium chart controls and desktop/mobile previews"],
+  checks: ["make standards", "make test-conformance", "make test-node test-wasm", "make test-browser", "make test", "Railway Chromium chart controls and desktop/mobile previews"],
   source,
   baselineHistory: "Temporary Git history uses actual HEAD^ ratchet baseline files from the source checkout; current source is an explicit snapshot.",
-  testNetwork: "libnss-myhostname resolves *.localhost to loopback; native Go uses the cgo resolver",
+  testNetwork: "libnss-myhostname resolves *.localhost to loopback",
   generatedChangedFiles: changed }, null, 2) + "\n");

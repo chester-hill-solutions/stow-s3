@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { access, mkdtemp, rm } from "node:fs/promises";
 import { describe, it } from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { ListBucketsCommand, PutObjectCommand } from "@aws-sdk/client-s3";
 import { openStow } from "../dist/session.js";
 import { StowProtocolError, withStow } from "../dist/index.js";
@@ -95,6 +96,35 @@ it("honors the original signal when a named session is cancelled during acquisit
   await access(dataDir);
 });
 
+async function openParallel<T extends { close(): Promise<void> }>(count: number, open: (index: number) => Promise<T>) {
+  const attempts = Array.from({ length: count }, async (_, index) => open(index));
+  try {
+    return await Promise.all(attempts);
+  } catch (error) {
+    // A sibling may still become ready after the first startup failure.
+    await Promise.allSettled(attempts.map(async attempt => (await attempt).close()));
+    throw error;
+  }
+}
+
+it("closes early and late parallel sessions before reporting the original startup failure", async () => {
+  const failure = new Error("injected startup failure");
+  const closed: number[] = [];
+  const pending = openParallel(3, async index => {
+    if (index === 1) throw failure;
+    if (index === 2) await setImmediate();
+    return {
+      async close() {
+        await setImmediate();
+        closed.push(index);
+        if (index === 0) throw new Error("injected close failure");
+      },
+    };
+  });
+  await assert.rejects(pending, (error: unknown) => error === failure);
+  assert.deepEqual(closed.sort((a, b) => a - b), [0, 2]);
+});
+
 describe("session lifecycle", session, () => {
   it("captures named storage and limits synchronously and preserves them after a synchronous callback", async t => {
     const dataDir = await mkdtemp(join(tmpdir(), "stow-named-"));
@@ -149,7 +179,7 @@ describe("session lifecycle", session, () => {
 
   it("gives 100 parallel sessions unique endpoints, buckets, and credentials", { timeout: 300_000 }, async () => {
     const processesBefore = childProcessCount();
-    const sessions = await Promise.all(Array.from({ length: 100 }, () => openStow()));
+    const sessions = await openParallel(100, () => openStow());
     const directories = sessions.map((env) => env.dataDir);
 
     try {

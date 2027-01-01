@@ -39,8 +39,7 @@ _MAX_READY_BYTES = 256 * 1024
 #: How long to wait for the server to report readiness.
 STARTUP_TIMEOUT_SECONDS = 15.0
 
-#: Grace period between SIGTERM and SIGKILL when stopping the child. The Go
-#: server allows itself 10s of shutdown budget, so this is longer than that.
+#: Grace period between SIGTERM and SIGKILL when stopping the child.
 STOP_GRACE_SECONDS = 10.0
 STOP_WAIT_SECONDS = 15.0
 
@@ -52,22 +51,16 @@ MAX_DIAGNOSTIC_BYTES = 64 * 1024
 #: caller's shell would otherwise turn a local session into a run-through one.
 _ISOLATED_ENV_PREFIXES = ("STOW_", "S3_", "AWS_")
 
-#: The Go collector target a session's own server runs with. A session is
-#: short-lived and one of many on the machine, so its peak memory is what matters
-#: and its throughput rarely is: at GOGC=50 a session's peak RSS per MiB of
-#: payload falls from 4.19 to 3.27 for roughly 6% more put latency. The
-#: TypeScript client must use the same value; check-version.mjs fails if the two
-#: drift.
+#: Deprecated inert compatibility value. Kept public for existing callers;
+#: sessions no longer inject a GOGC default into the child environment.
 SESSION_GOGC = "50"
 
 
 def build_child_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     """The child environment, with ambient cloud configuration removed."""
     env = {key: value for key, value in os.environ.items() if not key.startswith(_ISOLATED_ENV_PREFIXES)}
-    # A caller who set GOGC themselves keeps their value: an explicit choice in
-    # the environment outranks a default. GOGC does not match the prefixes above,
-    # so it survives the strip and can be honoured.
-    env.setdefault("GOGC", SESSION_GOGC)
+    # GOGC is not managed by this client. A caller's explicit value survives
+    # naturally because it is not part of the stripped cloud prefixes.
     if extra:
         env.update(extra)
     return env

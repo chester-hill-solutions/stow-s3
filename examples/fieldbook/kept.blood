@@ -1,0 +1,175 @@
+/// Fieldbook's bounded private Store. The trusted catalog lives outside it.
+namespace fieldbook;
+
+priv const TYPE: str = "application/octet-stream"
+priv const MAX_FIXTURE: u64 = 6
+
+// The sole private bucket identifies the initialized profile, even when empty.
+// The source catalog always addresses the original upstream bucket.
+priv struct Budget {
+    bucket: str,
+    count: u64,
+    bytes: u64,
+    entries: Vec<Selection> = [],
+}
+
+priv fn budget_for(args: Vec<str>) -> Option<Budget> {
+    if args.is_empty() || args[0] != "--keep-budget" {
+        return .Some(Budget { bucket: "bucket", count: 1, bytes: MAX_FIXTURE })
+    }
+    if args.len() < 5 || args.len() > 9 { return .None }
+    let count = std.num.parse_u64(args[1]) ?? return .None
+    let bytes = std.num.parse_u64(args[2]) ?? return .None
+    if count < 1 || count > 2 || bytes < 1 || bytes > 9 || args[1] != "${count}" || args[2] != "${bytes}" {
+        return .None
+    }
+    .Some(Budget { bucket: "fieldbook-${count}-${bytes}", count, bytes })
+}
+
+priv fn refusal(code: str) -> stow_blood.StoreError {
+    stow_blood.StoreError { code: code.clone(), message: code.clone() }
+}
+
+priv fn expected(profile: Budget, key: str) -> Result<Selection, stow_blood.StoreError> {
+    if !profile.entries.is_empty() {
+        for item in profile.entries { if item.key == key { return .Ok(item.clone()) } }
+        return .Err(refusal("UnknownSelection"))
+    }
+    let (size, digest) = match key {
+        "map.bin" => (3u64, "YL6YYXUPrL+th1glSi92wM/njVRFmjvBh9SbFAH82Og="),
+        "legend.bin" => (6u64, "uikpe2xPhIbLP5L1/wn5PKXhbOsZjZteFZqgykf5QDM="),
+        _ => return .Err(refusal("UnknownSelection")),
+    }
+    .Ok(Selection { key: key.clone(), size, sha256: move digest, content_type: TYPE,
+        metadata: [stow_blood.MetaPair { key: "edition", value: "atlas-1" }], source: "cache" })
+}
+
+priv fn object_for(item: Selection, bucket: str) -> stow_blood.OfflineObject {
+    stow_blood.OfflineObject { bucket: bucket.clone(), key: item.key.clone(), size: item.size,
+        content_type: item.content_type.clone(), metadata: item.metadata.clone(),
+        sha256: item.sha256.clone(), checksum: .Sha256 }
+}
+
+priv fn private_object(budget: Budget, key: str) -> Result<stow_blood.OfflineObject, stow_blood.StoreError> {
+    let item = expected(budget, key)?
+    .Ok(object_for(item, budget.bucket))
+}
+
+priv fn verified_cache(budget: Budget, key: str, req: http.Request, response: http.Response) -> Result<Vec<u8>, stow_blood.StoreError> {
+    let item = expected(budget, key)?
+    if budget.entries.is_empty() && response.status == 200 && response.content_type == item.content_type &&
+        response.body is .Bytes(data) && data.len() > MAX_FIXTURE { return .Err(refusal("Full")) }
+    stow_blood.verified_cache_get(object_for(item, "bucket"), req, response)
+}
+
+priv fn labeled(source: str, bytes: Vec<u8>) -> Result<str, stow_blood.StoreError> {
+    let text = std.text.from_utf8(bytes) ?? return .Err(refusal("Unverified"))
+    .Ok("${source}|${text}\n")
+}
+
+priv fn lock_private(path: str) -> Result<i32, stow_blood.StoreError> needs { std.sys.Fs } {
+    let dir = std.sys.Fs.lstat(path) ?? return .Err(refusal("PrivateDirectoryRequired"))
+    if !(dir.kind is .Dir) || dir.mode & 0o077 != 0 { return .Err(refusal("PrivateDirectoryRequired")) }
+    let lock = stow_blood.lock_dir(path)
+    if lock < 0 { return .Err(refusal("Busy")) }
+    .Ok(lock)
+}
+
+priv fn verified_private(store: stow_blood.Store, budget: Budget, key: str) -> Result<Vec<u8>, stow_blood.StoreError> needs { std.sys.Fs } {
+    let meta = store.head_object(budget.bucket, key)?
+    if meta.key != key { return .Err(refusal("Unverified")) }
+    store.read_edition(stow_blood.OfflineEdition { object: private_object(budget, key)?, version: meta.version_id.clone() })
+}
+
+priv fn open_private(path: str, budget: Budget) -> Result<stow_blood.Store, stow_blood.StoreError>
+    needs { std.sys.Fs, std.sys.Random } {
+    if !ready(path) { return .Err(refusal("MissingState")) }
+    let store = provide { CatalogFiles } { stow_blood.Store.open_filesystem(path) }?
+    let buckets = store.list_buckets()?
+    if buckets.len() != 1 || buckets[0].0 != budget.bucket { return .Err(refusal("WrongProfile")) }
+    if store.over_quota(stow_blood.new_quota_usage(), budget.bytes, budget.count)? {
+        return .Err(refusal("OverBudget"))
+    }
+    .Ok(move store)
+}
+
+priv fn inventory(store: stow_blood.Store, budget: Budget) -> Result<Vec<stow_blood.ObjectMeta>, stow_blood.StoreError>
+    needs { std.sys.Fs } {
+    let page = store.list_objects(budget.bucket, stow_blood.ListOptions {
+        prefix: "", delimiter: "", continuation_token: "", max_keys: budget.count, start_after: "",
+    })?
+    if page.is_truncated { return .Err(refusal("OverBudget")) }
+    if !page.objects.is_empty() {
+        let editions: Vec<stow_blood.OfflineEdition> = []
+        for meta in page.objects {
+            editions.push(stow_blood.OfflineEdition { object: private_object(budget, meta.key)?, version: meta.version_id.clone() })
+        }
+        let check = store.offline_readiness(editions)?
+        if !check.ready { return .Err(refusal("Unverified")) }
+    }
+    .Ok(move page.objects)
+}
+
+priv fn retained(args: Vec<str>, budget: Budget, move cached: Result<Vec<u8>, stow_blood.StoreError>) -> Result<Vec<u8>, stow_blood.StoreError>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let custom = !budget.entries.is_empty()
+    let catalog = !custom && args.len() == 6
+    if catalog && args[4] == "cache" {
+        return .Ok(std.bytes.of_str(labeled("cache", cached?)?))
+    }
+    let path = "${args[0]}/kept"
+    let action = if custom { args[3].clone() } else if args.len() == 5 { "capture" } else { args[1].clone() }
+    let initializing = action == "init" && (custom || args.len() == 2)
+    let lock = if initializing || budget.bucket == "bucket" { lock_private(path)? }
+        else { provide { CatalogFiles } { lock_private(path) }? }
+    defer stow_blood.unlock_dir(lock)
+    if initializing {
+        if stow_blood.store_entry_exists("${path}/state.json")? { return .Err(refusal("AlreadyInitialized")) }
+        if custom {
+            // Under ownership only the lock may exist; never adopt orphaned state.
+            let entries = std.sys.Fs.list_lossless(path) ?? return .Err(refusal("MissingState"))
+            if !entries.invalid.is_empty() || entries.entries.len() != 1 || entries.entries[0].name != ".stow.lock" { return .Err(refusal("NotEmpty")) }
+        }
+        let empty = stow_blood.Store.open_filesystem(path)?
+        empty.create_bucket(budget.bucket)?
+        return .Ok(std.bytes.of_str("ready\n"))
+    }
+    let store = open_private(path, budget)?
+    if catalog {
+        return .Ok(std.bytes.of_str(labeled("retained", verified_private(store, budget, args[5])?)?))
+    }
+    if action == "capture" || action == "inspect" || action == "release" {
+        // Do not mutate a set with an unverified sibling.
+        let objects = inventory(store, budget)?
+        if action == "capture" {
+            let key = if custom { args[4].clone() } else if args[3] == "keep-map" { "map.bin" } else { "legend.bin" }
+            let quota = stow_blood.RetentionBudget { count: budget.count, bytes: budget.bytes }
+            let version = store.retain(private_object(budget, key)?, cached?, if custom { args[5] } else { args[4] }, quota)?
+            return .Ok(std.bytes.of_str("${version}\n"))
+        }
+        if (custom || args.len() == 2) && action == "inspect" {
+            if budget.bucket != "bucket" { return .Ok(std.bytes.of_str("${std.json.encode(objects)}\n")) }
+            if objects.is_empty() { return .Ok(std.bytes.of_str("empty\n")) }
+            return .Ok(std.bytes.of_str("${std.json.encode(objects[0])}\n"))
+        }
+    }
+    if !custom && args.len() != 4 { return .Err(refusal("Usage")) }
+    let at: u64 = if custom { 4 } else { 2 }
+    let object = private_object(budget, args[at])?
+    if action == "resolve" {
+        let version = store.resolve_retained(object, args[at + 1])?
+        return .Ok(std.bytes.of_str("${version}\n"))
+    }
+    let edition = stow_blood.OfflineEdition { object, version: args[at + 1].clone() }
+    if action == "read" { return store.read_edition(edition) }
+    if action != "release" { return .Err(refusal("Usage")) }
+    store.release_retained(edition)?
+    .Ok(std.bytes.of_str("released\n"))
+}
+
+priv fn report_kept(args: Vec<str>, budget: Budget, move cached: Result<Vec<u8>, stow_blood.StoreError>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    match retained(args, budget, move cached) {
+        .Err(e) => { std.sys.Stdio.eprintln(e.code); 1 },
+        .Ok(text) => { std.sys.Stdio.write_out(text) ?? return 13; 0 },
+    }
+}

@@ -1,4 +1,4 @@
-import { accessSync, constants, existsSync } from "node:fs";
+import { accessSync, constants, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,6 +12,9 @@ const requireFromHere = createRequire(import.meta.url);
 
 function isExecutable(path: string): boolean {
   try {
+    if (!statSync(path).isFile()) {
+      return false;
+    }
     accessSync(path, constants.X_OK);
     return true;
   } catch {
@@ -42,21 +45,27 @@ function findOnPath(name: string): string | undefined {
 }
 
 function findMonorepoBinary(): string | undefined {
-  let dir = PACKAGE_ROOT;
-  for (let depth = 0; depth < 8; depth += 1) {
-    if (existsSync(join(dir, "go.mod"))) {
-      const candidate = join(dir, "bin", "stow-s3");
-      if (isExecutable(candidate)) {
-        return candidate;
-      }
-    }
-    const parent = dirname(dir);
-    if (parent === dir) {
-      break;
-    }
-    dir = parent;
+  // This source package is exactly packages/stow-s3. Do not walk ancestors:
+  // a vendored checkout or unrelated parent Go module is not this repository.
+  const repoRoot = resolve(PACKAGE_ROOT, "../..");
+  if (PACKAGE_ROOT !== join(repoRoot, "packages", "stow-s3")) {
+    return undefined;
   }
-  return undefined;
+  const isRegularFile = (path: string): boolean => {
+    try {
+      return statSync(path).isFile();
+    } catch {
+      return false;
+    }
+  };
+  if (
+    !isRegularFile(join(repoRoot, "blood", "package.lock")) ||
+    !isRegularFile(join(repoRoot, "Makefile"))
+  ) {
+    return undefined;
+  }
+  const candidate = join(repoRoot, "bin", "stow-s3");
+  return isExecutable(candidate) ? candidate : undefined;
 }
 
 // PLATFORM_PACKAGES maps a Node platform/arch pair to the optional npm package
@@ -115,8 +124,8 @@ export function platformPackageForCurrentPlatform(): string | undefined {
  * Resolve the stow binary path and report which rule produced it.
  *
  * Precedence: a platform binary installed alongside this package, then the
- * STOW_BIN environment variable, then `bin/stow-s3` relative to a monorepo
- * root, then `stow-s3` on PATH. A plain `npm install` on a supported platform
+ * STOW_BIN environment variable, then `bin/stow-s3` at the exact source
+ * repository root, then `stow-s3` on PATH. A plain `npm install` on a supported platform
  * therefore works with no setup.
  *
  * The platform package deliberately outranks STOW_BIN, and this comment used to
@@ -171,7 +180,7 @@ export class StowBinaryNotFoundError extends Error {
   constructor(resolved: string) {
     super(
       `The stow-s3 server binary was not found (resolved to ${JSON.stringify(resolved)}). ` +
-        "It is searched for in this order: the STOW_BIN environment variable, " +
+        "It is searched for in this order: the platform package, STOW_BIN, " +
         "bin/stow-s3 relative to a monorepo checkout, then stow-s3 on PATH. " +
         "Install the platform binary package for this platform, point STOW_BIN at an " +
         "existing binary, or use the EmbeddedStow and @chester-hill-solutions/stow-s3/browser profiles, " +

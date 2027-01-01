@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 
 import {
+  buildBinary,
   codeSpans,
   commandProblems,
   commandSurface,
@@ -140,6 +144,44 @@ test("every exemption carries a reason", () => {
       typeof reason === "string" && reason.length > 10,
       `exemption "${token}" has no reason; an unexplained exemption is a suppression`,
     );
+  }
+});
+
+test("buildBinary preserves compiler failures and removes only its own directory", () => {
+  const env = process.env;
+  const dir = mkdtempSync(join(tmpdir(), "docgate-test-"));
+  try {
+    const blood = join(dir, "compiler");
+    process.env = { ...env, TMPDIR: dir, BLOOD: blood };
+    mkdtempSync(join(dir, "stow-docgate-"));
+    const siblings = readdirSync(dir);
+    assert.throws(buildBinary, { code: "ENOENT", path: blood });
+    assert.deepEqual(readdirSync(dir), siblings);
+
+    // Forward the helper's compiler arguments without staging its pinned package cache.
+    writeFileSync(join(dir, "python3"), `#!/bin/sh
+[ "$1" = -I ] && [ "$3" = --compiler ] && [ "$5" = -- ] || exit 2
+compiler=$4
+shift 5
+exec "$compiler" "$@"
+`, { mode: 0o700 });
+    process.env.PATH = `${dir}:${env.PATH}`;
+    writeFileSync(blood, `#!/bin/sh
+if [ "$1" = --version ]; then
+  echo 'blood 0.0.26 (#fake)'
+  exit 0
+fi
+[ "$1" = build ] && [ "$4" = -o ] || exit 2
+echo partial > "$5" || exit 3
+echo "compile failed" >&2
+exit 23
+`, { mode: 0o700 });
+    const beforeBuild = readdirSync(dir).sort();
+    assert.throws(buildBinary, { status: 23, stderr: Buffer.from("compile failed\n") });
+    assert.deepEqual(readdirSync(dir).sort(), beforeBuild);
+  } finally {
+    process.env = env;
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

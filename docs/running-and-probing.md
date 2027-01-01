@@ -2,7 +2,7 @@
 
 Use this guide to start a server, read its endpoint and credentials, and check readiness.
 <!-- repo-only:start -->
-Tests in `internal/s3api/probe_contract_test.go` and `conformance/bloodapp` verify the protocol behavior.
+The [native checks](../conformance/native/) exercise the server protocol.
 <!-- repo-only:end -->
 
 ## Start a server
@@ -16,7 +16,7 @@ Choose how to manage the server:
 | `stow-s3 serve --port 9000` | A fixed port you need | generated unless you pass them |
 
 The TypeScript `resetOwnedData` option, deprecated `cleanSlate` alias and
-direct `resetOwnedData()` helper in this checkout require an absent path.
+direct `resetOwnedData()` helper in 0.5.1 require an absent path.
 They refuse existing stores, empty directories and links without deleting
 anything. Choose a fresh path under a trusted parent. The check does not
 reserve the name.
@@ -27,7 +27,7 @@ binary cannot protect those callers. Avoid reset flags with older clients.
 
 `--port 0` asks the OS for an ephemeral port.
 Read the scheme and bound port from readiness output. A requested fixed port can be unavailable.
-In this checkout, both readiness formats report the bound IPv4 address
+In 0.5.1, both readiness formats report the bound IPv4 address
 and the assigned port when you request `--port 0`. `localhost` resolves to
 `127.0.0.1`. The exception is `--host 0.0.0.0`: the listening message and
 `/_stow/status` show the wildcard address, while readiness gives local
@@ -46,7 +46,7 @@ On POSIX, `serve` chooses up to four HTTP reactor shards by default.
 own worker pool and shares the listening socket. `SIGINT` and `SIGTERM` drain
 in-flight requests across all shards.
 
-The following limits and admission rules describe this checkout. Check
+The following limits and admission rules describe 0.5.1. Check
 the defaults for your installed build.
 
 `serve` and `workspace serve` admit up to 16 requests per process by default.
@@ -64,7 +64,7 @@ and closes the connection. Clients should handle both responses and reduce
 the request size before retrying.
 
 At the defaults, 16 requests can bring in 128 MiB of body data at once.
-In this checkout a slow reader holds a slot through the HTTP and TLS
+In 0.5.1 a slow reader holds a slot through the HTTP and TLS
 writes. Disconnecting a client leaves any unfinished worker charged until
 the server handles its result. A pipelined request can take over the slot
 on its connection while the previous reply still has encrypted bytes to send.
@@ -100,7 +100,7 @@ exactly one JSON object to that inherited descriptor instead of printing
 credentials to stdout:
 
 ```json
-{"protocolVersion":1,"binaryVersion":"0.4.4","endpoint":"http://127.0.0.1:39115",
+{"protocolVersion":1,"binaryVersion":"0.5.1","endpoint":"http://127.0.0.1:39115",
  "region":"us-east-1","accessKeyId":"...","secretAccessKey":"...","mode":"local",
  "backend":"memory","capabilities":{"persistent":false,"multipart":true,
  "upstream":false,"conditionalWrites":true,"presignedUrls":true,"maxBytes":0,
@@ -193,14 +193,14 @@ Stow records the upstream condition and local version in the
 [durable outbox](guides/outbox.md) and checks for due retries at startup and
 every second. If an error says to verify the outcome before retrying, inspect
 the local object and `/_stow/inspect`: the local change may already be visible.
-In this checkout a failed [mirror delivery](guides/run-through.md#check-both-copies-after-a-mirrored-put)
+In 0.5.1 a failed [mirror delivery](guides/run-through.md#check-both-copies-after-a-mirrored-put)
 after commit returns `500 InternalError` with “local mutation completed”.
 A failed [live listing](guides/run-through.md#can-i-rely-on-an-object-listing)
 returns `502 BadGateway`. Earlier builds could return success in either case.
 
 ## Verify writes and transfers
 
-Use conditional PUT for a guarded replacement. This checkout refuses
+Use conditional PUT for a guarded replacement. Stow 0.5.1 refuses
 conditions on DELETE, batch deletion and multipart completion with
 `501 NotImplemented` before changing objects or parts. Earlier builds
 could ignore the conditions. A separate HEAD leaves a race. Keep the
@@ -215,7 +215,7 @@ checksum type, including for a checksummed single PUT. Composite checksums
 and run-through completion checksum claims return `501 NotImplemented`
 when the request otherwise passes admission.
 
-This checkout asks AWS CLI 2.27.1 to reconnect after an empty,
+Stow 0.5.1 asks AWS CLI 2.27.1 to reconnect after an empty,
 nonchunked PUT with `Expect: 100-continue`. Other clients can reuse the
 connection and pipeline requests over HTTP and TLS.
 

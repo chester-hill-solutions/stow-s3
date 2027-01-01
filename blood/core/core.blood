@@ -59,6 +59,7 @@ pub struct BucketEntry {
     pub created: str,
     pub objects: Vec<ObjectEntry>,
     pub uploads: Vec<UploadEntry>,
+    priv committed_bytes: Option<u64> = .Some(0),
     priv owners: std.SecureMap<str, BodyProof>,
     pub object_index: std.SecureMap<str, u64>,
     pub upload_index: std.SecureMap<str, u64>,

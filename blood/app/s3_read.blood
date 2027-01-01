@@ -59,8 +59,17 @@ priv enum ReadSelection {
 
 priv fn select_read(meta: ObjectMeta, conditions: CopyOptions, is_head: bool, range_header: str, resource: str) -> ReadSelection {
     if check_read_preconditions(conditions, meta, resource) is .Some(resp) { return .Reply(resp) }
-    if is_head { return .Reply(meta_headers(200, [], meta, true, true)) }
-    select_body(range_header, meta.size, resource)
+    let selection = select_body(range_header, meta.size, resource)
+    if !is_head { return move selection }
+    match move selection {
+        .Reply(resp) => .Reply(resp),
+        .Full => .Reply(meta_headers(200, [], meta, true, true)),
+        .Range { start, end } => {
+            let resp = meta_headers(206, [], meta, true, false)
+            resp.body = .SizedEmpty(end - start)
+            .Reply(resp.with_header("Content-Range", "bytes ${start}-${end - 1}/${meta.size}"))
+        },
+    }
 }
 
 priv fn select_body(range_header: str, total: u64, resource: str) -> ReadSelection {

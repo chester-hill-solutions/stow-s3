@@ -2,13 +2,14 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { access, cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { access, chmod, cp, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const abi = "scripts/check-native-abi.sh";
 const packer = join(repository, "benchmark/pack.mjs");
 
 async function verifyReceipt(directory) {
@@ -34,14 +35,12 @@ async function fixture(t) {
     await mkdir(dirname(join(root, path)), { recursive: true });
     await writeFile(join(root, path), text);
   };
-  for (const path of ["blood/app/main.blood", "blood/package.lock", "internal/store.go", "pkg/store.go",
+  for (const path of ["blood/app/main.blood", "blood/package.lock", "internal/fixture.proto",
     "packages/stow-s3/dist/index.js", "packages/stow-s3/scripts/performance/run.mjs"]) {
     await put(path, "// fixture source\n");
   }
-  await put("go.mod", "module example.invalid/stow\n\ngo 1.25.0\n");
-  await put("go.sum", "");
   for (const path of ["packages/stow-s3/package.json", "packages/stow-s3/package-lock.json"]) await put(path, "{}\n");
-  const names = execFileSync("git", ["ls-files", "--cached", "--others", "--exclude-standard", "-z", "benchmark"], {
+  const names = execFileSync("git", ["ls-files", "--cached", "--others", "--exclude-standard", "-z", "benchmark", abi], {
     cwd: repository, encoding: "utf8",
   }).split("\0").filter(Boolean);
   for (const name of new Set(names.filter(name => existsSync(join(repository, name))))) {
@@ -49,12 +48,12 @@ async function fixture(t) {
     await cp(join(repository, name), join(root, name));
   }
   await put(".gitignore", ".env*\n.aws/\n.codex/\n.stow/\n.blood/\ntarget/\nnode_modules/\ncontext/\n");
-  const git = args => execFileSync("git", args, { cwd: root, stdio: "ignore" });
+  const git = args => execFileSync("git", args, { cwd: root, stdio: "ignore", env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
   git(["init", "-q"]);
   git(["add", "."]);
   git(["-c", "user.name=Pack test", "-c", "user.email=pack@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "Fixture"]);
   return { root, put, run: flags => spawnSync(process.execPath, [packer, join(root, "context"), ...flags], {
-    cwd: root, encoding: "utf8",
+    cwd: root, encoding: "utf8", env: { PATH: process.env.PATH },
   }) };
 }
 
@@ -76,11 +75,14 @@ for (const flags of [[], ["--full"]]) {
     await access(join(f.root, "context/benchmark/nested/keep.mjs"));
     await access(join(f.root, "context/blood/app/main.blood"));
     await access(join(f.root, "context/blood/package.lock"));
+    const script = join(f.root, "context", abi);
+    assert.deepEqual(await readFile(script), await readFile(join(repository, abi)));
+    assert.equal((await stat(script)).mode & 0o005, 0o005, "nobody can read and execute the ABI runner");
     await verifyReceipt(join(f.root, "context"));
   });
 }
 
-for (const flags of [["--site"], ["--verify"], ["--controlled"], ["--embedded-diagnose"], ["--wasm-network-probe"], ["--unknown-mode"]]) {
+for (const flags of [["--disk-performance"], ["--resume-transfer"], ["--site"], ["--verify"], ["--controlled"], ["--embedded-diagnose"], ["--wasm-network-probe"], ["--unknown-mode"]]) {
   test(`invalid packaging options leave no partial output: ${flags.join(" ")}`, async t => {
     const f = await fixture(t);
     const result = f.run(flags);
@@ -89,33 +91,40 @@ for (const flags of [["--site"], ["--verify"], ["--controlled"], ["--embedded-di
   });
 }
 
+for (const flags of [[], ["--full"], ["--full", "--verify"]]) {
+  test(`missing ABI runner prevents a package receipt: ${flags.join(" ") || "minimal"}`, async t => {
+    const f = await fixture(t);
+    await rm(join(f.root, abi));
+    const result = f.run(flags);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /check-native-abi\.sh/);
+    await assert.rejects(access(join(f.root, "context/benchmark/source.json")), { code: "ENOENT" });
+  });
+}
+
+test("compact packaging rejects an owner-only ABI runner", async t => {
+  const f = await fixture(t);
+  await chmod(join(f.root, abi), 0o700);
+  const result = f.run([]);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /check-native-abi\.sh must be readable and executable by nobody/);
+  await assert.rejects(access(join(f.root, "context/benchmark/source.json")), { code: "ENOENT" });
+});
+
 test("full packaging respects a deletion in the current working tree", async t => {
   const f = await fixture(t);
-  await rm(join(f.root, "internal/store.go"));
+  await rm(join(f.root, "internal/fixture.proto"));
   const result = f.run(["--full"]);
   assert.equal(result.status, 0, result.stderr);
-  await assert.rejects(access(join(f.root, "context/internal/store.go")), { code: "ENOENT" });
+  await assert.rejects(access(join(f.root, "context/internal/fixture.proto")), { code: "ENOENT" });
 });
 
 test("default benchmark image builds the Blood application without the removed Go server", async () => {
   const dockerfile = await readFile(new URL("../Dockerfile", import.meta.url), "utf8");
-  assert.match(dockerfile, /COPY blood \.\/blood/);
   assert.match(dockerfile, /blood build stow_cabi --emit staticlib/);
   assert.match(dockerfile, /blood build stow_blood\.main/);
-  assert.doesNotMatch(dockerfile, /cmd\/stow-s3/);
-});
-
-test("resume transfer packaging includes the SDK conformance fixture and consumer example", async t => {
-  const f = await fixture(t);
-  await f.put("conformance/resume_download_test.go", "package conformance_test\n");
-  await f.put("examples/resumable-transfer/download.go", "package resumetransfer\n");
-  const result = f.run(["--resume-transfer"]);
-  assert.equal(result.status, 0, result.stderr);
-  assert.equal(await readFile(join(f.root, "context/benchmark/Dockerfile"), "utf8"),
-    await readFile(join(f.root, "benchmark/docker/resume-transfer.Dockerfile"), "utf8"));
-  await access(join(f.root, "context/conformance/resume_download_test.go"));
-  await access(join(f.root, "context/examples/resumable-transfer/download.go"));
-  await verifyReceipt(join(f.root, "context"));
+  assert.match(dockerfile, /blood test/);
+  assert.doesNotMatch(dockerfile, /golang:|go build|go test|go\.mod/);
 });
 
 test("full verification uses the verification image", async t => {

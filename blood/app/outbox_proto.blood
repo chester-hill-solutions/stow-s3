@@ -1,4 +1,4 @@
-/// Framed protobuf schema-4 outbox journal codec.
+/// Framed protobuf schema 4/5/6 outbox journal codec.
 namespace stow_blood;
 
 priv fn op_write_varint(mut out: Vec<u8>, value: u64) {
@@ -60,6 +60,7 @@ priv fn op_encode_entry(e: OutboxEntry) -> Vec<u8> {
         op_write_tag(mut out, 20u64, 0u64)
         op_write_varint(mut out, e.claim_token)
     }
+    op_write_bool_field(mut out, 25, e.legacy_prepared)
     op_write_bool_field(mut out, 21u64, e.attempted)
     op_write_bytes_field(mut out, 22u64, e.prepared_owner)
     let prepared_until: str = if e.prepared_until == "0001-01-01T00:00:00Z" { "" } else { e.prepared_until.clone() }
@@ -80,12 +81,16 @@ priv fn op_encode_provenance(p: (str, str, bool, bool)) -> Vec<u8> {
     out
 }
 
-priv fn op_encode_proto(entries: Vec<OutboxEntry>, seq: u64, next_token: u64, provenance: Vec<(str, str, bool, bool)>) -> Vec<u8> {
+priv fn op_header(destination: str) -> Vec<u8> {
+    let payload: Vec<u8> = [8u8, 5u8]
+    op_write_bytes_field(mut payload, 7, destination)
+    payload
+}
+
+priv fn op_encode_proto(destination: str, entries: Vec<OutboxEntry>, seq: u64, next_token: u64, provenance: Vec<(str, str, bool, bool)>, publications: str = "") -> Vec<u8> {
     let sorted = entries.clone()
     sorted.sort_by(|a: OutboxEntry, b: OutboxEntry| -> std.Ordering { a.id.cmp(b.id) })
-    let payload: Vec<u8> = Vec.new<u8>()
-    op_write_tag(mut payload, 1u64, 0u64)
-    op_write_varint(mut payload, 4u64)
+    let payload = op_header(destination)
     let sorted_prov: Vec<(str, str, bool, bool)> = provenance.clone()
     sorted_prov.sort_by(|a: (str, str, bool, bool), b: (str, str, bool, bool)| -> std.Ordering { a.0.cmp(b.0) })
     for p in sorted_prov {
@@ -109,8 +114,14 @@ priv fn op_encode_proto(entries: Vec<OutboxEntry>, seq: u64, next_token: u64, pr
         op_write_tag(mut payload, 6u64, 0u64)
         op_write_varint(mut payload, next_token)
     }
+    if publications != "" { payload[1] = 6; op_write_bytes_field(mut payload, 9, publications) }
+    op_frame(payload)
+}
+
+priv fn op_frame(payload: Vec<u8>) -> Vec<u8> {
     let out: Vec<u8> = Vec.new<u8>()
-    let magic: Vec<u8> = std.bytes.of_str("STOWOUT4")
+    let magic: Vec<u8> = std.bytes.of_str("STOWOUT5")
+    if payload.len() >= 2 && payload[1] == 6 { magic[7] = 54 }
     out.push_bytes(magic.view_of())
     let length: u64 = payload.len()
     out.push_byte((length & 255u64).to_u8())
@@ -144,7 +155,7 @@ priv fn op_read_len(data: [u8], at: u64) -> Option<(u64, u64)> {
     .Some((next, next + length))
 }
 
-priv fn op_decode_entry(data: [u8]) -> Option<OutboxEntry> {
+priv fn op_decode_entry(data: [u8], bound: bool) -> Option<OutboxEntry> {
     let entry: OutboxEntry = OutboxEntry {
         id: "", operation: "", bucket: "", key: "", source_bucket: "", source_key: "", version: "", previous_version: "",
         upstream_version: "", upstream_absent: false,
@@ -194,6 +205,7 @@ priv fn op_decode_entry(data: [u8]) -> Option<OutboxEntry> {
             else if field == 20u64 { entry.claim_token = raw }
             else if field == 21u64 { entry.attempted = raw != 0u64 }
             else if field == 24u64 { entry.prepared_token = raw }
+            else if bound && field == 25 { entry.legacy_prepared = raw != 0 }
             else { return .None }
             at = next_at
         } else { return .None }
@@ -207,7 +219,8 @@ priv fn op_decode_entry(data: [u8]) -> Option<OutboxEntry> {
 priv fn op_is_proto(data: [u8]) -> bool {
     if data.len < 12u64 { return false }
     let magic: Vec<u8> = std.bytes.of_str("STOWOUT4")
-    for i in 0..8u64 {
+    if data[7] != 52 && data[7] != 53 && data[7] != 54 { return false }
+    for i in 0..7u64 {
         if data[i] != magic[i] { return false }
     }
     true
@@ -248,6 +261,7 @@ priv fn op_decode_proto(data: [u8]) -> Option<OutboxJournal> {
     let length = data[8].to_u64() | (data[9].to_u64() << 8) | (data[10].to_u64() << 16) | (data[11].to_u64() << 24)
     if length != data.len - 12 { return .None }
     let journal = empty_journal()
+    let bound = data[7] >= 53
     let version_ok = false
     let at: u64 = 12
     while at < data.len {
@@ -256,31 +270,50 @@ priv fn op_decode_proto(data: [u8]) -> Option<OutboxJournal> {
         let wire = tag & 7
         if wire == 0 {
             let .Some((value, end)) = op_read_varint(data, next) else { return .None }
-            if field == 1 && value == 4 { version_ok = true }
+            if field == 1 && !version_ok && value == data[7].to_u64() - 48 { version_ok = true }
             else if field == 5 { journal.seq = value }
             else if field == 6 { journal.next_token = value }
             else { return .None }
             at = end
         } else if wire == 2 {
             let .Some((start, end)) = op_read_len(data, next) else { return .None }
-            if field == 2 {
+            if bound && field == 7 && journal.destination == "" {
+                journal.destination = std.text.from_utf8_slice(data[start..end]) ?? return .None
+                if !wfsb_lower_hex(journal.destination, 64) { return .None }
+            } else if data[7] == 54 && field == 9 && journal.publications == "" {
+                journal.publications = std.text.from_utf8_slice(data[start..end]) ?? return .None
+                let .Some(book) = pub_decode(journal.publications) else { return .None }
+                if book.destination != journal.destination { return .None }
+            } else if data[7] == 53 && field == 8 {
+                if !version_ok || journal.destination == "" || end != data.len || at != 12 + op_header(journal.destination).len() { return .None }
+                let legacy = data[start..end]
+                if legacy.len == 0 || (op_is_proto(legacy) && legacy[7] != 52) { return .None }
+                let decoded = if op_is_proto(legacy) { op_decode_proto(legacy) } else { op_decode_legacy(legacy) ?? return .None }
+                let .Some(original) = decoded else { return .None }
+                original.destination = journal.destination
+                for i in 0..original.entries.len() {
+                    if original.entries[i].prepared { original.entries[i].legacy_prepared = true }
+                }
+                return .Some(move original)
+            } else if field == 2 {
                 let .Some(p) = op_decode_provenance(data[start..end]) else { return .None }
                 journal.provenance.push(p)
             } else if field == 3 || field == 4 {
-                let .Some(e) = op_decode_entry(data[start..end]) else { return .None }
+                let .Some(e) = op_decode_entry(data[start..end], bound) else { return .None }
                 if field == 4 { e.prepared = true }
                 journal.entries.push(e)
             } else { return .None }
             at = end
         } else { return .None }
     }
-    if !version_ok { return .None }
+    if data[7] == 54 && journal.publications == "" { return .None }
+    if !version_ok || (bound && journal.destination == "") { return .None }
     .Some(move journal)
 }
 
-/// A journal contains versions and conditions only. The object store holds the
-/// payload; a retry must prove that it still has precisely the recorded version.
 priv struct OutboxJournal {
+    publications: str = "",
+    destination: str = "",
     entries: Vec<OutboxEntry>,
     seq: u64,
     next_token: u64,
@@ -320,7 +353,7 @@ priv fn op_decode_legacy(data: [u8]) -> Option<OutboxJournal> fails { std.json.B
     let journal = empty_journal()
     let active = root.opt_field("entries")?
     let prepared = root.opt_field("prepared")?
-    if active is .None && prepared is .None {
+    if active is .None && prepared is .None && root.opt_field("provenance")? is .None {
         if !op_decode_collection(mut journal, root, false)? { return .None }
         return .Some(move journal)
     }
@@ -402,6 +435,10 @@ priv fn op_locked_read(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
 }
 
 priv fn op_restore(mut rt: RunthroughRuntime, move journal: OutboxJournal) {
+    rt.outbox_destination = if journal.destination == "" && journal.entries.is_empty() && journal.provenance.is_empty() {
+        op_destination(rt.upstream)
+    } else { journal.destination }
+    rt.publications = journal.publications
     rt.outbox = journal.entries
     rt.outbox_seq = journal.seq
     rt.outbox_next_token = journal.next_token
@@ -419,7 +456,7 @@ priv fn op_reload(mut rt: RunthroughRuntime) -> bool needs { std.sys.Fs } {
 
 priv fn op_refresh(mut rt: RunthroughRuntime, move raw: Vec<u8>) -> bool {
     if std.bytes.eq(raw, rt.outbox_bytes) { return true }
-    if raw.is_empty() { return false }
+    if raw.is_empty() || (rt.publications != "" && (raw.len() < 12 || raw[7] != 54)) { return false }
     let .Some(journal) = op_decode(raw) else { return false }
     op_restore(mut rt, move journal)
     rt.outbox_bytes = raw
@@ -438,8 +475,10 @@ priv fn op_replace(rt: RunthroughRuntime, encoded: [u8]) -> bool needs { std.sys
 }
 
 priv fn outbox_persist(mut rt: RunthroughRuntime) -> bool needs { std.sys.Fs } {
-    let encoded = op_encode_proto(rt.outbox, rt.outbox_seq, rt.outbox_next_token, rt.provenance)
+    if op_hold(rt) != "" { return false }
+    let encoded = op_encode_proto(op_destination(rt.upstream), rt.outbox, rt.outbox_seq, rt.outbox_next_token, rt.provenance, rt.publications)
     if encoded.len() >= 12 && encoded.len() - 12 <= std.u32.MAX.to_u64() && op_replace(rt, encoded) {
+        rt.outbox_destination = op_destination(rt.upstream)
         rt.outbox_bytes = encoded
         return true
     }

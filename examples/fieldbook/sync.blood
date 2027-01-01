@@ -1,0 +1,47 @@
+namespace fieldbook;
+
+priv fn lower_hex(text: str, size: u64) -> bool {
+    if text.len() != size { return false }
+    for i in 0..size {
+        let b = text.byte(i)
+        if !(b >= 48 && b <= 57 || b >= 97 && b <= 102) { return false }
+    }
+    true
+}
+
+priv fn blank() -> stow_blood.SyncReport {
+    stow_blood.SyncReport { bucket: "bucket", key: "draft", working: stow_blood.SyncRevision { scope: "working", revision: "" },
+        publication: stow_blood.SyncRevision { scope: "publication", revision: "" } }
+}
+
+priv fn sync_line(result: stow_blood.SyncReport, code: u8) -> u8 needs { std.sys.Stdio } {
+    let line = std.json.encode(result)
+    std.sys.Stdio.write_out(std.bytes.of_str("${line}\n")) ?? return 13
+    code
+}
+
+priv fn inquire(state: std.sync.Shared<std.sync.Mutex<stow_blood.StoreState>>, creds: stow_blood.Credentials,
+    config: stow_blood.StowAppConfig, runtime: std.sync.Shared<std.sync.Mutex<stow_blood.RunthroughRuntime>>,
+    mut result: stow_blood.SyncReport) -> Option<stow_blood.SyncObservation>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.sys.Process } {
+    let draft = stow_blood.OfflineObject { bucket: result.bucket.clone(), key: result.key.clone(),
+        content_type: TYPE, size: 1, metadata: [], checksum: .Absent,
+        sha256: std.enc.base64_str(std.crypto.sha256("B"), .Standard) }
+    let intent = stow_blood.SyncIntent {
+        publication: stow_blood.OfflineEdition { object: draft, version: result.publication.revision.clone() },
+        working_revision: result.working.revision.clone(), working_sha256: std.enc.hex_str(std.crypto.sha256("C")),
+        id: result.id.clone(), destination: result.destination.clone() }
+    let c = request("working", result.working.revision, result.destination) ?? return .None
+    let b = request("publication", result.publication.revision, result.destination, .Some(result.id.clone())) ?? return .None
+    let current = stow_blood.handle_stow_http(state, creds, config, runtime, mut c)
+    let selected = stow_blood.handle_stow_http(state, creds, config, runtime, mut b)
+    let .Ok(observation) = stow_blood.observe_revisions(intent, c, current, b, selected) else { return .None }
+    result = observation.report()
+    if result.publication.commit != "confirmed" { return .None }
+    // Status maintenance cannot persist through the caller's CatalogFiles guard.
+    let op = request("status", "", result.destination, .Some(result.id.clone())) ?? return .None
+    let status = stow_blood.handle_stow_http(state, creds, config, runtime, mut op)
+    let answer = observation.with_status(op, status)
+    result = answer.report()
+    if answer.complete() { .Some(move answer) } else { .None }
+}

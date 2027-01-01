@@ -12,11 +12,11 @@ import { sampleRemote } from "./sample.mjs";
 import { remote } from "./http.mjs";
 
 export function comparisonConfig(profile) {
-  const { targets: selected, embedded, agent, nodeAgent, ...settings } = profile;
+  const { targets: selected, nodeAgent, ...settings } = profile;
   if (!Array.isArray(selected) || !selected.length || selected.some(t=>!targets.includes(t))) throw new Error("invalid comparison targets");
   for (const key of Object.keys(settings)) if (!(key in defaults)) throw new Error(`unknown profile field ${key}`);
   const config = validateConfig({ ...defaults, ...settings, backends: ["memory"], soakSeconds: 0 });
-  return { config, selected, embedded, agent, nodeAgent };
+  return { config, selected, nodeAgent };
 }
 
 export function comparisonOrder(selected, repetition) {

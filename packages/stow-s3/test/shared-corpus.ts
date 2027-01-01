@@ -22,7 +22,8 @@ import {
   type UploadPartCommandOutput,
   S3Client,
 } from "@aws-sdk/client-s3";
-import { Stow, type StowInstance } from "../dist/index.js";
+import { startStowWithReady } from "../dist/start.js";
+import type { StowInstance } from "../dist/index.js";
 import { assertFailure, assertMetadata } from "./shared-corpus-assert.js";
 import { runBucketLifecycle, runBatchDelete } from "./shared-corpus-buckets.js";
 import { runMultipartFailure } from "./shared-corpus-multipart-negative.js";
@@ -38,14 +39,35 @@ import type {
 
 type CorpusBackend = "filesystem" | "memory";
 
-export async function runSharedCorpus(backend: CorpusBackend): Promise<void> {
-  const corpus = await loadCorpus();
-  for (const testCase of corpus.cases) {
-    await runCorpusCase(testCase, backend);
-  }
+export interface CorpusRunSummary {
+  cases: number;
+  expectedErrors: number;
+  operations: Record<string, number>;
 }
 
-async function loadCorpus(): Promise<Corpus> {
+export async function runSharedCorpus(backend: CorpusBackend, passed?: (id: string) => void, native = false): Promise<CorpusRunSummary> {
+  const corpus = await loadCorpus(native);
+  const operations: Record<string, number> = {};
+  let expectedErrors = 0;
+  for (const testCase of corpus.cases) {
+    operations[testCase.operation] = (operations[testCase.operation] ?? 0) + 1;
+    if (testCase.expect.status >= 400) expectedErrors += 1;
+    try {
+      await runCorpusCase(testCase, backend);
+      passed?.(testCase.id);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      throw new Error(
+        `corpus case ${testCase.id} (${testCase.operation}, expected HTTP ${testCase.expect.status}` +
+          `${testCase.expect.errorCode ? ` ${testCase.expect.errorCode}` : ""}): ${detail}`,
+        { cause: error },
+      );
+    }
+  }
+  return { cases: corpus.cases.length, expectedErrors, operations };
+}
+
+export async function loadCorpus(native = false): Promise<Corpus> {
   const text = await readFile(
     new URL("../../../conformance/corpus/cases.json", import.meta.url),
     "utf8",
@@ -53,6 +75,12 @@ async function loadCorpus(): Promise<Corpus> {
   const corpus = JSON.parse(text) as Corpus;
   assert.equal(corpus.version, 1, "unsupported corpus version");
   assert.ok(corpus.cases.length > 0, "shared corpus must contain cases");
+  if (native) {
+    const extra = JSON.parse(await readFile(new URL("../../../conformance/corpus/native.json", import.meta.url), "utf8")) as Corpus;
+    assert.equal(extra.version, corpus.version);
+    assert.equal(extra.cases.length, 6);
+    corpus.cases.push(...extra.cases);
+  }
   const ids = new Set<string>();
   for (const testCase of corpus.cases) {
     assert.ok(testCase.id, "corpus case must have an id");
@@ -69,12 +97,14 @@ async function runCorpusCase(testCase: CorpusCase, backend: CorpusBackend): Prom
   let instance: StowInstance | undefined;
   let client: S3Client | undefined;
   try {
-    instance = await Stow.start({
+    const startup = await startStowWithReady({
       dataDir,
       buckets: corpusBuckets(testCase),
       port: 0,
       backend,
     });
+    instance = startup.instance;
+    assert.equal(startup.ready.backend, backend);
     client = new S3Client(instance.awsSdkV3Config());
     await seedCorpus(client, testCase);
     await runCorpusOperation(client, testCase);

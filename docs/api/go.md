@@ -1,6 +1,8 @@
 # Go API
 
-Import `github.com/chester-hill-solutions/stow-s3/pkg/stow`. Use Runtime for objects and Workspace for editable directories and checkpoints.
+> **Retired / frozen historical inventory.** The public Go SDK is retired; this page is not current API, install, or integration guidance. The headings and symbol inventory below are preserved as historical record from the compatibility snapshot at [`fe9af036`](https://github.com/chester-hill-solutions/stow-s3/commit/fe9af036). The shipping native implementation is Blood.
+
+Historical package: `github.com/chester-hill-solutions/stow-s3/pkg/stow`. The descriptions below record the retired API; they are not supported integration instructions.
 
 ## Defaults and limits
 

@@ -11,7 +11,7 @@ unchanged. This is a small-fixture accounting result, not a capacity claim.
 - Source payload SHA-256: `49fd7f8c2a53880d8b5ce73d6279e5fb411b541b1e46c5c15cba083d750a325c`.
 - Test binary SHA-256: `ed3f4f1ff863d492f442de5a9b5d165aedf4f4b8188ed41a297f6f702a96ae0f`.
 - Go 1.25.6, Linux amd64, CGO disabled; Docker bases are pinned in the
-  [recipe](../../../benchmark/docker/resume-transfer.Dockerfile).
+  [recipe](https://github.com/chester-hill-solutions/stow-s3/blob/cb9e5b55089c5237d61f8e06004aefe4c9436bd6/benchmark/docker/resume-transfer.Dockerfile).
 - Existing Railway benchmark runner, deployment
   `e4516806-40d1-459c-b798-10e86c443295`; observed `SUCCESS` before execution.
   Effective cgroup ceilings: 4 vCPU (`400000 100000`), 4 GiB RAM. Host model:
@@ -49,7 +49,7 @@ the client. Every request retains the Start validator and checks exact Range,
 If-Match, 206, Content-Range and length. Each sample consumes 5,243,197 range-body
 bytes with six GETs and no prefix resend or range retry.
 
-Separate W06.B [failure conformance](../../../conformance/resume_download_failure_test.go)
+Separate W06.B [failure conformance](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/conformance/resume_download_failure_test.go)
 passes on all three retained profiles. Corrupt/truncated prefixes and
 checksum-corrupt/truncated-JSON progress refuse before another GET, preserving
 their inputs. A body-reader error after 65,536 bytes of the second range leaves

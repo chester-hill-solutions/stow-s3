@@ -1,19 +1,16 @@
 #!/usr/bin/env node
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, writeFile, readFile, rm, statfs } from "node:fs/promises";
 import { join, resolve, relative, dirname } from "node:path";
 import { tmpdir, cpus, totalmem, platform, arch, release } from "node:os";
 import { options, scenarios } from "./performance/options.mjs";
 import { startServer } from "./performance/server.mjs";
-import { monitor, footprint } from "./performance/resources.mjs";
+import { monitor, footprint, sourceMetadata } from "./performance/resources.mjs";
 import { prepare, workload, verifyFinal, leftovers, recoveryProbe } from "./performance/workload.mjs";
 import { runLoad } from "./performance/load.mjs";
 import { Measurements } from "./performance/metrics.mjs";
 import { writeReport } from "./performance/report.mjs";
 
-const execute = promisify(execFile);
 const selected = await options(process.argv.slice(2));
 const { config, out, binary } = selected;
 await mkdir(out, { recursive: true });
@@ -85,10 +82,7 @@ async function measure(scenario, directory) {
 }
 
 async function machineMetadata() {
-  const [revision, status, build] = await Promise.all([
-    execute("git", ["rev-parse", "HEAD"]), execute("git", ["status", "--porcelain"]), execute("go", ["version", "-m", binary]),
-  ]);
-  const sha256 = createHash("sha256").update(await readFile(binary)).digest("hex");
+  const source = await sourceMetadata(binary);
   const harnessFiles = [resolve(import.meta.dirname, "benchmark-performance.mjs"), ...["options", "metrics", "load", "server", "resources", "workload", "report"].map((name) => resolve(import.meta.dirname, `performance/${name}.mjs`))];
   const harness = createHash("sha256");
   for (const path of harnessFiles) {
@@ -102,9 +96,7 @@ async function machineMetadata() {
   const fs = await statfs(root);
   return { startedAt: new Date().toISOString(), reportingTimezone: "America/Toronto",
     cpu: cpus()[0]?.model, logicalCpus: cpus().length, memoryBytes: totalmem(), platform: platform(), arch: arch(), osRelease: release(),
-    node: process.version, commit: revision.stdout.trim(), dirty: Boolean(status.stdout.trim()), dirtyFiles: status.stdout.trim().split("\n").filter(Boolean),
-    binarySha256: sha256, binaryBuild: build.stdout, harnessSha256: harness.digest("hex"), lockfileSha256, filesystemType: fs.type,
+    node: process.version, ...source, harnessSha256: harness.digest("hex"), lockfileSha256, filesystemType: fs.type,
     availableDiskBytesAtStart: fs.bavail * fs.bsize, dataRoot: selected.dataRoot ?? tmpdir(), temporaryRoot: root,
-    gc: { GOGC: process.env.GOGC ?? "Go default", GOMEMLIMIT: process.env.GOMEMLIMIT ?? "Go default" },
     transport: "loopback HTTP; SigV4; AWS SDK; no automatic retries; keep-alive", argv: process.argv.slice(2) };
 }

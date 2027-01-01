@@ -1,0 +1,110 @@
+/// A point-in-time check. No HTTP client, journal refresh or publication authority.
+namespace stow_blood;
+
+priv const REVISION_FILE_LIMIT: u64 = 2_097_152
+
+priv struct RevisionEvidence {
+    commit: str = "unknown",
+    readability: str = "unknown",
+    delivery: str = "unknown",
+    digest: str = "",
+}
+
+priv fn revision_reply(info: S3Request, evidence: RevisionEvidence) -> http.Response {
+    let scope = if info.publish_id == "" { "working" } else { "publication" }
+    let body = "{\"scope\":\"${scope}\",\"revision\":\"${info.publish_revision}\",\"commit\":\"${evidence.commit}\","
+    body.push("\"readability\":\"${evidence.readability}\",\"delivery\":\"${evidence.delivery}\"")
+    if evidence.digest != "" { body.push(",\"sha256\":\"${evidence.digest}\"") }
+    body.push("}\n")
+    json_response(200, body).with_header("Cache-Control", "no-store")
+}
+
+// Require the exact validated bytes, including the surrounding journal. A
+// replacement after an interrupted durability fence must not become a receipt.
+priv fn revision_file(path: str, expected: [u8]) -> bool needs { std.sys.Fs } {
+    if expected.len == 0 || expected.len > REVISION_FILE_LIMIT { return false }
+    let stamp = snapshot_stamp(path)
+    if stamp == "" { return false }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, expected.len) ?? return false
+    stamp == snapshot_stamp(path) && std.bytes.eq(bytes.view_of(), expected)
+}
+
+priv fn revision_working(s: StoreState, info: S3Request) -> Result<RevisionEvidence, http.Response> needs { DownloadWindow, std.sys.Fs } {
+    let evidence = RevisionEvidence {}
+    let obj = match lookup_object(s, info.bucket, info.key) {
+        .Ok(value) => value,
+        .Err(e) => {
+            if e.code == "ObjectNotFound" || e.code == "BucketNotFound" { evidence.readability = "unavailable" }
+            return .Ok(evidence)
+        },
+    }
+    if obj.meta.version_id != info.publish_revision {
+        evidence.readability = "unavailable"
+        return .Ok(evidence)
+    }
+    evidence.commit = "confirmed"
+    if obj.meta.size > PUB_LIMIT || obj.meta.etag.contains("-") { return .Ok(evidence) }
+    if !DownloadWindow.reserve(obj.meta.size) { return .Err(download_busy("/")) }
+    let .Ok(bytes) = entry_window(s, obj, 0, obj.meta.size) else { return .Ok(evidence) }
+    if bytes.len() == obj.meta.size && etag_for(bytes) == obj.meta.etag &&
+        resolve_put_checksum(false, obj.meta.checksum_algorithm, obj.meta.checksum_value, bytes).is_ok() {
+        evidence.readability = "working"
+        evidence.digest = sha256_hex(bytes)
+    }
+    .Ok(evidence)
+}
+
+priv fn revision_missing() -> http.Response {
+    pub_error(404, "unknown revision operation")
+}
+
+priv fn revision_status(rt: RunthroughRuntime, s: StoreState, info: S3Request) -> http.Response needs { DownloadWindow, std.sys.Fs, std.sys.Clock } {
+    if !rt_bucket_allowed(rt, info.bucket) || s.kind != "filesystem" || time_check(info.publish_date, false, 0).is_some() {
+        return http.Response.empty(403)
+    }
+    let exact = info.publish_id != ""
+    if exact && (info.publish_destination != op_destination(rt.upstream) || op_hold(rt) != "" || rt.publications == "") {
+        return revision_missing()
+    }
+    if check_mutable(s).is_err() || !snapshot_current(s) || s.persisted.len() > REVISION_FILE_LIMIT ||
+        (exact && rt.outbox_bytes.len() > REVISION_FILE_LIMIT) {
+        return revision_reply(info, RevisionEvidence {})
+    }
+    // ServerReplies retains the largest sequential window through response
+    // completion. Include the bounded files and any capture decoded from them.
+    let limit = if exact { std.num.max(rt.outbox_bytes.len(), PUB_LIMIT) } else { 0 }
+    if !DownloadWindow.reserve(std.num.max(s.persisted.len(), limit)) { return download_busy("/") }
+    if !revision_file(state_path(s.dir), s.persisted) { return revision_reply(info, RevisionEvidence {}) }
+    let evidence = match revision_working(s, info) {
+        .Ok(value) => value,
+        .Err(response) => return response,
+    }
+    if !snapshot_current(s) { return revision_reply(info, RevisionEvidence {}) }
+    if !exact { return revision_reply(info, evidence) }
+    if !revision_file(rt.outbox_path, rt.outbox_bytes.view_of()) { return revision_missing() }
+    // The comparison above binds the whole frame to the last validated
+    // outbox. Decode its publication field, never a tentative in-memory edit.
+    if !op_is_proto(rt.outbox_bytes) || rt.outbox_bytes[7] != 54 { return revision_missing() }
+    let .Some(journal) = op_decode_proto(rt.outbox_bytes) else { return revision_missing() }
+    let .Some(book) = pub_decode(journal.publications) else { return revision_missing() }
+    if book.destination != info.publish_destination || book.pair != pub_pair(s, rt.cache_dir) { return revision_missing() }
+    let now = std.time.wall_ns()
+    for p in book.receipts {
+        if p.id != info.publish_id { continue }
+        if p.bucket != info.bucket || p.key != info.key || p.revision != info.publish_revision ||
+            now < p.created || now >= p.forget { return revision_missing() }
+        evidence.commit = "confirmed"
+        evidence.delivery = pub_effect(p)
+        if evidence.digest != p.sha256 {
+            if evidence.digest != "" { evidence.digest = ""; evidence.readability = "unknown" }
+            // pub_decode has already verified the active payload against its
+            // exact metadata, operation fingerprint, length and SHA-256.
+            if book.slot == p.id && now < p.expires {
+                evidence.readability = "retained"
+                evidence.digest = p.sha256.clone()
+            }
+        }
+        return revision_reply(info, evidence)
+    }
+    revision_missing()
+}

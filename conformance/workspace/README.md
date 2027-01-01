@@ -5,7 +5,7 @@ and three drivers read it:
 
 | Driver | Runs the contract against |
 |---|---|
-| `conformance/workspace_contract_test.go` | the `stow-s3` binary, in a child process |
+| `conformance/native/workspace.py` | the `stow-s3` binary, in a child process |
 | `packages/stow-s3/test/workspace-contract.test.ts` | the TypeScript wrapper |
 | `packages/stow-s3-py/tests/test_workspace_contract.py` | the Python wrapper |
 
@@ -87,9 +87,8 @@ had to be read out of the code before it could be written down:
 - `registry: "a"` is the driver's own directory. `default` is whatever the binary
   resolves with no `--registry-dir`, isolated under a temporary home — `adopt`
   takes no `--registry-dir`, so without that the run would write into a
-  developer's real `~/.config`. Two of the three drivers did not, and this file
-  claimed they did. `TestContractDriversIsolateTheDefaultRegistry` now reads each
-  driver's directory rather than one file, and fails if that regresses.
+  developer's real `~/.config`. The native driver verifies that the returned
+  default registry is inside the temporary working directory.
 - `fail` asserts a refusal. It asserts both that the verb failed and that it said
   why, because a step expecting a refusal that gets a success means the guard the
   product relies on is not there.
@@ -104,8 +103,7 @@ had to be read out of the code before it could be written down:
 The bullets above are the keys worth explaining in place, not the whole vocabulary —
 there are eighteen, and a partial list is how `includeAdopted` came to be declared in
 two of the three drivers while the case file passed anyway. The full field-by-field
-reference is [`docs/contracts/workspace-contract-steps.md`](../../docs/contracts/workspace-contract-steps.md),
-and a test fails when that page and the drivers disagree.
+reference is [the step vocabulary](../../docs/contracts/workspace-contract-steps.md).
 
 ### Matchers
 
@@ -113,7 +111,7 @@ and a test fails when that page and the drivers disagree.
 
 Exact where the contract states an exact fact, loose only where an exact value
 would encode the toolchain: the archive's byte count is a gzip file's size and
-moves with the Go version, so it is bounded rather than pinned.
+varies with the compression implementation, so it is bounded rather than pinned.
 
 `read` steps are the one place a key is not a field path. Their keys are file paths
 and are taken literally, because a workspace is full of names containing dots —
@@ -122,7 +120,8 @@ and are taken literally, because a workspace is full of names containing dots �
 ## Running it
 
 ```sh
-go test ./conformance/ -run TestWorkspaceContractHoldsInTheCLI -v
+make build
+python3 -B conformance/native/workspace.py "$PWD/bin/stow-s3"
 ```
 
 The scenario is one linear pass: the steps share a registry and a work directory,

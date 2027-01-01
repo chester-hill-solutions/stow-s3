@@ -130,5 +130,6 @@ int main(void) {
     assert(stow_blood_close(h) == 0);
     blood_thread_leave();
 #endif
+    puts("compatibility OK");
 }
 #endif

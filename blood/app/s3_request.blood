@@ -31,6 +31,11 @@ priv struct S3Request {
     metadata: Vec<MetaPair>,
     content_md5: str,
     body: PutPayload,
+    publish_action: str = "",
+    publish_date: str = "",
+    publish_id: str = "",
+    publish_revision: str = "",
+    publish_destination: str = "",
 }
 
 priv fn method_id_of(method: http.Method) -> u32 {
@@ -389,6 +394,18 @@ priv fn decode_authenticated(req: http.Request, headers: Vec<RawHeader>, style: 
         .Err(e) => return .Err(store_error_response(e, path)),
     }
     let query = std.text.from_utf8_lossy(http.Request.query(req))
+    let publish = decode_publish_request(req, style, query, headers, bucket, key, path)?
+    if publish.action != "" {
+        if virtual.is_some() { return .Err(publish_reject(path)) }
+        return .Ok(S3Request {
+            route: S3Route { op: .GetObject }, query: "", bucket, key,
+            content_type: "", source: S3Copy {}, conditions: CopyOptions.default(),
+            checksum_algorithm: "", checksum_value: "", checksum_type: "", range_header: "",
+            metadata: [], content_md5: "", body: PutPayload.new([]), delete_keys: [], delete_quiet: false,
+            publish_date: header_first(headers, "x-amz-date"), publish_action: publish.action, publish_id: publish.id, publish_revision: publish.revision,
+            publish_destination: publish.destination,
+        })
+    }
     let route = s3_route(req, query, bucket, key)?
     let batch = if route.op is .DeleteObjects { delete_request(body, bucket)? } else { MutationXml {} }
     let copying = route.op is .CopyObject

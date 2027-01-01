@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { setTimeout as delay } from "node:timers/promises";
+import { publicationChoice } from "./release-plan.mjs";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -67,22 +69,25 @@ export function publishTarball(step, run = execFileSync, env = process.env) {
   return withVerifiedArtifact(step, (artifact, directory) => {
     const userconfig = join(directory, "user.npmrc"), globalconfig = join(directory, "global.npmrc");
     writeFileSync(userconfig, ""); writeFileSync(globalconfig, "");
-    run("npm", ["publish", "--ignore-scripts", "--access=public", `--registry=${REGISTRY}`, `--userconfig=${userconfig}`, `--globalconfig=${globalconfig}`, artifact], {
+    run("npm", ["publish", "--fetch-retries=0", "--ignore-scripts", "--access=public", `--registry=${REGISTRY}`, `--userconfig=${userconfig}`, `--globalconfig=${globalconfig}`, artifact], {
       cwd: directory, env: publishEnvironment(env), stdio: "inherit",
     });
   });
 }
+export function assertReleaseArtifacts(policy, version, tarballs) {
+  if (publicationChoice(policy, version) !== true) throw new Error("npm publication is disabled by release policy");
+  if (tarballs.some(tarball => manifestOf(tarball).version !== version)) throw new Error("artifact version differs from release source");
+}
 async function authorizePublication(tarballs) {
   const policy = JSON.parse(readFileSync(new URL("./release-policy.json", import.meta.url), "utf8"));
-  if (policy.publishPackages !== true) throw new Error("npm publication is disabled by release policy");
-  assertReadiness(readReadiness());
   const { version } = JSON.parse(readFileSync(new URL("../packages/stow-s3/package.json", import.meta.url), "utf8"));
-  if (tarballs.some(tarball => manifestOf(tarball).version !== version)) throw new Error("artifact version differs from release source");
+  assertReleaseArtifacts(policy, version, tarballs);
+  assertReadiness(readReadiness());
   assertPublisherContext(process.env, process.versions.node, execFileSync("npm", ["--version"], { encoding: "utf8" }).trim(), version);
   const { checked } = await checkInstallable(PACKAGE_NAMES, fetchUnauthenticated);
   if (shouldBlock(checked)) throw new Error("all five public packages must exist before trusted publication");
 }
-export async function main(argv, { lookup = isPublished, publish = publishTarball, authorize = authorizePublication, log = console.log } = {}) {
+export async function main(argv, { lookup = isPublished, publish = publishTarball, authorize = authorizePublication, log = console.log, wait = delay, now = () => performance.now() } = {}) {
   const args = argv.slice(2), simulate = ["--check", "--dry-run"].includes(args[0]);
   const tarballs = simulate ? args.slice(1) : args;
   if (tarballs.length === 0 || tarballs.some(path => path.startsWith("--"))) return 64;
@@ -92,7 +97,18 @@ export async function main(argv, { lookup = isPublished, publish = publishTarbal
     log(`${simulate ? "preflight" : step.action} ${step.name}@${step.version}`);
     if (simulate || step.action === "skip") continue;
     await publish(step);
-    if ((await lookup(step.name, step.version, step.tarball))?.integrity !== step.integrity) throw new Error(`published integrity not confirmed for ${step.name}@${step.version}`);
+    // npm can acknowledge a write before the exact version is publicly readable.
+    // Retry only propagation 404s. Never repeat the upload or accept conflicting bytes.
+    const deadline = now() + 15 * 60_000;
+    let visible = await lookup(step.name, step.version, step.tarball);
+    for (let ms = 1000; visible === null; ms = Math.min(ms * 2, 30_000)) {
+      const remaining = deadline - now();
+      if (remaining <= 0) break;
+      await wait(Math.min(ms, remaining));
+      if (now() > deadline) break;
+      visible = await lookup(step.name, step.version, step.tarball);
+    }
+    if (visible?.integrity !== step.integrity) throw new Error(`published integrity not confirmed for ${step.name}@${step.version}`);
   }
   return 0;
 }

@@ -46,37 +46,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: .go-version
-          cache: true
       - name: Set up Blood
         uses: ./.github/actions/setup-blood
 
       - name: Build
         run: make build
-
-      - name: Build Blood static library
-        run: make blood-build
-
-      - name: Vet
-        run: go vet ./...
-
-      # The benchmark module replaces the main module with a local path, so it
-      # resolves the main module's requirements while pinning its own. A bump
-      # in the main module therefore breaks its checksum file, and the harness
-      # image fails at go mod download with nothing else pointing at it.
-      #
-      # The test compile is the part that finds it. The benchmark's own packages
-      # do not import the SDK, so go build alone passes; the tests do, through
-      # the main module, and they are what go.sum has to cover.
-      - name: Build the benchmark module
-        working-directory: benchmark/go
-        run: |
-          go mod download
-          go build ./...
-          go test -run '^$' ./...
 
       - name: Set up Node for benchmark tooling tests
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -88,6 +62,36 @@ jobs:
       - name: Test benchmark controls and source packaging
         run: make test-benchmark
 
+  native:
+    name: Native Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - *setup-flypassed
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup-blood
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - &parity-python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.4.4"
+      - &parity-uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          version: "0.13.4"
+          enable-cache: false
+      - name: Install the LLVM 18 linker and sanitizer runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-18 lld-18 libclang-rt-18-dev
+          echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+      - run: scripts/check-native-ci.sh
+
   test:
     name: Test
     runs-on: ubuntu-latest
@@ -96,17 +100,16 @@ jobs:
       - *setup-flypassed
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: .go-version
-          cache: true
+          fetch-depth: 0
+
       - name: Set up Blood
         uses: ./.github/actions/setup-blood
 
-      - name: Test with race detector
-        run: make test-race
+      - *parity-python
+      - *parity-uv
+      - name: Run native unit tests
+        run: make test
 
   blood:
     name: Blood application
@@ -116,63 +119,21 @@ jobs:
       - *setup-flypassed
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Go
-        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version-file: .go-version
-          cache: true
+          fetch-depth: 0
+
       - name: Set up Blood
         uses: ./.github/actions/setup-blood
+      - *parity-python
+      - *parity-uv
 
       - name: Blood checks, application tests and conformance
         run: make test-blood
 
-  filesystem-platforms:
-    name: Filesystem tests (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
-    steps:
-      - *setup-flypassed
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: .go-version
-          cache: true
-      - name: Set up Blood
-        if: runner.os == 'macOS'
-        uses: ./.github/actions/setup-blood
-      - name: Build Blood static library
-        if: runner.os == 'macOS'
-        run: make blood-build
-
-      # -v because a whole package can skip: internal/storage/workspace needs
-      # an atomic regular-file open and an advisory file lock, and Windows has
-      # neither today, so it reports why and runs nothing. Without -v that line
-      # is swallowed, and a lane that silently stops testing a package is the
-      # failure mode this job exists to catch. Do not remove the skip by making
-      # these tests pass on an uncertified host; see docs/workspace-contract.md
-      # section 6, and the job's green run on windows is not evidence the
-      # workspace backend works there.
-      - name: Test filesystem and workspace backends
-        if: runner.os != 'Windows'
-        run: &filesystem-tests go test -v ./internal/storage/fs ./internal/storage/workspace
-      - name: Test filesystem and workspace backends on Windows
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: *filesystem-tests
-
   conformance:
     name: Conformance
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - *setup-flypassed
       # This job's contract file is the shared one, and two other jobs read it too,
@@ -182,20 +143,16 @@ jobs:
       # failure a shared contract cannot detect about itself.
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: .go-version
-          cache: true
+          fetch-depth: 0
+
       - name: Set up Blood
         uses: ./.github/actions/setup-blood
+      - *parity-python
+      - *parity-uv
 
       - name: Conformance
         run: make test-conformance
-
-      - name: Dogfood native persisted storage
-        run: go run ./examples/storage-dogfood
 
   node:
     name: TypeScript package and shared corpus
@@ -209,11 +166,6 @@ jobs:
       - *setup-flypassed
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: .go-version
-          cache: true
       - name: Set up Blood
         uses: ./.github/actions/setup-blood
       - name: Set up Node
@@ -235,7 +187,7 @@ jobs:
       # file it reads lives outside the package. This asserts the two drivers of one
       # contract are looking at the same file, which is the thing a shared contract
       # cannot check about itself.
-      - name: The workspace contract is the one the Go driver reads
+      - name: The workspace contract is shared across clients
         run: git diff --exit-code -- conformance/workspace/cases.json
 
   python:
@@ -246,11 +198,6 @@ jobs:
       - *setup-flypassed
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: .go-version
-          cache: true
       - name: Set up Blood
         uses: ./.github/actions/setup-blood
       - name: Set up Python
@@ -272,7 +219,7 @@ jobs:
       # STOW_BIN points the suite at the binary just built from this branch, which
       # is the whole reason to run these tests here rather than trusting the
       # published package. The boto3 extra is what makes the signing real: the
-      # Python client signs with the same SigV4 the Go server verifies, so this job
+      # Python client signs with the same SigV4 the Blood server verifies, so this job
       # is the only place the two are checked against each other through a third
       # implementation.
       - name: Test against this tree's binary
@@ -294,11 +241,6 @@ jobs:
       - *setup-flypassed
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: .go-version
-          cache: true
       - name: Set up Blood
         uses: ./.github/actions/setup-blood
       - name: Set up Node
@@ -316,11 +258,6 @@ jobs:
       - *setup-flypassed
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: .go-version
-          cache: true
       - name: Set up Blood
         uses: ./.github/actions/setup-blood
       - name: Set up Node
@@ -358,11 +295,6 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: .go-version
-          cache: true
       - name: Set up Blood
         uses: ./.github/actions/setup-blood
       - name: Set up Node
@@ -374,6 +306,8 @@ jobs:
             packages/stow-s3/package-lock.json
             extensions/stow/package-lock.json
             site/package-lock.json
+      - *parity-python
+      - *parity-uv
       - name: Run standards gate
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
@@ -398,7 +332,8 @@ jobs:
   darwin:
     name: Parent-death watch on macOS
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    # Includes the full signed conformance suite after the process tests.
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -407,38 +342,21 @@ jobs:
       - *setup-flypassed
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: .go-version
-          cache: true
+          fetch-depth: 0
+
       - name: Set up Blood
         uses: ./.github/actions/setup-blood
+      - *parity-python
+      - *parity-uv
 
-      # This is the whole reason the job exists. The kill test lets the watched
-      # parent exit so no close handler runs, which is the only case where
-      # the kernel mechanism is the sole thing that can save the child.
       - name: Build Blood application
-        run: make blood-app-dev blood-build
+        run: make blood-app-dev
 
-      - name: Parent-death watch
-        run: STOW_BLOOD_APP=${GITHUB_WORKSPACE}/bin/stow-blood go test -race -run 'TestBlood(Serve|WorkspaceServe)ExitsWhenParentGone' -v ./conformance/bloodapp
+      - name: Parent-death watch and editor recovery
+        run: make test-blood-processes
 
-      # The Go build must also work on the platform it ships to, which a
-      # cross-compiled release artifact alone does not prove.
-      - name: Build and vet
-        run: |
-          make blood-build
-          go build ./...
-          go vet ./...
-
-      # The Conformance job runs on Linux only. The suite shells out to
-      # conformance/live-provider.sh, whose shebang resolves to macOS's
-      # /bin/bash 3.2, and a bash 4 expansion there failed every case for
-      # developers while CI stayed green. Running the suite here puts the
-      # platform's own shell in front of the tests that depend on it.
-      - name: Conformance
+      - name: Signed native conformance
         run: make test-conformance
 
   lint:
@@ -449,12 +367,9 @@ jobs:
       - *setup-flypassed
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: .go-version
-          cache: true
+          fetch-depth: 0
+
       - name: Set up Blood
         uses: ./.github/actions/setup-blood
 

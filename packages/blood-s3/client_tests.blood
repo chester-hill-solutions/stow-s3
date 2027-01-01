@@ -1,0 +1,227 @@
+/// Client surface tests against an in-process S3 HTTP stub fixture.
+namespace s3;
+
+priv fn client_config() -> Config {
+    Config.new("http://localhost:9000", Credentials.new("AKIDEXAMPLE", "SECRET"))
+}
+
+priv fn test_client() -> Client {
+    Client.new(client_config())
+}
+
+priv fn test_headers(entries: Vec<(str, str)>) -> http.ClientHeaders fails { http.InvalidHeader } {
+    let headers = http.ClientHeaders.new()
+    for entry in entries {
+        headers.set(entry.0, entry.1)?
+    }
+    headers
+}
+
+priv fn request_body_bytes(req: http.ClientRequest) -> Vec<u8> {
+    match req.body {
+        .Bytes { data } => data.clone(),
+        .Text { data } => std.bytes.of_str(data),
+        .Json { data } => std.bytes.of_str(data),
+        .Empty => Vec.new<u8>(),
+    }
+}
+
+test "client config builds verified presigned get put and head urls" {
+    let stub = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move stub), std.sys.Clock.Fixed } {
+        let client = test_client()
+        assert Client.config(client).endpoint == "http://localhost:9000"
+        let .Ok(url) = client.presign_get("bucket", "dir/a b", 60u64) else { assert false; return }
+        assert url.starts_with("http://localhost:9000/bucket/dir/a%20b?X-Amz-Algorithm=AWS4-HMAC-SHA256")
+        assert url.contains("X-Amz-Expires=60")
+        let creds = VerifyCredentials { access_key: "AKIDEXAMPLE", secret_key: "SECRET", signing_region: "us-east-1" }
+        let req = wire_from_url(.Get, url, [], "")?
+        assert verify_request(req, [], creds) is .None
+        let .Ok(get_url) = client.presign_get("bucket", "key", 30u64) else { assert false; return }
+        let .Ok(put_url) = client.presign_put("bucket", "key", 30u64) else { assert false; return }
+        let .Ok(head_url) = client.presign_head("bucket", "key", 30u64) else { assert false; return }
+        assert get_url != put_url && get_url != head_url && put_url != head_url
+        assert client.presign_get("bucket", "key", 0u64) is .Err(e) && e.code == "InvalidArgument"
+        assert client.presign_get("bucket", "key", 604801u64) is .Err(e) && e.code == "InvalidArgument"
+        assert client.presign_get("bucket", "", 60u64) is .Err(e) && e.code == "InvalidKey"
+        assert client.presign_get("INVALID", "key", 60u64) is .Err(e) && e.code == "InvalidBucketName"
+        let missing = Client.new(Config.new("", Credentials.new("a", "b")))
+        assert missing.presign_get("bucket", "key", 60u64) is .Err(e) && e.code == "InvalidConfig"
+        let virtual_cfg = client_config()
+        virtual_cfg.endpoint = "http://localhost:9000"
+        virtual_cfg.addressing = .VirtualHost
+        let virtual_client = Client.new(virtual_cfg)
+        let .Ok(virtual_url) = virtual_client.presign_get("bucket", "key", 60u64) else { assert false; return }
+        assert virtual_url.starts_with("http://bucket.localhost:9000/key?")
+        let virtual_req = wire_from_url(.Get, virtual_url, [], "")?
+        assert verify_request(virtual_req, [], creds) is .None
+    }
+}
+
+test "bucket operations send signed HTTP requests and parse typed results" {
+    let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListAllMyBucketsResult><Owner><ID>owner</ID><DisplayName>Ada</DisplayName></Owner><Buckets><Bucket><Name>alpha</Name><CreationDate>2026-01-01T00:00:00Z</CreationDate></Bucket></Buckets></ListAllMyBucketsResult>"
+    let stub = http.ClientStubConfig.empty().with_default_reply(http.StubReply.Ok { status: 200, body: std.bytes.of_str(body) })
+    provide { http.Client.Stub(move stub), std.sys.Clock.Fixed } {
+        let listed = test_client().list_buckets()?
+        assert listed.owner_id == "owner" && listed.owner_display_name == "Ada"
+        assert listed.buckets.len() == 1u64 && listed.buckets[0].name == "alpha"
+        let signalled = http.ClientStubCtrl.requests()
+        assert signalled[0].method == .Get && signalled[0].url == "http://localhost:9000/"
+        assert signalled[0].headers.get("authorization").is_some()
+        assert signalled[0].headers.get("x-amz-date").is_some()
+
+        http.ClientStubCtrl.clear_requests()
+        let ok_reply = http.StubReply.Ok { status: 200, body: [] }
+        http.ClientStubCtrl.set_default_reply(.Some(move ok_reply))
+        assert test_client().create_bucket("new-bucket").is_ok()
+        let created = http.ClientStubCtrl.requests()
+        assert created[0].method == .Put && created[0].url == "http://localhost:9000/new-bucket/"
+
+        http.ClientStubCtrl.clear_requests()
+        let head_reply = http.StubReply.Ok { status: 200, body: [] }
+        http.ClientStubCtrl.set_default_reply(.Some(move head_reply))
+        assert test_client().head_bucket("new-bucket").is_ok()
+        assert http.ClientStubCtrl.requests()[0].method == .Head
+        let missing_reply = http.StubReply.Ok { status: 404, body: [] }
+        http.ClientStubCtrl.set_default_reply(.Some(move missing_reply))
+        assert test_client().head_bucket("missing") is .Err(e) && e.status == 404u16 && e.code == "NoSuchBucket"
+
+        let no_content = http.StubReply.Ok { status: 204, body: [] }
+        http.ClientStubCtrl.set_default_reply(.Some(move no_content))
+        assert test_client().delete_bucket("new-bucket").is_ok()
+        assert http.ClientStubCtrl.requests()[http.ClientStubCtrl.requests().len() - 1u64].method == .Delete
+
+        let conflict_body = "<Error><Code>BucketNotEmpty</Code><Message>not empty</Message><Resource>/bucket/</Resource></Error>"
+        let conflict = http.StubReply.Ok { status: 409, body: std.bytes.of_str(conflict_body) }
+        http.ClientStubCtrl.set_default_reply(.Some(move conflict))
+        let refused = test_client().delete_bucket("bucket")
+        let .Err(error) = refused else { assert false; return }
+        assert error.status == 409u16 && error.code == "BucketNotEmpty" && error.message == "not empty"
+        assert error.resource == "/bucket/"
+    }
+}
+
+test "list objects v2 sends pagination and explicit zero limits" {
+    let body = "<?xml version=\"1.0\"?><ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>bucket</Name><Prefix>a/</Prefix><Delimiter>/</Delimiter><MaxKeys>0</MaxKeys><KeyCount>2</KeyCount><IsTruncated>true</IsTruncated><ContinuationToken>tok</ContinuationToken><NextContinuationToken>next&amp;tok</NextContinuationToken><EncodingType>url</EncodingType><Contents><Key>a b/c</Key><LastModified>2026-01-01T00:00:00Z</LastModified><ETag>&quot;etag&quot;</ETag><Size>5</Size><StorageClass>STANDARD</StorageClass></Contents><CommonPrefixes><Prefix>dir/</Prefix></CommonPrefixes></ListBucketResult>"
+    let stub = http.ClientStubConfig.empty().with_default_reply(http.StubReply.Ok { status: 200, body: std.bytes.of_str(body) })
+    provide { http.Client.Stub(move stub), std.sys.Clock.Fixed } {
+        let options = ListObjectsV2Options {
+            prefix: "a/b", delimiter: "/", continuation_token: "tok", start_after: "z",
+            max_keys: Option<u64>.Some(0u64),
+        }
+        let page = test_client().list_objects_v2("bucket", options)?
+        let req = http.ClientStubCtrl.requests()[0]
+        assert req.method == .Get
+        assert req.url == "http://localhost:9000/bucket/?continuation-token=tok&delimiter=%2F&list-type=2&max-keys=0&prefix=a%2Fb&start-after=z"
+        assert page.bucket == "bucket" && page.prefix == "a/" && page.delimiter == "/"
+        assert page.max_keys == 0u64 && page.key_count == 2u64 && page.is_truncated
+        assert page.contents.len() == 1u64 && page.contents[0].key == "a b/c" && page.contents[0].size == 5u64
+        assert page.contents[0].etag == "\"etag\""
+        assert page.common_prefixes[0] == "dir/"
+        assert page.continuation_token == "tok" && page.next_continuation_token == "next&tok"
+        assert page.encoding_type == "url"
+    }
+}
+
+test "put get head and delete objects map request headers results and errors" {
+    let headers = test_headers([
+        ("ETag", "\"etag\""), ("Content-Type", "text/plain"), ("Content-Length", "5"),
+        ("Content-Range", "bytes 0-4/5"), ("Last-Modified", "Thu, 01 Jan 2026 00:00:00 GMT"),
+        ("x-amz-meta-owner", "ada"), ("x-amz-checksum-crc32", "NhCmhg=="),
+    ])?
+    let stub = http.ClientStubConfig.empty().with_default_reply(http.StubReply.Ok { status: 200, headers, body: std.bytes.of_str("hello") })
+    provide { http.Client.Stub(move stub), std.sys.Clock.Fixed } {
+        let put_options = PutObjectOptions {
+            content_type: "text/plain",
+            metadata: [MetadataEntry { key: "owner", value: "ada" }],
+            if_match: "\"old\"", if_none_match: "",
+            checksum_algorithm: "crc32", checksum_value: "", content_md5: "XUFAKrxLKna5cZ2REBfFkg==",
+        }
+        let put = test_client().put_object("bucket", "dir/a b", std.bytes.of_str("hello"), put_options)?
+        let req = http.ClientStubCtrl.requests()[0]
+        assert req.method == .Put && req.url == "http://localhost:9000/bucket/dir/a%20b"
+        assert req.headers.get("content-type") == .Some("text/plain")
+        assert req.headers.get("x-amz-meta-owner") == .Some("ada")
+        assert req.headers.get("if-match") == .Some("\"old\"")
+        assert req.headers.get("x-amz-sdk-checksum-algorithm") == .Some("CRC32")
+        assert req.headers.get("x-amz-checksum-crc32") == .Some("NhCmhg==")
+        assert req.headers.get("content-md5") == .Some("XUFAKrxLKna5cZ2REBfFkg==")
+        assert request_body_bytes(req) == std.bytes.of_str("hello")
+        assert put.etag == "\"etag\"" && put.checksum_algorithm == "CRC32" && put.checksum_value == "NhCmhg=="
+
+        http.ClientStubCtrl.clear_requests()
+        let get_options = GetObjectOptions { range: "bytes=0-4", checksum_mode: true }
+        let got = test_client().get_object("bucket", "dir/a b", get_options)?
+        assert got.body == std.bytes.of_str("hello") && got.etag == "\"etag\""
+        assert got.content_type == "text/plain" && got.content_length == 5u64
+        assert got.content_range == "bytes 0-4/5" && got.last_modified == "Thu, 01 Jan 2026 00:00:00 GMT"
+        assert got.metadata[0].key == "owner" && got.metadata[0].value == "ada"
+        assert got.checksum_algorithm == "CRC32" && got.checksum_value == "NhCmhg=="
+        let get_req = http.ClientStubCtrl.requests()[0]
+        assert get_req.method == .Get && get_req.headers.get("range") == .Some("bytes=0-4")
+        assert get_req.headers.get("x-amz-checksum-mode") == .Some("ENABLED")
+
+        http.ClientStubCtrl.clear_requests()
+        let head_reply = http.StubReply.Ok { status: 200, headers: test_headers([("ETag", "\"e\""), ("Content-Length", "5")])?, body: [] }
+        http.ClientStubCtrl.set_default_reply(.Some(move head_reply))
+        let head = test_client().head_object("bucket", "key")?
+        assert head.etag == "\"e\"" && head.content_length == 5u64
+        assert http.ClientStubCtrl.requests()[0].method == .Head
+        let missing = http.StubReply.Ok { status: 404, headers: http.ClientHeaders.new(), body: [] }
+        http.ClientStubCtrl.set_default_reply(.Some(move missing))
+        assert test_client().head_object("bucket", "missing") is .Err(e) && e.code == "NoSuchKey" && e.status == 404u16
+
+        let no_content = http.StubReply.Ok { status: 204, headers: http.ClientHeaders.new(), body: [] }
+        http.ClientStubCtrl.set_default_reply(.Some(move no_content))
+        http.ClientStubCtrl.clear_requests()
+        assert test_client().delete_object("bucket", "key").is_ok()
+        assert http.ClientStubCtrl.requests()[0].method == .Delete && http.ClientStubCtrl.requests()[0].url == "http://localhost:9000/bucket/key"
+
+        let error_body = "<?xml version=\"1.0\"?><Error><Code>PreconditionFailed</Code><Message>condition failed</Message><Resource>/bucket/key</Resource></Error>"
+        let error_reply = http.StubReply.Ok { status: 412, headers: http.ClientHeaders.new(), body: std.bytes.of_str(error_body) }
+        http.ClientStubCtrl.set_default_reply(.Some(move error_reply))
+        let failed = test_client().put_object("bucket", "key", std.bytes.of_str("changed"))
+        let .Err(error) = failed else { assert false; return }
+        assert error.status == 412u16 && error.code == "PreconditionFailed"
+        assert error.message == "condition failed" && error.resource == "/bucket/key"
+
+        let bad_config = Client.new(Config.new("ftp://bad", Credentials.new("a", "b")))
+        assert bad_config.put_object("bucket", "key", std.bytes.of_str("body")) is .Err(e) && e.code == "InvalidConfig"
+    }
+}
+
+test "delete_objects and copy_object serialize XML and copy headers" {
+    let delete_response = "<DeleteResult><Deleted><Key>a&amp;b</Key></Deleted></DeleteResult>"
+    let stub = http.ClientStubConfig.empty().with_default_reply(http.StubReply.Ok { status: 200, headers: http.ClientHeaders.new(), body: std.bytes.of_str(delete_response) })
+    provide { http.Client.Stub(move stub), std.sys.Clock.Fixed } {
+        let options = DeleteObjectsOptions { quiet: true, content_md5: "kAFQmDzST7DWlj99KOF/cg==" }
+        let deleted = test_client().delete_objects("bucket", ["a&b", "c<d"], options)?
+        let req = http.ClientStubCtrl.requests()[0]
+        assert req.method == .Post && req.url == "http://localhost:9000/bucket/?delete="
+        assert req.headers.get("content-type") == .Some("application/xml")
+        assert req.headers.get("content-md5") == .Some("kAFQmDzST7DWlj99KOF/cg==")
+        let xml = std.text.from_utf8_lossy(request_body_bytes(req))
+        assert xml.contains("<Delete><Object><Key>a&amp;b</Key></Object><Object><Key>c&lt;d</Key></Object><Quiet>true</Quiet></Delete>")
+        assert deleted.deleted.len() == 1u64 && deleted.deleted[0] == "a&b" && deleted.quiet
+
+        let copy_response = "<CopyObjectResult><LastModified>2026-01-01T00:00:00Z</LastModified><ETag>&quot;copy&quot;</ETag></CopyObjectResult>"
+        http.ClientStubCtrl.clear_requests()
+        let copy_reply = http.StubReply.Ok { status: 200, headers: http.ClientHeaders.new(), body: std.bytes.of_str(copy_response) }
+        http.ClientStubCtrl.set_default_reply(.Some(move copy_reply))
+        let copy_options = CopyObjectOptions {
+            replace_metadata: true, content_type: "text/plain",
+            metadata: [MetadataEntry { key: "owner", value: "ada" }],
+            source_if_match: "\"src\"",
+        }
+        let copied = test_client().copy_object(ObjectPath { bucket: "src-bucket", key: "dir/a b" }, ObjectPath { bucket: "dest-bucket", key: "key" }, copy_options)?
+        let copy_req = http.ClientStubCtrl.requests()[0]
+        assert copy_req.method == .Put && copy_req.url == "http://localhost:9000/dest-bucket/key"
+        assert copy_req.headers.get("x-amz-copy-source") == .Some("/src-bucket/dir/a%20b")
+        assert copy_req.headers.get("x-amz-copy-source-if-match") == .Some("\"src\"")
+        assert copy_req.headers.get("x-amz-metadata-directive") == .Some("REPLACE")
+        assert copy_req.headers.get("content-type") == .Some("text/plain")
+        assert copy_req.headers.get("x-amz-meta-owner") == .Some("ada")
+        assert copied.etag == "\"copy\"" && copied.last_modified == "2026-01-01T00:00:00Z"
+        assert request_body_bytes(copy_req).len() == 0u64
+    }
+}

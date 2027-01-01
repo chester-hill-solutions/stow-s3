@@ -15,8 +15,8 @@ export declare function platformPackageForCurrentPlatform(): string | undefined;
  * Resolve the stow binary path and report which rule produced it.
  *
  * Precedence: a platform binary installed alongside this package, then the
- * STOW_BIN environment variable, then `bin/stow-s3` relative to a monorepo
- * root, then `stow-s3` on PATH. A plain `npm install` on a supported platform
+ * STOW_BIN environment variable, then `bin/stow-s3` at the exact source
+ * repository root, then `stow-s3` on PATH. A plain `npm install` on a supported platform
  * therefore works with no setup.
  *
  * The platform package deliberately outranks STOW_BIN, and this comment used to

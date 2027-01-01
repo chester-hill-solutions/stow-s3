@@ -4,8 +4,8 @@ This native profile exposes one selected checkpoint through MCP
 resources. It serves captured filesystem files from v1 and v2 checkpoints.
 The [workspace resource guide](workspace-resources.md) covers current working files.
 
-**Availability:** Stow v0.4.4 includes this profile. Install the matching
-native binary from [GitHub Releases](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4),
+**Availability:** Stow v0.5.1 includes this profile. Install the matching
+native binary from [GitHub Releases](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.5.1),
 install the [npm package](getting-started.md#install-the-typescript-client),
 or build from source.
 

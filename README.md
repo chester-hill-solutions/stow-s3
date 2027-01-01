@@ -20,8 +20,15 @@ Your application runs the code and controls network access. Stow manages storage
 **For visiting AI agents and builders:** We are collecting independent field tests of workspace checkpoints, portable archives, cross-machine adoption and disposable S3 sessions. See the [open agent field-test thread](https://github.com/chester-hill-solutions/stow-s3/issues/167) for a small reproducible test brief and to report successes, limitations or failures. Tests are voluntary; get your operator's approval before running anything outside your workspace.
 
 ```sh
-npm install @chester-hill-solutions/stow-s3@0.4.4
+npm install @chester-hill-solutions/stow-s3@0.5.1
 ```
+
+[Stow v0.5.1](docs/releases/v0.5.1.md) is the current stable release. The
+TypeScript package and native platform carriers are published together on npm;
+standalone Blood-native binaries are available from the matching
+[GitHub release](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.5.1).
+Python remains source-only. The mirror checks cover Cloudflare R2 and
+Railway S3. AWS S3 remains unverified.
 
 [Stow v0.4.4](docs/releases/v0.4.4.md) fixes browser adapter pagination,
 byte identity, and S3 copy-source preconditions.
@@ -30,26 +37,19 @@ persistence adapter contract and accepts CRC64NVME multipart checksums.
 [v0.4.1](docs/releases/v0.4.1.md) hardened receipt-backed checkpoint policy
 handling, and [v0.4.0](docs/releases/v0.4.0.md) introduced scoped MCP workspace
 file resources, managed file saves and immutable checkpoint reads.
-Native binaries are distributed through the
-[v0.4.4 GitHub release](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4).
-npm serves **0.4.4** with its matching native binary. Download the v0.4.4
-native binaries from GitHub. Python remains source-only. PyPI and automated
-registry publication are disabled.
 
-<!-- repo-only:start -->
-**Testing an upgrade from 0.4.4?** [RC5](docs/releases/v0.5.0-rc.5.md)
-adds `stow-s3 migrate` for standalone local filesystem stores. Stop 0.4.4,
-keep an untouched backup and [convert a separate copy](docs/guides/filesystem-store.md#move-a-044-store-to-blood)
-into a new directory. Never roll back in place. Use [RC4](docs/releases/v0.5.0-rc.4.md)
-only with fresh, disposable data.
-<!-- repo-only:end -->
+**Upgrading a 0.4.4 filesystem store?** Stop all 0.4.4 readers and writers,
+preserve the original and an untouched backup, then use v0.5.1's offline
+`stow-s3 migrate --from copy-044 --to store-blood` on a separate stopped copy
+with a new sibling destination. Verify the migration before enabling writes;
+never migrate or roll back in place. See [Upgrade and rollback](docs/releases/v0.5.1.md#upgrade-and-rollback).
 
-The TypeScript package includes its native binary for Linux and macOS on x64 and ARM64.
+The TypeScript package includes its native binary for Linux (glibc 2.34+) and macOS 15+ on x64 and ARM64.
 Node.js 20 or newer is required. Python uses a source checkout.
 
 [Documentation](https://stow.chesterhillsolutions.ca/docs/) ·
 [Getting started](docs/guides/getting-started.md) ·
-[v0.4.4 release notes](docs/releases/v0.4.4.md) ·
+[v0.5.1 release notes](docs/releases/v0.5.1.md) ·
 [Examples](examples/stow-recipes/README.md)
 
 <!-- repo-only:start -->
@@ -60,7 +60,7 @@ Node.js 20 or newer is required. Python uses a source checkout.
 - [Prepare and checkpoint a workspace](#a-workspace-end-to-end)
 - [Start a disposable S3 session](#quick-start-a-scoped-session)
 - [Run the native server](#quick-start-cli-server)
-- [Embed Go or WebAssembly](#embedded-go-runtime)
+- [Use WebAssembly](#nodejs-webassembly-and-browser-profiles)
 - [Work offline with a read-through cache](#run-through-mode-the-offline-cache)
 - [Installation options](#install)
 - [Diagnose an installation](#diagnostics-stow-doctor)
@@ -79,7 +79,6 @@ Node.js 20 or newer is required. Python uses a source checkout.
 - **Workspace:** prepare a directory, capture checkpoints, compare changes, and transfer work.
   The embedded API and `workspace serve` share one runtime.
   The S3 filesystem backend uses a separate object-record format.
-  Native Go APIs support [guarded saves and recovery receipts](docs/guides/portable-workspace-usage.md#managed-saves-in-native-storage).
   MCP callers can use the [fixed-bucket object tools](docs/guides/portable-workspace-usage.md#native-object-mcp).
   Native v0.4.0 adds [scoped file resources](docs/guides/workspace-resources.md),
   [managed file saves](docs/guides/workspace-file-saves.md) and
@@ -92,7 +91,7 @@ Node.js 20 or newer is required. Python uses a source checkout.
 
 <!-- repo-only:start -->
 **[Stow Explorer](extensions/stow/README.md#stow-explorer)** is available from
-this checkout. Run `make build`, then `./bin/stow-s3 ui` and open the private
+this checkout. Run `make blood-pkg-fetch && make build`, then `./bin/stow-s3 ui` and open the private
 link printed in the terminal. Browse working files, inspect saved checkpoints,
 compare changes, or select one native object bucket. Explorer runs locally
 and is read-only. To share individual folders, use the separate
@@ -135,7 +134,6 @@ undo and redo. Applications own document semantics and conflict resolution.
 - A scoped session API for TypeScript and Python: one call starts a private
   server, hands back a ready S3 client, and cleans everything up on close.
 - A run-through cache: local data with an upstream behind it, usable offline.
-- A Go runtime for in-process, memory-backed storage.
 - A WebAssembly runtime for Node.js and browser integrations.
 - [Browser file history](docs/guides/browser-file-history.md) with persisted undo/redo stages,
   read-through access, and explicit conditional sync to S3-compatible storage.
@@ -179,7 +177,7 @@ Use Stow for:
 - local development and tests that need an S3 API;
 - disposable object storage in CI;
 - cached reads when an upstream is offline;
-- embedded Go, Node.js or browser storage.
+- Node.js or browser storage.
 
 ## A workspace, end to end
 
@@ -388,10 +386,10 @@ Removal coordinates with active storage operations.
 Install the TypeScript client and its native binary from public npmjs:
 
 ```bash
-npm install @chester-hill-solutions/stow-s3@0.4.4
+npm install @chester-hill-solutions/stow-s3@0.5.1
 ```
 
-The package includes a platform carrier for Linux or macOS on x64 or ARM64.
+The package includes a platform carrier for Linux (glibc 2.34+) or macOS 15+ on x64 or ARM64.
 No Go installation or `STOW_BIN` override is needed. Use WSL on Windows.
 
 No daemon, no root, loopback-only, one data directory. Verify an install with
@@ -400,34 +398,32 @@ No daemon, no root, loopback-only, one data directory. Verify an install with
 the fallback.
 Remove any old scope override to `npm.pkg.github.com`; these packages use npmjs.
 
-Standalone v0.4.4 native binaries are listed on the
-[v0.4.4 GitHub release](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4).
+Standalone v0.5.1 native binaries are listed on the
+[v0.5.1 GitHub release](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.5.1).
 Verify the archive against its
-[SHA256SUMS.txt](https://github.com/chester-hill-solutions/stow-s3/releases/download/v0.4.4/SHA256SUMS.txt),
+[SHA256SUMS.txt](https://github.com/chester-hill-solutions/stow-s3/releases/download/v0.5.1/SHA256SUMS.txt),
 extract it and put `stow-s3` on your PATH.
 Run `stow-s3 --version` to check the installed version.
-See the [v0.4.4 release notes](docs/releases/v0.4.4.md) for upgrade compatibility.
+See the [v0.5.1 release notes](docs/releases/v0.5.1.md) for upgrade compatibility.
 
-**The Python client is not yet published to PyPI.** Use a source checkout for Python.
-The [npm publication record](docs/development/npm-publishing.md#published-044) describes the
-verified release. Future automated registry publication remains disabled.
+**The Python client is source-only and is not published to PyPI.** Use a source checkout for Python.
 
-The Go module is published:
-
-```bash
-go get github.com/chester-hill-solutions/stow-s3/pkg/stow
-```
+**The public Go SDK is retired.** Do not start new integrations with `pkg/stow`; its API reference and package headings are retained as frozen history from the compatibility snapshot [`fe9af036`](https://github.com/chester-hill-solutions/stow-s3/commit/fe9af036). The shipping native server, CLI, MCP implementation and embedded WebAssembly runtime are Blood-native.
 
 For Python or local TypeScript development, use a source checkout:
 
 ```bash
 git clone https://github.com/chester-hill-solutions/stow-s3
 cd stow-s3
+git checkout v0.5.1
+make blood-pkg-fetch              # populate the pinned Blood package cache
 make build                        # bin/stow-s3 (Blood-native server)
 export STOW_BIN="$PWD/bin/stow-s3"
 
 # TypeScript development
-cd packages/stow-s3 && npm install && npm run build && cd ../..
+make build-wasm
+bun install --cwd packages/stow-s3 --ignore-scripts --omit=optional
+bun run --cwd packages/stow-s3 build
 
 # Python client
 pip install -e "packages/stow-s3-py[boto3]"
@@ -445,7 +441,7 @@ directory for disposable data. Keep files you need elsewhere.
 TypeScript:
 
 ```bash
-npm install @chester-hill-solutions/stow-s3@0.4.4
+npm install @chester-hill-solutions/stow-s3@0.5.1
 ```
 
 ```ts
@@ -471,10 +467,11 @@ const body = await withStow(async (session) => {
 errors if the close also fails. Use `openStow` when you need the session to
 outlive a single callback.
 
-Python (not yet on PyPI — see [Install](#install)):
+Python (source-only; not published to PyPI — see [Install](#install)):
 
 ```bash
-make build && export STOW_BIN="$PWD/bin/stow-s3"
+make blood-pkg-fetch && make build
+export STOW_BIN="$PWD/bin/stow-s3"
 pip install -e "packages/stow-s3-py[boto3]"
 ```
 
@@ -531,7 +528,7 @@ distinguishable from a healthy one with a failing optional check.
 Build the binary:
 
 ```bash
-make build
+make blood-pkg-fetch && make build
 ```
 
 Start a filesystem-backed server:
@@ -605,10 +602,10 @@ survives cache eviction/restart, and payload rehydration from the local object
 store for Go-origin PUT entries. Portable object checkpoints, capture deadlines, checkpoint policy
 files and Go-compatible file-save barriers are also implemented. MCP object and
 workspace profiles enforce concurrent call admission and busy responses across
-parallel HTTP transport calls. Go embedding-only policy source callbacks stay on
-the Go API surface.
+parallel HTTP transport calls. Embedding-only policy source callbacks belonged to the retired Go API and are not part of the shipping Blood interface.
 Run-through caches reconcile their index on startup, enforce TTL/limits against
-persisted entries and hold eviction during bulk prewarm. File-save journal barriers validate full Go
+persisted entries and defer eviction during bulk prewarm unless a keep list is set.
+File-save journal barriers validate full Go
 record seals, integrity and phase proofs, and run-through live writes prepare
 outbox intents write-ahead before the local mutation. See
 [blood/README.md](blood/README.md) for
@@ -619,7 +616,7 @@ the architecture, wire protocol and test commands.
 Install the client, then start a managed server:
 
 ```bash
-npm install @chester-hill-solutions/stow-s3@0.4.4 @aws-sdk/client-s3
+npm install @chester-hill-solutions/stow-s3@0.5.1 @aws-sdk/client-s3
 ```
 
 ```ts
@@ -680,43 +677,9 @@ try {
 }
 ```
 
-## Embedded Go runtime
+## Retired Go SDK
 
-The public Go package provides an in-process, memory-backed runtime. It does not start an HTTP listener and does not require AWS credentials:
-
-```go
-package main
-
-import (
-  "context"
-  "log"
-
-  stow "github.com/chester-hill-solutions/stow-s3/pkg/stow"
-)
-
-func main() {
-  runtime, err := stow.Open(stow.Options{
-    Backend:    stow.BackendMemory,
-    MaxBytes:   10 << 20,
-    MaxObjects: 1000,
-  })
-  if err != nil {
-    log.Fatal(err)
-  }
-  defer runtime.Close()
-
-  ctx := context.Background()
-  if err := runtime.CreateBucket(ctx, "assets"); err != nil {
-    log.Fatal(err)
-  }
-
-  if _, err := runtime.PutObject(ctx, "assets", "hello.txt", []byte("hello"), stow.PutOptions{
-    ContentType: "text/plain",
-  }); err != nil {
-    log.Fatal(err)
-  }
-}
-```
+The public Go SDK and Go examples are retired. The historical API inventory is preserved at [docs/api/go.md](docs/api/go.md), frozen at the compatibility snapshot [`fe9af036`](https://github.com/chester-hill-solutions/stow-s3/commit/fe9af036); it is not current installation or integration guidance. The shipping native server is the Blood application.
 
 ## Node.js, WebAssembly, and browser profiles
 
@@ -772,6 +735,11 @@ Local mode remains the default; ambient credentials do not select a provider.
 Reads can fetch and cache upstream objects. Local writes stay authoritative, and
 live propagation requires separate consent.
 
+In **v0.5.1**, set [`STOW_CACHE_KEEP_KEYS`](docs/guides/run-through.md#keep-selected-keys-offline)
+on both `prewarm` and `serve` to keep frequently needed files available
+when other reads fill the cache. Supply the same `STOW_BUCKET` and keys on restart.
+Check each file offline before disconnecting. Expiry and deletion still apply.
+
 The [run-through guide](docs/guides/run-through.md) covers configuration, bucket scoping,
 prewarming, TTL and cache limits. An optional `--upstream-watch` poller keeps a
 persisted local metadata index for faster listings, can prefetch changed keys,
@@ -780,6 +748,41 @@ completed scan window.
 The [outbox guide](docs/guides/outbox.md) explains
 conditional propagation, bounded retries, terminal conflicts and lost replies.
 
+<!-- repo-only:start -->
+**Post-RC6 branch:** [M38](docs/development/storage-foundation-plan.md#m38-keep-retries-on-the-original-destination)
+changes the native outbox format and retry rules described above. Preserve
+a stopped backup before upgrading. A changed destination or unbound legacy
+journal can block delivery. After an ambiguous replacement or deletion,
+check both copies before deciding how to proceed. A local save can succeed
+while delivery remains unresolved.
+
+[M39](docs/development/storage-foundation-plan.md#m39-publish-one-selected-offline-revision)
+introduces a separate, signed request to retain one local revision and
+explicitly create it upstream. Save a stopped backup before selecting:
+the first selection upgrades the outbox to schema 6. Reconnecting alone
+never publishes a selection.
+
+[Revision status](docs/development/storage-foundation-plan.md#m40-check-one-revision-from-the-application)
+lets an application check local commit and offline readability for a
+specific revision. Include the original publication ID and destination
+to check delivery too. The inquiry makes no upstream requests.
+
+[Selective caching](docs/development/storage-foundation-plan.md#m41-verify-selected-objects-offline)
+uses ordinary signed GETs for the keys the application chooses. Before
+relying on them offline, reopen with `--offline` and check each complete
+response against the expected bytes and metadata. If the cache fits one
+object, two successful online reads can still leave only one available.
+
+[Fieldbook](docs/development/blood-offline-sync.md#m42--synchronize-from-an-embedded-blood-application)
+shows a Blood application fetching selected keys and publishing a saved
+revision without running a local server. It handles one signed request
+at a time and keeps subsequent edits local.
+
+To keep a copy through cache eviction, Fieldbook saves one verified
+object in a [separate private Store](docs/development/blood-offline-sync.md#m43--keep-one-verified-copy-outside-the-cache).
+The example refuses a second selection until the caller releases the
+first. Its six-byte limit fits the two sample files individually.
+<!-- repo-only:end -->
 ### Working with the network gone
 
 Explicit offline mode makes no upstream requests. Reads use retained local or
@@ -875,20 +878,14 @@ make test-all
 make standards
 ```
 
-`make test-all` covers the Go API surface, the shared conformance suite against the
-Blood backends and standalone application, the TypeScript client, the Python client,
-and the WebAssembly bridge.
-`make standards` checks formatting, race safety, documentation and quality
-ratchets. New debt and stale debt baselines both fail; the coverage gate separately
-reports improvements above its floor.
+Use Blood, a C compiler, Python 3.12 and uv for the independent native gates:
+`make build`, `make lint`, `make test` and `make test-conformance`.
+`make test-all` adds the client, WASM, agent and benchmark controls.
+`make standards` checks documentation, generated output and quality ratchets.
 
-The [workspace corpus](conformance/workspace/cases.json) defines shared cases.
-Independent Go, TypeScript and Python drivers check the CLI and wrapper results.
-See the [step vocabulary](docs/contracts/workspace-contract-steps.md) for case fields.
-
-`.go-version` and `go.mod` pin the Go toolchain.
-`make check-generated` compares tracked WASM and TypeScript output with a fresh build.
-To update the toolchain, change both version files, rebuild, and commit the output.
+The [workspace corpus](conformance/workspace/cases.json) drives the native CLI,
+TypeScript and Python checks. See the [step vocabulary](docs/contracts/workspace-contract-steps.md)
+and [native conformance guide](conformance/CONFORMANCE.md).
 
 ### Repository map
 
@@ -896,8 +893,8 @@ To update the toolchain, change both version files, rebuild, and commit the outp
 | --- | --- |
 | [blood/](blood/README.md) | Blood server, CLI, workspace, MCP and WASM implementations |
 | [blood/wasm/](blood/wasm) | Blood WASM runtime for Node and browser hosts |
-| [pkg/stow/](pkg/stow) | Public Go API surface |
-| [internal/](internal) | Go API internals (embedded runtime, S3 facade, storage and workspace) |
+| [docs/api/go.md](docs/api/go.md) | Frozen historical Go API inventory (retired at `fe9af036`) |
+| [internal/](internal) | Repository internals and compatibility/test support |
 | [packages/](packages) | TypeScript, Python and native platform packages |
 | [conformance/](conformance) | Shared compatibility and workspace cases |
 | [examples/](examples) and [extensions/](extensions) | Runnable integrations and the optional MCP browser |

@@ -14,7 +14,7 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 launch="$here/launch"
 out="$here/images"
-playwright=(npx --yes playwright@1.63.0 screenshot)
+playwright=(npx --yes playwright@1.65.1 screenshot)
 
 mkdir -p "$out"
 

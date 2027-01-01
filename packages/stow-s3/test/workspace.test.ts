@@ -6,6 +6,7 @@ import { describe, it } from "node:test";
 import {
   adoptWorkspaceHandoff,
   applyWorkspaceDelta,
+  checkpointWorkspace,
   createWorkspaceDelta,
   destroyWorkspace,
   handoffWorkspace,
@@ -26,6 +27,39 @@ describe("workspace CLI adapter", () => {
       assert.deepEqual(raw.args, ["workspace", "diff", "--from", "cp_abc", "--to", "cp_xyz"]);
       },
     );
+  });
+
+  it("forwards literal repeated exclusions and one lookup with its native duration", async () => {
+    await withFakeStowBinary(
+      "#!/usr/bin/env node\nprocess.stdout.write(JSON.stringify({args: process.argv.slice(2)}));\n",
+      async () => {
+        const plain = await checkpointWorkspace({ id: "ws" });
+        assert.deepEqual(plain.args, ["workspace", "checkpoint", "--id", "ws"]);
+        const result = await checkpointWorkspace({
+          id: "ws", portable: true, exclude: ["one two", "build"], requestKey: "--key", timeout: "1m.5s", resolve: true,
+        });
+        assert.deepEqual(result.args, ["workspace", "checkpoint", "--id", "ws", "--portable",
+          "--exclude", "one two", "--exclude", "build", "--request-key=--key", "--timeout", "1m.5s", "--resolve"]);
+      },
+    );
+  });
+
+  it("keeps native failure JSON intact and redacts the submitted key even if options change", async () => {
+    await withFakeStowBinary("#!/bin/sh\necho '{\"version\":1}'\necho request_conflict >&2\nexit 7\n", async () => {
+      for (const requestKey of ["1", "original-key"]) {
+        const options = { id: "ws", requestKey, timeout: "1s" };
+        const pending = checkpointWorkspace(options);
+        options.requestKey = "different";
+        await assert.rejects(pending, (error: unknown) => {
+          assert.ok(error instanceof Error);
+          assert.equal(Reflect.get(error, "code"), 7);
+          assert.equal(Reflect.get(error, "stdout"), '{"version":1}\n');
+          assert.equal(Reflect.get(error, "stderr"), "request_conflict\n");
+          assert.ok(!`${error.stack} ${JSON.stringify(error)}`.includes(`--request-key=${requestKey}`));
+          return true;
+        });
+      }
+    });
   });
 
   it("rejects a non-object JSON result", async () => {

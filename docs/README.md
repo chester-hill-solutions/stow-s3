@@ -10,7 +10,7 @@ Choose a guide for your application. The [full reference](../README.md) covers t
 | --- | --- |
 | [Guides](guides/README.md) | Installation, native storage and browser workflows |
 | [Contracts](contracts/README.md) | S3, workspaces, task manifests and MCP |
-| [API reference](api/README.md) | Go, TypeScript, Python and MCP interfaces |
+| [API reference](api/README.md) | TypeScript, Python and MCP interfaces |
 | [Design references](design/README.md) | Product boundaries and retained design rationale |
 | [Development](development/README.md) | Current work plan, publishing and performance tools |
 | [Release notes](releases/README.md) | Published versions and upgrade notes |
@@ -21,7 +21,8 @@ Choose a guide for your application. The [full reference](../README.md) covers t
 ## Getting started
 
 - [Getting started](guides/getting-started.md): install from npm or native downloads and choose an API.
-- [v0.4.4 release notes](releases/v0.4.4.md) cover the browser and copy fixes in the current native and Go release.
+- [v0.5.1 release notes](releases/v0.5.1.md): Blood-native server, CLI, MCP and WebAssembly, [offline key protection](guides/run-through.md#keep-selected-keys-offline) and [migration from 0.4.4](guides/filesystem-store.md#move-a-044-store-to-blood).
+- [v0.4.4 release notes](releases/v0.4.4.md) cover browser persistence and copy fixes.
 - [v0.4.3 release notes](releases/v0.4.3.md) cover the file-save journal, persistence adapter and CRC64NVME multipart checksums.
 - [v0.4.2 release notes](releases/v0.4.2.md): dependency maintenance and download-recovery qualification.
 - [v0.4.1 release notes](releases/v0.4.1.md): policy-mode correction and retained-transfer conformance.
@@ -74,7 +75,7 @@ Choose a guide for your application. The [full reference](../README.md) covers t
 - [Contributing](../CONTRIBUTING.md) and [code standards](CODE_STANDARDS.md).
 - [Release verification](history/releases/release-verification-2026-10-14.md) records the downloads-only release; it is a dated checkpoint,
   not evidence that a later candidate was published.
-- [npm publication record](development/npm-publishing.md) records the verified 0.4.4 release and remaining automated-publishing requirements.
+- [npm publication record](development/npm-publishing.md) describes registry verification and publisher requirements.
 
 ## Evidence and history
 

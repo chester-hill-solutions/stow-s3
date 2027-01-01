@@ -42,7 +42,7 @@ pub fn rt_watch_cached_trusted(rt: RunthroughRuntime, bucket: str, key: str, met
 }
 
 priv fn rt_delete_matches(e: OutboxEntry, bucket: str, prefix: str) -> bool {
-    !e.prepared && e.operation == "delete" && e.bucket == bucket && e.key.starts_with(prefix)
+    !e.prepared && !e.legacy_prepared && e.operation == "delete" && e.bucket == bucket && e.key.starts_with(prefix)
 }
 
 priv fn rt_pending_delete(rt: RunthroughRuntime, bucket: str, key: str) -> bool {
@@ -230,6 +230,7 @@ priv fn rt_watch_deleted(mut rt: RunthroughRuntime, bucket: str, key: str) -> bo
 
 priv fn rt_watch_stop_scan(mut scope: WatchScope) {
     scope.pending.clear()
+    scope.refreshed.clear()
     scope.pending_revision = 0
     scope.checkpoint_token = ""
     scope.page_count = 0
@@ -265,6 +266,30 @@ priv fn rt_watch_omissions(rt: RunthroughRuntime, bucket: str, prefix: str, revi
         }
     }
     omitted
+}
+
+// Pending pages are sorted only once the scan completes.
+priv fn rt_watch_seen(pending: Vec<ObjectMeta>, key: str) -> bool {
+    for row in pending { if row.key == key { return true } }
+    false
+}
+
+/// A completed scan can supersede a protected body even on the first scan
+/// or when the replacement is too large to queue for prefetch.
+priv fn rt_watch_stale_kept(rt: RunthroughRuntime, scope: WatchScope, entries: Vec<ObjectMeta>, mut invalid: Vec<str>) {
+    let bucket: view str = scope.bucket
+    if rt.keep_keys.len() == 0 || bucket != rt.upstream.bucket_filter { return }
+    for cached in rt.entries {
+        if cached.bucket != bucket || !rt.keep_keys.contains(cached.key) || !cached.key.starts_with(scope.prefix) { continue }
+        if rt_watch_owner(rt, bucket, cached.key) is .Some(owner) && rt.watch_scopes[owner].revision > scope.pending_revision { continue }
+        if rt_watch_meta_index(entries, cached.key) is .Some(i) {
+            // An earlier page may describe the version before a concurrent
+            // fill. Confirmed omissions still follow normal delete handling.
+            if scope.refreshed.contains(cached.key) { continue }
+            if entries[i].size == cached.meta.size && !rt_upstream_changed(entries[i], cached.meta) { continue }
+        } else if invalid.contains(cached.key) { continue }
+        invalid.push(cached.key.clone())
+    }
 }
 
 /// No delimiter is sent, so a truncated page must contain an object.

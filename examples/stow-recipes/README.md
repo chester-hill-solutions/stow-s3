@@ -14,11 +14,11 @@ between examples.
 The TypeScript package is available on public npmjs with its native binary:
 
 ```sh
-npm install @chester-hill-solutions/stow-s3@0.4.4 @aws-sdk/client-s3
+npm install @chester-hill-solutions/stow-s3@0.5.1 @aws-sdk/client-s3
 ```
 
-Linux and macOS on x64 or ARM64 need no Go build or `STOW_BIN` setting.
-The Python client is not yet published to PyPI.
+Linux (glibc 2.34+) and macOS 15+ on x64 or ARM64 receive the native binary with the npm package.
+The Python client is source-only and is not published to PyPI.
 
 ## Run this checkout's examples
 
@@ -28,7 +28,8 @@ Build that source once:
 ```sh
 git clone https://github.com/chester-hill-solutions/stow-s3
 cd stow-s3
-make build
+git checkout v0.5.1
+make blood-pkg-fetch && make build build-wasm
 export STOW_BIN="$PWD/bin/stow-s3"
 ```
 
@@ -130,12 +131,6 @@ Each example is a complete, runnable file:
 | Re-run a stage (Python) | [processing_stage.py](processing_stage.py) |
 | Reject a stale update (TypeScript) | [conditional-write.mjs](conditional-write.mjs) |
 | Reject a stale update (Python) | [conditional_write.py](conditional_write.py) |
-
-Go uses the embedded object runtime instead of a server. It stores and reads
-objects in process with no HTTP endpoint, so it is the right surface only when
-the application is written in Go:
-
-<!-- include:examples/stow-recipes/go/start-small/main.go -->
 
 Next: the [getting started guide](../../docs/guides/getting-started.md), the
 [TypeScript client](../../packages/stow-s3/README.md) and the

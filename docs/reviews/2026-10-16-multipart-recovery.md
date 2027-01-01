@@ -41,7 +41,7 @@ reconstruction and retained-byte admission together.
 
 ## Small correction
 
-Only [fs_multipart.go](../../internal/storage/fs/fs_multipart.go) changes in
+Only [fs_multipart.go](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/storage/fs/fs_multipart.go) changes in
 production. The existing manifest reader distinguishes a genuinely absent upload
 directory from an existing upload with missing metadata. It preserves read/decode
 errors and rejects decoded documents with an invalid bucket or key, including

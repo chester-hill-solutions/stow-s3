@@ -98,9 +98,9 @@ persistent state; none is evidence of an observed production incident.
 
 ### A1 — High: corrupt filesystem multipart state disappears from quota recovery
 
-Locations: [GetMultipartUpload](../../internal/storage/fs/fs_multipart.go#L94),
-[ValidateMultipartUpload and enumeration](../../internal/storage/fs/fs_multipart.go#L229),
-[runtime recovery](../../internal/runtime/state.go#L144).
+Locations: [GetMultipartUpload](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/storage/fs/fs_multipart.go#L94),
+[ValidateMultipartUpload and enumeration](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/storage/fs/fs_multipart.go#L229),
+[runtime recovery](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/runtime/state.go#L144).
 
 A native upload has an acknowledged 3-byte part. Close the store, replace its
 `manifest.json` with truncated JSON, and reopen. `GetMultipartUpload` returns
@@ -126,8 +126,8 @@ repair, including existing uploads belonging to other buckets.
 
 ### A2 — High: failed workspace part replacement leaves a false descriptor
 
-Locations: [UploadPart](../../internal/storage/workspace/multipart.go#L155),
-[ListParts](../../internal/storage/workspace/multipart.go#L321).
+Locations: [UploadPart](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/storage/workspace/multipart.go#L155),
+[ListParts](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/storage/workspace/multipart.go#L321).
 
 Upload part 1 as `old` (3 bytes), then replace it with `replacement` (11 bytes).
 A deterministic body callback obstructs `upload.json` after the native method
@@ -163,11 +163,11 @@ requirement below this audit; old raw staged parts are refused without migration
 Two related sites form one contract problem, but should be fixed in separately
 reviewable changes:
 
-- [Workspace DELETE](../../internal/storage/workspace/objects.go#L155): obstruct
+- [Workspace DELETE](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/storage/workspace/objects.go#L155): obstruct
   `.stow/index.json`, delete an object, then repair the index path. The object is
   absent, but the error has no `ErrMutationCommitted` marker. Batch deletion also
   omits the key from its confirmed-deleted results.
-- [Filesystem multipart completion](../../internal/storage/fs/fs_multipart.go#L219):
+- [Filesystem multipart completion](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/storage/fs/fs_multipart.go#L219):
   make the upload directory read-only so reads/publication succeed and cleanup
   fails. Completion returns nil metadata and a plain cleanup error although the
   object exists. Runtime immediately reports zero object bytes/objects with a

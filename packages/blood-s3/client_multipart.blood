@@ -1,0 +1,112 @@
+/// S3 multipart upload operations.
+namespace s3;
+
+pub fn Client.create_multipart_upload(client: Client, bucket: str, key: str, options: CreateMultipartUploadOptions = CreateMultipartUploadOptions {}) -> Result<CreateMultipartUploadResult, S3Error> needs { http.Client, std.sys.Clock } {
+    let resource = resource_of(bucket, key)
+    let headers: Vec<(str, str)> = Vec.new<(str, str)>()
+    if options.content_type != "" { headers.push(("Content-Type", options.content_type.clone())) }
+    append_metadata_headers(mut headers, options.metadata)?
+    let _ = apply_checksum_declaration(mut headers, options.checksum_algorithm, options.checksum_type)?
+    let resp = execute_signed(client.config, .Post, bucket, key, [("uploads", "")], [], headers)?
+    let resp = require_success(resp, resource)?
+    parse_initiate_multipart_xml(resp.body.view_of(), resp.status, resource)
+}
+
+pub fn Client.upload_part(client: Client, bucket: str, key: str, upload_id: str, part_number: u64, move body: Vec<u8>, options: UploadPartOptions = UploadPartOptions {}) -> Result<UploadPartResult, S3Error> needs { http.Client, std.sys.Clock } {
+    let resource = resource_of(bucket, key)
+    if upload_id == "" {
+        return .Err(S3Error { status: 0u16, code: "InvalidArgument", message: "upload_id is required", resource })
+    }
+    if part_number < 1u64 || part_number > 10000u64 {
+        return .Err(S3Error { status: 0u16, code: "InvalidArgument", message: "part_number must be between 1 and 10000", resource })
+    }
+    let headers: Vec<(str, str)> = Vec.new<(str, str)>()
+    if options.content_md5 != "" { headers.push(("Content-MD5", options.content_md5.clone())) }
+    let (alg, value) = apply_checksum_headers(mut headers, options.checksum_algorithm, options.checksum_value, body.view_of())?
+    let query: Vec<(str, str)> = [("partNumber", "${part_number}"), ("uploadId", upload_id.clone())]
+    let resp = execute_signed(client.config, .Put, bucket, key, query, move body, headers)?
+    let resp = require_success(resp, resource)?
+    let (response_alg, response_value) = response_checksum(resp.headers)
+    .Ok(UploadPartResult {
+        etag: header_text(resp.headers, "etag"),
+        checksum_algorithm: if response_alg != "" { response_alg } else { alg },
+        checksum_value: if response_value != "" { response_value } else { value },
+    })
+}
+
+priv fn apply_complete_checksum_headers(mut headers: Vec<(str, str)>, options: CompleteMultipartUploadOptions) -> Result<(), S3Error> {
+    if options.checksum_value != "" && options.checksum_algorithm == "" {
+        return .Err(S3Error { status: 0u16, code: "InvalidArgument", message: "checksum algorithm is required with a checksum value", resource: "" })
+    }
+    if options.checksum_algorithm != "" {
+        let alg = normalize_algorithm(options.checksum_algorithm)
+        if !checksum_supported(alg) {
+            return .Err(S3Error { status: 0u16, code: "InvalidArgument", message: "unsupported checksum algorithm", resource: "" })
+        }
+        headers.push(("x-amz-sdk-checksum-algorithm", alg.clone()))
+        if options.checksum_value != "" {
+            headers.push(("x-amz-checksum-${std.text.lower(alg)}", options.checksum_value.clone()))
+        }
+    }
+    if options.checksum_type != "" {
+        headers.push(("x-amz-checksum-type", normalize_algorithm(options.checksum_type)))
+    }
+    .Ok(())
+}
+
+pub fn Client.complete_multipart_upload(client: Client, bucket: str, key: str, upload_id: str, parts: Vec<CompletedPart>, options: CompleteMultipartUploadOptions = CompleteMultipartUploadOptions {}) -> Result<CompleteMultipartUploadResult, S3Error> needs { http.Client, std.sys.Clock } {
+    let resource = resource_of(bucket, key)
+    if upload_id == "" {
+        return .Err(S3Error { status: 0u16, code: "InvalidArgument", message: "upload_id is required", resource })
+    }
+    let xml = build_complete_multipart_xml(parts)
+    let headers: Vec<(str, str)> = [("Content-Type", "application/xml")]
+    apply_complete_checksum_headers(mut headers, options)?
+    let query: Vec<(str, str)> = [("uploadId", upload_id.clone())]
+    let resp = execute_signed(client.config, .Post, bucket, key, query, std.bytes.of_str(xml), headers)?
+    let resp = require_success(resp, resource)?
+    let parsed = parse_complete_multipart_xml(resp.body.view_of(), resp.status, resource)?
+    if parsed.checksum_algorithm == "" {
+        let (alg, value) = response_checksum(resp.headers)
+        if alg != "" {
+            parsed.checksum_algorithm = alg
+            parsed.checksum_value = value
+        }
+    }
+    .Ok(move parsed)
+}
+
+pub fn Client.abort_multipart_upload(client: Client, bucket: str, key: str, upload_id: str) -> Result<(), S3Error> needs { http.Client, std.sys.Clock } {
+    if upload_id == "" {
+        return .Err(S3Error { status: 0u16, code: "InvalidArgument", message: "upload_id is required", resource: resource_of(bucket, key) })
+    }
+    let resp = execute_signed(client.config, .Delete, bucket, key, [("uploadId", upload_id.clone())], [], [])?
+    let _ = require_success(resp, resource_of(bucket, key))?
+    .Ok(())
+}
+
+pub fn Client.list_parts(client: Client, bucket: str, key: str, upload_id: str, options: ListPartsOptions = ListPartsOptions {}) -> Result<ListPartsResult, S3Error> needs { http.Client, std.sys.Clock } {
+    let resource = resource_of(bucket, key)
+    if upload_id == "" {
+        return .Err(S3Error { status: 0u16, code: "InvalidArgument", message: "upload_id is required", resource })
+    }
+    let query: Vec<(str, str)> = [("uploadId", upload_id.clone())]
+    if options.part_number_marker is .Some(marker) { query.push(("part-number-marker", "${marker}")) }
+    if options.max_parts is .Some(limit) { query.push(("max-parts", "${limit}")) }
+    let resp = execute_signed(client.config, .Get, bucket, key, query, [], [])?
+    let resp = require_success(resp, resource)?
+    parse_list_parts_xml(resp.body.view_of(), resp.status, resource)
+}
+
+pub fn Client.list_multipart_uploads(client: Client, bucket: str, options: ListMultipartUploadsOptions = ListMultipartUploadsOptions {}) -> Result<ListMultipartUploadsResult, S3Error> needs { http.Client, std.sys.Clock } {
+    let resource = resource_of(bucket, "")
+    let query: Vec<(str, str)> = [("uploads", "")]
+    if options.prefix != "" { query.push(("prefix", options.prefix.clone())) }
+    if options.delimiter != "" { query.push(("delimiter", options.delimiter.clone())) }
+    if options.key_marker != "" { query.push(("key-marker", options.key_marker.clone())) }
+    if options.upload_id_marker != "" { query.push(("upload-id-marker", options.upload_id_marker.clone())) }
+    if options.max_uploads is .Some(limit) { query.push(("max-uploads", "${limit}")) }
+    let resp = execute_signed(client.config, .Get, bucket, "", query, [], [])?
+    let resp = require_success(resp, resource)?
+    parse_list_uploads_xml(resp.body.view_of(), resp.status, resource)
+}

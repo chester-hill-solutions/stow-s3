@@ -1,6 +1,6 @@
 # Free Router workspace pilot
 
-Build Stow with `make build`, then create a private JSON profile. Replace the binary
+Build Stow with `make blood-pkg-fetch && make build`, then create a private JSON profile. Replace the binary
 and credential paths with your local absolute paths; the credential file contains
 only your OpenRouter API key. Keep the key out of this profile.
 

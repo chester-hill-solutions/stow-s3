@@ -128,15 +128,86 @@ export function applyWorkspaceDelta(options) {
     appendFlag(args, "--team", options.team);
     return runWorkspaceCommand(args);
 }
-export function checkpointWorkspace(options) {
+// Node replaces lone UTF-16 surrogates in argv, which could alias a different request or path.
+function validArgument(value) {
+    return !value.includes("\0") && Buffer.from(value).toString() === value;
+}
+function appendSelection(args, paths = []) {
+    if (!Array.isArray(paths) || paths.length > 64)
+        throw new TypeError("expected up to 64 exclusions");
+    const seen = new Set();
+    let bytes = 0;
+    for (const path of paths) {
+        if (typeof path !== "string" || !path || !validArgument(path) || seen.has(path)) {
+            throw new TypeError("expected distinct nonempty exclusion paths");
+        }
+        const size = Buffer.byteLength(path);
+        bytes += size;
+        if (size > 1024 || bytes > 8192)
+            throw new RangeError("checkpoint exclusions exceed byte limits");
+        seen.add(path);
+        args.push("--exclude", path);
+    }
+}
+function appendRequest(args, { requestKey, timeout, resolve, preview }) {
+    if (requestKey === undefined) {
+        if (resolve || timeout !== undefined)
+            throw new TypeError("resolve and timeout require a requestKey");
+        return;
+    }
+    if (preview)
+        throw new TypeError("preview cannot use a requestKey");
+    if (typeof requestKey !== "string" || !requestKey || requestKey.trim() !== requestKey ||
+        !validArgument(requestKey) || Buffer.byteLength(requestKey) > 256) {
+        throw new TypeError("invalid checkpoint requestKey");
+    }
+    // Native validation owns duration syntax, precision and overflow.
+    const duration = typeof timeout === "string" ? timeout.trim() : "";
+    if (!duration || duration.startsWith("-") || !validArgument(duration)) {
+        throw new TypeError("expected a CLI timeout string");
+    }
+    args.push(`--request-key=${requestKey}`, "--timeout", duration);
+    appendBooleanFlag(args, "--resolve", resolve);
+}
+// Node includes argv in execFile errors. Preserve status and diagnostics without
+// exposing the request key through message, stack, cmd or spawnargs.
+function redactRequest(error, key) {
+    if (!(error instanceof Error))
+        return;
+    const redact = (text) => text.replaceAll(`--request-key=${key}`, "--request-key=[redacted]");
+    for (const field of ["message", "stack", "cmd", "spawnargs"]) {
+        const value = Reflect.get(error, field);
+        if (typeof value === "string")
+            Reflect.set(error, field, redact(value));
+        if (Array.isArray(value))
+            Reflect.set(error, field, value.map(redact));
+    }
+}
+export async function checkpointWorkspace(options) {
+    const { requestKey, timeout, resolve, preview, portable, includeSensitive } = options;
     const args = ["checkpoint", "--id", options.id];
+    for (const flag of [portable, resolve, preview, includeSensitive]) {
+        if (flag !== undefined && typeof flag !== "boolean")
+            throw new TypeError("expected a boolean checkpoint flag");
+    }
     appendFlag(args, "--registry-dir", options.registryDir);
     appendFlag(args, "--team", options.team);
     appendFlag(args, "--parent", options.parent);
     appendFlag(args, "--max-bytes", options.maxBytes);
     appendFlag(args, "--max-files", options.maxFiles);
-    appendBooleanFlag(args, "--include-sensitive", options.includeSensitive);
-    return runWorkspaceCommand(args);
+    appendBooleanFlag(args, "--include-sensitive", includeSensitive);
+    appendBooleanFlag(args, "--portable", portable);
+    appendBooleanFlag(args, "--preview", preview);
+    appendSelection(args, options.exclude);
+    appendRequest(args, { requestKey, timeout, resolve, preview });
+    try {
+        return await runWorkspaceCommand(args);
+    }
+    catch (error) {
+        if (requestKey !== undefined)
+            redactRequest(error, requestKey);
+        throw error;
+    }
 }
 export function diffWorkspaces(from, to, registryDir, team) {
     const args = ["diff", "--from", from, "--to", to];

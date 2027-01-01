@@ -1,54 +1,109 @@
-.PHONY: check-eval-cases conversion-eval check-install-claims test-browser browser-editor test-agent test-agent-real test-benchmark build build-wasm test test-race check-density test-conformance test-node test-python test-wasm test-all lint format-check check-go-quality check-ts-quality check-type-escapes check-dry check-file-size check-coverage check-version check-install-surface check-eval-cases check-doc-commands check-adr-index check-doc-links check-site check-scripts standards check-generated check-mcp-browser benchmark
+.PHONY: check-eval-cases conversion-eval check-install-claims test-browser browser-editor test-agent test-agent-real test-benchmark build build-wasm test test-race check-density test-conformance test-node test-python test-wasm test-all lint check-ts-quality check-type-escapes check-dry check-file-size check-version check-http507 check-install-surface check-eval-cases check-doc-commands check-adr-index check-doc-links check-site check-scripts standards check-generated check-mcp-browser benchmark
+
+.PHONY: blood-build blood-check blood-lint blood-test blood-build-cdylib blood-app blood-app-plain blood-app-dev blood-app-smoke
 
 BINARY := bin/stow-s3
-GO_TOOLCHAIN := $(shell tr -d '\r\n' < .go-version)
-PINNED_GO := GOTOOLCHAIN=go$(GO_TOOLCHAIN) go
 
 # The native binary is the standalone Blood application.
 build: blood-app
 	mkdir -p bin
 	cp bin/stow-blood $(BINARY)
 
-# The Blood storage backend lives in blood/ and is linked through cgo. Its
-# generated static library is not committed, so build it before compiling Go
-# with the Blood backend.
 BLOOD ?= $(HOME)/.blood/bin/blood
+BLOOD_PATCHED = python3 -I ../scripts/http507.py --compiler "$(BLOOD)" --
+
+.PHONY: blood-pkg-fetch
+# Populate the locked Blood package cache explicitly. Builds and tests never fetch.
+blood-pkg-fetch:
+	cd blood && $(BLOOD) pkg fetch
 blood-build:
 	mkdir -p blood/target
 	cd blood && $(BLOOD) build stow_cabi --emit staticlib --emit-header target/stow_blood.h -o target/libstow_blood.a
 blood-check:
-	cd blood && $(BLOOD) check
+	cd blood && $(BLOOD_PATCHED) check core app cabi wasm
 blood-lint:
-	cd blood && $(BLOOD) lint
+	cd blood && $(BLOOD_PATCHED) lint core app cabi wasm
 blood-test:
-	cd blood && $(BLOOD) test
+	cd blood && $(BLOOD_PATCHED) test core app cabi wasm
 blood-build-cdylib:
 	mkdir -p blood/target
-	cd blood && $(BLOOD) build stow_blood --emit cdylib --emit-header target/stow_blood.h -o target/libstow_blood.$$(if [ "$$(uname)" = Darwin ]; then echo dylib; else echo so; fi)
+	cd blood && $(BLOOD_PATCHED) build stow_blood --emit cdylib --emit-header target/stow_blood.h -o target/libstow_blood.$$(if [ "$$(uname)" = Darwin ]; then echo dylib; else echo so; fi)
 # The standalone Blood application: an S3-compatible server implemented in Blood.
 BLOOD_TARGET ?=
 blood-app:
 	mkdir -p bin
-	cd blood && $(BLOOD) build stow_blood.main --release --opt z --lto full $(if $(BLOOD_TARGET),--target $(BLOOD_TARGET)) -o ../bin/stow-blood
+	cd blood && $(BLOOD_PATCHED) build stow_blood.main --release --opt z --lto full $(if $(BLOOD_TARGET),--target $(BLOOD_TARGET)) -o ../bin/stow-blood
 blood-app-plain:
 	mkdir -p bin
-	cd blood && $(BLOOD) build stow_plain.main --release --opt z --lto full $(if $(BLOOD_TARGET),--target $(BLOOD_TARGET)) -o ../bin/stow-blood-plain
+	cd blood && $(BLOOD_PATCHED) build stow_plain.main --release --opt z --lto full $(if $(BLOOD_TARGET),--target $(BLOOD_TARGET)) -o ../bin/stow-blood-plain
 blood-app-dev:
 	mkdir -p bin
-	cd blood && $(BLOOD) build stow_blood.main --dev -o ../bin/stow-blood
+	cd blood && $(BLOOD_PATCHED) build stow_blood.main --dev -o ../bin/stow-blood
 blood-app-smoke: blood-app-dev
 	./bin/stow-blood --help
-# Runs the Blood checks and tests, the storage contract, the S3 conformance
-# corpus and the black-box tests against the standalone Blood application.
-test-blood test-conformance test test-race: export STOW_CONTRACT_BINARY := $(CURDIR)/bin/stow-blood
-test-blood: blood-check blood-lint blood-test blood-build blood-app-dev blood-app-plain
-	$(PINNED_GO) test ./internal/storage/blood ./internal/storage ./internal/runtime ./internal/embedded ./internal/s3api ./pkg/stow -count=1
-	STOW_CONFORMANCE_BACKEND=blood-memory $(PINNED_GO) test ./conformance -count=1
-	STOW_CONFORMANCE_BACKEND=blood $(PINNED_GO) test ./conformance -count=1
-	STOW_CONFORMANCE_BACKEND=runtime STOW_CONFORMANCE_RUNTIME_BACKEND=blood $(PINNED_GO) test ./conformance -count=1
-	STOW_CONFORMANCE_EXTERNAL=blood $(PINNED_GO) test ./conformance -count=1
-	STOW_CONFORMANCE_EXTERNAL=blood STOW_BLOOD_APP=$(CURDIR)/bin/stow-blood-plain $(PINNED_GO) test ./conformance -count=1
-	STOW_BLOOD_APP=$(CURDIR)/bin/stow-blood $(PINNED_GO) test ./conformance/bloodapp -count=1
+# Preserve literal dollars in overrides, including command-line assignments.
+ifdef STOW_BLOOD_APP
+override STOW_BLOOD_APP := $(value STOW_BLOOD_APP)
+export STOW_BLOOD_APP
+endif
+
+# One isolated, hash-checked SDK environment for the entire native process suite.
+define check_processes
+	@binary="$(1)"; \
+	proof=$$(python3 -BS -c 'import hashlib, pathlib, sys; p = pathlib.Path(sys.argv[1]).absolute(); print(hashlib.sha256(p.read_bytes()).hexdigest(), p)' "$$binary") || exit 1; \
+	envdir=$$(mktemp -d) || exit 1; trap 'rm -rf "$$envdir"' EXIT; \
+	uv venv --no-config --no-python-downloads --python 3.12 "$$envdir" && \
+	uv pip install --no-config --python "$$envdir/bin/python" --require-hashes --only-binary :all: \
+		-r conformance/native/parity-requirements.txt || exit 1; \
+	log=$$("$$envdir/bin/python" -EsB conformance/native/lifecycle.py --processes "$$binary") || { printf '%s\n' "$$log"; exit 1; }; \
+	printf '%s\n' "$$log"; \
+	expiry=; if [ "$${STOW_TEST_READER_EXPIRY:-}" = 1 ]; then expiry=" including expiry"; fi; \
+	test -n "$$proof" && test "$$(printf '%s\n' "$$log" | tail -1)" = "Verified parent watches, editor recovery, guarded MCP, readers and server safety$${expiry}: $$proof"
+endef
+
+.PHONY: test-blood-processes
+test-blood-processes:
+	$(call check_processes,bin/stow-blood)
+
+# Run the hash-pinned SDK probes in isolation. Each target builds its own inputs.
+define native_checks
+	@set -eu; envdir=$$(mktemp -d); trap 'rm -rf "$$envdir"' EXIT; \
+	uv venv --no-config --no-python-downloads --python 3.12 "$$envdir"; \
+	uv pip install --no-config --python "$$envdir/bin/python" --require-hashes --only-binary :all: \
+		-r conformance/native/parity-requirements.txt; \
+	BLOOD="$(BLOOD)" "$$envdir/bin/python" -EsB conformance/native/suite.py $(1)
+endef
+
+.PHONY: test-live-provider test-blood test-loopback
+test-live-provider:
+	@proof=$$(python3 -ISB conformance/native/live_provider.py) && \
+		printf '%s\n' "$$proof" && test "$$proof" = "PASS live-provider shell cases: 31"
+
+test: blood-test test-live-provider
+	$(if $(STOW_BLOOD_APP),$(call check_processes,$${STOW_BLOOD_APP}))
+	$(call native_checks,unit)
+
+test-blood: blood-check blood-lint test build blood-build
+	BLOOD="$(BLOOD)" scripts/check-native-abi.sh --private
+	$(call check_processes,bin/stow-blood)
+
+test-race: test-live-provider
+	$(if $(STOW_BLOOD_APP),$(call check_processes,$${STOW_BLOOD_APP}))
+	$(call native_checks,race)
+
+test-loopback: build test-live-provider
+	$(call native_checks,loopback)
+
+# Local only: use the ordinary binary and the same isolated parity environment.
+.PHONY: test-restart
+test-restart: build
+	BLOOD="$(BLOOD)" bash examples/cookbook/pantry/check.sh
+	BLOOD="$(BLOOD)" bash examples/fieldbook/check.sh
+	$(call native_checks,restart)
+
+test-conformance: build blood-build blood-app-plain test-live-provider
+	BLOOD="$(BLOOD)" scripts/check-native-abi.sh --built
+	$(call native_checks,conformance)
 
 # The Blood wasm runtime is the browser and Node embedded backend. Release z
 # optimization keeps the committed artifact small, and the build is deterministic
@@ -57,14 +112,6 @@ build-wasm:
 	mkdir -p bin
 	cd blood && $(BLOOD) build stow_wasm --target wasm32-unknown-unknown --emit cdylib --release --opt z -o ../bin/stow-runtime.wasm
 
-test: blood-build blood-app
-	$(PINNED_GO) test ./...
-
-test-race: blood-build blood-app
-	$(PINNED_GO) test -race ./...
-
-test-conformance: build blood-build
-	STOW_CONFORMANCE_EXTERNAL=blood STOW_BLOOD_APP=$(CURDIR)/bin/stow-blood $(PINNED_GO) test ./conformance/... -count=1 -v
 
 # NPM_INSTALL installs everything, then removes exactly the thing that breaks
 # the tests: the four bundled carrier binaries.
@@ -133,20 +180,13 @@ test-benchmark:
 	$(NPM_INSTALL)
 	npm test --prefix benchmark
 
-test-all: build test test-race test-conformance test-node test-python test-wasm test-agent test-benchmark
+test-all: build test test-conformance test-node test-python test-wasm test-agent test-benchmark
 
-lint: blood-build
-	$(PINNED_GO) vet ./...
+lint: blood-check blood-lint
 
 check-generated: build-wasm
 	$(NPM_INSTALL)
 	node scripts/check-generated.mjs
-
-format-check:
-	@test -z "$$(gofmt -l $$(find internal conformance tools pkg -name '*.go' -type f))" || (gofmt -l $$(find internal conformance tools pkg -name '*.go' -type f); exit 1)
-
-check-go-quality:
-	node scripts/check-go-quality.mjs
 
 check-state-machines:
 	$(NPM_INSTALL)
@@ -166,9 +206,6 @@ check-dry:
 check-file-size:
 	node scripts/check-file-size.mjs
 
-check-coverage:
-	node scripts/check-coverage.mjs
-
 # Measurement, not a gate. A wall-clock threshold on shared CI would be flaky,
 # so this is deliberately kept out of `standards`.
 benchmark: build build-wasm
@@ -177,7 +214,7 @@ benchmark: build build-wasm
 	node packages/stow-s3/scripts/benchmark-concurrency.mjs --runs 5 --payload-bytes 1048576
 	node packages/stow-s3/scripts/benchmark-workspace.mjs --runs 7
 
-.PHONY: benchmark-performance benchmark-performance-smoke benchmark-embedded
+.PHONY: benchmark-performance benchmark-performance-smoke
 PERF_OUT ?= .cache/performance/$(shell date -u +%Y%m%dT%H%M%SZ)
 PERF_CONFIG ?= docs/benchmarks/performance-local.json
 
@@ -188,9 +225,6 @@ benchmark-performance-smoke: build
 	node --test scripts/performance.test.mjs packages/stow-s3/scripts/performance/*.test.mjs
 	node packages/stow-s3/scripts/benchmark-performance.mjs --smoke --out "$(PERF_OUT)"
 
-benchmark-embedded:
-	node scripts/benchmark-embedded.mjs --out "$(PERF_OUT)"
-
 # The committed density baseline, re-measured and compared. Kept out of
 # `standards` for the same reason as benchmark: RSS depends on the machine, and a
 # required check that fails on a loaded runner is worse than none. What was
@@ -200,6 +234,9 @@ check-density: build
 
 check-version:
 	node scripts/check-version.mjs
+
+check-http507:
+	python3 -B scripts/test_http507.py
 
 # The documented install surface has to match what is actually published. The
 # default run is offline and deterministic so it is safe as a required check;
@@ -261,4 +298,4 @@ check-mcp-browser: build mcp-test-deps
 	npm test --prefix extensions/stow
 	node extensions/stow/build.mjs --check
 
-standards: format-check lint test-race check-go-quality check-state-machines check-file-size check-coverage check-version check-site-claims check-install-surface check-install-claims check-eval-cases check-doc-commands check-adr-index check-doc-links check-api-reference check-scripts check-ts-quality check-generated check-mcp-browser
+standards: lint test-live-provider check-state-machines check-file-size check-version check-http507 check-site-claims check-install-surface check-install-claims check-eval-cases check-doc-commands check-adr-index check-doc-links check-api-reference check-scripts check-ts-quality check-generated check-mcp-browser

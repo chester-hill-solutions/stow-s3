@@ -3,6 +3,10 @@ name: Live conformance
 on:
   workflow_call:
     inputs:
+      release_archive:
+        description: Exercise the release run's Linux amd64 archive, including during rehearsal
+        type: boolean
+        default: false
       dry_run:
         description: Validate all provider profiles without contacting a provider
         required: false
@@ -34,7 +38,7 @@ on:
   workflow_dispatch:
     inputs:
       native_readback:
-        description: Also read the disposable object through Blood (select one approved provider)
+        description: Also read through Blood for each explicitly selected provider
         required: false
         type: boolean
         default: false
@@ -44,7 +48,7 @@ on:
         type: boolean
         default: true
       provider:
-        description: Provider profile to run
+        description: Select a provider for independent checks; release qualification is reserved for the release workflow
         required: true
         type: choice
         default: auto
@@ -66,34 +70,47 @@ permissions:
 
 concurrency:
   group: live-conformance-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # Do not interrupt a disposable run between its write and cleanup.
+  cancel-in-progress: false
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      profiles: ${{ steps.matrix.outputs.profiles }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: matrix
+        env:
+          PROVIDER: ${{ github.event_name == 'schedule' && 'auto' || inputs.provider }}
+          RELEASE_ARCHIVE: ${{ toJSON(inputs.release_archive) }}
+          DRY_INPUT: ${{ toJSON(inputs.dry_run) }}
+          REQUIRED: ${{ toJSON(inputs.require_configured) }}
+        run: node scripts/check-live-receipts.mjs --matrix >> "$GITHUB_OUTPUT"
+
   upstream:
-    name: ${{ matrix.label }}
+    needs: plan
+    name: Live / ${{ matrix.provider }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: ${{ matrix.provider }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - provider: aws-s3
-            label: Live / AWS S3
-          - provider: cloudflare-r2
-            label: Live / Cloudflare R2
-          - provider: custom
-            label: Live / custom S3
+        provider: ${{ fromJSON(needs.plan.outputs.profiles) }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Go
-        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: .go-version
-          cache: true
+          fetch-depth: 0
 
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v6
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          version: "0.13.4"
+          enable-cache: false
       - name: Determine provider access
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -110,7 +127,7 @@ jobs:
         env:
           STOW_CONFORMANCE_NATIVE_READBACK: ${{ inputs.native_readback || false }}
           STOW_CONFORMANCE_REQUIRE_CONFIGURED: ${{ inputs.require_configured || false }}
-          STOW_CONFORMANCE_REQUESTED_PROVIDER: ${{ inputs.provider || 'auto' }}
+          STOW_CONFORMANCE_REQUESTED_PROVIDER: ${{ inputs.provider == 'stable-0.5.1' && matrix.provider || inputs.provider || 'auto' }}
           STOW_LIVE_PROFILE: ${{ matrix.provider }}
           STOW_ENDPOINT: ${{ env.STOW_CONFORMANCE_DRY_RUN == 'false' && secrets.STOW_LIVE_ENDPOINT || '' }}
           STOW_ACCESS_KEY_ID: ${{ env.STOW_CONFORMANCE_DRY_RUN == 'false' && secrets.STOW_LIVE_ACCESS_KEY_ID || '' }}
@@ -121,39 +138,65 @@ jobs:
         run: ./conformance/live-provider.sh resolve
 
       - name: Set up Blood
-        if: steps.provider.outputs.active == 'true'
+        if: steps.provider.outputs.active == 'true' && !inputs.release_archive
         uses: ./.github/actions/setup-blood
 
-      - name: Build CLI and Go bridge
-        if: steps.provider.outputs.active == 'true'
-        run: make build blood-build
+      - name: Build native CLI
+        if: steps.provider.outputs.active == 'true' && !inputs.release_archive
+        run: make build
+
+      - name: Download this attempt's Linux release archive
+        if: steps.provider.outputs.active == 'true' && inputs.release_archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: attempt-${{ github.run_attempt }}-stow-linux-amd64
+          path: dist
 
       - name: Exercise signed Blood requests on loopback
         if: steps.provider.outputs.active == 'true'
-        env:
-          STOW_BLOOD_APP: ${{ github.workspace }}/bin/stow-s3
         run: |
-          sha256sum "$STOW_BLOOD_APP"
-          go test ./conformance -count=1 -run '^TestNativeReadbackLoopback$' -v
-          go test ./conformance/bloodapp -count=1 -run '^TestBlood(ProviderLoopbackSignedS3|OutboxPropagatesPublishedObjects|MirrorFailureAcknowledgment|OutboxRetryVerifiesVersionAndValidators)$' -v
+          set -euo pipefail
+          app=$(mktemp -d "$RUNNER_TEMP/live.XXXXXXXX")/stow-s3
+          if [[ "${{ inputs.release_archive }}" == true ]]; then
+            sha=$(python3 -ESB conformance/native/live_artifact.py dist/stow-linux-amd64.tar.gz --stage "$app")
+            install -Dm500 "$app" bin/stow-s3
+          else
+            install -m500 bin/stow-s3 "$app"
+            sha=$(sha256sum "$app" | cut -d' ' -f1)
+          fi
+          # The loopback suite reads bin/stow-s3 and normally rebuilds it.
+          make -o build test-loopback
+          printf '%s  %s\n' "$sha" bin/stow-s3 "$sha" "$app" | sha256sum --check
+          echo "STOW_BLOOD_APP=$app" >> "$GITHUB_ENV"
+          echo "STOW_CONFORMANCE_BINARY_SHA256=$sha" >> "$GITHUB_ENV"
 
       - name: Run disposable live conformance
         id: live
         if: steps.provider.outputs.active == 'true'
         env:
-          STOW_BLOOD_APP: ${{ github.workspace }}/bin/stow-s3
           STOW_CONFORMANCE_NATIVE_READBACK: ${{ inputs.native_readback || false }}
           STOW_CONFORMANCE_UPSTREAM: "1"
           STOW_CONFORMANCE_DISPOSABLE: ${{ env.STOW_CONFORMANCE_DRY_RUN == 'false' && '1' || '0' }}
           STOW_CONFORMANCE_PROVIDER: ${{ steps.provider.outputs.provider }}
+          STOW_CONFORMANCE_PROFILE: ${{ matrix.provider }}
+          STOW_CONFORMANCE_RELEASE_VERSION: ${{ inputs.provider == 'stable-0.5.1' && '0.5.1' || '' }}
+          STOW_REGION: ${{ inputs.provider == 'stable-0.5.1' && 'auto' || 'us-east-1' }}
+          STOW_UPSTREAM_ADDRESSING: ${{ inputs.provider == 'stable-0.5.1' && matrix.provider == 'custom' && 'virtual-hosted' || 'path' }}
+          STOW_CONFORMANCE_RECEIPT: receipts/${{ matrix.provider }}.json
           STOW_CONFORMANCE_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.provider }}
+          STOW_LIVE_PROFILE: ${{ matrix.provider }}
           STOW_ENDPOINT: ${{ env.STOW_CONFORMANCE_DRY_RUN == 'false' && secrets.STOW_LIVE_ENDPOINT || '' }}
           STOW_ACCESS_KEY_ID: ${{ env.STOW_CONFORMANCE_DRY_RUN == 'false' && secrets.STOW_LIVE_ACCESS_KEY_ID || '' }}
           STOW_SECRET_ACCESS_KEY: ${{ env.STOW_CONFORMANCE_DRY_RUN == 'false' && secrets.STOW_LIVE_SECRET_ACCESS_KEY || '' }}
           STOW_SESSION_TOKEN: ${{ env.STOW_CONFORMANCE_DRY_RUN == 'false' && secrets.STOW_LIVE_SESSION_TOKEN || '' }}
           STOW_LIVE_BUCKET: ${{ vars.STOW_LIVE_BUCKET }}
           STOW_LIVE_BUCKET_PREFIX: ${{ vars.STOW_LIVE_BUCKET_PREFIX }}
-        run: ./conformance/live-provider.sh test
+        run: |
+          envdir=$(mktemp -d)
+          trap 'rm -rf "$envdir"' EXIT
+          uv venv --no-config --no-python-downloads --python 3.12 "$envdir"
+          uv pip install --no-config --python "$envdir/bin/python" --require-hashes --only-binary :all: -r conformance/native/parity-requirements.txt
+          STOW_CONFORMANCE_PYTHON="$envdir/bin/python" ./conformance/live-provider.sh test
 
       - name: Report provider status
         if: always()
@@ -168,7 +211,7 @@ jobs:
           elif [[ "$REASON" == "dry-run" ]]; then
             printf 'Dry run for %s: no provider evidence (%s).\n' "$PROVIDER" "$TEST_OUTCOME"
           elif [[ "$TEST_OUTCOME" == "success" ]]; then
-            printf 'Disposable single-object mirror completed for %s.\n' "$PROVIDER"
+            printf 'Disposable live qualification verified for %s.\n' "$PROVIDER"
           else
             printf 'Live provider %s did not complete: %s.\n' "$PROVIDER" "${TEST_OUTCOME:-not-run}"
           fi
@@ -184,15 +227,50 @@ jobs:
         run: |
           mkdir -p receipts
           node - <<'JS'
-          const {writeFileSync}=require('node:fs');
+          const {existsSync,readFileSync,writeFileSync}=require('node:fs');
           const e=process.env;
-          const verified=e.ACTIVE==='true' && e.TEST_OUTCOME==='success' && e.STOW_CONFORMANCE_DRY_RUN==='false' && e.PROFILE===e.PROVIDER && ['go-mirror','go-mirror-native-readback'].includes(e.EXECUTED);
-          writeFileSync(`receipts/${e.PROFILE}.json`,JSON.stringify({profile:e.PROFILE,provider:e.PROVIDER,status:verified?'verified':'unverified',scope:verified?e.EXECUTED:'none',commit:e.GITHUB_SHA,run:e.GITHUB_RUN_ID,attempt:e.GITHUB_RUN_ATTEMPT}));
+          const path=`receipts/${e.PROFILE}.json`;
+          let receipt=null;
+          if(e.ACTIVE==='true' && e.TEST_OUTCOME==='success' && existsSync(path)) {
+            try {
+              const candidate=JSON.parse(readFileSync(path,'utf8'));
+              if(candidate.profile===e.PROFILE && candidate.provider===e.PROVIDER &&
+                 candidate.status==='verified' && candidate.scope===e.EXECUTED &&
+                 candidate.scope==='mirror-write-readback-conflict-retry-cleanup' &&
+                 candidate.commit===e.GITHUB_SHA && candidate.run===e.GITHUB_RUN_ID &&
+                 candidate.attempt===e.GITHUB_RUN_ATTEMPT) {
+                receipt=candidate;
+              }
+            } catch {}
+          }
+          if(!receipt) {
+            receipt={profile:e.PROFILE,provider:e.PROVIDER,status:'unverified',scope:'none',commit:e.GITHUB_SHA,run:e.GITHUB_RUN_ID,attempt:e.GITHUB_RUN_ATTEMPT};
+          }
+          writeFileSync(path,JSON.stringify(receipt));
           JS
       - name: Upload provider receipt
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: live-receipt-${{ matrix.provider }}
-          path: receipts/*.json
+          path: receipts/${{ matrix.provider }}.json
           if-no-files-found: error
+
+  evidence:
+    needs: [plan, upstream]
+    if: inputs.provider == 'stable-0.5.1' && !inputs.dry_run
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: github.event_name == 'push'
+        with:
+          name: attempt-${{ github.run_attempt }}-stow-linux-amd64
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: live-receipt-*
+          path: dist/live-receipts
+          merge-multiple: true
+      - name: Require both verified receipts for this attempt
+        run: node scripts/check-live-receipts.mjs dist/live-receipts "$GITHUB_SHA" 0.5.1

@@ -29,13 +29,6 @@ describe("stow binary discovery", () => {
   // on whichever platform runs it.
   const platformPackage = `@chester-hill-solutions/stow-s3-${process.platform}-${process.arch}`;
 
-  async function isolatedBin(directory: string): Promise<typeof BinModule> {
-    const isolatedDist = join(directory, "isolated", "dist");
-    await mkdir(isolatedDist, { recursive: true });
-    await copyFile(new URL("../dist/bin.js", import.meta.url), join(isolatedDist, "bin.js"));
-    return import(pathToFileURL(join(isolatedDist, "bin.js")).href);
-  }
-
   function restore(environment: NodeJS.ProcessEnv, name: string, value: string | undefined): void {
     if (value === undefined) {
       delete environment[name];
@@ -64,7 +57,7 @@ describe("stow binary discovery", () => {
       await writeFile(bundled, "#!/bin/sh\nexit 0\n");
       await chmod(bundled, 0o755);
 
-      const isolated = await isolatedBin(dir);
+      const isolated = await loadIsolatedResolver(dir);
       const previousPath = process.env.PATH;
       const previousBin = process.env.STOW_BIN;
       // Empty PATH and STOW_BIN prove the bundled package is what resolved,
@@ -91,7 +84,7 @@ describe("stow binary discovery", () => {
     }
     const dir = await mkdtemp(join(tmpdir(), "stow-no-platform-"));
     try {
-      const isolated = await isolatedBin(dir);
+      const isolated = await loadIsolatedResolver(dir);
       const previousBin = process.env.STOW_BIN;
       process.env.STOW_BIN = "";
       try {
@@ -151,6 +144,42 @@ describe("stow binary discovery", () => {
     });
     await rm(dir, { recursive: true, force: true });
   });
+
+  it("discovers only a native executable in the Stow source layout", async () => {
+    if (process.platform === "win32") return;
+    const root = await realpath(await mkdtemp(join(tmpdir(), "stow-checkout-")));
+    try {
+      const sdk = await loadIsolatedResolver(root, "packages/stow-s3");
+      const relocated = await loadIsolatedResolver(root, "vendor/stow-s3");
+      const binary = join(root, "bin", "stow-s3");
+      await mkdir(dirname(binary));
+      await writeFile(binary, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      await withResolverEnvironment({ PATH: "", STOW_BIN: undefined }, async () => {
+        const source = () => sdk.resolveStowBinaryDetailed().source;
+        await writeFile(join(root, "go.mod"), "module unrelated\n");
+        assert.equal(source(), "path");
+        await rm(join(root, "go.mod"));
+        await mkdir(join(root, "blood"));
+        const markers = [join(root, "blood", "package.lock"), join(root, "Makefile")];
+        for (const marker of markers) await writeFile(marker, "");
+        assert.equal(source(), "monorepo");
+        assert.equal(sdk.resolveStowBinary(), binary);
+        assert.equal(relocated.resolveStowBinaryDetailed().source, "path");
+        await withResolverEnvironment({ STOW_BIN: "/explicit/stow" }, () => {
+          assert.equal(sdk.resolveStowBinary(), "/explicit/stow");
+        });
+        for (const path of [...markers, binary]) {
+          await rm(path);
+          await mkdir(path);
+          assert.equal(source(), "path");
+          await rm(path, { recursive: true });
+          await writeFile(path, "");
+        }
+      });
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });
 
 /**
@@ -161,8 +190,8 @@ describe("stow binary discovery", () => {
  * importing the real one would test whichever STOW_BIN and PATH happened to be set
  * when the suite started.
  */
-async function loadIsolatedResolver(dir: string): Promise<typeof BinModule> {
-  const isolatedDist = join(dir, "isolated", "dist");
+async function loadIsolatedResolver(dir: string, location = "isolated"): Promise<typeof BinModule> {
+  const isolatedDist = join(dir, location, "dist");
   await mkdir(isolatedDist, { recursive: true });
   await copyFile(new URL("../dist/bin.js", import.meta.url), join(isolatedDist, "bin.js"));
   return (await import(pathToFileURL(join(isolatedDist, "bin.js")).href)) as typeof BinModule;

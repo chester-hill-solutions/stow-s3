@@ -1,0 +1,179 @@
+/// Explicit create-only publication. All transitions run under the same
+/// runtime mutex as ordinary prepares. The server exclusively owns the pair.
+/// There is no timer, reconnect, inspect or admin path into pub_send.
+namespace stow_blood;
+
+priv fn pub_error(status: u16, reason: str) -> http.Response {
+    json_response(status, "{\"error\":${json_string(reason)}}\n")
+}
+
+priv fn pub_unknown() -> http.Response {
+    pub_error(500, "publication outcome unknown; inspect by id")
+}
+
+priv fn pub_effect(p: Publication) -> str {
+    if p.state == "acknowledged" || p.state == "matched" { p.state.clone() }
+        else if p.attempted { "unknown" } else { "not_attempted" }
+}
+
+priv fn pub_reply(p: Publication) -> http.Response {
+    let effect = pub_effect(p)
+    let body = "{\"id\":\"${p.id}\",\"state\":\"${p.state}\",\"effect\":\"${effect}\",\"revision\":\"${p.revision}\","
+    body.push("\"representation\":\"${p.representation}\",")
+    body.push("\"sha256\":\"${p.sha256}\",\"expires_ns\":\"${p.expires}\",\"retry_after_ns\":\"${p.retry_after}\"}\n")
+    json_response(200, body)
+}
+
+priv fn pub_commit(mut rt: RunthroughRuntime, book: PublicationBook, at: u64) -> http.Response needs { std.sys.Fs } {
+    if !pub_save(mut rt, book) { return pub_unknown() }
+    pub_reply(book.receipts[at])
+}
+
+priv fn pub_request(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mutex<StoreState>>, info: S3Request) -> http.Response needs { DownloadWindow, std.sys.Clock, std.sys.Fs, http.Client } {
+    if time_check(info.publish_date, false, 0).is_some() { return pub_error(403, "expired request") }
+    if !rt_bucket_allowed(rt, info.bucket) { return pub_error(403, "publication out of scope") }
+    if !op_reload(mut rt) { return pub_unknown() }
+    if op_hold(rt) != "" { return pub_error(409, op_hold(rt)) }
+    let pair = state.with_mutex(|mut s: StoreState| -> str {
+        if !snapshot_current(s) { return "" }
+        pub_pair(s, rt.cache_dir)
+    })
+    if pair == "" { return pub_error(409, "healthy filesystem pair required") }
+    let destination = op_destination(rt.upstream)
+    let book = if rt.publications == "" { pub_empty(pair, destination) } else {
+        pub_decode(rt.publications) ?? return pub_unknown()
+    }
+    if book.pair != pair || book.destination != destination { return pub_error(409, "publication pair changed") }
+    let now = std.time.wall_ns()
+    if pub_prune(mut book, now) && !pub_save(mut rt, book) { return pub_unknown() }
+    let action = info.publish_action
+    if action == "select" && info.publish_destination != destination { return pub_error(409, "destination mismatch") }
+    for i in 0..book.receipts.len() {
+        let p = book.receipts[i]
+        if p.id != info.publish_id { continue }
+        if p.bucket != info.bucket || p.key != info.key || (action == "select" && p.revision != info.publish_revision) {
+            return pub_error(409, "publication id conflict")
+        }
+        if action == "read" {
+            if book.slot != p.id { return pub_error(410, "capture released") }
+            let .Some(object) = pub_object(book, p) else { return pub_unknown() }
+            if !DownloadWindow.reserve(object.meta.size) { return download_busy("/") }
+            return meta_headers(200, move object.data, object.meta, false, true).with_header("x-stow-revision", p.revision)
+        }
+        if action == "cancel" && book.slot == p.id {
+            pub_release(mut book, i, "cancelled", now)
+            return pub_commit(mut rt, book, i)
+        }
+        if action == "send" && pub_open(p.state) {
+            return pub_send(mut rt, state, mut book, i, info.publish_date)
+        }
+        return pub_reply(p)
+    }
+    if action != "select" { return pub_error(404, "unknown publication outcome") }
+    if rt.offline { return pub_error(409, "online absence observation required") }
+    if book.slot != "" || book.receipts.len() >= 64 { return pub_error(409, "publication capacity reserved") }
+    for e in rt.outbox {
+        if e.bucket == info.bucket && e.key == info.key { return pub_error(409, "ordinary intent exists") }
+    }
+    let valid = state.with_mutex(|mut s: StoreState| -> bool {
+        let .Ok(meta) = head_object(s, info.bucket, info.key) else { return false }
+        meta.version_id == info.publish_revision && meta.size <= PUB_LIMIT && std.json.encode(meta).len() <= 16384
+    })
+    if !valid { return pub_error(409, "missing, stale or over-budget revision") }
+    // Generic outbox absence can represent an untyped HTTP 404. It is
+    // deliberately insufficient here, even for a bound schema-5 journal.
+    match pub_observe(rt.upstream, info.bucket, info.key) {
+        .Ok(.None) => {},
+        .Ok(.Some(_)) => return pub_error(409, "destination occupied"),
+        .Err(e) => return if e.code == "SlowDown" { download_busy("/") } else { pub_error(502, "unverified destination absence") },
+    }
+    state.with_mutex(|mut s: StoreState| -> http.Response {
+        let lock = std.path.join(s.dir, ".stow-publication.lock")
+        std.sys.Fs.with_lock(lock, .ExclusiveNonBlocking, || -> http.Response {
+            if pub_pair(s, rt.cache_dir) != pair || !snapshot_current(s) {
+                return pub_error(409, "stale filesystem snapshot")
+            }
+            let .Ok(obj) = get_object(s, info.bucket, info.key) else { return pub_error(409, "missing revision") }
+            pub_capture(mut rt, mut book, info, obj)
+        }) ?? pub_error(409, "busy publication lock")
+    })
+}
+
+priv fn pub_capture(mut rt: RunthroughRuntime, mut book: PublicationBook, info: S3Request, obj: ObjectEntry) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let meta = obj.meta
+    if meta.version_id != info.publish_revision || meta.size > PUB_LIMIT || meta.size != obj.data.len() ||
+        meta.etag != etag_for(obj.data) || rt_metadata(meta.metadata).is_none() ||
+        resolve_put_checksum(false, meta.checksum_algorithm, meta.checksum_value, obj.data).is_err() {
+        return pub_error(409, "unsupported or damaged local revision")
+    }
+    book.metadata = std.json.encode(meta)
+    if book.metadata.len() > 16384 { return pub_error(413, "metadata budget exceeded") }
+    book.slot = info.publish_id.clone()
+    book.payload = std.enc.base64_str(obj.data, .Standard)
+    let now = std.time.wall_ns()
+    let digest = sha256_hex(obj.data)
+    let p = Publication {
+        id: info.publish_id.clone(), bucket: meta.bucket.clone(), key: meta.key.clone(), revision: meta.version_id.clone(),
+        representation: pub_representation(meta, digest), sha256: digest, fingerprint: "", state: "selected", created: now, expires: now + PUB_DAY,
+        forget: now + 8 * PUB_DAY, attempted: false, attempts: 0, retry_after: 0,
+    }
+    p.fingerprint = pub_fingerprint(book, p)
+    // Reserve room for timestamps, retry counters and longer terminal names.
+    if std.json.encode(p).len() > 3968 { return pub_error(413, "receipt budget exceeded") }
+    let at = book.receipts.len()
+    book.receipts.push(move p)
+    pub_commit(mut rt, book, at)
+}
+
+priv fn pub_send(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mutex<StoreState>>, mut book: PublicationBook, at: u64, signed_date: str) -> http.Response needs { DownloadWindow, std.sys.Fs, std.sys.Clock, http.Client } {
+    let p = book.receipts[at].clone()
+    if !(upstream_write(rt, p.bucket) is .Propagate) { return pub_error(403, "live write not authorized") }
+    let .Some(obj) = pub_object(book, p) else { return pub_unknown() }
+    let now = std.time.wall_ns()
+    if now < p.created || now >= p.expires || now < p.retry_after { return pub_error(409, "outside delivery window") }
+    match pub_observe(rt.upstream, p.bucket, p.key) {
+        .Ok(.Some(remote)) => {
+            if p.attempted && std.bytes.eq(remote.data, obj.data) && pub_representation(remote.meta, p.sha256) == p.representation {
+                pub_release(mut book, at, "matched", now)
+            } else { book.receipts[at].state = "conflict" }
+            return pub_commit(mut rt, book, at)
+        },
+        .Err(e) => {
+            if e.code == "SlowDown" { return download_busy("/") }
+            book.receipts[at].retry_after = now + rt_outbox_delay_ns(p.attempts)
+            if !p.attempted {
+                if !pub_save(mut rt, book) { return pub_unknown() }
+                return pub_error(502, "destination could not be verified")
+            }
+            return pub_commit(mut rt, book, at)
+        },
+        .Ok(.None) => {},
+    }
+    // A failed preflight does not consume the attempt. After the durable
+    // admission fence even a crash before the socket write is ambiguous.
+    if time_check(signed_date, false, 0).is_some() || std.time.wall_ns() >= p.expires {
+        return pub_error(409, "delivery window closed")
+    }
+    // Durable uncertainty precedes the only possible PUT. Forget any ordinary
+    // baseline that could otherwise authorize a later overwrite after a loss.
+    book.receipts[at].attempted = true
+    book.receipts[at].attempts += 1
+    book.receipts[at].state = "uncertain"
+    book.receipts[at].retry_after = now + rt_outbox_delay_ns(p.attempts)
+    rt_provenance_save(mut rt, p.bucket, p.key, "", false, true)
+    if !pub_save(mut rt, book) { return pub_unknown() }
+    let pair = state.with_mutex(|mut s: StoreState| -> str {
+        if !snapshot_current(s) { return "" }
+        pub_pair(s, rt.cache_dir)
+    })
+    if time_check(signed_date, false, 0).is_some() || pair != book.pair || op_hold(rt) != "" || !(upstream_write(rt, p.bucket) is .Propagate) ||
+        std.time.wall_ns() >= p.expires { return pub_unknown() }
+    match upstream_put(rt.upstream, move obj, "", "*", true) {
+        .Ok(_) => pub_release(mut book, at, "acknowledged", std.time.wall_ns()),
+        .Err(err) => {
+            if err.code == "PreconditionFailed" { book.receipts[at].state = "conflict" }
+            else if rt_outbox_error_terminal(err) { book.receipts[at].state = "held" }
+        },
+    }
+    pub_commit(mut rt, book, at)
+}

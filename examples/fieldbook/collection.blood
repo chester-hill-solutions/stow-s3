@@ -1,0 +1,115 @@
+/// Caller-owned catalog. No key is a filesystem path.
+namespace fieldbook;
+
+@derive(std.Json)
+priv struct Selection {
+    key: str,
+    size: u64,
+    content_type: str,
+    metadata: Vec<stow_blood.MetaPair>,
+    sha256: str,
+    source: str,
+}
+
+@derive(std.Json)
+priv struct Manifest {
+    count: u64,
+    bytes: u64,
+    items: Vec<Selection>,
+}
+
+priv fn token(value: str, extra: str, limit: u64, upper: bool = false) -> bool {
+    if value.is_empty() || value.len() > limit { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || (upper && c >= 65 && c <= 90) { continue }
+        if i == 0 || c > 127 || !extra.contains(value[i..i + 1]) { return false }
+    }
+    true
+}
+
+priv fn valid_selection(item: Selection) -> bool {
+    if !token(item.key, "._-", 96, true) || item.key.contains("..") || item.size == 0 || item.size > 4096 ||
+        (item.source != "cache" && item.source != "retained") || item.metadata.len() > 8 { return false }
+    let parts = item.content_type.split("/")
+    if parts.len() != 2 || !token(parts[0], ".+-", 32) || !token(parts[1], ".+-", 64) { return false }
+    let previous = ""
+    for pair in item.metadata {
+        if !token(pair.key, "-", 32) || pair.key.starts_with("x-amz-") || pair.key <= previous ||
+            !token(pair.value, " ._+-", 96, true) || pair.value != pair.value.trim() { return false }
+        previous = pair.key.clone()
+    }
+    object_for(item, "bucket").validate().is_ok()
+}
+
+priv fn collection(text: str) -> Option<Budget> {
+    if text.len() > 16384 { return .None }
+    let m = std.json.decode<Manifest>(text) ?? return .None
+    // Canonical input also rejects repeated fields, unknown fields and aliases.
+    if m.items.is_empty() || m.items.len() > 8 || m.count == 0 || m.count > 8 ||
+        m.bytes == 0 || m.bytes > 4096 || std.json.encode(m) != text { return .None }
+    let keys: Set<str> = Set.new()
+    let total: u64 = 0
+    for item in m.items {
+        if !valid_selection(item) || !keys.insert(item.key.clone()) { return .None }
+        total += item.size
+    }
+    if total > 4096 { return .None }
+    .Some(Budget { bucket: "collection", count: m.count, bytes: m.bytes, entries: move m.items })
+}
+
+// Same selection in any order; only the requested sources may change.
+priv fn bind_profile(mut profile: Budget, root: str, destination: str) -> bool needs { std.sys.Fs } {
+    let catalog = profile.entries.clone()
+    for i in 0..catalog.len() { catalog[i].source = "" }
+    catalog.sort_by(|a: Selection, b: Selection| -> std.Ordering { a.key.cmp(b.key) })
+    let identity: Vec<str> = [destination.clone(), "${profile.count}", "${profile.bytes}", std.json.encode(catalog)]
+    for name in ["data", "cache", "kept"] {
+        let id = stow_blood.dir_identity("${root}/${name}")
+        if id == "" || identity.contains(id) { return false }
+        identity.push(move id)
+    }
+    let hash = std.enc.hex_str(std.crypto.sha256(std.json.encode(identity)))
+    profile.bucket = "set-${hash[0..56]}"
+    true
+}
+
+priv fn collection_args(args: Vec<str>, profile: Budget, fixture: bool) -> bool {
+    if args.len() < 4 { return false }
+    let action = args[3]
+    if action == "init" || action == "inspect" || action == "readiness" { return args.len() == 4 }
+    let fill = action == "fixture-fill"
+    if fill {
+        if !fixture || args.len() != 5 { return false }
+    } else if args.len() != 6 || !lower_hex(args[5], 32) { return false }
+    let .Ok(item) = expected(profile, args[4]) else { return false }
+    if fill || action == "capture" { return item.source == "cache" }
+    (action == "resolve" || action == "read" || action == "release") && item.source == "retained"
+}
+
+priv fn collection_main(args: Vec<str>, profile: Budget) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Stdio } {
+    let items: Vec<Item> = []
+    let result = blank()
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        if args[3] == "readiness" {
+            for entry in profile.entries {
+                items.push(Item { key: entry.key.clone(), source: entry.source.clone(), outcome: "unchecked" })
+            }
+            let code = provide { CatalogFiles } { run(args, profile, true, mut items, mut result) }
+            if http.ClientStubCtrl.request_count() != 0 { return report(move items, 9) }
+            return report(move items, code)
+        }
+        let code = run(args, profile, true, mut items, mut result)
+        if http.ClientStubCtrl.request_count() != 0 { return 9 }
+        code
+    }
+}
+
+// Bound the synthetic cold fetch before the runtime can admit its body.
+priv layer FixtureLimit(size: u64): http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        http.Client.open(req.clone().with_max_response_bytes(size))?
+    }
+    ..
+}

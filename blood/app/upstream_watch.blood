@@ -19,6 +19,7 @@ pub struct WatchScope {
     pub scan_active: bool,
     pub token: str,
     pub pending: Vec<ObjectMeta>,
+    priv refreshed: Vec<str> = [],
     pub last_attempt_ns: i64,
     pub last_complete_ns: i64,
     pub last_error: str,
@@ -283,7 +284,7 @@ priv fn rt_watch_find_prefetch(mut rt: RunthroughRuntime) -> Option<WatchJob> {
 }
 
 pub fn runthrough_watch_next(mut rt: RunthroughRuntime, buckets: Vec<str>, now_ns: i64) -> Option<WatchJob> needs { std.sys.Fs } {
-    if !rt.enabled || !rt.watch_enabled || rt.offline {
+    if !rt.enabled || !rt.watch_enabled || rt.offline || op_hold(rt) != "" {
         return Option<WatchJob>.None
     }
     if !UpstreamConfig.configured(rt.upstream) {
@@ -294,6 +295,7 @@ pub fn runthrough_watch_next(mut rt: RunthroughRuntime, buckets: Vec<str>, now_n
 }
 
 priv fn rt_watch_job(mut rt: RunthroughRuntime, now_ns: i64) -> Option<WatchJob> {
+    if op_hold(rt) != "" { return .None }
     let prefetched: Option<WatchJob> = rt_watch_find_prefetch(mut rt)
     match prefetched {
         .Some(job) => return Option<WatchJob>.Some(job),
@@ -398,6 +400,8 @@ pub fn runthrough_watch_apply_page(mut rt: RunthroughRuntime, bucket: str, prefi
         return
     }
     let omitted = rt_watch_omissions(rt, bucket, prefix, revision, sorted_new)
+    let deleted = omitted.len()
+    rt_watch_stale_kept(rt, rt.watch_scopes[idx], sorted_new, mut omitted)
     if !omitted.is_empty() {
         if rt_invalidate_deletes(mut rt, bucket, omitted) is .Err(e) {
             runthrough_watch_apply_error(mut rt, bucket, prefix, e.message, now_ns)
@@ -427,7 +431,7 @@ pub fn runthrough_watch_apply_page(mut rt: RunthroughRuntime, bucket: str, prefi
     rt.watch_scopes[idx].revision = revision
     rt.watch_scanned += scanned_count
     rt.watch_changed += changed
-    rt.watch_deleted += omitted.len()
+    rt.watch_deleted += deleted
     rt.watch_last_ok_ns = now_ns
     rt.watch_last_error = ""
     runthrough_watch_persist(mut rt)
@@ -453,12 +457,16 @@ pub fn runthrough_watch_tick(shared: std.sync.Shared<std.sync.Mutex<StoreState>>
                 if !rt_take_prefetch(mut rt, work.bucket, work.key) { return }
                 match fetched {
                     .Ok(entry) => {
-                        if rt.watch_prefetch && (rt.max_bytes == 0 || entry.meta.size <= rt.max_bytes) &&
-                            runthrough_cache_put(mut rt, work.bucket, work.key, entry, true).is_ok() {
+                        if rt.watch_prefetch && (rt.max_bytes == 0 || entry.meta.size <= rt.max_bytes || rt.keep_keys.contains(work.key)) &&
+                            runthrough_cache_put(mut rt, work.bucket, work.key, entry, true).is_ok() &&
+                            (rt.keep_keys.len() == 0 || rt_entry_index(rt, work.bucket, work.key).is_some()) {
                             rt.watch_prefetch_ok += 1
                         } else { rt.watch_prefetch_failed += 1 }
                     },
-                    .Err(_) => {
+                    .Err(e) => {
+                        if e.code == "ObjectNotFound" && rt.keep_keys.contains(work.key) {
+                            if rt_remove_entry(mut rt, work.bucket, work.key) is .Err(err) { rt.watch_last_error = err.message }
+                        }
                         rt.watch_prefetch_failed += 1u64
                     },
                 }

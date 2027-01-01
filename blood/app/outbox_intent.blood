@@ -25,6 +25,7 @@ pub struct OutboxEntry {
     @std.Json(default: true) pub attempted: bool,
     @std.Json(default: true) pub prepared_owner: str,
     @std.Json(default: true) pub prepared_until: str,
+    pub legacy_prepared: bool = false,
     @std.Json(default: true) pub prepared_token: u64,
 }
 
@@ -89,6 +90,7 @@ priv fn rt_refresh_upstream_state(mut rt: RunthroughRuntime, bucket: str, key: s
 
 priv fn rt_observe_read(mut rt: RunthroughRuntime, bucket: str, key: str, etag: str, absent: bool, preserve_existing: bool = false) -> Result<(), StoreError> needs { std.sys.Fs } {
     if !op_reload(mut rt) { return .Err(journal_error()) }
+    if op_hold(rt) != "" { return .Err(journal_error()) }
     // Prefetch and fallback may initialize but never advance a baseline.
     let unknown = !absent && etag == ""
     if rt_provenance_state(rt, bucket, key) is .Some(previous) {
@@ -139,6 +141,7 @@ priv fn rt_commit_entry(mut e: OutboxEntry, version: str) {
 }
 
 priv fn runthrough_recover_prepared(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mutex<StoreState>>) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if op_hold(rt) != "" { return true }
     let pending = for e in rt.outbox { if e.prepared { break true } } else { false }
     if !pending { return true }
     if !state.with_mutex(|mut local: StoreState| -> bool { local.kind == "filesystem" }) { return true }
@@ -148,6 +151,17 @@ priv fn runthrough_recover_prepared(mut rt: RunthroughRuntime, state: std.sync.S
     while i < rt.outbox.len() {
         if !rt.outbox[i].prepared || rt_lease_held(rt, rt.outbox[i].prepared_owner, rt.outbox[i].prepared_until, now_ns) { i += 1; continue }
         let e = rt.outbox[i].clone()
+        // A legacy prepare does not identify the committed payload. Never
+        // promote arbitrary current bytes. Retain an inspectable conflict.
+        if e.legacy_prepared {
+            if !(upstream_write(rt, e.bucket) is .Propagate) { i += 1; continue }
+            rt.outbox[i].prepared = false
+            rt.outbox[i].terminal = true
+            rt.outbox[i].last_error = "recovery_held"
+            changed = true
+            i += 1
+            continue
+        }
         let .Ok(version) = rt_local_version(state, e.bucket, e.key) else { i += 1; continue }
         if e.operation == "delete" {
             if e.previous_version == "" { rt.outbox[i].previous_version = e.version.clone() }
@@ -181,13 +195,16 @@ priv fn journal_error() -> StoreError {
     StoreError { code: "InternalError", message: "could not durably record the upstream write" }
 }
 
-/// Recovery binds a prepared intent to the next local version. A legacy
-/// unversioned send also reads whatever bytes are current on retry.
+/// A local-only edit cannot change an unresolved tombstone or a prepared payload.
 priv fn rt_admit_targets(rt: RunthroughRuntime, bucket: str, targets: Vec<str>, local_only: bool) -> Result<(), StoreError> {
+    if !local_only && pub_blocked(rt, bucket, targets) {
+        return .Err(StoreError { code: "OperationAborted", message: "selected publication holds this key" })
+    }
     for e in rt.outbox {
         if e.bucket != bucket { continue }
-        let unbound = local_only && !e.terminal && e.version == "" && e.operation != "delete"
-        if (e.prepared || unbound) && targets.contains(e.key) {
+        let unbound = !e.terminal && e.version == "" && e.operation != "delete"
+        let pending = !e.terminal && (op_hold(rt) != "" || (e.attempted && (!local_only || e.operation == "delete")))
+        if (e.prepared || unbound || pending || e.last_error == "recovery_held") && targets.contains(e.key) {
             return .Err(StoreError { code: "OperationAborted", message: "a previous write is still unresolved for this key" })
         }
     }
@@ -196,8 +213,10 @@ priv fn rt_admit_targets(rt: RunthroughRuntime, bucket: str, targets: Vec<str>, 
 
 /// Prepare the whole batch before changing the local store. The runtime mutex
 /// serializes publication and retry; the store mutex is never held over HTTP.
-priv fn rt_prepare(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mutex<StoreState>>, operation: str, bucket: str, targets: Vec<str>, source: S3Copy) -> Result<Vec<str>, StoreError> needs { std.sys.Fs, std.sys.Clock, http.Client } {
+priv fn rt_prepare(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mutex<StoreState>>, operation: str, bucket: str, targets: Vec<str>, source: S3Copy, create_only: bool) -> Result<Vec<str>, StoreError> needs { std.sys.Fs, std.sys.Clock, http.Client } {
     if !op_reload(mut rt) { return .Err(journal_error()) }
+    if op_hold(rt) != "" { return .Err(StoreError { code: "OperationAborted", message: op_hold(rt) }) }
+    if !pub_cleanup(mut rt, std.time.wall_ns()) { return .Err(journal_error()) }
     rt_admit_targets(rt, bucket, targets, false)?
     let keys: Set<str> = Set.new()
     let prior: Vec<(str, str)> = []
@@ -212,6 +231,12 @@ priv fn rt_prepare(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mu
     for target in prior {
         let key = target.0
         let baseline = rt_record_upstream_state(mut rt, bucket, key)
+        // Only a single PutObject can be create-only. Persist a discovered
+        // validator without authorizing its use as a replacement condition.
+        if create_only && !baseline.2 && baseline.0 != "" {
+            if !outbox_persist(mut rt) { return .Err(journal_error()) }
+            return .Err(StoreError { code: "PreconditionFailed", message: "precondition failed" })
+        }
         rt.outbox_seq += 1
         rt.outbox_next_token += 1
         let id = "outbox-${rt.outbox_seq}"
@@ -258,7 +283,7 @@ priv fn rt_finish(mut rt: RunthroughRuntime, state: std.sync.Shared<std.sync.Mut
 priv enum DiscardResult { Missing, Removed, Claimed, Failed }
 
 priv fn runthrough_discard_outbox(mut rt: RunthroughRuntime, id: str) -> DiscardResult needs { std.sys.Fs } {
-    if !op_reload(mut rt) { return .Failed }
+    if !op_reload(mut rt) || op_hold(rt) != "" { return .Failed }
     let .Some(i) = outbox_find(rt, id) else { return .Missing }
     if rt.outbox[i].prepared { return .Missing }
     if rt.outbox[i].claim_owner != "" { return .Claimed }

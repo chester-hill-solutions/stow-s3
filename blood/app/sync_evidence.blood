@@ -1,0 +1,201 @@
+/// Evidence adapters for signed, in-process M40 and M39 exchanges.
+/// The caller owns both locks and dispatches each request through the handler.
+namespace stow_blood;
+
+pub struct SyncIntent {
+    pub publication: OfflineEdition,
+    pub working_revision: str,
+    pub working_sha256: str,
+    pub destination: str,
+    pub id: str,
+}
+
+@derive(std.Json)
+pub struct SyncRevision {
+    pub scope: str,
+    pub revision: str,
+    pub commit: str = "unknown",
+    pub readability: str = "unknown",
+    pub delivery: str = "unknown",
+    pub sha256: str = "",
+}
+
+@derive(std.Json)
+pub struct SyncReport {
+    pub bucket: str,
+    pub key: str,
+    pub destination: str = "",
+    pub id: str = "",
+    pub working: SyncRevision,
+    pub publication: SyncRevision,
+    pub state: str = "unknown",
+}
+
+@derive(std.Json)
+priv struct Operation {
+    id: str,
+    state: str,
+    effect: str,
+    revision: str,
+    representation: str,
+    sha256: str,
+    expires_ns: str,
+    retry_after_ns: str,
+}
+
+priv fn inquiry_body(reply: http.Response) -> Option<str> {
+    if reply.status != 200 || reply.content_type != "application/json" { return .None }
+    let .Text(text) = reply.body else { return .None }
+    if text.len() > 1024 || !text.ends_with("\n") { return .None }
+    .Some(text[0..text.len() - 1].clone())
+}
+
+// Match the pinned embedded producer exactly. Reject duplicate, missing and
+// extra fields, including a digest attached to an unreadable generation.
+priv fn revision_answer(reply: http.Response, wanted: SyncRevision, digest: str) -> Option<SyncRevision> {
+    let text = inquiry_body(reply) ?? return .None
+    let e = std.json.decode<SyncRevision>(text) ?? return .None
+    if e.scope != wanted.scope || e.revision != wanted.revision { return .None }
+    let canonical = std.json.encode(e)
+    if !text.ends_with("}") { return .None }
+    if e.sha256 == "" {
+        if e.readability != "unavailable" && e.readability != "unknown" { return .None }
+        if canonical != "${text[0..text.len() - 1]},\"sha256\":\"\"}" { return .None }
+    } else {
+        if text != canonical || e.commit != "confirmed" { return .None }
+        let working = e.scope == "working"
+        if e.readability != "working" && (working || e.readability != "retained") { return .None }
+        if e.sha256 != digest { return .None }
+    }
+    if e.scope == "working" {
+        if e.delivery != "unknown" || (e.commit != "confirmed" && e.commit != "unknown") ||
+            (e.commit == "confirmed" && e.readability == "unavailable") { return .None }
+    } else if e.commit != "confirmed" || (e.delivery != "unknown" && e.delivery != "not_attempted" &&
+        e.delivery != "acknowledged" && e.delivery != "matched") { return .None }
+    .Some(move e)
+}
+
+priv fn operation_state(text: str, result: SyncReport, object: OfflineObject) -> Option<str> needs { std.sys.Clock } {
+    let p = std.json.decode<Operation>(text) ?? return .None
+    let b = result.publication
+    if std.json.encode(p) != text || p.id != result.id || p.revision != b.revision || p.effect != b.delivery ||
+        !wfsb_lower_hex(p.representation, 64) || p.sha256 != offline_digest(object) { return .None }
+    let meta = empty_meta()
+    meta.content_type = object.content_type.clone()
+    meta.metadata = object.metadata.clone()
+    if object.checksum is .Sha256 {
+        meta.checksum_algorithm = "SHA256"
+        meta.checksum_value = object.sha256.clone()
+    }
+    if p.representation != pub_representation(meta, p.sha256) { return .None }
+    let expiry = std.num.parse_i64(p.expires_ns) ?? return .None
+    let retry = std.num.parse_i64(p.retry_after_ns) ?? return .None
+    if expiry <= 0 || retry < 0 || "${expiry}" != p.expires_ns || "${retry}" != p.retry_after_ns { return .None }
+    let now = std.time.wall_ns()
+    let valid = match p.state {
+        "selected" => p.effect == "not_attempted",
+        "uncertain" => p.effect == "unknown",
+        "conflict" => p.effect == "not_attempted" || p.effect == "unknown",
+        "held" => p.effect == "unknown",
+        "cancelled" => p.effect == "not_attempted" || p.effect == "unknown",
+        "expired" => now >= expiry && (p.effect == "not_attempted" || p.effect == "unknown"),
+        "acknowledged" => p.effect == "acknowledged",
+        "matched" => p.effect == "matched",
+        _ => false,
+    }
+    if !valid { return .None }
+    let active = p.state == "selected" || p.state == "uncertain" || p.state == "conflict" || p.state == "held"
+    if active {
+        if now >= expiry || b.sha256 != p.sha256 { return .None }
+    } else if b.readability != "unavailable" && b.readability != "working" { return .None }
+    .Some(p.state.clone())
+}
+
+/// Private fields prevent callers from turning a displayed report into a
+/// verified read. An observation carries no credential or send authority.
+pub struct SyncObservation {
+    intent: SyncIntent,
+    report: SyncReport,
+    status: str = "",
+}
+
+priv fn offline_digest(o: OfflineObject) -> str {
+    let digest = std.enc.base64_decode_vec(std.bytes.of_str(o.sha256), .Standard) ?? return ""
+    std.enc.hex_str(digest)
+}
+
+priv fn sync_selector(intent: SyncIntent, req: http.Request, action: str) -> bool {
+    let o = intent.publication.object
+    if !offline_target(o, req) { return false }
+    let path = std.text.from_utf8_lossy(http.Request.path(req))
+    let query = std.text.from_utf8_lossy(http.Request.query(req))
+    let .Ok(value) = decode_publish_request(req, .AllowVirtualHost, query, scan_headers(req), o.bucket, o.key, path) else { return false }
+    if action == "working" { return value.action == "revision" && value.id == "" && value.revision == intent.working_revision }
+    if value.id != intent.id { return false }
+    if action == "publication" {
+        return value.action == "revision" && value.destination == intent.destination && value.revision == intent.publication.version
+    }
+    value.action == action
+}
+
+/// Each reply must be the immediate result of the corresponding signed request.
+/// Preserve independently verified revision evidence on a partial failure.
+pub fn observe_revisions(intent: SyncIntent, working: http.Request, current: http.Response,
+    publication: http.Request, selected: http.Response) -> Result<SyncObservation, StoreError> {
+    let o = intent.publication.object
+    o.validate()?
+    if !wfsb_lower_hex(intent.id, 32) || !wfsb_lower_hex(intent.destination, 64) ||
+        !wfsb_lower_hex(intent.working_revision, 32) || !wfsb_lower_hex(intent.working_sha256, 64) ||
+        !wfsb_lower_hex(intent.publication.version, 32) || intent.publication.version == intent.working_revision {
+        return .Err(offline_refusal())
+    }
+    let report = SyncReport { bucket: o.bucket.clone(), key: o.key.clone(), destination: intent.destination.clone(), id: intent.id.clone(),
+        working: SyncRevision { scope: "working", revision: intent.working_revision.clone() },
+        publication: SyncRevision { scope: "publication", revision: intent.publication.version.clone() } }
+    if sync_selector(intent, working, "working") &&
+        revision_answer(current, report.working, intent.working_sha256) is .Some(c) { report.working = move c }
+    if sync_selector(intent, publication, "publication") &&
+        revision_answer(selected, report.publication, offline_digest(o)) is .Some(b) &&
+        !(b.readability == "working" && report.working.commit == "confirmed") { report.publication = move b }
+    .Ok(SyncObservation { intent: intent.clone(), report: move report })
+}
+
+pub fn SyncObservation.report(s: SyncObservation) -> SyncReport { s.report.clone() }
+
+/// A failed status can leave valid M40 evidence. A contradictory success
+/// suppresses the disputed effect. Never retain an older status across calls.
+pub fn SyncObservation.with_status(move s: SyncObservation, req: http.Request, reply: http.Response) -> SyncObservation needs { std.sys.Clock } {
+    s.report.state = "unknown"
+    s.status = ""
+    if s.report.publication.commit != "confirmed" || reply.status != 200 { return move s }
+    let text = inquiry_body(reply) ?? ""
+    if sync_selector(s.intent, req, "status") &&
+        operation_state(text, s.report, s.intent.publication.object) is .Some(value) {
+        s.status = move text
+        s.report.state = move value
+    } else { s.report.publication.delivery = "unknown" }
+    move s
+}
+
+pub fn SyncObservation.complete(s: SyncObservation) -> bool needs { std.sys.Clock } {
+    s.report.working.readability == "working" && s.status != "" &&
+        operation_state(s.status, s.report, s.intent.publication.object).is_some()
+}
+
+/// A conflict may still be readable. Only a separate, freshly authorized
+/// application decision may dispatch a send.
+pub fn SyncObservation.recover_bytes(s: SyncObservation, req: http.Request, reply: http.Response)
+    -> Result<Vec<u8>, StoreError> needs { std.sys.Clock } {
+    if !s.complete() || s.report.publication.readability != "retained" || !sync_selector(s.intent, req, "read") {
+        return .Err(offline_refusal())
+    }
+    reply_bytes(s.intent.publication.object, reply, .Some(s.intent.publication.version.clone()))
+}
+
+/// Compare a send reply with a fresh post-send observation. Agreement can
+/// describe a conflict or uncertain result; it never alone means delivery.
+pub fn SyncObservation.confirms_send(s: SyncObservation, req: http.Request, reply: http.Response) -> bool needs { std.sys.Clock } {
+    if !s.complete() || !sync_selector(s.intent, req, "send") { return false }
+    let text = inquiry_body(reply) ?? return false
+    text == s.status
+}

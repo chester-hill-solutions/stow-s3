@@ -1,0 +1,52 @@
+/// One M39 action for an already selected Fieldbook draft. Never select here.
+namespace fieldbook;
+
+priv fn recovery_args(args: Vec<str>) -> bool {
+    if args[3] == "recover-read" { return args.len() == 9 }
+    args[3] == "recover-send" && args.len() == 11 && args[10] == "--allow-create" &&
+        (args[9] == "selected" || args[9] == "uncertain")
+}
+
+priv fn recover(args: Vec<str>, state: std.sync.Shared<std.sync.Mutex<stow_blood.StoreState>>,
+    creds: stow_blood.Credentials, config: stow_blood.StowAppConfig,
+    runtime: std.sync.Shared<std.sync.Mutex<stow_blood.RunthroughRuntime>>, mut result: stow_blood.SyncReport)
+    -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client, std.sys.Process } {
+    let sending = args[3] == "recover-send"
+    let copy = provide { CatalogFiles, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let .Some(observation) = inquire(state, creds, config, runtime, mut result) else { return 1 }
+        if result.publication.sha256 != args[8] || (sending && result.state != args[9]) { return 1 }
+        let .Some(read) = request("read", "", result.destination, .Some(result.id.clone())) else { return 9 }
+        let reply = stow_blood.handle_stow_http(state, creds, config, runtime, mut read)
+        if http.ClientStubCtrl.request_count() != 0 { return 1 }
+        let .Ok(data) = observation.recover_bytes(read, reply) else { return 1 }
+        move data
+    }
+    if !sending {
+        std.sys.Stdio.write_out(copy) ?? return 13
+        return 0
+    }
+
+    // Fresh signature and one explicit create-only send under the same pair
+    // locks. M39 owns backoff, observation, conditional creation and receipts.
+    let .Some(send) = request("send", "", result.destination, .Some(result.id.clone())) else { return 9 }
+    runtime.with_mutex(|mut rt: stow_blood.RunthroughRuntime| {
+        rt.offline = false
+        rt.allow_live_writes = true
+    })
+    let reply = stow_blood.handle_stow_http(state, creds, config, runtime, mut send)
+    runtime.with_mutex(|mut rt: stow_blood.RunthroughRuntime| {
+        rt.allow_live_writes = false
+        rt.offline = true
+    })
+    // Never reuse a pre-send answer if any post-send inquiry fails.
+    let after = blank()
+    after.id = result.id.clone()
+    after.destination = result.destination.clone()
+    after.working.revision = result.working.revision.clone()
+    after.publication.revision = result.publication.revision.clone()
+    provide { CatalogFiles, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let .Some(fresh) = inquire(state, creds, config, runtime, mut after) else { return 1 }
+        if http.ClientStubCtrl.request_count() != 0 || !fresh.confirms_send(send, reply) { return 1 }
+    }
+    sync_line(after, if after.state == "acknowledged" || after.state == "matched" { 0 } else { 1 })
+}

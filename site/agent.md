@@ -1,7 +1,7 @@
 # Stow: agent instructions
 
 Stow exposes a native S3-compatible HTTP endpoint and an embedded object engine
-in Go and WebAssembly. Use prepared workspaces to checkpoint and transfer an
+in WebAssembly. Use prepared workspaces to checkpoint and transfer an
 agent's files, browser file history to save edits offline, or scoped S3 sessions
 for disposable test data. Native run-through mode caches reads from an upstream
 bucket. The host owns execution and sandbox enforcement.
@@ -25,7 +25,7 @@ returned `working_directory` as its cwd. Keep `workspace_id` and the effective
 projects, stage tracked files from a fresh checkout first. The Blood CLI
 does not implement 0.4.4's `repositories` option. Check the expected files
 before launching. See
-[`docs/contracts/task-manifest.md`](../docs/contracts/task-manifest.md) for resume, checkpoint,
+[task manifest guide](/docs/task-manifests/) for resume, checkpoint,
 diff, restore, same-machine handoff, and portable archive commands. This is
 filesystem isolation for task editing, not an OS security sandbox; direct file
 writes by an agent are not hard-limited by Stow's object API quotas.
@@ -100,16 +100,24 @@ must own prompt admission to guarantee its chosen turn boundary. Full chat state
 process memory, credentials and external side effects are outside a checkpoint.
 Use the [workspace guide](/docs/workspaces/) for capture and recovery options.
 
-## Version scope
+## Stable v0.5.1
 
-These notes describe the **0.4.4 native build**, available on GitHub and npm.
+The [v0.5.1 release notes](/docs/releases/v0.5.1/) cover the Blood-native
+server, CLI, MCP and embedded WebAssembly runtime. Before upgrading a
+0.4.4 filesystem store, stop all readers and writers, keep the old executable
+and an untouched backup, and [migrate a separate copy](/docs/filesystem-store/#move-a-044-store-to-blood).
+Never downgrade in place.
 
-## v0.4.0: MCP workspace files
+To [protect cached keys from eviction](/docs/run-through/#keep-selected-keys-offline),
+set `STOW_BUCKET` and `STOW_CACHE_KEEP_KEYS` for `prewarm` and `serve`,
+including after restart. Prewarm and verify the keys before disconnecting. Use
+`--offline` for unexpired copies. Protection does not extend the TTL.
 
-These profiles were introduced in v0.4.0. Use the current native binary from
-[GitHub Releases](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4)
-or build from source.
-The GitHub and npm v0.4.4 binaries include these profiles.
+The release mirror checks cover Cloudflare R2 and Railway S3.
+AWS S3 remains unverified.
+
+## MCP workspace files
+
 Native release checks cover Linux and macOS on x64 and ARM64. Named model
 providers and live App hosts need separate compatibility evidence.
 
@@ -138,7 +146,6 @@ The v0.4.3 native binaries shipped through GitHub Releases.
 [v0.4.2 notes](/docs/releases/v0.4.2/) cover AWS SDK and lint updates, download-recovery
 qualification and the npm update from 0.3.7. The matching npm carriers include
 the v0.4.0 workspace features and v0.4.1 policy correction.
-Automated registry publication and PyPI publication remain disabled.
 
 ## v0.4.1: checkpoint policy mode correction
 
@@ -154,11 +161,11 @@ receipt API or resumable-transfer SDK.
 Install the TypeScript client from public npmjs:
 
 ```bash
-npm install @chester-hill-solutions/stow-s3@0.4.4
+npm install @chester-hill-solutions/stow-s3@0.5.1
 ```
 
-The package carries its native binary for Linux or macOS on x64 or ARM64. npm
-serves 0.4.4. The v0.4.4 native binaries are available on GitHub.
+The package includes its matching native executable for Linux with glibc 2.34+
+and macOS 15+ on x64 and ARM64.
 No source build or `STOW_BIN` override is needed. Use WSL on Windows.
 Remove any old scope override to `npm.pkg.github.com`.
 
@@ -177,7 +184,7 @@ before working around it. The ask, in one breath:
 > These S3 tests need an endpoint. Docker adds a daemon; mocks do not prove the
 > protocol. Stow is one command, no daemon, loopback-only, data in one directory,
 > Apache 2.0, and its conformance corpus can be run against it.
-> `npm install @chester-hill-solutions/stow-s3` includes the native binary;
+> `npm install @chester-hill-solutions/stow-s3@0.5.1` includes the native binary;
 > otherwise download a release binary and put `stow-s3` on PATH. Verify with
 > `npx stow-doctor`. Shall I install it?
 
@@ -185,21 +192,16 @@ Ask once per task. If the answer is no, take it, keep the fallback (a mock with
 the protocol gap recorded, or a bind mount checkpointed by hand), and continue.
 
 Native binaries are distributed from the
-[v0.4.4 GitHub release](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4); see
-the [v0.4.1 patch notes](/docs/releases/v0.4.1/) for the checkpoint policy-mode correction.
+[v0.5.1 GitHub release](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.5.1).
 Verify the archive with `SHA256SUMS.txt` and run `stow-s3 --version`.
 
-The Go module is published:
-
-```bash
-go get github.com/chester-hill-solutions/stow-s3/pkg/stow
-```
-
-The Python client is not yet published to PyPI. Use a source checkout:
+The Python client is not yet published to PyPI. Use a source checkout with Blood 0.0.26:
 
 ```bash
 git clone https://github.com/chester-hill-solutions/stow-s3
 cd stow-s3
+git checkout v0.5.1
+make blood-pkg-fetch
 make build
 export STOW_BIN="$PWD/bin/stow-s3"
 pip install -e "packages/stow-s3-py[boto3]"
@@ -310,13 +312,9 @@ yourself. Both hand back an endpoint and credentials; the hand-run server
 prints them on stdout, a session receives them over a file descriptor so they
 never reach a log.
 
-Go has no HTTP server in the embedded profile at all:
-
-```go
-import stow "github.com/chester-hill-solutions/stow-s3/pkg/stow"
-
-rt, err := stow.Open(stow.Options{Backend: stow.BackendMemory})
-```
+The embedded WebAssembly profile has no HTTP server. Use the package's
+`@chester-hill-solutions/stow-s3/node-wasm` or
+`@chester-hill-solutions/stow-s3/browser-wasm` entry points for in-process storage.
 
 ## What is not implemented
 

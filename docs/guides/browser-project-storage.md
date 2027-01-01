@@ -12,10 +12,8 @@ The npm package provides:
 - `/worker`: asynchronous object operations and bounded streams;
 - `/browser-wasm`: memory and persistent WASM worker loaders.
 
-**Version scope:** The limits below apply to the SDK built from this checkout.
-Check your SDK version before relying on them. The published 0.4.4 package
-predates these changes, and the [RC5 native download](../releases/v0.5.0-rc.5.md)
-does not update your JavaScript client.
+**Version scope:** These limits apply to `@chester-hill-solutions/stow-s3@0.5.1`.
+Updating the native binary alone does not update the JavaScript client.
 
 ## A project with reusable assets
 

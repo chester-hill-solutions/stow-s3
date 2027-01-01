@@ -326,8 +326,8 @@ multipart change adds host-edit identity bookkeeping after the failing branch.
 
 ### F1 — High: workspace multipart completion panics after publishing content
 
-Location: [workspace completion](../../internal/storage/workspace/multipart.go#L234),
-then [runtime accounting](../../internal/runtime/usage_state.go#L58).
+Location: [workspace completion](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/storage/workspace/multipart.go#L234),
+then [runtime accounting](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/runtime/usage_state.go#L58).
 
 Trigger: create/upload a real workspace multipart part, then obstruct
 `.stow/index.json` with a directory immediately before completion. This models a
@@ -351,8 +351,8 @@ for upload files still retained on disk would introduce another quota defect.
 
 ### F2 — High: custom-store fallback COPY panics on a committed error
 
-Location: [public-store COPY fallback](../../internal/embedded/store.go#L298),
-then [runtime accounting](../../internal/runtime/usage_state.go#L58).
+Location: [public-store COPY fallback](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/embedded/store.go#L298),
+then [runtime accounting](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/runtime/usage_state.go#L58).
 
 A supported caller-supplied base `Store` writes successfully and returns the
 object plus the exported committed-error marker for a later failure. Without
@@ -373,8 +373,8 @@ errors and deserve contract coverage within their own supported operations.
 
 ### F3 — Medium: COPY wrappers discard an already-committed object's identity
 
-Locations: [runtime adapters](../../internal/runtime/adapter.go#L142), including
-conditional COPY at line 155, and [public runtime](../../internal/embedded/runtime.go#L127).
+Locations: [runtime adapters](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/runtime/adapter.go#L142), including
+conditional COPY at line 155, and [public runtime](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/embedded/runtime.go#L127).
 
 Using the same real workspace index obstruction, direct runtime COPY knows the
 published destination metadata and accounts for it. Its wrappers return nil or
@@ -390,7 +390,7 @@ PUT already preserves this class of committed result.
 
 ### F4 — Medium: a custom store's missing key stops batch deletion
 
-Location: [public-store batch adaptation](../../internal/embedded/store.go#L278).
+Location: [public-store batch adaptation](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/embedded/store.go#L278).
 
 A custom store correctly returns public `ErrObjectNotFound` from `DeleteObject`.
 The batch wrapper checks it against the distinct internal sentinel before

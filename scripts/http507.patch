@@ -1,0 +1,28 @@
+--- a/pkg/http/h1/response.blood
++++ b/pkg/http/h1/response.blood
+@@ -44,6 +44,7 @@
+         503 => "HTTP/1.1 503 Service Unavailable\r\n",
+         504 => "HTTP/1.1 504 Gateway Timeout\r\n",
+         505 => "HTTP/1.1 505 HTTP Version Not Supported\r\n",
++        507 => "HTTP/1.1 507 Insufficient Storage\r\n",
+         _ => "",
+     }
+ }
+@@ -90,6 +91,7 @@
+         503 => "Service Unavailable",
+         504 => "Gateway Timeout",
+         505 => "HTTP Version Not Supported",
++        507 => "Insufficient Storage",
+         _ => "",
+     }
+ }
+--- a/pkg/http/http_tests.blood
++++ b/pkg/http/http_tests.blood
+@@ -292,5 +292,7 @@
+     assert http.status_line(416) == "HTTP/1.1 416 Range Not Satisfiable\r\n"
+     assert http.reason(416) == "Range Not Satisfiable"
+     assert http.reason(505) == "HTTP Version Not Supported"
++    assert http.status_line(507) == "HTTP/1.1 507 Insufficient Storage\r\n"
++    assert http.reason(507) == "Insufficient Storage"
+     assert http.status_line(599) == ""
+ }

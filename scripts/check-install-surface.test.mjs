@@ -11,9 +11,11 @@ const ALL_PUBLISHED = SURFACE.map((entry) => ({ ...entry, published: true }));
 
 // A surface where nothing is published.
 const NONE_PUBLISHED = SURFACE.map((entry) => ({ ...entry, published: false }));
-const PARTLY_PUBLISHED = SURFACE.map((entry) => ({ ...entry, published: entry.ecosystem === "go" }));
+const PARTLY_PUBLISHED = SURFACE.map((entry) => ({ ...entry, published: entry.ecosystem === "npm" }));
 
-const goEntry = SURFACE.find((entry) => entry.ecosystem === "go");
+test("the retired Go SDK is absent from install targets", () => {
+  assert.ok(SURFACE.every((entry) => entry.ecosystem !== "go"));
+});
 
 function docFor(surface, { disclaimer }) {
   const lines = surface.map((entry) => `Install with: ${entry.command}`);
@@ -72,7 +74,7 @@ test("an unpublished target must still be named as unpublished when nothing else
 });
 
 test("a published target that no doc mentions is a problem", () => {
-  // The fixture's published Go module must be named in the document.
+  // The fixture's published npm package must be named in the document.
   const text = "The npm package is not published yet.";
   const problems = docProblems(PARTLY_PUBLISHED, "README.md", text);
   assert.ok(
@@ -89,16 +91,14 @@ test("a stale repository reference is a problem in every mode", () => {
       `See https://github.com/chester-hill-solutions/stow for details. The npm package is not published yet.`,
     );
     assert.ok(
-      problems.some((p) => p.includes("but the Go module lives at")),
+      problems.some((p) => p.includes("references stale repository")),
       `expected a stale-repo problem, got ${JSON.stringify(problems)}`,
     );
   }
 });
 
-// The module path and the repository URL are the same string. They diverged
-// once, when the module was renamed and the remote was not.
-test("a doc may reference the module path as a repository URL", () => {
-  const repo = goEntry.name.split("/pkg/")[0];
+test("a doc may reference the repository URL", () => {
+  const repo = "github.com/chester-hill-solutions/stow-s3";
   const problems = docProblems(
     ALL_PUBLISHED,
     "README.md",

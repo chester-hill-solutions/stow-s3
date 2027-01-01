@@ -294,4 +294,5 @@ int main(int argc, char **argv) {
     trapped_borrow(argv[1]);
 #endif
     blood_thread_leave();
+    puts("retaining OK");
 }

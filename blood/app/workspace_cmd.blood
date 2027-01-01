@@ -25,7 +25,7 @@ priv fn workspace_spec(verb: str) -> cli.Spec {
         "resume" => ["id", "handoff"],
         "destroy" => ["id"],
         "prune" => ["include-adopted"],
-        "checkpoint" => ["id", "parent", "policy", "request-key", "resolve", "portable", "timeout"],
+        "checkpoint" => ["id", "parent", "policy", "request-key", "resolve", "portable", "timeout", "preview", "exclude"],
         "preview" => ["archive"],
         "restore" => ["checkpoint-id", "root"],
         "diff" => ["from", "to"],
@@ -49,7 +49,10 @@ priv fn workspace_spec(verb: str) -> cli.Spec {
     }
     let spec = cli.root("stow-s3 workspace ${verb}", "")
     for name in flags {
-        if cli_flag_is_bool(name) {
+        if name == "exclude" {
+            let attrs = cli.Attrs { role: cli.ArgRole.Option { long: name.clone() } }
+            let _ = cli.arg(mut spec, cli.ROOT_CMD, name.clone(), cli.Kind.Many, move attrs)
+        } else if cli_flag_is_bool(name) {
             let attrs = cli.Attrs { role: cli.ArgRole.Flag { long: name.clone() } }
             let _ = cli.arg(mut spec, cli.ROOT_CMD, name.clone(), cli.Kind.Toggle, move attrs)
         } else {
@@ -85,7 +88,18 @@ priv fn workspace_parse_flags(verb: str, args: Vec<str>, start: u64) -> Vec<str>
     let i = 0u64
     while i < words.len() {
         let word = words[i]
-        if cli_flag_takes_value(word) { i += 2u64; continue }
+        if verb == "checkpoint" && word.starts_with("--preview=") {
+            fail cli.refuse("use --preview without a value")
+        }
+        if cli_flag_takes_value(word) {
+            if verb == "checkpoint" && i + 1 < words.len()
+                && (words[i + 1].starts_with("--") || words[i + 1] == "-preview" || words[i + 1].starts_with("-preview=")
+                    || words[i + 1] == "-exclude" || words[i + 1].starts_with("-exclude=")) {
+                fail cli.refuse("missing checkpoint option value; use --name=value for a leading dash")
+            }
+            i += 2u64
+            continue
+        }
         if word.starts_with("--") && word.contains("=") {
             let pair = std.text.split_once(word, "=") ?? break
             if cli_flag_is_bool(pair.before[2u64..pair.before.len()]) {

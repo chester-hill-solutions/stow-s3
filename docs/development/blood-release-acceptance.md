@@ -675,31 +675,78 @@ Report overload honestly. A failed rate target blocks that claim; it does not ju
 
 ## Candidate qualification
 
-1. **Cross-interface tests.** Freeze the reviewed commit and run Blood tests, check, lint, native builds, C ABI, Go unit and race suites.
-   Run [`make test-blood`](../../Makefile#L43-L54), including plain HTTP, memory, filesystem and embedded runtime.
-   Repeat the black-box tests with `STOW_BLOOD_APP` and the CLI contract with `STOW_CONTRACT_BINARY` pointing to the extracted executable.
-   Record the resolved binary path and digest. Treat a skipped required suite or a run against another installed binary as missing evidence.
+These instructions cover a successor on `post-rc6/zero-go`. The RC5
+investigation above and the frozen RC6 archives have separate identities.
+Stow 0.5.1 shipped from `b24e2408`. See the [publication record](npm-publishing.md#published-051)
+and the [artifact and provider evidence](../history/releases/npm-0.5.1.json).
+The authorization below was specific to that release and has been used.
+For each candidate, record its source
+commit and tree, target, compiler, archive SHA-256 and extracted executable
+SHA-256. A version string alone cannot identify the bytes under test.
+
+1. **Cross-interface tests.** Freeze the reviewed commit. Use Blood 0.0.26
+   and the [native gates](../../conformance/CONFORMANCE.md#native-conformance):
+   run `make build`, `make lint`, `make test`, `make test-conformance` and
+   `make test-restart` independently. Keep `make test-blood` for the private
+   ABI fixtures and process checks. Include plain HTTP, memory, filesystem
+   and embedded runtime. On Linux [native CI](../../scripts/check-native-ci.sh)
+   also requires ThreadSanitizer, real reader expiry and all 244 signed
+   combinations. To repeat just the corpus, build both applications and run
+   `scripts/check-native-parity.sh --corpus` without SDK `node_modules`.
+   The [checkout runner](../../conformance/native/suite.py) rejects retired
+   external binary selectors. Use the archive runner below for packaged bytes.
+   Record the resolved binary path and digest. Application builds from
+   `make build` carry the [HTTP 507 patch](blood-http507.md); do not
+   substitute an unpatched binary. Treat a skipped required suite or a run
+   against another installed binary as missing evidence.
    Retest 512 conditional competitors, 32 forced restarts, signal drain, migration, multipart continuation, policy and outbox recovery.
    Run standards, generated-output, API, docs, coverage, version and artifact checks. Require no unexplained skips or stale test results.
-2. **Consumers.** Use `INTERFACES.md` to account for the seven RC5 commands (`serve`, `doctor`, `migrate`, `mcp`, `prewarm`, `workspace`, `site`) and 17 workspace verbs.
-   Include `ui` as an eighth command only for builds containing Explorer.
+2. **Consumers.** Check all nine commands (`serve`, `doctor`, `bind-outbox`,
+   `migrate`, `mcp`, `prewarm`, `workspace`, `site`, `ui`) and 17 workspace
+   verbs against the executable. Use disposable local stores for `bind-outbox`.
    Include version and doctor, static preview, admin health/status/inspect/metrics, signed clients, and object/workspace MCP over supported transports.
-   Test all nine JS exports, Python, Go and MCP Apps. For MCP Apps, check rendering and attachment in a supported host separately from protocol replies.
+   Test all nine JS exports, Python and MCP Apps. Run the shared workspace
+   contract through the native executable and both client wrappers. Check
+   [client checkpoint recovery](../../conformance/CONFORMANCE.md#client-checkpoint-controls)
+   with the original request options after dropping a successful reply.
+   Repeat handoff after removing the disposable sender. Distinguish checkout
+   results from those obtained with installed clients.
+   For MCP Apps, check rendering and attachment in a supported host separately from protocol replies.
    Verify Chromium persistence and reopen.
    The 1 GiB IndexedDB project with 100 edits qualifies JavaScript storage only. Test WASM and external hosts independently.
    A repeated range read can come from cache after collection. In a separate persistence check, close the browser, reopen the same profile with the cache disabled,
    and compare retained documents and shared asset bytes with the originals. Include a deliberately unreferenced chunk to confirm that collection ran.
-3. **Rehearsal.** Verify `publishPackages: false` in [release policy](../../scripts/release-policy.json).
-   Run the [release workflow](../../.github/workflows/release.yml) on a branch with the explicit matching version.
-   Confirm the resolved plan skips package publication and the live-provider job. Record those exclusions.
+3. **Rehearsal.** Confirm the [release policy](../../scripts/release-policy.json)
+   limits publication to the approved version. A branch rehearsal cannot publish.
+   Check the local plan with `RELEASE_VERSION` set to the package version and
+   `node scripts/release-plan.mjs`. Only after separate authorization, run the
+   [release workflow](../../.github/workflows/release.yml) on a branch with the explicit matching version.
+   Confirm both provider jobs use the packaged executable in dry mode.
+   Check that the live evidence job and every publication step were skipped.
    Verify checksums, versions, clean consumers and the exact archives for Linux and macOS on x64 and ARM64.
    Test real packaged entry points outside the checkout. Keep `v0.4.4`, RC4, RC5, npm, PyPI and the live website unchanged.
+   On each host use the [archive gate](../../conformance/CONFORMANCE.md#release-qualification)
+   with the extracted candidate and both checksum-pinned readers. Account
+   for all 30 selectors, including any documented Darwin filename waiver.
+   Require `scripts/check-native-parity.sh --shipment` to pass on the same
+   executable. Separately run `scripts/check-native-parity.sh --qualify`
+   with the absolute archive path for [native safety and reader expiry](../../conformance/native/qualification.py).
+   Check versioned batch refusal on all four storage paths and
+   run the [empty PUT probe](../../conformance/native/empty_put.py) with
+   stock boto3 on both listeners. Require eight typed 507 results across
+   the four targets. Confirm the refused key stayed absent and the same
+   client immediately replaced and read back an existing object. The
+   executable must be built by the standard carried [HTTP 507 patch](blood-http507.md)
+   path; a locally substituted diagnostic binary is not release evidence.
 4. **Upgrade and rollback.** Stop every reader and writer. Preserve the original, executable and untouched backup.
    Run `stow-s3 migrate --from COPY --to NEW` on a separate stopped 0.4.4 copy. Require siblings and a nonexistent destination.
    Verify the [migration limits and refusals](../guides/filesystem-store.md#move-a-044-store-to-blood): 512 MiB per record or part including framing,
    1 MiB per upload manifest, 1,024 open uploads and 2,048 bytes of user metadata including names.
    Refuse mixed layouts, capacity bindings, guarded saves, retained receipts and recovery holds.
-   Repeat `scripts/sibling.mjs` with source hashes before and after. Interrupt publication and race a competing destination.
+   Use the [historical reader checks](../../conformance/native/historical.py)
+   and [stopped-store fixture](../../conformance/native/stores.py) to
+   compare source snapshots before and after. Retain the sibling-destination
+   check from the RC5 investigation package. Interrupt publication and race a competing destination.
    If a destination exists after failure, preserve it for inspection. Use a fresh name for another attempt.
    Before accepting writes, reopen read-only and compare metadata, checksums, bytes, composite ETags and active uploads.
    Verify multipart bodies independently where original part boundaries are unavailable.
@@ -712,6 +759,105 @@ Report overload honestly. A failed rate target blocks that claim; it does not ju
    Real-provider writes need separate explicit authorization for each scope. Missing provider evidence leaves the corresponding gate open unless explicitly excepted.
    A downloads-only rehearsal grants no publication authority. Any later GitHub-only RC needs a new, non-`v` prerelease tag and separate approval.
    Stop only task-owned runners after verified export. Remove temporary stores and safely integrated worktrees; release file claims and retain the evidence.
+
+### Stable distribution and branch checks
+
+1. Freeze one reviewed source commit. Confirm the [rehearsal](#candidate-qualification)
+   and the intended tag point to that exact commit. Rebuild and recheck
+   changed build tooling. A later documentation commit has a different SHA
+   even when the program is identical.
+2. Preserve `v0.5.0` at `4fd1bab4`. Its provider setup failed before publication.
+   The owner approved one push attempt for `v0.5.1` after a
+   successful `release.yml` rehearsal on `post-rc6/zero-go`. The rehearsal
+   exercises the packaged Linux amd64 executable without live access.
+   For the tag run, restrict `cloudflare-r2` and `custom` to the exact
+   **tag** before installing temporary settings. Remove them and restore
+   both environments after the run. No other tag or rerun is approved.
+   The [receipt check](../../scripts/check-live-receipts.mjs) requires AWS S3,
+   Cloudflare R2 and custom S3. For this release, stable `0.5.1`
+   omits AWS S3, which remains unverified. It requires exactly two verified
+   receipts, R2 and Railway, with `release_version=0.5.1`, full commit SHA,
+   run ID, attempt, `binary_sha256` of the packaged Linux amd64 executable
+   and `mirror-write-readback-conflict-retry-cleanup` scope.
+   Earlier local results and receipts from another attempt cannot qualify.
+
+   The release caller must pass the four named secrets to [Live conformance](../../.github/workflows/live.yml).
+   Its provider jobs select the tag-restricted environments. Keep the
+   values out of repository and organization settings.
+   Set environment secrets `STOW_LIVE_ENDPOINT`, `STOW_LIVE_ACCESS_KEY_ID`,
+   `STOW_LIVE_SECRET_ACCESS_KEY` and, if required, `STOW_LIVE_SESSION_TOKEN`.
+   Set variables `STOW_LIVE_BUCKET` to the approved bucket and
+   `STOW_LIVE_BUCKET_PREFIX` to `conformance/live`. Both use region `auto`.
+
+   | Environment | HTTPS origin | Addressing | Receipt `endpoint_class` |
+   |---|---|---|---|
+   | `cloudflare-r2` | `https://<32 lowercase hex account ID>.r2.cloudflarestorage.com` | path | `cloudflare-r2` |
+   | `custom` | `https://t3.storageapi.dev` | virtual-hosted | `railway` |
+
+   The driver checks the configured origin and addressing before writing.
+   The [Railway fixture record](../history/experiments/real-agent-pilot.md#6a-store-and-forward-through-railway-object-storage)
+   identifies this host. Confirm the bucket and credentials in Railway;
+   the hostname alone cannot establish project ownership.
+
+   Only the release workflow may start this live qualification. Do not
+   dispatch a separate live run. A dry rehearsal contacts neither provider.
+   Require both jobs and the `evidence` job to pass. Keep the two
+   `live-receipt-*` artifacts and confirm the run's head SHA. The driver
+   verifies conditional cleanup and prefix absence before recording success.
+   On failure, inspect any unresolved keys before considering a rerun.
+   Remove temporary credentials and restore environment restrictions even
+   on failure. A rerun needs fresh consent. Require the release job to
+   verify both receipts against its Linux amd64 executable before publication.
+3. For npm, verify the five [publisher records](../../scripts/npm-publish-readiness.json)
+   against the [trusted publisher settings](npm-publishing.md#future-oidc-requirements)
+   before enabling publication. Run `node scripts/check-npm-publish-readiness.mjs`
+   and `node scripts/check-publish-visibility.mjs`. Confirm each platform
+   tarball before the core package, then test exact anonymous installs.
+   PyPI is separately gated: verify a trusted publisher for `stow-s3`
+   from `chester-hill-solutions/stow-s3`, workflow `release.yml`, with
+   the job's actual environment. Keep `STOW_PUBLISH_PYPI` unset until
+   approved. Verify four wheels and exact anonymous installation.
+4. Keep `main` at `fe9af036` during the freeze. Before the approved
+   transition, check ancestry again, protect the last Go snapshot and
+   stable `v0.4.4`, confirm zero Go inputs and require current reviews
+   and checks on the proposed merge. Verify the resulting default-branch
+   checks before changing public install guidance. Preserve the old
+   executable and stopped backups for rollback.
+
+### Native launcher readiness (M49)
+
+At `26c8b1db` on Blood 0.0.26, forcing pool creation to return `None`
+produced credentials followed by exit 1 on all six paths: plain, TLS
+and workspace, each on stdout and `--ready-fd`. Binding alone cannot
+establish that a shard can start.
+
+`serve` (including the plain executable) and `workspace serve` now
+prepare the actual bound group, including single-listener fallback.
+Each listener gets its own worker pool. TLS keeps the initial preflight
+and also loads one independently owned identity per shard. A queued
+shutdown cancels the handoff. Only after preparation may the launcher
+write its one record. Reactors and the retry task start after that write.
+A connection can queue in the kernel backlog during preparation.
+Readiness does not guarantee ongoing health or a completed first request.
+
+Keep the ordinary legacy stdout line and descriptor `protocolVersion: 1`
+JSON distinct from workspace `version: 1` JSON on either channel. The
+workspace retains its own session lock and parent supervision. MCP HTTP,
+Explorer and site listeners have separate lifecycles. No readiness
+payload may be copied to stderr on a write error. Returned write errors
+unwind prepared resources; a closed pipe can terminate the process with
+SIGPIPE before unwinding. A partial OS write cannot be retracted.
+
+After `make build`, use the pinned native parity Python environment and
+set `BLOOD` to the absolute 0.0.26 compiler path. Run
+`python -EsB conformance/native/startup.py bin/stow-s3` with the locked
+packages cached. The [control](../../conformance/native/startup.py)
+injects faults only in a temporary source copy. Require first and later
+pool refusals, a later invalid TLS key, shutdown before handoff, matching
+disposal calls, broken outputs, bounded exits and port reuse. Verify
+framing, signed reads and signal shutdown on the unmodified executable.
+Keep the existing bind fallback and parent-watch controls in the native
+suite. Disposal counts cover application calls, not allocator internals.
 
 ### Native cache and routing checks
 

@@ -1,0 +1,14 @@
+Package {
+    name: "fieldbook"
+    entry: "fieldbook.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "stow_app", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "stow_core", caps: [.Clock, .Fs, .Random] }
+        Dep {
+            name: "http"
+            source: .Git { url: "https://github.com/anomalyco/blood.git", tag: "v0.0.26", path: "pkg/http" }
+            caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+        }
+    ]
+}

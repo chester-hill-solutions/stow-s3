@@ -273,6 +273,7 @@ test "foreground fence leaves unrelated work and honors a reloaded delete" {
         http.ClientStubCtrl.clear_requests()
         let writer = RunthroughRuntime.disabled()
         writer.enabled = true
+        writer.upstream = rt.upstream.clone()
         writer.outbox_path = rt.outbox_path.clone()
         assert op_reload(mut writer)
         let entry = std.json.decode<OutboxEntry>(r#"{"id":"1","operation":"delete","bucket":"bucket","key":"key"}"#)?

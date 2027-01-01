@@ -36,7 +36,7 @@ capture recovery, registry policy and MCP tools. Existing v1 file checkpoints re
 
 ## Paths and inputs
 
-Use one JSON object with `version: 1`. The Blood CLI in this checkout checks the
+Use one JSON object with `version: 1`. The 0.5.1 Blood CLI checks the
 whole manifest before creating a directory. It rejects unknown fields, duplicate
 fields (including case variants), incorrect types and incomplete inputs.
 The published RC5 binary can silently skip malformed inputs. On that binary,
@@ -77,11 +77,15 @@ This checks filenames, not file contents; it is not secret scanning.
 
 ## Git inputs
 
-The stable 0.4.4 CLI and Go API support `repositories` entries such as
+Stow 0.5.1 rejects a nonempty `repositories` list before creating the
+workspace. Use the [file staging recipe](#from-a-github-url) and pass
+the staged files as `inputs`. The earlier RC5 CLI could silently omit
+repository entries.
+
+### Legacy 0.4.4 checkouts
+
+The 0.4.4 CLI and its Go API supported entries such as
 `{"source":"./source-repo","destination":"repo","ref":"HEAD"}`.
-The published Blood RC5 CLI can silently omit these entries. This checkout
-rejects a nonempty `repositories` list before creating the workspace.
-Use the [file staging recipe](#from-a-github-url) for a manifest that works on both.
 
 Each repository needs an explicit `ref` resolving to a local commit.
 Preparation creates a detached shallow checkout of that commit inside the workspace.

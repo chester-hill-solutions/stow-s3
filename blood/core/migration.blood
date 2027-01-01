@@ -32,6 +32,7 @@ pub fn add_migrated_object(dir: str, mut bucket: BucketEntry, move meta: ObjectM
     let owner = migration_file(body_path(dir, bucket.name, meta.key), body)?
     bucket.owners.insert(meta.key.clone(), BodyProof { owner, digest: std.enc.hex_str(std.crypto.sha256(body)) })
     bucket.object_index.insert(meta.key.clone(), bucket.objects.len())
+    bucket.committed_bytes = changed_bytes(bucket.committed_bytes, 0, meta.size)
     bucket.objects.push(ObjectEntry { meta, data: [] })
     .Ok(())
 }
@@ -66,7 +67,7 @@ pub fn migration_inventory(s: StoreState, mut entries: Map<str, str>) {
 pub fn seal_migration(s: StoreState, mut entries: Map<str, str>) -> Result<str, StoreError> needs { std.sys.Fs } {
     let plan = body_plan(s, .None)?
     if plan.before != "" || !plan.incoming.is_empty() || !plan.retiring.is_empty() { return .Err(migration_changed()) }
-    let text = std.json.encode(snapshot_document(s, plan, "")?)
+    let text = std.json.encode(snapshot_document(s, plan, "")?.document)
     for (name, data) in [(".stow-publication.lock", ""), (".stow-owner", STORE_OWNER_MARKER), ("buckets", BLOOD_STORE_GUARD)] {
         let owner = migration_file(std.path.join(s.dir, name), data)?
         entries.insert(name.clone(), move owner)

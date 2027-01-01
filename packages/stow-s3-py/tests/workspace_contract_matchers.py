@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 from typing import Any
 
 _MISSING = object()
@@ -28,7 +29,7 @@ def _lookup_declared(step: dict[str, Any], result: Any, name: str) -> Any:
     paths into the returned document.
     """
     if step["verb"] == "read" and isinstance(result, dict):
-        return result.get(name)
+        return result[name] if name in result else _MISSING
     return _lookup_field(result, name)
 
 
@@ -45,7 +46,7 @@ def _lookup_field(document: Any, path: str) -> Any:
         if indexes is None:
             return _MISSING
         for index in indexes:
-            if not isinstance(current, list) or index >= len(current):
+            if not isinstance(current, list) or index < 0 or index >= len(current):
                 return _MISSING
             current = current[index]
     return current
@@ -138,3 +139,25 @@ def _length_of(value: Any) -> int:
 
 def _show(value: Any) -> str:
     return json.dumps(value)
+
+
+@dataclass
+class Problem:
+    """One thing a driver did that the contract does not allow."""
+
+    step: str
+    field: str
+    message: str
+
+    def __str__(self) -> str:
+        return f"  {self.step}\n    {self.field} {self.message}"
+
+
+def _describe(error: Exception) -> str:
+    """The child's stderr, which is where the refusal text a step asserts on lives."""
+    stderr = getattr(error, "stderr", None)
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode(errors="replace")
+    if isinstance(stderr, str) and stderr.strip():
+        return f"{error}\n{stderr}"
+    return str(error)

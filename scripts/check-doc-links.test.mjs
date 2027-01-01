@@ -54,15 +54,16 @@ test("static website assets still resolve without a generated route", (t) => {
 test("large evidence inventories do not overflow Git output capture", (t) => {
   const root = mkdtempSync(join(tmpdir(), "stow-doc-inventory-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  execFileSync("git", ["init", "-q", root]);
+  const env = { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+  execFileSync("git", ["init", "-q", root], { env });
   writeFileSync(join(root, "README.md"), "# Inventory");
   const blob = execFileSync("git", ["hash-object", "-w", "--stdin"], {
-    cwd: root, input: "", encoding: "utf8",
+    cwd: root, env, input: "", encoding: "utf8",
   }).trim();
   const prefix = `evidence/${"a".repeat(250)}/${"b".repeat(250)}`;
   const paths = Array.from({ length: 2200 }, (_, index) => `${prefix}/${index}.json`);
   const inventory = [...paths, "README.md"].map((path) => `100644 ${blob}\t${path}\n`).join("");
   assert.ok(Buffer.byteLength(paths.join("\0")) > 1024 * 1024);
-  execFileSync("git", ["update-index", "--add", "--index-info"], { cwd: root, input: inventory });
+  execFileSync("git", ["update-index", "--add", "--index-info"], { cwd: root, env, input: inventory });
   assert.deepEqual(documentationFiles(root), ["README.md"]);
 });

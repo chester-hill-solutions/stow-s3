@@ -26,6 +26,7 @@ export function assertMetadata(
 export interface CorpusFailure {
   status: number | undefined;
   code: string | undefined;
+  contentRange?: string;
 }
 
 export function errorStatus(error: unknown): number | undefined {
@@ -71,6 +72,11 @@ export async function assertFailure(
   assert.equal(reduced.status, expected.status, `${label} status`);
   if (expected.errorCode) {
     assert.equal(reduced.code, expected.errorCode, `${label} code`);
+  }
+  const response = isRecord(failure) ? failure["$response"] : undefined;
+  const headers = isRecord(response) ? response["headers"] : undefined;
+  if (isRecord(headers) && typeof headers["content-range"] === "string") {
+    reduced.contentRange = headers["content-range"];
   }
   return reduced;
 }

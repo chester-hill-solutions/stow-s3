@@ -11,7 +11,6 @@ Choose the interface used by your application. Each reference lists public funct
 - [Asynchronous worker API](worker.md)
 - [Browser WASM loader API](browser-wasm.md)
 - [Browser project and content API](project.md)
-- [Go API](go.md)
 - [Python API](python.md)
 - [MCP API](mcp.md)
 - [S3 HTTP API](../contracts/compat-contract.md): routes, headers, conditions, responses and unsupported operations.

@@ -49,7 +49,7 @@ Object paths and sharding remain unchanged. Publication retains temporary-file c
 
 Existing version 1 JSON records remain readable and can coexist with new records. Only overwritten records change format. Their compatibility reader still decodes payloads; untouched legacy data does not receive the new metadata-read performance benefit. Older Stow binaries cannot read version 2 records. The workspace layout and S3 protocol are unchanged. Always close streamed readers to release their file handles.
 
-See [ADR 0020](../../adr/0020-binary-object-records.md), [protobuf schema](../../../internal/storage/fs/recordpb/record.proto), [record reader](../../../internal/storage/fs/record_io.go) and [owned input reader](../../../internal/storage/owned_reader.go). The Go protobuf library/generator is pinned to 1.36.12; generation used protoc 3.21.12 on Railway.
+See [ADR 0020](../../adr/0020-binary-object-records.md), [protobuf schema](../../../internal/storage/fs/recordpb/record.proto), [record reader](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/storage/fs/record_io.go) and [owned input reader](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/storage/owned_reader.go). The Go protobuf library/generator is pinned to 1.36.12; generation used protoc 3.21.12 on Railway.
 
 ## Validation and remaining limits
 

@@ -5,10 +5,8 @@ Its response is `{ metadata: string, data?: Uint8Array }`. The metadata keeps
 v1 results and errors. Binary calls skip base64 encoding, but bytes still cross
 the WASM memory boundary. The v1 JSON/base64 bridge remains available.
 
-**Version scope:** The limits below apply to the SDK built from this checkout.
-Check your SDK version before relying on them. The published 0.4.4 package
-predates these changes, and the [RC5 native download](../releases/v0.5.0-rc.5.md)
-does not update your JavaScript client.
+**Version scope:** These limits apply to `@chester-hill-solutions/stow-s3@0.5.1`.
+Updating the native binary alone does not update the JavaScript client.
 
 `EmbeddedStow` automatically chooses binary calls when the host provides
 `callBinary`. Its methods remain synchronous. `AsyncEmbeddedStow` uses the same

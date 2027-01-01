@@ -4,6 +4,17 @@
 namespace stow_blood;
 
 priv fn dispatch_s3(state: std.sync.Shared<std.sync.Mutex<StoreState>>, runtime: std.sync.Shared<std.sync.Mutex<RunthroughRuntime>>, config: StowAppConfig, move info: S3Request) -> http.Response needs { DownloadWindow, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, std.sys.Process } {
+    if info.publish_action != "" {
+        if config.mode != "run-through" || config.read_only { return http.Response.empty(403) }
+        if info.publish_action == "revision" {
+            return runtime.try_with_mutex(|mut rt: RunthroughRuntime| -> http.Response {
+                state.try_with_mutex(|mut s: StoreState| -> http.Response {
+                    revision_status(rt, s, info)
+                }) ?? download_busy("/")
+            }) ?? download_busy("/")
+        }
+        return runtime.with_mutex(|mut rt: RunthroughRuntime| -> http.Response { pub_request(mut rt, state, info) })
+    }
     if config.mode != "run-through" { return dispatch_local(state, config, move info) }
     match info.route.op {
         .GetObject | .HeadObject => {
@@ -35,8 +46,9 @@ priv fn runthrough_list(state: std.sync.Shared<std.sync.Mutex<StoreState>>, runt
     }
     let page = runtime.with_mutex(|mut rt: RunthroughRuntime| -> Result<ListResult, StoreError> {
         let local = state.with_mutex(|mut s: StoreState| -> Result<ListResult, StoreError> {
-            list_objects(s, info.bucket, opts)
+            local_list_page(s, info.bucket, opts)
         })?
+        if opts.max_keys == 0 { return .Ok(move local) }
         if rt_bucket_allowed(rt, info.bucket) && !op_reload(mut rt) { return .Err(journal_error()) }
         let remote = runthrough_list_page(rt, info.bucket, opts)?
         .Ok(rt_merge_pages(move local, move remote, opts))
@@ -51,7 +63,12 @@ priv fn runthrough_list(state: std.sync.Shared<std.sync.Mutex<StoreState>>, runt
 priv fn local_hit(state: std.sync.Shared<std.sync.Mutex<StoreState>>, info: S3Request, resource: str) -> Option<http.Response> needs { DownloadWindow, std.sys.Fs } {
     state.with_mutex(|mut s: StoreState| -> Option<http.Response> {
         match local_read(s, info, resource) {
-            .Ok(response) => .Some(response),
+            .Ok(response) => {
+                if s.kind == "filesystem" && response.status == 200 && head_object(s, info.bucket, info.key) is .Ok(meta) {
+                    return .Some(response.with_header("x-stow-revision", meta.version_id))
+                }
+                .Some(response)
+            },
             .Err(e) => if e.code == "ObjectNotFound" { .None } else { .Some(read_error(info, e, resource)) },
         }
     })
@@ -112,7 +129,8 @@ priv fn runthrough_mutation(mut rt: RunthroughRuntime, state: std.sync.Shared<st
             rt_publish(mut rt, state, config, move info, targets, [])
         }) ?? store_error_response(journal_error(), resource)
     }
-    match rt_prepare(mut rt, state, journal_name, bucket, targets, info.source) {
+    let create_only = info.route.op is .PutObject && etag_header_has_wildcard(info.conditions.source_if_none_match)
+    match rt_prepare(mut rt, state, journal_name, bucket, targets, info.source, create_only) {
         .Ok(ids) => rt_publish(mut rt, state, config, move info, targets, ids),
         .Err(err) => store_error_response(err, resource),
     }

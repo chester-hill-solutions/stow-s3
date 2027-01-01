@@ -1,8 +1,8 @@
 # Shared conformance corpus
 
 `cases.json` is a language-neutral, declarative contract for SDK-observable S3
-behavior. The Go and Node runners are adapters: they create the declared
-fixtures, issue the declared operation, and compare the response with
+behavior. The Node runner creates the declared fixtures, issues each
+operation with the AWS SDK for JavaScript and compares the response with
 `expect`. Protocol edges that need raw HTTP (malformed signatures, unsupported
 semantic markers, and browser preflight) stay in the focused protocol tests.
 
@@ -34,14 +34,13 @@ part.
 ## Adding a case
 
 1. Add a uniquely named case with declarative setup and expectations.
-2. Add or reuse an operation adapter in both
-   `conformance/corpus_*.go` and `packages/stow-s3/test/shared-corpus.ts`.
-3. Run `make test-conformance` and the Node package test. A case that only
-   works in one runner is not a shared contract case.
+2. Add or reuse an operation adapter in
+   [the Node runner](../../packages/stow-s3/test/shared-corpus.ts).
+3. Check the expected case, operation and refusal counts in
+   [the archive test](../../packages/stow-s3/test/native-archive.ts).
+4. Run the [four-way check](../CONFORMANCE.md#shared-declarative-corpus)
+   against both native binaries and both storage backends. Each combination
+   must return the complete ordered list of case IDs.
 
-Bucket names in the JSON are logical names. The Go runner maps them to unique
-per-case buckets so the filesystem and memory matrices remain isolated; the
-Node runner creates the same logical set in a fresh temporary data directory.
-
-The current 51-case acceptance and focused wire-test mapping is recorded in
-[compatibility coverage](../../docs/history/assessments/compatibility-coverage-2026-09-29.md).
+The [2026-09-29 coverage map](../../docs/history/assessments/compatibility-coverage-2026-09-29.md)
+records the earlier matrix, including the retired Go runner.

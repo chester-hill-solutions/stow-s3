@@ -1,0 +1,93 @@
+/// Strict authenticated selector for the native publication control surface.
+namespace stow_blood;
+
+priv struct PublishRequest {
+    action: str = "",
+    id: str = "",
+    revision: str = "",
+    destination: str = "",
+}
+
+priv fn publish_candidate(query: str) -> bool {
+    for part in query.split("&") {
+        let eq = part.find("=") ?? part.len()
+        let name = decode_form(part[0..eq])
+        if std.text.eq_ignore_ascii_case(name, "stow-publish") || std.text.eq_ignore_ascii_case(name, "stow-revision") { return true }
+    }
+    false
+}
+
+priv fn publish_reject(resource: str) -> http.Response {
+    error_response(400, "InvalidArgument", "Invalid publication request", resource)
+}
+
+priv fn publish_headers(headers: Vec<RawHeader>) -> bool {
+    let names: Set<str> = Set.new()
+    for h in headers {
+        if !names.insert(h.name.clone()) { return false }
+        if h.name.starts_with("x-amz-") && h.name != "x-amz-date" && h.name != "x-amz-content-sha256" { return false }
+        if h.name.starts_with("if-") || h.name == "range" || h.name == "date" || h.name == "content-md5" ||
+            h.name == "transfer-encoding" || h.name == "content-encoding" { return false }
+    }
+    // verify_with_digest already checked the date, credential, signature,
+    // host and all x-amz headers. No presigning or unsigned body exception.
+    names.contains("authorization") && names.contains("x-amz-date") && header_first(headers, "x-amz-content-sha256") == wp_sha256_str("")
+}
+
+priv fn decode_publish_request(req: http.Request, style: S3Addressing, query: str, headers: Vec<RawHeader>, bucket: str, key: str, path: str) -> Result<PublishRequest, http.Response> {
+    if !publish_candidate(query) { return .Ok(PublishRequest {}) }
+    let resource = resource_of(bucket, key)
+    if !(req.head.method is .Post) || style is .PathOnly || bucket == "" || key == "" || path != "/${bucket}/${uri_encode(key, false)}" {
+        return .Err(publish_reject(resource))
+    }
+    if !publish_headers(headers) { return .Err(publish_reject(resource)) }
+    for segment in key.split("/") {
+        if segment == "" || segment == "." || segment == ".." { return .Err(publish_reject(resource)) }
+    }
+    if http.Request.body_bytes(req).len() != 0 { return .Err(publish_reject(resource)) }
+    let parts = query.split("&")
+    if parts.len() < 2 { return .Err(publish_reject(resource)) }
+    if parts[0] == "stow-revision=status" {
+        if parts.len() != 2 && parts.len() != 4 { return .Err(publish_reject(resource)) }
+        let revision = exact_publish_value(parts[1], "revision") ?? return .Err(publish_reject(resource))
+        if !wfsb_lower_hex(revision, 32) { return .Err(publish_reject(resource)) }
+        if parts.len() == 2 { return .Ok(PublishRequest { action: "revision", revision }) }
+        let id = exact_publish_value(parts[2], "id") ?? return .Err(publish_reject(resource))
+        let destination = exact_publish_value(parts[3], "destination") ?? return .Err(publish_reject(resource))
+        if !wfsb_lower_hex(id, 32) || !wfsb_lower_hex(destination, 64) { return .Err(publish_reject(resource)) }
+        return .Ok(PublishRequest { action: "revision", revision, id, destination })
+    }
+    let first_eq = parts[0].find("=") ?? parts[0].len()
+    if parts[0][0..first_eq] != "stow-publish" { return .Err(publish_reject(resource)) }
+    let action = if first_eq < parts[0].len() { parts[0][first_eq + 1..parts[0].len()] } else { "" }
+    if action == "select" {
+        if parts.len() != 4 { return .Err(publish_reject(resource)) }
+        let id = exact_publish_value(parts[1], "id") ?? return .Err(publish_reject(resource))
+        let revision = exact_publish_value(parts[2], "revision") ?? return .Err(publish_reject(resource))
+        let destination = exact_publish_value(parts[3], "destination") ?? return .Err(publish_reject(resource))
+        if !wfsb_lower_hex(id, 32) || !wfsb_lower_hex(revision, 32) || !wfsb_lower_hex(destination, 64) { return .Err(publish_reject(resource)) }
+        return .Ok(PublishRequest { action: action.clone(), id, revision, destination })
+    }
+    if action == "send" || action == "status" || action == "cancel" || action == "read" {
+        if parts.len() != 2 { return .Err(publish_reject(resource)) }
+        let id = exact_publish_value(parts[1], "id") ?? return .Err(publish_reject(resource))
+        if !wfsb_lower_hex(id, 32) { return .Err(publish_reject(resource)) }
+        return .Ok(PublishRequest { action: action.clone(), id })
+    }
+    .Err(publish_reject(resource))
+}
+
+priv fn exact_publish_value(part: str, expected: str) -> Option<str> {
+    let eq = part.find("=") ?? return .None
+    if part[0..eq] != expected { return .None }
+    .Some(part[eq + 1..part.len()].clone())
+}
+
+test "publication selector detection is fail-closed for encoded and case aliases" {
+    assert publish_candidate("stow-publish=select&id=0123456789abcdef0123456789abcdef&revision=0123456789abcdef0123456789abcdef&destination=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    assert publish_candidate("%73tow-publish=select")
+    assert publish_candidate("STOW-PUBLISH=select")
+    assert !publish_candidate("prefix=x&other=y")
+    assert wfsb_lower_hex("0123456789abcdef0123456789abcdef", 32)
+    assert !wfsb_lower_hex("0123456789ABCDEF0123456789abcdef", 32)
+}

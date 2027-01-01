@@ -44,13 +44,6 @@ const SURFACE = [
     command: 'pip install "stow-s3[boto3]"',
     path: "packages/stow-s3-py",
   },
-  {
-    ecosystem: "go",
-    name: "github.com/chester-hill-solutions/stow-s3/pkg/stow",
-    published: true,
-    command: "go get github.com/chester-hill-solutions/stow-s3/pkg/stow",
-    path: "pkg/stow",
-  },
 ];
 
 // Every file that tells a reader how to install. A new one has to be added here
@@ -98,21 +91,10 @@ export function docProblems(surface, doc, text) {
     }
   }
 
-  // The Go module path is also the repository URL, and the two have to be the
-  // same string. They diverged once already: the module was renamed to stow-s3
-  // while the remote was still stow, so the documented `go get` could not
-  // resolve and the documented repository URL did not exist.
-  const goEntry = surface.find((entry) => entry.ecosystem === "go");
-  if (goEntry) {
-    const repoPath = goEntry.name.split("/pkg/")[0];
-    for (const match of text.matchAll(/github\.com\/chester-hill-solutions\/[A-Za-z0-9._-]+/g)) {
-      if (match[0] !== repoPath) {
-        problems.push(
-          `${doc} references ${match[0]} but the Go module lives at ${repoPath}; ` +
-            "one of the two is stale and no published version of the other can resolve",
-        );
-      }
-    }
+  // Keep repository-link validation independent of the retired Go install target.
+  const repoPath = "github.com/chester-hill-solutions/stow-s3";
+  for (const match of text.matchAll(/github\.com\/chester-hill-solutions\/[A-Za-z0-9._-]+/g)) {
+    if (match[0] !== repoPath) problems.push(doc + " references stale repository " + match[0] + "; expected " + repoPath);
   }
   return problems;
 }
@@ -176,10 +158,6 @@ if (process.argv.includes("--online")) {
     ...SURFACE.filter((e) => e.ecosystem === "pypi").map((e) => ({
       ...e,
       url: `https://pypi.org/pypi/${e.name}/json`,
-    })),
-    ...SURFACE.filter((e) => e.ecosystem === "go").map((e) => ({
-      ...e,
-      url: `https://proxy.golang.org/${e.name.split("/pkg/")[0]}/@latest`,
     })),
   ];
   for (const check of checks) {

@@ -1,0 +1,25 @@
+namespace stow_blood;
+
+// Observe the Store's actual file opens only while dispatching resources/read.
+// MemFs may reuse descriptors; read calls need not correspond to opens.
+priv layer PreviewOpens(selected: str, count: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        assert path == selected
+        let fd = std.sys.Fs.open(path, how)?
+        count.with(|n: std.sync.Atomic<u64>| -> () {
+            let _ = n.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        })
+        move fd
+    }
+    ..
+}
+
+priv fn mcp_trace_preview(mut store: Store, mut obs: McpObservations, config: McpObjectConfig, key: str, line: [u8]) -> (str, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let count = std.sync.Shared.new_atomic<u64>(0u64)
+    defer std.sync.Shared.release_atomic<u64>(move count)
+    let response = provide { PreviewOpens(body_path("data", config.bucket, key), count) } {
+        mcp_handle_line(mut store, mut obs, config, line) ?? ""
+    }
+    let opens = count.with(|n: std.sync.Atomic<u64>| -> u64 { n.load(std.sync.Ordering.Relaxed) })
+    (move response, opens)
+}

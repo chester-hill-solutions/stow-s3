@@ -15,6 +15,114 @@ test("selected stages publish through the host transport and cached reads stay o
   expect((await remoteStats(request, key)).writes).toBe(1);
 });
 
+// Unsafe browser behavior retained as evidence: the host owns routing and
+// the content ETag cannot guard a competing metadata-only change.
+for (const remap of [true, false]) {
+  test(`unsafe file recovery: ${remap ? "host remaps key" : "metadata changes under same ETag"}`, async ({ page, request }) => {
+    test.skip(Boolean(process.env.STOW_BROWSER_REMOTE_CONFIG) || process.env.STOW_BROWSER_ALLOW_LIVE === "1", "Local recovery characterization only");
+    await openHarness(page);
+    const key = testKey();
+    const url = `/api/object?key=${encodeURIComponent(key)}`;
+    const other = `/api/object?key=${encodeURIComponent("other/" + key)}`;
+    await invoke(page, "save", key, "A");
+    const { remoteETag } = await invoke(page, "sync", key);
+    expect(remoteETag).toBeTruthy();
+    const body = remap ? "B" : "A";
+    await invoke(page, "save", key, body, { metadata: { revision: "B" } });
+    const writes = [];
+    let reopened = false;
+    await page.route("**/api/object?*", async route => {
+      const req = route.request();
+      expect(new URL(req.url()).searchParams.get("key")).toBe(key);
+      if (req.method() === "PUT") {
+        writes.push([req.headers()["if-match"], req.headers()["x-stow-save-id"], req.postData()]);
+        if (!reopened) {
+          expect((await route.fetch()).status()).toBe(200);
+          return route.abort("connectionreset");
+        }
+      }
+      // Same SDK bucket/key. Only the host's route changes.
+      return route.continue(remap && reopened ? { url: new URL(other, req.url()).href } : {});
+    });
+    expect((await invoke(page, "sync", key)).error).toBe("transport_error");
+    const initial = await request.get(url);
+    const id = initial.headers()["x-stow-save-id"];
+    expect(id).toBeTruthy();
+    expect(await initial.text()).toBe(body);
+    const target = remap ? other : url;
+    const competitor = await request.put(target, {
+      data: "A", headers: {
+        ...(remap ? { "if-none-match": "*" } : { "if-match": remoteETag }),
+        "x-stow-save-id": "other-writer", "x-stow-metadata": JSON.stringify({ revision: "X" }),
+      },
+    });
+    expect(competitor.status()).toBe(200);
+    expect(competitor.headers().etag).toBe(remoteETag);
+    expect(JSON.parse((await request.get(target)).headers()["x-stow-metadata"])).toEqual({ revision: "X" });
+    reopened = true;
+    await reloadHarness(page);
+    expect((await invoke(page, "status", key)).hasUncertainWrite).toBe(true);
+    expect(writes).toHaveLength(1);
+    expect(await invoke(page, "sync", key)).toMatchObject({ pending: false, hasUncertainWrite: false });
+    expect(writes).toEqual([[remoteETag, id, body], [remoteETag, id, body]]);
+    const final = await request.get(target);
+    expect(await final.text()).toBe(body);
+    expect(final.headers()["x-stow-save-id"]).toBe(id);
+    expect(JSON.parse(final.headers()["x-stow-metadata"])).toEqual({ revision: "B" });
+  });
+}
+
+for (const applied of [false, true]) {
+  test(`single writer reselects retained B before retry, lost ${applied ? "reply" : "request"}`, async ({ page, context, request }) => {
+    await openHarness(page);
+    const key = testKey();
+    const url = `/api/object?key=${encodeURIComponent(key)}`;
+    await invoke(page, "save", key, "A");
+    const { remoteETag } = await invoke(page, "sync", key);
+    expect(remoteETag).toBeTruthy();
+    await context.setOffline(true);
+    const b = await invoke(page, "save", key, "B");
+    expect(b.status).toMatchObject({ pending: true, hasUncertainWrite: false, remoteETag });
+    await context.setOffline(false);
+    await reloadHarness(page);
+    expect(await invoke(page, "read", key)).toMatchObject({ text: "B", version: b.version });
+    expect((await remoteStats(request, key)).writes).toBe(1);
+
+    const puts = [];
+    await page.route("**/api/object?*", async (route) => {
+      const req = route.request();
+      if (req.method() !== "PUT") return route.continue();
+      puts.push([new URL(req.url()).searchParams.get("key"), req.postData(), req.headers()["if-match"],
+        req.headers()["if-none-match"], req.headers()["x-stow-save-id"]]);
+      if (puts.length > 1) return route.continue();
+      if (applied) expect((await route.fetch()).status()).toBe(200);
+      await route.abort("connectionreset");
+    });
+    expect((await invoke(page, "sync", key)).error).toBe("transport_error");
+    const c = await invoke(page, "save", key, "C");
+    await reloadHarness(page);
+    expect(await invoke(page, "status", key)).toMatchObject({
+      currentVersionId: c.version.id, pending: true, hasUncertainWrite: true, remoteETag,
+    });
+    expect(puts).toHaveLength(1);
+    expect(await (await request.get(url)).text()).toBe(applied ? "B" : "A");
+
+    // Only safe with one editor and a fixed authorized target. Verify the
+    // selection before sync, then restore C without publishing it.
+    expect(await invoke(page, "undo", key)).toMatchObject({ text: "B", version: b.version });
+    expect(await invoke(page, "sync", key)).toMatchObject({
+      currentVersionId: b.version.id, pending: false, hasUncertainWrite: false,
+    });
+    expect(await invoke(page, "redo", key)).toMatchObject({ text: "C", version: c.version, status: { pending: true } });
+    const remote = await request.get(url);
+    expect(await remote.text()).toBe("B");
+    const id = remote.headers()["x-stow-save-id"];
+    expect(id).toBeTruthy();
+    expect(puts).toEqual(Array(applied ? 1 : 2).fill([key, "B", remoteETag, undefined, id]));
+    expect((await remoteStats(request, key)).writes).toBe(2);
+  });
+}
+
 test("a lost response after remote commit reconciles across page reload without another write", async ({ page, request }) => {
   await openHarness(page); const key = testKey();
   await invoke(page, "save", key, "committed remotely");

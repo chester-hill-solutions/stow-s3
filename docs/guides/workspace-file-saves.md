@@ -6,8 +6,8 @@ checkpoint reads. The [release notes](../releases/v0.4.0.md) link the exact
 release checks. Host-quiesced coordination is required; native protocol checks
 do not qualify every model provider or external host.
 
-**Availability:** Stow v0.4.4 includes this profile. Install the matching
-native binary from [GitHub Releases](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4),
+**Availability:** Stow v0.5.1 includes this profile. Install the matching
+native binary from [GitHub Releases](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.5.1),
 install the [npm package](getting-started.md#install-the-typescript-client),
 or build from source.
 
@@ -19,7 +19,7 @@ The advisory writer Session does not fence those other writers.
 
 ## Connect
 
-Use the v0.4.4 native executable or build from source. The workspace must already be
+Use the v0.5.1 native executable or build from source. The workspace must already be
 registered, with the selected directories present.
 
 ```sh

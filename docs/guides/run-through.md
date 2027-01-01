@@ -9,8 +9,9 @@ serve local HTTP and read an existing cache with `--offline`. It has no
 outbound HTTP client. A configured endpoint in status does not prove that
 the server can reach it.
 
-The ownership checks and outbox behavior below describe this checkout.
-Verify them against your installed build.
+This guide covers the native 0.5.1 executable. Its
+[mirror checks](../releases/v0.5.1.md#provider-qualification-status) cover
+Cloudflare R2 and Railway S3. AWS S3 remains unverified.
 
 The server holds upstream credentials. Applications use local credentials to access Stow.
 Before disconnecting, try an offline GET for each required key and compare the
@@ -38,7 +39,8 @@ offline starts with an empty view. Online reads can fetch upstream objects
 again. The upstream bucket and outstanding write records are unaffected.
 
 An online read can fetch and cache an object. If revalidation fails, Stow can
-return a cached copy only while it remains unexpired. If its TTL expires
+return an unexpired cached copy for an ordinary key. For a
+[protected key](#keep-selected-keys-offline) it returns the error. If the TTL expires
 while waiting for the failed upstream HEAD, Stow evicts the copy and returns
 the upstream read error. A confirmed upstream deletion evicts the copy.
 An uncached key that cannot be fetched returns an error. If you enable body
@@ -110,7 +112,7 @@ selects the old or new snapshot. A changed upstream HEAD can still remove
 the previous copy before the fetch starts. The validator journal commits
 separately, so verify both stored bytes and validator after an error.
 
-Prewarm can temporarily exceed the byte and object limits during a batch.
+Without a keep list, prewarm can temporarily exceed the byte and object limits during a batch.
 Each fill commits separately. The outermost release validates every victim
 and publishes the entire eviction plan in one snapshot. If validation fails,
 no planned removal commits. An interruption can leave the pre-sweep snapshot
@@ -175,7 +177,9 @@ items. An embedded `#` is literal. A trailing `/` names one key. No prefix
 is expanded. Stow rejects `*`, `?`, `[` and `]`.
 
 Native prewarm processes distinct keys **one at a time**, in first-seen
-order. It defers the general eviction pass until the end. Individual
+order. With a [keep list](#keep-selected-keys-offline), it applies the
+limits to each fill. Without one, it defers the general eviction pass
+until the end. In that default mode, individual
 entries can still expire, change or exceed the byte limit. Allow space for
 existing data, the whole batch, temporary files and the journal. Both bytes
 and object count can exceed their limits during the batch. Interruption
@@ -203,13 +207,82 @@ the journal, the command can fail before printing the report.
 | `held in the local store, so it was never a cache candidate` | The authoritative local object takes precedence. |
 | `error: …` | Resolution or the check of a retained body failed. Preserve the cache and investigate before retrying. |
 
+### Keep selected keys offline
+
+Suppose an application needs a model manifest and its labels on a trip.
+In native **0.5.1**, use `STOW_CACHE_KEEP_KEYS` to protect
+those cached objects from eviction when other reads fill the cache.
+Stop any server using the directories first. Use the same upstream, bucket
+and directories for every step. Keep the endpoint and credentials available
+for `serve`, even offline.
+
+```sh
+export STOW_BUCKET=datasets
+export STOW_CACHE_KEEP_KEYS=models/manifest.json,models/labels.txt
+export STOW_CACHE_MAX_OBJECTS=3
+export STOW_CACHE_MAX_BYTES=1048576
+
+stow-s3 prewarm --bucket datasets --keys "$STOW_CACHE_KEEP_KEYS" \
+  --data-dir /srv/agent-data --cache-dir /srv/agent-cache
+```
+
+Here the two files share a 1 MiB budget with at most one other cached
+object. Choosing keys does not fetch them or set aside disk space.
+Verify both files fit before relying on them. With the same environment,
+stop the server if it is running and check again without the upstream:
+
+```sh
+stow-s3 prewarm --offline --bucket datasets --keys "$STOW_CACHE_KEEP_KEYS" \
+  --data-dir /srv/agent-data --cache-dir /srv/agent-cache
+```
+
+Expect `warmed: 2`, `failed: 0`, `skipped: 0` and `cached: true` for each
+key. A successful offline exit can still report skipped keys. For a full
+check, start the offline server and use the application's signed GET to
+compare each file with its trusted bytes or digest:
+
+```sh
+stow-s3 serve --mode run-through --offline \
+  --data-dir /srv/agent-data --cache-dir /srv/agent-cache
+```
+
+**Supply the setting on every open.** The selection lives in the process
+environment. Put it in the service configuration as well as the prewarm
+job. To release one key, remove it from the list and reopen. To release
+all keys, unset `STOW_CACHE_KEEP_KEYS`. Released entries become eligible
+for ordinary eviction, including at startup.
+
+Use 1–64 distinct, case-sensitive keys, each 1–1,024 UTF-8 bytes, with at most 8,192 bytes
+for the whole list including separators. Commas separate keys. Empty
+items, surrounding whitespace, leading `#`, ASCII control characters and
+the pattern characters `* ? [ ]` are invalid. A trailing slash names
+one key. Set `STOW_BUCKET` or `S3_BUCKET`; if both are present, use the
+same value. Pass that bucket to `prewarm`. For `serve`, use run-through
+mode without `--read-only`.
+
+If the protected copies already fill the cache, an online GET can
+still return a different object without caching it. If you lower the
+limits below the space the protected copies need, Stow refuses to open
+the cache. Restore the limits or release some keys and open it again.
+If the full selection would exceed the limits, the first copies that
+fit stay protected. Later keys can fail to warm. Check each result.
+
+**If the network drops during online revalidation**, Stow reports the
+error for a protected key. To read the unexpired copy, reopen with
+`--offline`. A failed upstream request cannot establish freshness.
+TTL still expires entries, local
+edits take precedence and pending deletes still hide keys. Confirmed
+upstream changes and deletions can invalidate a copy, including during
+a completed watch scan with prefetch off. Use a separate
+backup if you need a specific version to survive those events.
+
 ### Inspect cached keys
 
 For a verified default loopback listener, set `endpoint` to its URL.
 This local read needs no admin token. With another bind, follow the
 [server guide](../running-and-probing.md#start-a-server) to verify the
-reachable host before probing or sending credentials. Published
-`0.5.0-rc.5` can advertise loopback even when bound to another address.
+reachable host before probing or sending credentials. Published prerelease
+`0.5.0-rc.5` could advertise loopback even when bound to another address.
 
 ```sh
 curl --noproxy '*' -sf "${endpoint:?set the verified loopback URL}/_stow/inspect"
@@ -256,7 +329,7 @@ object still takes precedence. If the local bucket is missing, a signed
 GET can return `404 NoSuchBucket` even for a readable copy. A probe cannot
 verify every byte, upstream freshness or a later read. Before disconnecting,
 check a full offline GET.
-On `0.5.0-rc.5`, `readable` checks only expiry and offline prewarm reports
+In prerelease `0.5.0-rc.5`, `readable` checked only expiry and offline prewarm reported
 index membership. Check `has_expiry` before interpreting `expires_at`; a
 zero timestamp can mean no expiry.
 
@@ -380,7 +453,7 @@ Flags and environment defaults:
 - `--upstream-watch-prefetch` (`STOW_UPSTREAM_WATCH_PREFETCH=true`) asks
   Stow to fetch bodies for new or changed entries. It is off by default.
 
-**On `0.5.0-rc.5`, leave body prefetch off if you rely on offline freshness.**
+**Historical RC5 limitation:** leave body prefetch off on `0.5.0-rc.5` if you rely on offline freshness.
 A delayed prefetch can store an older body after a foreground GET or HEAD
 has confirmed a deletion or a different version. An offline restart can
 then return those old bytes. Verify previously prefetched data against the
@@ -432,7 +505,7 @@ and saved watch rows preserve supplied timestamps, including fractional
 seconds. For a cache-only row after restart, Stow knows only the local
 insertion time and omits the field. GET and HEAD keep their existing
 validator behavior. Invalid nonempty timestamps can still break a client.
-`0.5.0-rc.5` can emit an empty XML element that makes the AWS SDK for Go v2
+Prerelease `0.5.0-rc.5` could emit an empty XML element that made the AWS SDK for Go v2
 reject a `200` response.
 
 - Among completed scans covering a key, the one whose first page Stow
@@ -514,6 +587,23 @@ A failed upstream request does not switch a write to local-only routing.
 Check the delivery outcome separately.
 
 ### Check both copies after a mirrored PUT
+
+For an ordinary native `PutObject` with `If-None-Match: *`, an existing local
+object or a recorded or newly observed upstream ETag gives `412 PreconditionFailed`
+before local publication. Stow keeps the upstream validator and queues no new
+intent. A recorded ETag can be stale; check both copies before deciding to
+replace an object. With confirmed absence, the initial upstream PUT and any
+resend require `If-None-Match: *`. Protection against another writer depends
+on the upstream enforcing that condition atomically. If the baseline is
+unknown, the local commit can succeed, but Stow sends no PUT and reports
+`500 InternalError` with “local mutation completed”.
+
+This applies to newly prepared writes. Older pending entries retain their
+original conditions: the journal cannot distinguish a create that captured
+an ETag before the fix from an intentional replacement. Before enabling
+delivery on an upgraded store, inspect and reconcile such entries offline.
+An unresolved legacy write without a bound local version can read new bytes
+on retry, so it blocks a new create-only PUT for the same key.
 
 A local `200` does not guarantee remote delivery. A `500` can follow a
 local commit. Check the local object, `/_stow/inspect` and the upstream

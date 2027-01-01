@@ -4,8 +4,8 @@ This profile lets an MCP host read the ordinary files of an existing
 registered workspace. The connection needs the registry directory and workspace ID from
 workspace preparation; it does not adopt an arbitrary directory as an object store.
 
-**Availability:** Stow v0.4.4 includes this profile. Install the matching
-native binary from [GitHub Releases](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4),
+**Availability:** Stow v0.5.1 includes this profile. Install the matching
+native binary from [GitHub Releases](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.5.1),
 install the [npm package](getting-started.md#install-the-typescript-client),
 or build from source.
 
@@ -73,8 +73,8 @@ continues to use its own bucket profile.
 | Caller | Evidence and scope |
 | --- | --- |
 | Installed native release artifacts | Linux/macOS x64/ARM64 consumers passed resource browsing, managed save/resolve and immutable checkpoint reads; see the [release notes](../releases/v0.4.0.md) |
-| Native Go API | Scoped reader and bounded metadata observations; focused race regressions |
-| MCP Go client | Resource routing, paging, expiry, confinement and profile regressions |
+| Historical Go API (retired) | Scoped reader and bounded metadata observations; focused race regressions |
+| Historical MCP Go client (retired) | Resource routing, paging, expiry, confinement and profile regressions |
 | Independent TypeScript MCP client | Passed scoped 235-entry traversal against the actual native stdio server |
 | OpenCode v2.2.7 | Passed one synthetic resource-only task through OpenRouter Free Router; this does not qualify checkpoint continuation or editing |
 | Rendered App SDK bridge fixture | Browser navigation, keyboard, zoom and composer contract verification |

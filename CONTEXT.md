@@ -38,16 +38,7 @@ A local, S3-compatible HTTP endpoint intended for development and automated test
 
 A direct in-process object runtime with a small lifecycle interface (`open`, object/bucket operations, quotas, `reset`, and `close`). The first profile is memory-only. The S3 HTTP service is an optional compatibility adapter, not the runtime's primary interface. The `js/wasm` bridge supports binary payloads and retains the JSON/base64 protocol for compatibility; browser workers add asynchronous host persistence and bounded streams.
 
-`internal/embedded` owns the shared Go API implementation. `pkg/stow` re-exports
-that API and adds native filesystem/workspace entry points. The WASM command uses
-the internal API directly; native listeners, workspace files, and AWS clients do
-not enter its dependency closure.
-
-Whole-object reads return caller-owned bytes through the authorized streaming
-lifecycle. Independent reads may overlap; each stream read checks current access
-and runtime liveness. Native unbound filesystem uploads stage ordinary streams
-on disk before publication. Guarded saves and namespace admission retain their
-buffered accounting paths.
+Blood implements the native and WASM profiles. The public Go SDK and its private runtime have been retired. See the [compatibility snapshot](docs/development/post-rc6-zero-go.md#consumer-bridge) for existing Go callers.
 
 ### Run-Through Adapter
 
@@ -69,6 +60,14 @@ The operational mode, and local-only is what stow runs unless something asks for
 
 Isolated local copy of upstream-derived objects populated on cache miss. On cache hit, it can be revalidated against upstream via ETag/Last-Modified before serving. Transient upstream failures may serve stale cached data; local-only writes are never evicted merely because upstream lacks the key. Separate caches may enforce byte and object-count limits with oldest-access eviction and an optional TTL.
 
+### Application-retained copy
+
+An independent copy an application saves in its own Store for use after
+[cache eviction](docs/development/blood-offline-sync.md#m43--keep-one-verified-copy-outside-the-cache).
+It has its own generation, budget and release decision. Releasing it
+leaves the working object and any selected publication alone. A
+publication's retained payload follows its own expiry and delivery rules.
+
 ### Mirror-Writes Policy
 
 An explicit run-through policy that asks for read-through behavior combined with propagation of supported local mutations to upstream. It is a routing choice, not a consent: propagation additionally requires live-write consent, so a run-through configuration carrying this policy still keeps every write local unless the consent is given. It emits a startup warning and records failed propagation in a durable per-key outbox. See ADR 0005.
@@ -79,7 +78,39 @@ The one mechanism that authorizes stow to mutate a live upstream, given separate
 
 ### Write Outbox
 
-A durable, per-key ordered record of upstream propagation intents. A prepared write-ahead entry is reconciled against the immutable committed local object version before propagation; file-backed workers coordinate attempts with expiring per-entry claims and a filesystem lock. An already-attempted entry is reconciled against upstream before it is re-propagated, so a confirmed ETag, content-type, metadata and requested-checksum match can acknowledge a lost reply without another mutation. Transient failures retry with bounded backoff; conflicts and unknown upstream baselines stop propagation. Retry/discard actions require the admin token, including on loopback. Outbox files carry a schema version: newer files are rejected, unversioned files migrate, and all writers sharing a file must run the same revision.
+A durable, per-key ordered record of upstream propagation intents. A prepared
+entry records the planned write before local commit. An attempted entry
+may already have affected the destination. Workers coordinate through
+expiring claims and a filesystem lock. Manual retry and discard require an
+admin token, including on loopback.
+
+For [post-RC6 native recovery](docs/development/storage-foundation-plan.md#m38-keep-retries-on-the-original-destination),
+**destination binding** associates the journal's writes and upstream
+observations with one configured route. It grants no authority.
+**Reconciliation** checks the requested state there without repeating a
+mutation. A retry can repeat this check while a resend remains unsafe.
+Keep unresolved work for review. All writers sharing a journal must use a
+compatible revision.
+
+### Selected publication
+
+A separate [create-only operation](docs/development/storage-foundation-plan.md#m39-publish-one-selected-offline-revision)
+for one local object generation. **Selection** retains its contents and
+metadata while the working key can change. **Send** explicitly requests
+delivery to the bound destination. An **acknowledgement** records a
+successful upstream reply. An **observed match** means the destination
+held the expected representation when checked; the writer may be unknown.
+The operation ID identifies the request across restart. Authorization is
+checked separately.
+
+### Revision status
+
+A [local observation](docs/development/storage-foundation-plan.md#m40-check-one-revision-from-the-application)
+of one generation. **Commit** records whether the store has evidence of
+that local save. **Readability** says where the caller can open the bytes
+at check time. **Delivery** describes the evidence for one named publication.
+A receipt can outlive the readable copy. `unknown` means the evidence is
+insufficient to answer that question.
 
 ### Persisted Backend
 

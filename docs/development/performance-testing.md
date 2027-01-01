@@ -5,7 +5,7 @@ Local correctness and race tests remain permitted. Build both comparison variant
 on Railway before measurement and record their source identities and resource limits.
 
 Run reproducible storage workloads before publishing capacity claims.
-The suite measures embedded Go storage, the S3 endpoint and a simulated quarantine workflow.
+The native suite measures the S3 endpoint and a simulated quarantine workflow.
 It does not run a DPI engine or block network traffic.
 The [October 12 local evidence](../benchmarks/2026-10-12-performance/README.md) records the first complete exploratory run.
 The [October 13 memory rerun](../benchmarks/2026-10-13-memory-performance/README.md) adds longer capacity windows, a quarantine arrival-rate sweep and a five-minute run.
@@ -17,10 +17,14 @@ uses fresh combined client/server processes and remains separate from capacity t
 
 ## Quick checks
 
-Use the pinned Go toolchain and installed TypeScript package dependencies.
+For the native S3 harness, use a Git checkout, Node.js 24 and the installed
+TypeScript package dependencies. The Make targets build the server with
+Blood 0.0.26 and its locked packages. A direct `--binary` run uses an existing
+executable. The harness records its `--version` output in `binaryBuild` and
+hashes the executable with SHA-256. Neither path requires Go.
 If dependencies are missing, run `npm ci --ignore-scripts --prefix packages/stow-s3`.
-The performance harness starts the exact repository binary.
-Installed platform binaries cannot override it.
+The harness starts `bin/stow-s3` by default. Installed platform binaries
+cannot override the selected executable.
 
 ```sh
 make benchmark-performance-smoke
@@ -120,29 +124,30 @@ Payloads are random fixtures with a changing sequence prefix on writes.
 PUTs overwrite worker keys; quarantine deletes and reuses worker keys.
 This bounds retention and does not simulate unlimited new-key ingestion.
 
-## Embedded Go benchmarks
+## Historical embedded Go measurements
 
-```sh
-make benchmark-embedded
-```
+The root `BenchmarkStorage` experiment ended after RC6. It recorded
+in-process time, decimal MB/s, bytes allocated and allocations per operation
+for memory and filesystem PUT, verified GET and simulated quarantine at
+4 KiB, 1 MiB and 8 MiB. The native S3 profiles include HTTP and SDK costs
+and cannot reproduce those measurements.
 
-This measures memory and filesystem storage without HTTP or SDK overhead.
-It runs 4 KiB, 1 MiB and 8 MiB PUT, verified GET and quarantine workflows.
-Go reports time per workflow, decimal MB/s, allocated bytes and allocations per workflow.
-The harness uses one or four Go execution threads and parallel workers.
-Quarantine includes a verified read, verdict write and two deletes, with no scanner delay.
-Results include worker-local buffer setup but exclude initial fixtures and runtime opening.
-They use warmed caches and bounded worker keys.
-Each runtime has a 256 MiB quota, 4,096 allowed objects and one seed object.
-This smaller retained set differs from the S3 profile's 16 fixtures.
+For historical reproduction, use the complete source at
+`f3087ef944485b3a2b29131239692f6f6e262947` in an isolated checkout on the
+approved benchmark environment. Use that revision's `.go-version`, Blood
+toolchain and locked packages, build its static library with `make blood-build`,
+then follow its `benchmark-embedded` target and wrapper. The target used ten
+repetitions at 2s; the manual workflow used three at 300ms. Preserve
+`embedded.txt` and `embedded-metadata.json` together. To reproduce an older
+result, use the revision and settings recorded with that result.
 
-The target runs ten repetitions per point.
-It saves `embedded.txt` and `embedded-metadata.json` with the compiler, source hash, machine and GC settings.
-Use Go's [benchstat](https://pkg.go.dev/golang.org/x/perf/cmd/benchstat) for statistical comparisons.
-It reports medians, confidence intervals and significant differences.
-Keep raw outputs for both builds and run them on the same machine.
-Record the filesystem alongside embedded results.
-Go MB/s uses decimal megabytes; the S3 report uses binary MiB/s.
+M25 removed the separate `benchmark/go` module and `embedded.test` binary from
+the active harness. Legacy `run.version: 1` evidence remains readable only with
+its exact Go evidence; current `run.version: 2` / `build.evidenceVersion: 2`
+evidence contains S3 and Node/WASM results (S3 only for regression runs).
+The analyzer emits the legacy Go report only when the input is legacy. The
+frozen last source for the removal is
+`944cb731dbfaeae38a334bb0747dd3a9b7abdd8d`.
 
 ## Understand the metrics
 
@@ -208,5 +213,5 @@ Measurement-accounting tests run in `make check-scripts`.
 
 The manual **Performance evidence** GitHub Actions workflow runs on Linux and macOS.
 Choose `smoke` or `local` and download its raw measurements and reports.
-It also runs short embedded benchmarks.
+Both profiles use the pinned Blood setup and the native S3 harness.
 Shared-runner results remain exploratory; dedicated-machine qualification stays a separate command.

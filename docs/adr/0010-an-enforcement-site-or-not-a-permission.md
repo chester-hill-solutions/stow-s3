@@ -1,7 +1,7 @@
 ---
 status: accepted
-amended: 2026-10-12
-decision_digest: 47ef07fbfde8e975
+amended: 2026-12-29
+decision_digest: a6b90403f7930c4c
 ---
 
 # A permission that is not checked is not a permission
@@ -172,7 +172,7 @@ which are today two hand-maintained copies.
 
 **Amended 2026-09-29.** Keep `Options.Store`, `stow.Store` and `storeAdapter`.
 The current API already exposes the seam. A public `Runtime` implements it, and
-[conditional-write tests](../../pkg/stow/conditional_put_test.go) exercise a
+[conditional-write tests](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/pkg/stow/conditional_put_test.go) exercise a
 supplied runtime through the adapter, including stale-write refusal, expected
 absence and competing writers. Removal is no longer the best response to the
 original fidelity concern.
@@ -263,3 +263,5 @@ decides whether the repository passes is inside the repository's own gates.
   Sections 1–2 and 4–6 retain their decisions. Checkpoint authorization is W04.
 
 - 2026-10-12: Update references to archived architecture proposals. The decision is unchanged.
+
+- 2026-12-29: Point the retired Go test reference to the frozen source. The enforcement requirement is unchanged.

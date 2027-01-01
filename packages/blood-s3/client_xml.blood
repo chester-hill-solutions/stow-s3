@@ -1,0 +1,343 @@
+/// Internal XML parser and S3 response/request serializers for the client.
+namespace s3;
+
+priv struct XmlNode {
+    name: str,
+    text: str = "",
+    children: Vec<u64> = [],
+}
+
+priv struct XmlDoc {
+    nodes: Vec<XmlNode> = [],
+    root: Option<u64> = Option<u64>.None,
+}
+
+priv fn xml_parse(body: [u8]) -> Option<XmlDoc> {
+    let text = std.text.from_utf8_slice(body) ?? return .None
+    for c in text.chars() { if !xml_scalar(c.to_u64()) { return .None } }
+    let doc = XmlDoc {}
+    let stack: Vec<u64> = Vec.new<u64>()
+    let closed = false
+    let at: u64 = 0
+    while at < text.len() {
+        let tag = text.find_from("<", at) ?? text.len()
+        if tag > at {
+            let raw = text[at..tag]
+            if raw.contains("]]>") { return .None }
+            let decoded = xml_unescape(raw) ?? return .None
+            if stack.is_empty() {
+                if decoded.trim() != "" { return .None }
+            } else {
+                let idx = stack[stack.len() - 1u64]
+                doc.nodes[idx].text.push(decoded)
+            }
+        }
+        if tag == text.len() { break }
+        let tail: view str = text[tag..text.len()]
+        if tail.starts_with("<!--") {
+            let end = text.find_from("--", tag + 4) ?? return .None
+            if end + 2 >= text.len() || text.byte(end + 2) != '>' { return .None }
+            at = end + 3
+            continue
+        }
+        if tail.starts_with("<?") {
+            let end = text.find_from("?>", tag + 2) ?? return .None
+            at = end + 2
+            continue
+        }
+        if tail.starts_with("<![CDATA[") {
+            if stack.is_empty() { return .None }
+            let end = text.find_from("]]>", tag + 9) ?? return .None
+            let idx = stack[stack.len() - 1u64]
+            doc.nodes[idx].text.push(text[tag + 9..end])
+            at = end + 3
+            continue
+        }
+        let end = text.find_from(">", tag + 1) ?? return .None
+        let raw = text[tag + 1..end]
+        if raw.contains("<") { return .None }
+        at = end + 1
+        if raw.starts_with("/") {
+            let close_name = xml_local(std.text.trim_end(raw[1..raw.len()]))
+            if stack.is_empty() { return .None }
+            let idx = stack[stack.len() - 1u64]
+            if doc.nodes[idx].name != close_name { return .None }
+            let _ = stack.pop() ?? return .None
+            if stack.is_empty() { closed = true }
+        } else {
+            let empty = raw.ends_with("/")
+            let n = if empty { raw.len() - 1u64 } else { raw.len() }
+            let open_name = xml_open_name(std.text.trim_end(raw[0..n])) ?? return .None
+            let name = xml_local(open_name)
+            if stack.is_empty() && closed { return .None }
+            let parent: Option<u64> = if stack.is_empty() { .None } else { .Some(stack[stack.len() - 1u64]) }
+            let idx = doc.nodes.len()
+            doc.nodes.push(XmlNode { name })
+            if parent is .Some(p) {
+                doc.nodes[p].children.push(idx)
+            } else {
+                doc.root = .Some(idx)
+            }
+            if !empty {
+                stack.push(idx)
+                continue
+            }
+            if stack.is_empty() { closed = true }
+        }
+    }
+    if !closed || !stack.is_empty() { return .None }
+    .Some(move doc)
+}
+
+priv fn xml_root_named(doc: XmlDoc, name: str) -> Option<u64> {
+    let root = doc.root ?? return .None
+    if doc.nodes[root].name != name { return .None }
+    .Some(root)
+}
+
+priv fn xml_child(doc: XmlDoc, parent: u64, name: str) -> Option<u64> {
+    for idx in doc.nodes[parent].children {
+        if doc.nodes[idx].name == name { return .Some(idx) }
+    }
+    .None
+}
+
+priv fn xml_children(doc: XmlDoc, parent: u64, name: str) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    for idx in doc.nodes[parent].children {
+        if doc.nodes[idx].name == name { out.push(idx) }
+    }
+    out
+}
+
+priv fn xml_str(doc: XmlDoc, parent: u64, name: str) -> str {
+    match xml_child(doc, parent, name) {
+        .Some(idx) => doc.nodes[idx].text.clone(),
+        .None => "",
+    }
+}
+
+priv fn xml_u64(doc: XmlDoc, parent: u64, name: str, fallback: u64) -> u64 {
+    let raw = xml_str(doc, parent, name).trim()
+    if raw == "" { return fallback }
+    try { std.num.parse_u64(raw)? }
+    catch { std.Malformed { .. } => fallback, std.Overflow { .. } => fallback }
+}
+
+priv fn xml_bool(doc: XmlDoc, parent: u64, name: str) -> bool {
+    std.text.lower(xml_str(doc, parent, name).trim()) == "true"
+}
+
+priv fn invalid_xml(status: u16, resource: str) -> S3Error {
+    S3Error { status, code: "InvalidResponse", message: "S3 response was not a complete expected XML document", resource: resource.clone() }
+}
+
+priv fn parse_error_xml(body: [u8], status: u16, fallback_resource: str) -> Option<S3Error> {
+    let doc = xml_parse(body) ?? return .None
+    let root = xml_root_named(doc, "Error") ?? return .None
+    let code = xml_str(doc, root, "Code")
+    if code == "" { return .None }
+    let resource = xml_str(doc, root, "Resource")
+    .Some(S3Error {
+        status,
+        code,
+        message: xml_str(doc, root, "Message"),
+        resource: if resource == "" { fallback_resource } else { resource },
+    })
+}
+
+priv fn parse_list_buckets_xml(body: [u8], status: u16, resource: str) -> Result<ListBucketsResult, S3Error> {
+    let doc = xml_parse(body) ?? return .Err(invalid_xml(status, resource))
+    let root = xml_root_named(doc, "ListAllMyBucketsResult") ?? return .Err(invalid_xml(status, resource))
+    let result = ListBucketsResult {}
+    if xml_child(doc, root, "Owner") is .Some(owner) {
+        result.owner_id = xml_str(doc, owner, "ID")
+        result.owner_display_name = xml_str(doc, owner, "DisplayName")
+    }
+    if xml_child(doc, root, "Buckets") is .Some(buckets) {
+        for node in xml_children(doc, buckets, "Bucket") {
+            result.buckets.push(Bucket { name: xml_str(doc, node, "Name"), creation_date: xml_str(doc, node, "CreationDate") })
+        }
+    }
+    .Ok(move result)
+}
+
+priv fn parse_list_objects_xml(body: [u8], status: u16, resource: str) -> Result<ListObjectsV2Result, S3Error> {
+    let doc = xml_parse(body) ?? return .Err(invalid_xml(status, resource))
+    let root = xml_root_named(doc, "ListBucketResult") ?? return .Err(invalid_xml(status, resource))
+    let result = ListObjectsV2Result {
+        bucket: xml_str(doc, root, "Name"),
+        prefix: xml_str(doc, root, "Prefix"),
+        delimiter: xml_str(doc, root, "Delimiter"),
+        max_keys: xml_u64(doc, root, "MaxKeys", 0u64),
+        key_count: xml_u64(doc, root, "KeyCount", 0u64),
+        is_truncated: xml_bool(doc, root, "IsTruncated"),
+        continuation_token: xml_str(doc, root, "ContinuationToken"),
+        next_continuation_token: xml_str(doc, root, "NextContinuationToken"),
+        encoding_type: xml_str(doc, root, "EncodingType"),
+    }
+    for node in xml_children(doc, root, "Contents") {
+        result.contents.push(ListedObject {
+            key: xml_str(doc, node, "Key"),
+            last_modified: xml_str(doc, node, "LastModified"),
+            etag: xml_str(doc, node, "ETag"),
+            size: xml_u64(doc, node, "Size", 0u64),
+            storage_class: xml_str(doc, node, "StorageClass"),
+        })
+    }
+    for node in xml_children(doc, root, "CommonPrefixes") {
+        result.common_prefixes.push(xml_str(doc, node, "Prefix"))
+    }
+    .Ok(move result)
+}
+
+priv fn parse_copy_result_xml(body: [u8], status: u16, resource: str) -> Result<CopyObjectResult, S3Error> {
+    let doc = xml_parse(body) ?? return .Err(invalid_xml(status, resource))
+    let root = xml_root_named(doc, "CopyObjectResult") ?? return .Err(invalid_xml(status, resource))
+    .Ok(CopyObjectResult {
+        last_modified: xml_str(doc, root, "LastModified"),
+        etag: xml_str(doc, root, "ETag"),
+    })
+}
+
+priv fn parse_initiate_multipart_xml(body: [u8], status: u16, resource: str) -> Result<CreateMultipartUploadResult, S3Error> {
+    let doc = xml_parse(body) ?? return .Err(invalid_xml(status, resource))
+    let root = xml_root_named(doc, "InitiateMultipartUploadResult") ?? return .Err(invalid_xml(status, resource))
+    let upload_id = xml_str(doc, root, "UploadId")
+    if upload_id == "" { return .Err(invalid_xml(status, resource)) }
+    .Ok(CreateMultipartUploadResult {
+        bucket: xml_str(doc, root, "Bucket"),
+        key: xml_str(doc, root, "Key"),
+        upload_id,
+    })
+}
+
+priv fn parse_complete_multipart_xml(body: [u8], status: u16, resource: str) -> Result<CompleteMultipartUploadResult, S3Error> {
+    let doc = xml_parse(body) ?? return .Err(invalid_xml(status, resource))
+    let root = xml_root_named(doc, "CompleteMultipartUploadResult") ?? return .Err(invalid_xml(status, resource))
+    let result = CompleteMultipartUploadResult {
+        location: xml_str(doc, root, "Location"),
+        bucket: xml_str(doc, root, "Bucket"),
+        key: xml_str(doc, root, "Key"),
+        etag: xml_str(doc, root, "ETag"),
+        checksum_type: xml_str(doc, root, "ChecksumType"),
+    }
+    let candidates: Vec<(str, str)> = [
+        ("CRC64NVME", "ChecksumCRC64NVME"),
+        ("CRC32", "ChecksumCRC32"),
+        ("CRC32C", "ChecksumCRC32C"),
+        ("SHA1", "ChecksumSHA1"),
+        ("SHA256", "ChecksumSHA256"),
+    ]
+    for candidate in candidates {
+        let value = xml_str(doc, root, candidate.1)
+        if value != "" {
+            result.checksum_algorithm = candidate.0.clone()
+            result.checksum_value = value
+            break
+        }
+    }
+    .Ok(move result)
+}
+
+priv fn parse_list_parts_xml(body: [u8], status: u16, resource: str) -> Result<ListPartsResult, S3Error> {
+    let doc = xml_parse(body) ?? return .Err(invalid_xml(status, resource))
+    let root = xml_root_named(doc, "ListPartsResult") ?? return .Err(invalid_xml(status, resource))
+    let result = ListPartsResult {
+        bucket: xml_str(doc, root, "Bucket"),
+        key: xml_str(doc, root, "Key"),
+        upload_id: xml_str(doc, root, "UploadId"),
+        part_number_marker: xml_u64(doc, root, "PartNumberMarker", 0u64),
+        next_part_number_marker: xml_u64(doc, root, "NextPartNumberMarker", 0u64),
+        max_parts: xml_u64(doc, root, "MaxParts", 0u64),
+        is_truncated: xml_bool(doc, root, "IsTruncated"),
+    }
+    for node in xml_children(doc, root, "Part") {
+        result.parts.push(ListedPart {
+            part_number: xml_u64(doc, node, "PartNumber", 0u64),
+            last_modified: xml_str(doc, node, "LastModified"),
+            etag: xml_str(doc, node, "ETag"),
+            size: xml_u64(doc, node, "Size", 0u64),
+        })
+    }
+    .Ok(move result)
+}
+
+priv fn parse_list_uploads_xml(body: [u8], status: u16, resource: str) -> Result<ListMultipartUploadsResult, S3Error> {
+    let doc = xml_parse(body) ?? return .Err(invalid_xml(status, resource))
+    let root = xml_root_named(doc, "ListMultipartUploadsResult") ?? return .Err(invalid_xml(status, resource))
+    let result = ListMultipartUploadsResult {
+        bucket: xml_str(doc, root, "Bucket"),
+        prefix: xml_str(doc, root, "Prefix"),
+        delimiter: xml_str(doc, root, "Delimiter"),
+        key_marker: xml_str(doc, root, "KeyMarker"),
+        upload_id_marker: xml_str(doc, root, "UploadIdMarker"),
+        next_key_marker: xml_str(doc, root, "NextKeyMarker"),
+        next_upload_id_marker: xml_str(doc, root, "NextUploadIdMarker"),
+        max_uploads: xml_u64(doc, root, "MaxUploads", 0u64),
+        is_truncated: xml_bool(doc, root, "IsTruncated"),
+    }
+    for node in xml_children(doc, root, "Upload") {
+        result.uploads.push(MultipartUpload {
+            key: xml_str(doc, node, "Key"),
+            upload_id: xml_str(doc, node, "UploadId"),
+            initiated: xml_str(doc, node, "Initiated"),
+        })
+    }
+    for node in xml_children(doc, root, "CommonPrefixes") {
+        result.common_prefixes.push(xml_str(doc, node, "Prefix"))
+    }
+    .Ok(move result)
+}
+
+priv fn parse_delete_objects_xml(body: [u8], status: u16, resource: str) -> Result<DeleteObjectsResult, S3Error> {
+    let doc = xml_parse(body) ?? return .Err(invalid_xml(status, resource))
+    let root = xml_root_named(doc, "DeleteResult") ?? return .Err(invalid_xml(status, resource))
+    let result = DeleteObjectsResult {}
+    for node in xml_children(doc, root, "Deleted") {
+        result.deleted.push(xml_str(doc, node, "Key"))
+    }
+    .Ok(move result)
+}
+
+priv fn build_delete_objects_xml(keys: Vec<str>, quiet: bool) -> str {
+    let out: str = "<Delete>"
+    for key in keys {
+        out.push("<Object><Key>")
+        out.push(xml_escape(key))
+        out.push("</Key></Object>")
+    }
+    if quiet { out.push("<Quiet>true</Quiet>") }
+    out.push("</Delete>")
+    out
+}
+
+priv fn checksum_xml_tag(algorithm: str) -> str {
+    let alg = normalize_algorithm(algorithm)
+    if alg == "CRC32" { return "ChecksumCRC32" }
+    if alg == "CRC32C" { return "ChecksumCRC32C" }
+    if alg == "CRC64NVME" { return "ChecksumCRC64NVME" }
+    if alg == "SHA1" { return "ChecksumSHA1" }
+    if alg == "SHA256" { return "ChecksumSHA256" }
+    ""
+}
+
+priv fn build_complete_multipart_xml(parts: Vec<CompletedPart>) -> str {
+    let out: str = "<CompleteMultipartUpload>"
+    for part in parts {
+        out.push("<Part><PartNumber>${part.part_number}</PartNumber><ETag>")
+        out.push(xml_escape(part.etag))
+        out.push("</ETag>")
+        if part.checksum_algorithm != "" && part.checksum_value != "" {
+            let tag = checksum_xml_tag(part.checksum_algorithm)
+            if tag != "" {
+                out.push("<${tag}>")
+                out.push(xml_escape(part.checksum_value))
+                out.push("</${tag}>")
+            }
+        }
+        out.push("</Part>")
+    }
+    out.push("</CompleteMultipartUpload>")
+    out
+}

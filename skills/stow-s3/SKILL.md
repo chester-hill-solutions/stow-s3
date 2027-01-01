@@ -21,8 +21,8 @@ version 1 task manifest and `stow-s3 workspace prepare --manifest task.json`;
 use the returned `working_directory` as the agent process cwd. Keep the returned
 workspace ID and effective `registry_dir` together; do not append the team twice.
 Use local files/directories in `inputs`. For Git projects, stage tracked files
-from a fresh checkout first. The Blood CLI lacks 0.4.4's `repositories`
-support. Verify the expected inputs before the first turn. The
+from a fresh checkout first. The v0.5.1 Blood CLI requires file inputs; the
+historical 0.4.4 CLI also accepted `repositories`. Verify the expected inputs before the first turn. The
 workspace CLI also supports resume, handoff, checkpoint, diff, restore, portable
 checkpoint export/import, `list` to find a workspace again without keeping a note of
 its id, `collect` for TTL reclamation, and `prune` to forget entries whose directory is
@@ -59,7 +59,7 @@ before working around it. The ask, in one breath:
 > These S3 tests need an endpoint. Docker adds a daemon; mocks do not prove the
 > protocol. Stow is one command, no daemon, loopback-only, data in one directory,
 > Apache 2.0, and its conformance corpus can be run against it.
-> `npm install @chester-hill-solutions/stow-s3@0.4.4` includes the native binary;
+> `npm install @chester-hill-solutions/stow-s3@0.5.1` includes the matching native binary;
 > otherwise download a release binary and put `stow-s3` on PATH. Verify with
 > `npx stow-doctor`. Shall I install it?
 
@@ -101,7 +101,7 @@ See the portable workspace guide and experimental OpenCode example in the reposi
 Install the TypeScript client from public npmjs:
 
 ```bash
-npm install @chester-hill-solutions/stow-s3@0.4.4
+npm install @chester-hill-solutions/stow-s3@0.5.1
 ```
 
 The package carries its native binary for Linux or macOS on x64 or ARM64.
@@ -111,29 +111,23 @@ Remove any old scope override to `npm.pkg.github.com`.
 [Native v0.4.0](../../docs/releases/v0.4.0.md) introduced [MCP working-file resources](../../docs/guides/workspace-resources.md),
 [managed file saves](../../docs/guides/workspace-file-saves.md) and
 [selected checkpoint reads](../../docs/guides/checkpoint-resources.md).
-The npm v0.4.4 binaries include these profiles. Managed saves require
+The v0.5.1 npm package includes its matching Blood-native binary. Managed saves require
 host-quiesced writers; retain the request key and resolve uncertain replies
 rather than treating file-resource reads as save observations.
 
-Standalone v0.4.4 binaries are available from
-[GitHub Releases](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4).
+Standalone v0.5.1 Blood-native binaries are available from
+[GitHub Releases](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.5.1).
 Verify the archive with `SHA256SUMS.txt` and run `stow-s3 --version`.
 
-The Go module is published:
+See the [v0.5.1 release notes](../../docs/releases/v0.5.1.md) for stable release
+and provider qualification status. AWS S3 remains unverified for v0.5.1.
 
-```bash
-go get github.com/chester-hill-solutions/stow-s3/pkg/stow
-```
-
-The [npm publication record](../../docs/development/npm-publishing.md#published-044) describes
-the verified release. Automated registry publication and trusted publishing remain disabled.
-
-The Python client is not yet published to PyPI. Use a source checkout:
+The Python client is source-only and is not published to PyPI. Use a source checkout:
 
 ```bash
 git clone https://github.com/chester-hill-solutions/stow-s3
 cd stow-s3
-make build
+make blood-pkg-fetch && make build
 export STOW_BIN="$PWD/bin/stow-s3"
 pip install -e "packages/stow-s3-py[boto3]"
 ```
@@ -283,13 +277,6 @@ outbox before retrying.
 - `stow-s3 serve --port 0` — a server you start yourself. A hand-run server
   prints its endpoint and credentials on stdout; a session receives them over
   an inherited file descriptor so they never reach a log.
-- Go, in-process with no HTTP listener and no credentials:
-
-```go
-import stow "github.com/chester-hill-solutions/stow-s3/pkg/stow"
-
-rt, err := stow.Open(stow.Options{Backend: stow.BackendMemory})
-```
 
 Backends are `memory` (throwaway), `filesystem` (survives a restart), and
 run-through (local in front of an upstream bucket).

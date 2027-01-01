@@ -1,0 +1,442 @@
+/// S3 target, header and request decoding for native and workspace operations.
+namespace s3;
+
+priv const METHOD_GET: u32 = 1u32
+priv const METHOD_PUT: u32 = 2u32
+priv const METHOD_POST: u32 = 3u32
+priv const METHOD_HEAD: u32 = 4u32
+priv const METHOD_DELETE: u32 = 5u32
+priv const METHOD_OPTIONS: u32 = 6u32
+
+priv const DEFAULT_CONTENT_TYPE: str = "application/octet-stream"
+
+@derive(Copy)
+priv enum S3Addressing { PathOnly, AllowVirtualHost }
+
+priv struct ChecksumHeaders {
+    pub algorithm: str,
+    pub value: str,
+    pub kind: str,
+    pub md5: str,
+}
+
+priv struct CopySource {
+    pub bucket: str = "",
+    pub key: str = "",
+    pub replace_metadata: bool = false,
+}
+
+priv struct Request {
+    pub route: S3Route,
+    pub query: str,
+    pub bucket: str,
+    pub key: str,
+    pub content_type: str,
+    pub source: CopySource,
+    pub conditions: CopyOptions,
+    pub checksum_algorithm: str,
+    pub checksum_value: str,
+    pub checksum_type: str,
+    pub range_header: str,
+    pub metadata: Vec<MetaPair>,
+    pub content_md5: str,
+    pub delete_keys: Vec<str>,
+    pub delete_quiet: bool = false,
+}
+
+/// Result of authenticated decoding. `consumes_body` is true for PUT object,
+/// upload part and multipart completion, whose handlers need the retained bytes.
+priv struct DecodedRequest {
+    pub request: Request,
+    pub consumes_body: bool,
+}
+
+priv fn method_id_of(method: http.Method) -> u32 {
+    match method {
+        .Get => METHOD_GET,
+        .Put => METHOD_PUT,
+        .Post => METHOD_POST,
+        .Head => METHOD_HEAD,
+        .Delete => METHOD_DELETE,
+        .Options => METHOD_OPTIONS,
+        _ => 0u32,
+    }
+}
+
+priv fn decode_form(text: str) -> str {
+    let bytes: Vec<u8> = try { std.enc.percent_decode_form_bytes(std.bytes.of_str(text))? }
+    catch { std.Malformed { .. } => std.bytes.of_str(text) }
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn decode_path_text(text: str) -> str {
+    let bytes: Vec<u8> = try { std.enc.percent_decode_bytes(std.bytes.of_str(text))? }
+    catch { std.Malformed { .. } => std.bytes.of_str(text) }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// Split on a literal slash before decoding. In path style an encoded slash
+/// in a bucket is invalid, never a way to address a different object. A
+/// virtual-hosted key uses the whole path after the first slash.
+priv fn parse_target(path: str, virtual: Option<str>) -> Result<(str, str), Error> {
+    let start: u64 = if path.starts_with("/") { 1 } else { 0 }
+    let from = start
+    let bucket = ""
+    if virtual is .Some(name) {
+        bucket = name.clone()
+    } else {
+        if path.len() == start { return .Ok(("", "")) }
+        let slash = path.find_from("/", start) ?? path.len()
+        let invalid = Error { code: "InvalidBucketName", message: "Invalid bucket name" }
+        let bytes = std.enc.percent_decode_bytes(path[start..slash]) ?? return .Err(invalid)
+        bucket = std.text.from_utf8(bytes) ?? return .Err(invalid)
+        validate_bucket_name(bucket)?
+        from = if slash < path.len() { slash + 1 } else { slash }
+    }
+    let invalid = Error { code: "InvalidKey", message: "Invalid key" }
+    let bytes = std.enc.percent_decode_bytes(path[from..path.len()]) ?? return .Err(invalid)
+    let key = std.text.from_utf8(bytes) ?? return .Err(invalid)
+    if key != "" { validate_key(key)? }
+    .Ok((bucket, key))
+}
+
+priv fn parse_object_path(path: str) -> (str, str) {
+    if !path.starts_with("/") { return ("", "") }
+    parse_target(path, .None).ok() ?? ("", "")
+}
+
+priv fn bucket_from_virtual_host(host: str) -> Option<str> {
+    let colon: u64 = try { host.find(":")? } catch { std.NotFound {} => host.len() }
+    let host_only: str = host[0u64..colon].clone()
+    let dot: u64 = try { host_only.find(".")? } catch { std.NotFound {} => return Option<str>.None }
+    let candidate: str = host_only[0u64..dot].clone()
+    if validate_bucket_name(candidate).is_err() {
+        return Option<str>.None
+    }
+    let suffix: str = host_only[dot + 1u64..host_only.len()].clone()
+    if suffix == "localhost" || suffix == "127.0.0.1" || suffix == "0.0.0.0" || suffix.starts_with("127.") {
+        return Option<str>.Some(candidate.clone())
+    }
+    Option<str>.None
+}
+
+priv fn query_get(query: str, name: str) -> Option<str> {
+    if query == "" {
+        return Option<str>.None
+    }
+    let parts: Vec<str> = query.split("&")
+    for part in parts {
+        let eq: u64 = try { part.find("=")? } catch { std.NotFound {} => part.len() }
+        let key: str = decode_form(part[0u64..eq])
+        if key == name {
+            if eq >= part.len() {
+                return Option<str>.Some("")
+            }
+            return Option<str>.Some(decode_form(part[eq + 1u64..part.len()]))
+        }
+    }
+    Option<str>.None
+}
+
+priv fn query_present(query: str, name: str) -> bool {
+    query_get(query, name) is .Some(_)
+}
+
+priv fn query_str(query: str, name: str) -> str {
+    query_get(query, name) ?? ""
+}
+
+priv fn query_u64(query: str, name: str, fallback: u64) -> u64 {
+    let raw: str = query_str(query, name)
+    if raw == "" {
+        return fallback
+    }
+    try { std.num.parse_u64(raw)? } catch { std.Malformed { .. } => fallback, std.Overflow { .. } => fallback }
+}
+
+priv fn header(req: http.Request, name: str) -> str {
+    http.Request.header(req, name) ?? ""
+}
+
+priv fn header_present(req: http.Request, name: str) -> bool {
+    http.Request.header(req, name) is .Some(_)
+}
+
+/// Split on the literal separator before decoding each segment; a plus is
+/// part of the key. An invalid source is refused before quota or journal work.
+priv fn parse_copy_source(raw: str) -> (str, str) {
+    parse_target(raw, .None).ok() ?? ("", "")
+}
+
+/// Strip one wire prefix for storage. Keep the complete header when the SDK
+/// key itself starts with that prefix: legacy stores also accept prefixed keys.
+priv fn stored_metadata_key(name: str) -> str {
+    if !name.starts_with("x-amz-meta-") { return name.clone() }
+    let key = name["x-amz-meta-".len()..name.len()]
+    if key.starts_with("x-amz-meta-") { return name.clone() }
+    key.clone()
+}
+
+priv fn extract_metadata(headers: Vec<RawHeader>) -> Result<Vec<MetaPair>, Error> {
+    let out: Vec<MetaPair> = []
+    let total: u64 = 0
+    for h in headers {
+        if !h.name.starts_with("x-amz-meta-") { continue }
+        let key = stored_metadata_key(h.name)
+        if key == "" { return .Err(Error { code: "InvalidArgument", message: "invalid user metadata" }) }
+        let seen = for pair in out {
+            if pair.key != key { continue }
+            if pair.value != h.value { return .Err(Error { code: "InvalidArgument", message: "conflicting user metadata" }) }
+            break true
+        } else { false }
+        if seen { continue }
+        total += h.name.len() + h.value.len()
+        if total > 2048 { return .Err(Error { code: "InvalidArgument", message: "metadata too large" }) }
+        out.push(MetaPair { key, value: h.value.clone() })
+    }
+    .Ok(move out)
+}
+
+/// Scan the authenticated fields once: first-value lookup loses duplicate
+/// claims and cannot distinguish an absent digest from an empty one.
+priv fn checksum_headers(headers: Vec<RawHeader>, op: S3Op) -> Option<ChecksumHeaders> {
+    let declared = ""
+    let inferred = ""
+    let value = ""
+    let kind = ""
+    let md5 = ""
+    for h in headers {
+        if h.name == "content-md5" {
+            if md5 != "" || h.value == "" || h.value.contains(",") { return .None }
+            md5 = h.value.clone()
+            continue
+        }
+        if h.name == "x-amz-trailer" { return .None }
+        let sdk = h.name == "x-amz-sdk-checksum-algorithm"
+        if !sdk && !h.name.starts_with("x-amz-checksum-") { continue }
+        if h.name == "x-amz-checksum-mode" && (op is .GetObject || op is .HeadObject) { continue }
+        if h.value == "" || h.value.contains(",") { return .None }
+        if sdk || h.name == "x-amz-checksum-algorithm" {
+            if declared != "" { return .None }
+            declared = normalize_algorithm(h.value)
+            if !checksum_supported(declared) { return .None }
+        } else if h.name == "x-amz-checksum-type" {
+            if kind != "" { return .None }
+            kind = normalize_algorithm(h.value)
+            if kind == "" { return .None }
+        } else {
+            if value != "" { return .None }
+            inferred = match h.name {
+                "x-amz-checksum-crc32" => "CRC32",
+                "x-amz-checksum-crc32c" => "CRC32C",
+                "x-amz-checksum-crc64nvme" => "CRC64NVME",
+                "x-amz-checksum-sha1" => "SHA1",
+                "x-amz-checksum-sha256" => "SHA256",
+                _ => return .None,
+            }
+            value = h.value.clone()
+        }
+    }
+    if declared != "" && inferred != "" && declared != inferred { return .None }
+    .Some(ChecksumHeaders { algorithm: if declared == "" { inferred } else { declared }, value, kind, md5 })
+}
+
+/// Only a request carrying the actual bytes can attest to their digest.
+/// Creation declares an algorithm; completion checks the assembled object.
+priv fn admit_checksums(op: S3Op, claim: ChecksumHeaders, body: [u8], resource: str) -> Option<http.Response> {
+    if claim.kind == "COMPOSITE" {
+        return .Some(error_response(501, "NotImplemented", "Composite checksums are unsupported", resource))
+    }
+    if op is .CopyObject && (claim.algorithm != "" || claim.kind != "" || claim.md5 != "") {
+        return .Some(error_response(501, "NotImplemented", "Explicit COPY checksums are unsupported", resource))
+    }
+    if (claim.kind != "" && (claim.kind != "FULL_OBJECT" || !(op is .CreateUpload || op is .CompleteUpload)))
+        || (op is .CreateUpload && (claim.value != "" || claim.md5 != "" || (claim.kind != "" && claim.algorithm == ""))) {
+        return .Some(error_response(400, "InvalidArgument", "Inapplicable checksum claim", resource))
+    }
+    if op is .CompleteUpload || op is .DeleteObjects {
+        if check_content_md5(claim.md5, body, resource) is .Some(e) { return .Some(e) }
+        if op is .DeleteObjects { return check_part_checksum(claim.algorithm, claim.value, body, resource) }
+    } else if !(op is .CreateUpload || op is .PutObject || op is .UploadPart) && claim.algorithm != "" {
+        return .Some(error_response(400, "InvalidArgument", "Unexpected checksum", resource))
+    }
+    .None
+}
+
+priv fn decode_copy(req: http.Request, headers: Vec<RawHeader>, resource: str) -> Result<CopySource, http.Response> {
+    if header(req, "If-Match") != "" || header(req, "If-None-Match") != "" {
+        return .Err(error_response(501, "NotImplemented", "Copy destination conditions are not supported", resource))
+    }
+    let source = ""
+    for h in headers {
+        if h.name != "x-amz-copy-source" { continue }
+        if source != "" || h.value == "" || h.value.contains("?") {
+            return .Err(error_response(400, "InvalidArgument", "Ambiguous or versioned copy source", resource))
+        }
+        source = h.value.clone()
+    }
+    let (bucket, key) = parse_copy_source(source)
+    if validate_bucket_name(bucket).is_err() || validate_key(key).is_err() {
+        return .Err(error_response(400, "InvalidArgument", "Invalid copy source", resource))
+    }
+    let directive = std.text.upper(header(req, "x-amz-metadata-directive").trim())
+    if directive != "" && directive != "COPY" && directive != "REPLACE" {
+        return .Err(error_response(400, "InvalidArgument", "invalid metadata directive", resource))
+    }
+    .Ok(CopySource { bucket, key, replace_metadata: directive == "REPLACE" })
+}
+
+priv fn check_s3_headers(req: http.Request, op: S3Op, bucket: str, key: str) -> Option<http.Response> {
+    if op is .DeleteObject || op is .DeleteObjects || op is .CompleteUpload {
+        for name in ["If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since",
+                     "x-amz-if-match-size", "x-amz-if-match-last-modified-time"] {
+            if header_present(req, name) {
+                return .Some(error_response(501, "NotImplemented", "Conditional deletion and multipart completion are unsupported", resource_of(bucket, key)))
+            }
+        }
+    }
+    let kms: str = header(req, "X-Amz-Server-Side-Encryption")
+    if std.text.eq_ignore_ascii_case(kms, "aws:kms") || std.text.eq_ignore_ascii_case(kms, "aws:kms:dsse") {
+        return Option<http.Response>.Some(error_response(400u16, "InvalidArgument", "KMS encryption is not supported", resource_of(bucket, key)))
+    }
+    if op is .PutObject || op is .UploadPart || op is .CopyObject || op is .CreateUpload || op is .CreateBucket {
+        for name in ["Cache-Control", "Content-Disposition", "Content-Encoding", "Content-Language", "Expires"] {
+            if header_present(req, name) {
+                let message: str = "${name.clone()} object metadata is not supported"
+                return Option<http.Response>.Some(error_response(501u16, "NotImplemented", message, resource_of(bucket, key)))
+            }
+        }
+    }
+    Option<http.Response>.None
+}
+
+/// Verifies Content-MD5 against the request body. Returns an S3 error response
+/// on mismatch or malformed base64.
+priv fn check_content_md5(value: str, body: [u8], resource: str) -> Option<http.Response> {
+    check_md5_digest(value, resource, || -> [u8; 16] { std.crypto.md5(body) })
+}
+
+priv fn check_md5_digest(value: str, resource: str, digest: () -> [u8; 16]) -> Option<http.Response> {
+    if value == "" { return .None }
+    let expected: Vec<u8> = try { std.enc.base64_decode_vec(value, std.enc.Base64.Standard)? }
+    catch { std.Malformed { .. } => return Option<http.Response>.Some(error_response(400u16, "InvalidArgument", "Content-MD5 is not valid base64", resource)) }
+    if std.enc.hex_str(expected) != std.enc.hex_str(digest()) {
+        return Option<http.Response>.Some(error_response(400u16, "BadDigest", "The Content-MD5 you specified did not match what we received.", resource))
+    }
+    Option<http.Response>.None
+}
+
+priv fn request_conditions(req: http.Request, prefix: str) -> CopyOptions {
+    CopyOptions {
+        source_if_match: header(req, "${prefix}If-Match"),
+        source_if_none_match: header(req, "${prefix}If-None-Match"),
+        source_if_modified_since: header(req, "${prefix}If-Modified-Since"),
+        source_if_unmodified_since: header(req, "${prefix}If-Unmodified-Since"),
+    }
+}
+
+priv fn check_part_checksum(alg: str, value: str, body: [u8], resource: str) -> Option<http.Response> {
+    if resolve_put_checksum(false, alg, value, body) is .Err(e) {
+        return Option.Some(error_to_response(e, resource))
+    }
+    Option.None
+}
+
+priv fn part_parameter(query: str, name: str, minimum: u64, maximum: u64, fallback: u64) -> Option<u64> {
+    if !query_present(query, name) { return .Some(fallback) }
+    let .Ok(raw) = exact_query(query, name) else { return .None }
+    let n = std.num.parse_u64(raw) ?? return .None
+    if n < minimum || n > maximum { return .None }
+    .Some(n)
+}
+
+/// Explicit zero max-keys is a valid empty page, unlike the core default.
+priv fn parse_list_query(bucket: str, query: str) -> Result<ListQuery, http.Response> {
+    let v2 = query_str(query, "list-type") == "2"
+    let raw = query_u64(query, "max-keys", 1000)
+    let token = query_str(query, if v2 { "continuation-token" } else { "marker" })
+    if v2 && token != "" && validate_key(token).is_err() {
+        return .Err(error_response(400, "InvalidArgument", "Invalid continuation token", resource_of(bucket, "")))
+    }
+    .Ok(ListQuery {
+        prefix: query_str(query, "prefix"), delimiter: query_str(query, "delimiter"),
+        continuation_token: token, max_keys: if raw > 1000 { 1000 } else { raw },
+        start_after: query_str(query, "start-after"),
+    })
+}
+
+/// Resolves `bucket.base-host` against the configured virtual-host suffix.
+priv fn bucket_from_base_host(host: str, base_host: str) -> Option<str> {
+    let colon: u64 = try { host.find(":")? } catch { std.NotFound {} => host.len() }
+    let host_only: str = host[0u64..colon].clone()
+    let base: str = std.text.trim(base_host)
+    if base == "" { return Option<str>.None }
+    let suffix: str = ".${base}"
+    if host_only == base || !host_only.ends_with(suffix) {
+        return Option<str>.None
+    }
+    let candidate: str = host_only[0u64..host_only.len() - suffix.len()].clone()
+    if candidate == "" || candidate.contains(".") || validate_bucket_name(candidate).is_err() {
+        return Option<str>.None
+    }
+    Option<str>.Some(candidate)
+}
+
+/// Verify SigV4 and decode the target, route, metadata, checksums, copy source
+/// and mutation XML before any storage work.
+priv fn decode_request(req: http.Request, creds: VerifyCredentials, style: S3Addressing, base_host: str, path: str) -> Result<DecodedRequest, http.Response> needs { std.sys.Clock } {
+    let body = http.Request.body_bytes(req)
+    let headers = scan_headers(req)
+    if verify_request(req, body, creds) is .Some(e) {
+        let status: u16 = if e.code == "NotImplemented" { 501 } else { 403 }
+        return .Err(error_response(status, e.code, e.message, path))
+    }
+    let request = decode_authenticated(req, headers, style, base_host, path)?
+    let op = request.route.op
+    .Ok(DecodedRequest {
+        request,
+        consumes_body: op is .PutObject || op is .UploadPart || op is .CompleteUpload,
+    })
+}
+
+priv fn decode_authenticated(req: http.Request, headers: Vec<RawHeader>, style: S3Addressing, base_host: str, path: str) -> Result<Request, http.Response> {
+    let body = http.Request.body_bytes(req)
+    let virtual: Option<str> = if style is .PathOnly { .None }
+    else if base_host != "" { bucket_from_base_host(header(req, "Host"), base_host) }
+    else { bucket_from_virtual_host(header(req, "Host")) }
+    let (bucket, key) = match parse_target(path, virtual) {
+        .Ok(target) => target,
+        .Err(e) => return .Err(error_to_response(e, path)),
+    }
+    let query = std.text.from_utf8_lossy(http.Request.query(req))
+    let route = route(req, query, bucket, key)?
+    let batch = if route.op is .DeleteObjects { parse_delete(body, bucket)? } else { MutationXml {} }
+    let copying = route.op is .CopyObject
+    let source = if copying { decode_copy(req, headers, resource_of(bucket, key))? } else { CopySource {} }
+    let publishes = route.op is .PutObject || route.op is .CreateUpload || source.replace_metadata
+    let content_type = header(req, "Content-Type")
+    if publishes && content_type == "" { content_type = DEFAULT_CONTENT_TYPE.clone() }
+    let metadata: Vec<MetaPair> = if publishes {
+        match extract_metadata(headers) {
+            .Ok(pairs) => pairs,
+            .Err(err) => return .Err(error_to_response(err, resource_of(bucket, key))),
+        }
+    } else { [] }
+    let .Some(claim) = checksum_headers(headers, route.op) else {
+        return .Err(error_response(400, "InvalidArgument", "Invalid or conflicting checksum headers", resource_of(bucket, key)))
+    }
+    if admit_checksums(route.op, claim, body, resource_of(bucket, key)) is .Some(e) {
+        return .Err(e)
+    }
+    .Ok(Request {
+        route, query, bucket, key, metadata,
+        checksum_algorithm: claim.algorithm, checksum_value: claim.value,
+        delete_keys: batch.keys,
+        delete_quiet: batch.quiet,
+        content_type, source,
+        conditions: request_conditions(req, if copying { "x-amz-copy-source-" } else { "" }),
+        checksum_type: claim.kind,
+        range_header: header(req, "Range"),
+        content_md5: claim.md5,
+    })
+}

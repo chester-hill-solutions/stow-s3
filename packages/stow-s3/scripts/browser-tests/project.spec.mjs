@@ -4,10 +4,7 @@ import { chromium, test, expect } from "@playwright/test";
 async function modules(page) {
   await page.goto("/test/harness.html");
   await page.evaluate(async () => {
-    const { IndexedDbContentAdapter } = await import("/runtime/indexeddb-content.js");
-    const { ContentStore } = await import("/runtime/content-store.js");
-    const { BrowserProject } = await import("/runtime/project.js");
-    const { ContentObjectHost } = await import("/runtime/content-object-host.js");
+    const { IndexedDbContentAdapter, ContentStore, BrowserProject, ContentObjectHost } = await import("/runtime/project-library.js");
     window.projectTest = { IndexedDbContentAdapter, ContentStore, BrowserProject, ContentObjectHost };
   });
 }
@@ -252,3 +249,213 @@ test("project sync permits local saves and reconciles a lost hosted reply", asyn
   expect(result.manifests).toBe(3);
   expect(result.current).toEqual([3]);
 });
+
+// M38 characterizes host-controlled routing. Reusing a manifest guard and
+// attempt ID does not authenticate the namespace behind the browser host.
+for (const scenario of ["competing writer", "missing destination", "retry current", "reselect B", "unsafe retarget"]) {
+  test(`offline project after reopen: ${scenario}`, async ({ page }) => {
+    test.skip(scenario === "unsafe retarget" && (Boolean(process.env.STOW_BROWSER_REMOTE_CONFIG) || process.env.STOW_BROWSER_ALLOW_LIVE === "1"),
+      "Local recovery characterization only");
+    await modules(page);
+    const result = await page.evaluate(async (scenario) => {
+      const { IndexedDbContentAdapter, ContentStore, BrowserProject } = window.projectTest;
+      const { editorRemote } = await import("/remote.mjs");
+      const projectId = crypto.randomUUID();
+      const manifest = `stow-projects/${projectId}/manifest.json`;
+      let offline = false;
+      const host = editorRemote(() => offline);
+      const calls = [];
+      let drop = false;
+      // The demo host uses one bucket. Route two isolated namespaces through it.
+      const remote = {
+        getObject(bucket, key) {
+          calls.push({ method: "GET", bucket, key });
+          return host.getObject(bucket, `${bucket}/${key}`);
+        },
+        async putObject(bucket, key, data, options) {
+          calls.push({ method: "PUT", bucket, key, basis: options.basis, id: options.saveId,
+            revision: options.metadata["stow-project-revision"] });
+          const reply = await host.putObject(bucket, `${bucket}/${key}`, data, options);
+          if (key === manifest && drop) { drop = false; throw new Error("lost manifest reply"); }
+          return reply;
+        },
+      };
+      let adapter, project;
+      async function open(remoteBucket) {
+        if (project) { await project.close(); await adapter.close(); }
+        adapter = new IndexedDbContentAdapter({ databaseName: projectId });
+        await adapter.open("projects");
+        project = await BrowserProject.open(new ContentStore(adapter), { projectId, remoteBucket, remote });
+      }
+      const save = async value => (await project.commit([
+        { type: "put", key: "map.bin", data: new TextEncoder().encode(value) },
+      ])).currentVersionId;
+      const read = async () => new TextDecoder().decode(await project.read("map.bin"));
+      const observe = bucket => host.getObject(bucket, `${bucket}/${manifest}`);
+      async function remoteByte(bucket, object) {
+        if (!object) return null;
+        const doc = JSON.parse(new TextDecoder().decode(object.data));
+        const hash = doc.files[0].content.chunks[0].hash;
+        const chunk = await host.getObject(bucket, `${bucket}/stow-projects/${projectId}/chunks/${hash}`);
+        return new TextDecoder().decode(chunk.data);
+      }
+      const target = scenario === "missing destination" ? "other" : "original";
+      await open("original");
+      try {
+        await save("A");
+        await project.sync();
+        const a = await observe("original");
+        let copiedTag;
+        if (scenario === "unsafe retarget") {
+          const doc = JSON.parse(new TextDecoder().decode(a.data));
+          const chunkKey = `stow-projects/${projectId}/chunks/${doc.files[0].content.chunks[0].hash}`;
+          const chunk = await host.getObject("original", `original/${chunkKey}`);
+          await host.putObject("other", `other/${chunkKey}`, chunk.data, {
+            basis: { absent: true }, contentType: chunk.contentType, metadata: chunk.metadata, saveId: chunk.saveId,
+          });
+          const copy = await host.putObject("other", `other/${manifest}`, a.data, {
+            basis: { absent: true }, contentType: a.contentType, metadata: a.metadata, saveId: a.saveId,
+          });
+          copiedTag = copy.etag;
+        }
+        calls.length = 0;
+        offline = true;
+        const b = await save("B");
+        await open(target);
+        const local = await read();
+        const status = await project.status();
+        offline = false;
+        const automatic = calls.splice(0);
+        if (scenario === "unsafe retarget") {
+          // B was accepted at the original target, but the reply was lost. Reopening
+          // against an identical A at another namespace must not replay that write.
+          drop = true;
+          const lost = await project.sync().then(() => null, e => e.message);
+          const firstAttempt = calls.splice(0);
+          const originalB = await observe("original");
+          await open("other");
+          const reopened = await project.status();
+          offline = true;
+          const denied = await project.sync().then(() => null, e => e.message);
+          const blocked = calls.splice(0);
+          const stillUncertain = await project.status();
+          offline = false;
+          const synced = await project.sync();
+          const retry = calls.splice(0);
+          const secondB = await observe("other");
+          return { b, local, status, automatic, manifest, tag: a.etag, copiedTag, target, lost, firstAttempt,
+            originalB: await remoteByte("original", originalB), reopened, denied, blocked, stillUncertain,
+            synced, retry, originalId: originalB.saveId, secondId: secondB.saveId,
+            secondRevision: secondB.metadata["stow-project-revision"], secondBytes: await remoteByte("other", secondB) };
+        }
+        if (scenario === "competing writer") {
+          // An independent store publishes a different, valid project manifest.
+          const peer = new IndexedDbContentAdapter({ databaseName: crypto.randomUUID() });
+          await peer.open("projects");
+          const other = await BrowserProject.open(new ContentStore(peer), { projectId, remote, remoteBucket: "peer" });
+          try {
+            await other.commit([{ type: "put", key: "map.bin", data: Uint8Array.of(88) }]);
+            await other.sync();
+            const x = await observe("peer");
+            const doc = JSON.parse(new TextDecoder().decode(x.data));
+            const hash = doc.files[0].content.chunks[0].hash;
+            const chunk = `stow-projects/${projectId}/chunks/${hash}`;
+            await host.putObject("original", `original/${chunk}`, Uint8Array.of(88), { basis: { absent: true }, saveId: hash });
+            await host.putObject("original", `original/${manifest}`, x.data, { ...x, basis: { etag: a.etag } });
+          } finally { await other.close(); await peer.close(); }
+          calls.length = 0;
+        }
+        drop = target === "original" && scenario !== "competing writer";
+        const before = await observe(target);
+        const error = await project.sync().then(() => null, e => e.code ?? e.message);
+        const attempted = calls.splice(0);
+        const effect = await observe(target);
+        const common = { b, local, status, automatic, manifest, tag: a.etag, target, error, attempted,
+          observed: await remoteByte(target, effect) };
+        if (error === "conflict") {
+          await open(target);
+          const chunk = attempted.find(call => call.method === "PUT");
+          const staged = await host.getObject(target, `${target}/${chunk.key}`);
+          return { ...common, staged: new TextDecoder().decode(staged.data), after: await project.status(), bytes: await read(),
+            before: before?.etag, remote: (await observe(target))?.etag };
+        }
+        const c = await save("C");
+        await open(target);
+        const uncertain = await project.status();
+        if (scenario === "reselect B") {
+          const selected = await project.checkout(b);
+          if (selected.currentVersionId !== b || await read() !== "B") throw new Error("selection changed");
+        }
+        const beforeRetry = calls.splice(0);
+        const synced = await project.sync();
+        if (scenario === "reselect B") await project.checkout(c);
+        const final = await observe(target);
+        return { ...common, c, uncertain, beforeRetry, synced, retry: calls, after: await project.status(),
+          bytes: await read(), bTag: effect.etag, bAttempt: effect.saveId, finalId: final.saveId,
+          finalBytes: await remoteByte(target, final), remote: final.metadata["stow-project-revision"] };
+      } finally { await project.close(); await adapter.close(); }
+    }, scenario);
+    const { b, c, target, manifest, tag, attempted } = result;
+    expect(result.automatic).toEqual([]);
+    expect(result.local).toBe("B");
+    expect(result.status).toMatchObject({ currentVersionId: b, pending: true, hasUncertainWrite: false });
+    if (scenario === "unsafe retarget") {
+      expect(result.lost).toBe("lost manifest reply");
+      expect(result.originalB).toBe("B");
+      expect(result.reopened).toMatchObject({ currentVersionId: b, pending: true, hasUncertainWrite: true });
+      expect(result.denied).toBeTruthy();
+      expect(result.blocked.filter(call => call.method === "PUT")).toEqual([]);
+      expect(result.stillUncertain.hasUncertainWrite).toBe(true);
+      expect(result.synced).toMatchObject({ pending: false, hasUncertainWrite: false });
+      expect(result.secondBytes).toBe("B");
+      expect(result.secondRevision).toBe(b);
+      expect(result.secondId).toBe(result.originalId);
+      expect(result.copiedTag).toBe(result.tag);
+      expect(result.originalId).toBeTruthy();
+      expect(result.firstAttempt.filter(call => call.method === "PUT" && call.key === manifest)).toEqual([
+        { method: "PUT", bucket: "original", key: manifest, revision: b, id: result.originalId, basis: { etag: result.tag } },
+      ]);
+      expect(result.retry.filter(call => call.method === "PUT" && call.key === manifest)).toEqual([
+        { method: "PUT", bucket: "other", key: manifest, revision: b, id: result.originalId, basis: { etag: result.tag } },
+      ]);
+      return;
+    }
+    const writes = attempted.filter(call => call.method === "PUT");
+    expect(writes).toHaveLength(2);
+    expect(writes[0]).toMatchObject({ bucket: target, basis: { absent: true }, key: expect.stringContaining("/chunks/") });
+    expect(writes[1]).toMatchObject({ bucket: target, key: manifest, revision: b, basis: { etag: tag } });
+    if (scenario === "competing writer" || scenario === "missing destination") {
+      expect(result.error).toBe("conflict");
+      expect(result.after).toMatchObject({ currentVersionId: b, pending: true, hasUncertainWrite: false });
+      expect(result.bytes).toBe("B");
+      expect(result.staged).toBe("B"); // Manifest refusal does not undo a chunk upload.
+      expect(result.observed).toBe(scenario === "competing writer" ? "X" : null);
+      if (scenario === "competing writer") expect(result.before).not.toBe(tag);
+      else expect(result.before).toBeUndefined();
+      expect(result.remote).toBe(result.before);
+      return;
+    }
+    expect(result.error).toBe("lost manifest reply");
+    expect(result.observed).toBe("B");
+    expect(result.bAttempt).toBe(writes[1].id);
+    expect(result.uncertain).toMatchObject({ currentVersionId: c, pending: true, hasUncertainWrite: true });
+    expect(result.beforeRetry).toEqual([]);
+    expect(result.retry[0]).toEqual({ method: "GET", bucket: target, key: manifest });
+    const selected = scenario === "reselect B";
+    const publication = selected ? b : c;
+    expect(result.synced).toMatchObject({ currentVersionId: publication, pending: false, hasUncertainWrite: false });
+    expect(result.after).toMatchObject({ currentVersionId: c, pending: selected });
+    expect(result.bytes).toBe("C");
+    expect(result.remote).toBe(publication);
+    expect(result.finalBytes).toBe(selected ? "B" : "C");
+    if (selected) {
+      expect(result.retry).toHaveLength(1);
+      expect(result.finalId).toBe(result.bAttempt);
+    } else {
+      expect(result.retry.filter(call => call.key === manifest && call.method === "PUT")).toEqual([
+        { method: "PUT", bucket: target, key: manifest, revision: c, id: result.finalId, basis: { etag: result.bTag } },
+      ]);
+      expect(result.finalId).not.toBe(result.bAttempt);
+    }
+  });
+}

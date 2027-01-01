@@ -92,7 +92,7 @@ priv fn wp_measure_object(mut object: WcObject, candidate: Option<WsIndexEntry>,
     .Ok(())
 }
 
-priv fn wp_capture(root: str, dir: std.os.DirFd, primary_bucket: str, working: str, include_sensitive: bool, mut inputs: WcInputs) -> Result<WpCapture, str> needs { std.sys.Fs, std.os.Libc } {
+priv fn wp_capture(root: str, dir: std.os.DirFd, primary_bucket: str, working: str, opts: CaptureOptions, mut inputs: WcInputs) -> Result<WpCapture, str> needs { std.sys.Fs, std.os.Libc } {
     let .Some(buckets) = ws_bucket_names(root, primary_bucket) else { return Result.Err("scan checkpoint inputs: invalid bucket directory") }
     let .Some(index) = ws_read_index(root) else { return Result.Err("scan checkpoint inputs: invalid workspace index") }
     let objects: Vec<WcObject> = Vec.new<WcObject>()
@@ -101,14 +101,14 @@ priv fn wp_capture(root: str, dir: std.os.DirFd, primary_bucket: str, working: s
     let excluded: Vec<str> = Vec.new<str>()
     for bi in 0..buckets.len() {
         let bucket: str = buckets[bi]
-        let found = ws_bucket_files(root, dir, primary_bucket, bucket, index, true)?
+        let found = ws_selected_bucket_files(root, dir, primary_bucket, bucket, index, true, opts.exclusions, mut excluded)?
         let keys = found.keys_view().to_vec()
         keys.sort()
         let entries = index.buckets.remove(bucket) ?? Map.new<str, WsIndexEntry>()
         for key in keys {
             let source = found.get(key) ?? return Result.Err("scan checkpoint inputs: invalid key")
             let normalized: str = key.replace("\\", "/")
-            let forbidden_key: bool = wca_portable_key_forbidden(key) || (!include_sensitive && wca_sensitive(normalized))
+            let forbidden_key: bool = wca_portable_key_forbidden(key) || (!opts.include_sensitive && wca_sensitive(normalized))
             if forbidden_key {
                 excluded.push("s3://${bucket}/${key}")
                 continue
@@ -139,6 +139,9 @@ priv fn wp_capture(root: str, dir: std.os.DirFd, primary_bucket: str, working: s
     let working_directory: str = match wp_relative_working(root, working) {
         .Ok(v) => v,
         .Err(e) => return Result<WpCapture, str>.Err(e),
+    }
+    if wc_excluded(working_directory, opts.exclusions) {
+        return .Err("portable checkpoint cannot exclude the working directory")
     }
     let provenance_json: str = match wp_parse_provenance(root, dir) {
         .Ok(v) => v,

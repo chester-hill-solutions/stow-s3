@@ -3,7 +3,7 @@
 Stow supports the native S3 operations and limits listed below.
 Unlisted behavior is unsupported unless marked provider-tolerant, such as SDK headers that Stow ignores.
 
-**Scope:** local S3-compatible storage served by the standalone Blood application or the Go embedding API, with TypeScript and Python clients.
+**Scope:** local S3-compatible storage served by the standalone Blood application, with TypeScript and Python clients.
 
 **Non-goals (v1):** Versioning, Object Lock, ACLs, bucket policies, IAM, KMS/SSE, lifecycle rules, replication, notifications, S3 Select, batch operations.
 
@@ -15,10 +15,14 @@ This section is normative for the 0.2.0 remediation release and is linked by `do
 
 ### 0.1 Compatibility profile
 
-The supported external profile is the version-pinned AWS SDK v3 (Node) and AWS SDK for Go v2. Stow accepts the safe union of behavior observable through those SDKs. It does not require undocumented Amazon-service strictness. Benign unknown headers are ignored; semantic markers for unsupported operations fail before they can fall through to a supported operation.
+The original profile covered AWS SDK v3 (Node) and AWS SDK for Go v2.
+The shared cases retain expectations from both SDKs. The current runner
+uses the pinned Node SDK. It cannot establish current Go client parity.
+Stow ignores benign unknown headers and rejects unsupported semantic markers
+before dispatch. Undocumented Amazon service restrictions remain outside the contract.
 
 <!-- repo-only:start -->
-Raw HTTP tests cover authentication, routing, safety, malformed input, and protocol edges. Every shared conformance scenario must run through both SDK runners and both storage backends.
+Raw HTTP tests cover authentication, routing, safety, malformed input, and protocol edges. Every shared case must run against both binaries and both storage backends.
 <!-- repo-only:end -->
 
 ### 0.2 Naming and path decoding
@@ -69,6 +73,79 @@ Recovery may need another conditional attempt if it cannot confirm the result.
 Outbox files have schema versions. Newer schemas fail at open; unversioned files migrate.
 Retry and discard routes always require the admin token, including on loopback.
 
+<!-- repo-only:start -->
+**Post-RC6 native recovery (M38).** On the transition branch this rule
+takes precedence over the general retry and concurrent-write descriptions
+below. A retry may reconcile an attempted write only against its recorded
+destination. Do not send, rebase or acknowledge from a changed target.
+An unresolved replacement or deletion protected only by a content ETag
+requires review before another mutation. Reconciliation reads may retry;
+a create-only retry must retain its original `If-None-Match: *`.
+A matching state cannot identify the writer. A content ETag can survive
+a competing metadata edit, including before the first send.
+
+A legacy journal with work or upstream observations requires explicit
+offline binding to the operator-verified original destination. Normal
+open and consent cannot supply the missing identity. See the
+[compatibility decision](../development/storage-foundation-plan.md#m38-keep-retries-on-the-original-destination).
+
+**Opt-in native publication (M39).** A signed application request may
+select a committed local generation for creation at the same bucket and
+key on one configured destination. Replacing an existing upstream object
+is unsupported. This extension requires a filesystem store, a trusted
+destination mapping and independently authorized access. Use a distinct
+signed POST selector. A malformed or mixed selector must fail before
+ordinary mutation dispatch. No implicit selection, presigned POST,
+workspace or administrative equivalent is part of this profile.
+
+Selection must durably reserve the current generation, contents, metadata,
+operation ID, original destination and verified absence condition before
+returning success. A later local-only edit cannot change the capture.
+Only explicit send may publish it. Recheck scope, destination, authorization,
+expiry and live-write consent. Every PUT requires `If-None-Match: *`.
+A bare 404 cannot establish an absent key. A failed condition cannot
+authorize replacement. Unrelated ordinary outbox work remains independent.
+
+Status and retained-copy reads must never dispatch. Cancellation prevents
+future sends; after dispatch, the previous effect may remain unknown.
+Report an observed match separately from a successful acknowledgement.
+Reuse of a retained operation ID for different input must conflict. Missing
+evidence cannot prove the operation had no effect. See the
+[limits and migration decision](../development/storage-foundation-plan.md#m39-publish-one-selected-offline-revision).
+
+**Revision status (M40).** A signed application POST with
+`stow-revision=status` names the bucket, key and local generation.
+The revision alone checks the working store. Supplying both the M39
+operation ID and destination digest also checks that publication. Refuse
+partial or contradictory identities. Authorize each inquiry before
+disclosing evidence. Never contact the origin, start recovery, change
+the journal or extend retention to answer it.
+
+- `confirmed` requires a current committed generation or a valid retained
+  receipt for the named operation and revision. Otherwise commit is `unknown`.
+- `working` and `retained` identify a verified source of the complete
+  revision. `unavailable` applies only to the sources requested. Report
+  `unknown` when verification exceeds the supported bound.
+- Only evidence for that publication can establish `acknowledged`, `matched`
+  or `not_attempted`. A lost upstream reply leaves delivery `unknown` until
+  resolved. A revision-only check always reports `unknown` for delivery.
+
+See the [status examples](../development/storage-foundation-plan.md#m40-check-one-revision-from-the-application).
+
+**Selective caching (M41).** Applications can request exact keys on a
+native filesystem run-through listener without listing the bucket.
+The host must keep the data and cache pair tied to the intended
+destination, enforce access and disable background fetching for this
+workflow. An application signature alone cannot attest to those settings.
+
+Verify each complete offline GET against a trusted record kept outside
+the cache. A local edit can take precedence. A miss, denial, malformed
+response or mismatch leaves the expected representation unverified.
+A match establishes readability at the time of that request. It gives
+no guarantee of future availability, upstream freshness, local commit
+or delivery. Cache reads can expire entries. See the
+[application test](../development/storage-foundation-plan.md#m41-verify-selected-objects-offline).
+<!-- repo-only:end -->
 ### 0.5 Conditional operations and checksums
 
 The SDK profile includes atomic `If-None-Match: *` and `If-Match` conditional PUTs, conditional GET/HEAD validators, Content-MD5, CRC32, CRC32C, CRC64NVME, SHA-1, and SHA-256. Unknown checksum algorithms return an error.
@@ -298,7 +375,10 @@ Bucket-specific CORS XML configuration APIs are **out of scope**; CORS is a fixe
 <!-- repo-only:start -->
 ## 2. SDK Flows to Test (Conformance Suite)
 
-Each flow below MUST pass against the local endpoint using the pinned AWS SDK v3 (`@aws-sdk/client-s3`) and AWS SDK for Go v2 runners, with `endpoint`, `forcePathStyle` / virtual-hosted toggles, and stow-issued local dev credentials. The shared corpus is the source of truth; the two runners must agree on the safe union of SDK-observable behavior.
+Each flow below MUST pass with the pinned AWS SDK v3 (`@aws-sdk/client-s3`),
+the local endpoint, the declared URL style and Stow-issued credentials.
+Require each case on both filesystem and memory stores for both the ordinary
+and plain binaries. The historical AWS SDK for Go v2 runner is retired.
 
 ### 2.1 PutObject — Basic Write/Read Round-Trip
 
@@ -674,8 +754,7 @@ Zero and negative overrides are rejected before serving. The native readiness
 capability `maxRequestBytes`, and workspace readiness field `max_request_bytes`,
 report the actual configured limit. TypeScript startup/session/workspace helpers
 accept `maxRequestBytes`; Python session/workspace helpers accept
-`max_request_bytes`. The Go workspace facade has `FacadeWithOptions` and
-`WorkspaceFacadeOptions.MaxRequestBytes` (zero means the Go option was omitted).
+`max_request_bytes`.
 
 The limit applies to bytes read from the HTTP request body, before SigV4 payload
 verification, checksum validation and object/multipart handling. HTTP transfer
@@ -691,8 +770,7 @@ Upstream endpoints must use HTTPS. HTTP is permitted by default only for literal
 loopback IP addresses (including IPv6 `::1`). DNS names such as `localhost` require
 an explicit opt-in even when they resolve to loopback. Operators can use
 `--allow-insecure-upstream`; TypeScript startup exposes `allowInsecureUpstream`.
-The internal Go upstream configuration exposes `AllowInsecureHTTP`. Opt-in permits
-HTTP transport for the selected endpoint; it does not grant upstream writes.
+Opt-in permits HTTP transport for the selected endpoint; it does not grant upstream writes.
 URLs containing user information or fragments, relative URLs, and other schemes
 are rejected before creating the credential-bearing upstream client.
 
@@ -706,8 +784,7 @@ apply independently.
 
 Native `serve` and `workspace serve` admit **16** concurrent HTTP requests by
 default. Set a positive `--max-concurrent-requests` to change this process-wide
-limit across all shards. The Go embedding API and workspace facade options
-expose `MaxConcurrentRequests` (zero selects 16). Admission precedes body
+limit across all shards. Admission precedes body
 buffering and authentication; excess requests fail
 with S3 `SlowDown`, HTTP 503, and `Retry-After: 1`. Native readiness reports
 `maxConcurrentRequests`; workspace facade readiness reports
@@ -718,11 +795,9 @@ connections and total process memory have separate constraints.
 For workspace runtime sessions, staged multipart part bytes share `MaxBytes`
 accounting with committed objects, including reconciliation on reopen. Upload
 initiation also has a separate **1,024 outstanding upload session** default,
-counting every upload even for the same or an existing target. Go runtime and
-workspace options expose `MaxMultipartUploads` (zero selects 1,024; negative is
-invalid). Successful abort/completion frees a slot; failed operations retain it.
+counting every upload even for the same or an existing target. Successful abort/completion frees a slot; failed operations retain it.
 Opening existing data above the cap returns a quota error and preserves all
-uploads. Go capabilities, native readiness (`maxMultipartUploads`), and workspace
+uploads. Native readiness (`maxMultipartUploads`) and workspace
 facade readiness (`max_multipart_uploads`) report the effective cap. The native
 server's unlimited byte/object storage profile remains unlimited unless explicit
 storage quotas are configured; its upload count still defaults to 1,024. Neither

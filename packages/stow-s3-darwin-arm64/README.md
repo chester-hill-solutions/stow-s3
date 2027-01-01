@@ -2,6 +2,9 @@
 
 Native `stow-s3` server binary for darwin arm64.
 
+The v0.5.1 binary is part of the stable release. The matching TypeScript package is
+[`@chester-hill-solutions/stow-s3@0.5.1`](https://www.npmjs.com/package/@chester-hill-solutions/stow-s3).
+
 This package is an optional dependency of [`@chester-hill-solutions/stow-s3`](https://www.npmjs.com/package/@chester-hill-solutions/stow-s3)
 and is installed automatically on matching platforms. It exists so that
 `Stow.start()` works from a plain `npm install` with no `PATH` setup and no

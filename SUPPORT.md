@@ -53,8 +53,8 @@ read it.
 
 ## Before you file anything: check the install surface
 
-Only the Go module is currently installable from a public registry. The npm
-packages exist but are not publicly readable, and `stow-s3` is not on PyPI. If
-you arrived through an `npm install` or `pip install` that failed, that is
-[issue #28](https://github.com/chester-hill-solutions/stow-s3/issues/28) and it
-is known.
+The [installation guide](docs/guides/getting-started.md) covers the public
+TypeScript package, native downloads and the Python source checkout.
+The Python client is not yet on PyPI. The Go SDK is retired. Existing Go
+applications can use the [frozen source](docs/development/post-rc6-zero-go.md#consumer-bridge)
+or connect to a native server through an S3 client.

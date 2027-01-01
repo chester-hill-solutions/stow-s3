@@ -52,8 +52,8 @@ not an existing no-rewrite contract. The diagnostic is absent from the final tes
 
 ## Small implementation change and contracts
 
-[file_outbox.go](../../internal/runthrough/file_outbox.go) preserves serialization
-and delegates replacement to [atomicfile.Write](../../internal/atomicfile/atomicfile.go)
+[file_outbox.go](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/runthrough/file_outbox.go) preserves serialization
+and delegates replacement to [atomicfile.Write](https://github.com/chester-hill-solutions/stow-s3/blob/fe9af03627fe56d262c64b3631e30fc400f6355b/internal/atomicfile/atomicfile.go)
 with mode `0600`. This removes the duplicated temporary-file/write/sync/rename/
 directory-sync implementation. The shared helper propagates every stage's error
 and preserves `errors.Is` causes. No public API, dependency, journal format,

@@ -106,6 +106,9 @@ export type {
   ResumeWorkspaceOptions,
   WorkspaceArchiveOptions,
   WorkspaceCheckpointOptions,
+  WorkspaceCheckpoint,
+  WorkspaceCheckpointPreview,
+  WorkspaceCheckpointRequest,
   WorkspaceJSON,
 } from "./workspace.js";
 
