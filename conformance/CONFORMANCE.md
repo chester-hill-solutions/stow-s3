@@ -111,12 +111,13 @@ followed by a retry after the competitor is conditionally removed, and
 fail-closed conditional cleanup with HEAD and complete prefix-LIST absence
 checks. The driver writes a credential-free receipt only after cleanup is
 verified; the workflow accepts it only for the matching profile, provider,
-commit, run, attempt and executed scope, and [the release receipt gate](../scripts/check-live-receipts.mjs)
-requires all three profiles for the release commit, `GITHUB_RUN_ID` and
-`GITHUB_RUN_ATTEMPT`. Rerun all provider jobs together after a failed
-attempt. Earlier receipts cannot qualify a later attempt. AWS S3
-remains unverified until separately run with configured credentials. No dry
-run, loopback check or synthetic test qualifies a live provider.
+commit, run, attempt and executed scope. The [release gate](../scripts/check-live-receipts.mjs)
+requires all three profiles except for [stable 0.5.0](../docs/development/blood-release-acceptance.md#stable-distribution-and-branch-checks).
+That version requires exactly two receipts: Cloudflare R2 and Railway
+S3. AWS S3 remains unverified. After a failed attempt, check for
+unresolved objects and obtain fresh consent before rerunning all required
+profiles together. Earlier receipts cannot qualify a later attempt. No
+dry run, loopback check or synthetic test qualifies a live provider.
 
 ## Historical Go transfer continuation
 

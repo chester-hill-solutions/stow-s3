@@ -762,12 +762,41 @@ SHA-256. A version string alone cannot identify the bytes under test.
    changed build tooling. A later documentation commit has a different SHA
    even when the program is identical.
 2. Keep the tag publication block and `publishPackages: false` while
-   preparing. A branch rehearsal skips live qualification. Before any
-   authorized publication change, resolve the required provider scope
-   and document any explicit exception. The [release receipt check](../../scripts/check-live-receipts.mjs)
-   requires AWS S3, Cloudflare R2 and custom S3 for the same commit,
-   workflow run and attempt. An earlier local receipt cannot fill a gap.
-   A provider rerun requires fresh disposable-write authorization.
+   preparing. A `release.yml` branch rehearsal supplies no live evidence.
+   The [receipt check](../../scripts/check-live-receipts.mjs) requires AWS S3,
+   Cloudflare R2 and custom S3, with one approved exception: stable `0.5.0`
+   omits AWS S3, which remains unverified. It requires exactly two verified
+   receipts, R2 and Railway, with `release_version=0.5.0`, full commit SHA,
+   run ID, attempt and `mirror-write-readback-conflict-retry-cleanup` scope.
+   Earlier local results and receipts from another attempt cannot qualify.
+
+   For the authorized branch qualification, use [Live conformance](../../.github/workflows/live.yml)
+   on `post-rc6/zero-go`. Restrict both environments to the approved branch.
+   Set environment secrets `STOW_LIVE_ENDPOINT`, `STOW_LIVE_ACCESS_KEY_ID`,
+   `STOW_LIVE_SECRET_ACCESS_KEY` and, if required, `STOW_LIVE_SESSION_TOKEN`.
+   Set variables `STOW_LIVE_BUCKET` to the approved bucket and
+   `STOW_LIVE_BUCKET_PREFIX` to `conformance/live`. Both use region `auto`.
+
+   | Environment | HTTPS origin | Addressing | Receipt `endpoint_class` |
+   |---|---|---|---|
+   | `cloudflare-r2` | `https://<32 lowercase hex account ID>.r2.cloudflarestorage.com` | path | `cloudflare-r2` |
+   | `custom` | `https://t3.storageapi.dev` | virtual-hosted | `railway` |
+
+   The driver checks the configured origin and addressing before writing.
+   The [Railway fixture record](../history/experiments/real-agent-pilot.md#6a-store-and-forward-through-railway-object-storage)
+   identifies this host. Confirm the bucket and credentials in Railway;
+   the hostname alone cannot establish project ownership.
+
+   Dispatch `live.yml` once with `provider=stable-0.5.0`, `require_configured=true`,
+   `native_readback=false` and `dry_run=false` only with disposable-write
+   consent for both providers. The default dry run contacts neither provider.
+   Require both jobs and the `evidence` job to pass. Keep the two
+   `live-receipt-*` artifacts and confirm the run's head SHA. The driver
+   verifies conditional cleanup and prefix absence before recording success.
+   On failure, inspect any unresolved keys before considering a rerun.
+   Remove temporary credentials and restore environment restrictions even
+   on failure. A rerun needs fresh consent. This workflow cannot publish;
+   a future tag gate requires its own same-run evidence.
 3. For npm, verify the five [publisher records](../../scripts/npm-publish-readiness.json)
    against the [trusted publisher settings](npm-publishing.md#future-oidc-requirements)
    before enabling publication. Run `node scripts/check-npm-publish-readiness.mjs`

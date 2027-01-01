@@ -7,7 +7,8 @@ Historical GitHub Packages receipts describe a separate registry.
 
 `scripts/release-policy.json` still selects `publishPackages: false`.
 The 0.4.4 and 0.3.7 updates used separately authorized interactive publications.
-Future automated publication, PyPI publication and trusted publishing remain disabled.
+The five GitHub Actions connections are pending their first successful
+publish. Automated publication and PyPI publication remain disabled.
 
 ## Published 0.4.4
 
@@ -87,6 +88,19 @@ npm refreshes its package-page README only with a new package version; see
 
 ## Future OIDC requirements
 
+On January 1, 2027, the release owner granted direct publishing to the
+workflow below for all five packages. npm showed **Pending validation**
+for each connection, with staging and direct publish allowed and dist-tag
+management off. Anonymous metadata still identified 0.4.4 as latest.
+
+First successful OIDC publish deadlines on **January 3, 2027 (UTC)**:
+Linux x64 18:36, Linux ARM64 and macOS x64 18:37, macOS ARM64 and core
+18:39. The [readiness file](../../scripts/npm-publish-readiness.json)
+uses the displayed deadlines minus 48 hours, rounded to the minute.
+Allow time for all four carriers to become available before publishing
+core. If a connection expires, recreate it and verify its new settings.
+Keep all release gates in place even if that means missing the window.
+
 The future workflow uses public npmjs, explicit public access and GitHub-hosted
 runners. Direct trusted publication needs Node 22.14.0+ and npm 11.5.1+.
 Its identity is owner `chester-hill-solutions`, repository `stow-s3`, workflow
@@ -96,7 +110,8 @@ See [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/) and
 [scoped public packages](https://docs.npmjs.com/creating-and-publishing-scoped-public-packages/).
 
 `npm-publish-readiness.json` is a reviewed local assertion, not an account query.
-Trusted-publisher and direct-publish permissions remain unconfirmed for every package.
+The recorded grants cover setup only. A successful OIDC publication
+still needs independent verification for each package.
 Organization ownership and account 2FA alone cannot satisfy them.
 Future activation requires confirmed public-package,
 trusted-publisher and direct-publish permission records for every package.

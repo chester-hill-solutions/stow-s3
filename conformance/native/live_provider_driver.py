@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -75,8 +76,25 @@ def normalize_run_id(raw: str) -> str:
     return normalized or str(time.time_ns())
 
 
-def normalize_profile(raw: str) -> str:
-    return raw.strip().lower()
+def release_fields(version: str, provider: str, endpoint: str, addressing: str, prefix: str) -> dict:
+    if not version:
+        return {}
+    if version != "0.5.0":
+        raise LiveProviderError("unsupported STOW_CONFORMANCE_RELEASE_VERSION")
+    if prefix not in ("conformance/live", "conformance/live/"):
+        raise LiveProviderError("release STOW_LIVE_BUCKET_PREFIX must be conformance/live")
+    if provider == "cloudflare-r2" and re.fullmatch(
+            r"https://[0-9a-f]{32}\.r2\.cloudflarestorage\.com/?", endpoint):
+        if addressing != "path":
+            raise LiveProviderError("Cloudflare R2 requires path addressing")
+        endpoint_class = "cloudflare-r2"
+    elif provider == "custom" and endpoint in ("https://t3.storageapi.dev", "https://t3.storageapi.dev/"):
+        if addressing != "virtual-hosted":
+            raise LiveProviderError("Railway requires virtual-hosted addressing")
+        endpoint_class = "railway"
+    else:
+        raise LiveProviderError("provider or endpoint is not approved for release qualification")
+    return {"release_version": version, "endpoint_class": endpoint_class}
 
 
 def parse_settings() -> dict:
@@ -87,24 +105,33 @@ def parse_settings() -> dict:
     if enabled("STOW_CONFORMANCE_DRY_RUN"):
         raise LiveProviderError("live provider qualification refuses dry-run mode")
 
-    provider = normalize_profile(os.environ.get("STOW_CONFORMANCE_PROVIDER", ""))
+    version = os.environ.get("STOW_CONFORMANCE_RELEASE_VERSION", "")
+
+    def profile_value(name: str, default: str = "") -> str:
+        raw = os.environ.get(name, default)
+        return raw if version else raw.strip().lower()
+
+    provider = profile_value("STOW_CONFORMANCE_PROVIDER")
     if provider not in {"aws-s3", "cloudflare-r2", "custom"}:
         raise LiveProviderError("STOW_CONFORMANCE_PROVIDER must be aws-s3, cloudflare-r2, or custom")
-    profile = normalize_profile(os.environ.get("STOW_LIVE_PROFILE", ""))
+    profile = profile_value("STOW_LIVE_PROFILE")
     if profile not in {"aws-s3", "cloudflare-r2", "custom"}:
         raise LiveProviderError("STOW_LIVE_PROFILE must be aws-s3, cloudflare-r2, or custom")
     if profile != provider:
         raise LiveProviderError("live profile and provider do not match")
-    receipt_profile = normalize_profile(os.environ.get("STOW_CONFORMANCE_PROFILE", profile))
+    receipt_profile = profile_value("STOW_CONFORMANCE_PROFILE", "" if version else profile)
     if receipt_profile != profile:
         raise LiveProviderError("receipt profile and provider do not match")
 
-    endpoint = os.environ.get("STOW_ENDPOINT", "").strip()
+    endpoint = os.environ.get("STOW_ENDPOINT", "")
+    addressing = os.environ.get("STOW_UPSTREAM_ADDRESSING", "path")
+    prefix_raw = os.environ.get("STOW_LIVE_BUCKET_PREFIX", "")
+    release = release_fields(version, provider, endpoint, addressing, prefix_raw)
+    endpoint = endpoint.strip()
     access_key = os.environ.get("STOW_ACCESS_KEY_ID", "").strip()
     secret_key = os.environ.get("STOW_SECRET_ACCESS_KEY", "").strip()
     session_token = os.environ.get("STOW_SESSION_TOKEN", "").strip()
     bucket = os.environ.get("STOW_LIVE_BUCKET", "").strip()
-    prefix_raw = os.environ.get("STOW_LIVE_BUCKET_PREFIX", "")
     missing = [name for name, value in (
         ("STOW_ENDPOINT", endpoint), ("STOW_ACCESS_KEY_ID", access_key),
         ("STOW_SECRET_ACCESS_KEY", secret_key), ("STOW_LIVE_BUCKET", bucket),
@@ -117,7 +144,7 @@ def parse_settings() -> dict:
     if classify_endpoint(endpoint) != provider:
         raise LiveProviderError("configured endpoint does not match the selected provider profile")
 
-    addressing = os.environ.get("STOW_UPSTREAM_ADDRESSING", "path").strip().lower()
+    addressing = addressing.strip().lower()
     if addressing in ("", "path"):
         addressing_style, blood_addressing = "path", "path"
     elif addressing in ("virtual-hosted", "virtualhosted", "vhost"):
@@ -133,6 +160,7 @@ def parse_settings() -> dict:
         raise LiveProviderError("STOW_BLOOD_APP must be an executable file")
 
     return {
+        "release": release,
         "provider": provider, "profile": profile, "receipt_profile": receipt_profile,
         "endpoint": endpoint, "access_key": access_key, "secret_key": secret_key,
         "session_token": session_token, "bucket": bucket,
@@ -266,7 +294,6 @@ def put_competitor(remote, bucket: str, key: str, body: bytes) -> str:
     response = remote.put_object(Bucket=bucket, Key=key, Body=body, ContentType="text/plain", IfNoneMatch="*")
     tag = response.get("ETag", "")
     require(isinstance(tag, str) and tag.strip(), "competitor PUT returned an empty ETag")
-    require(readback(remote, bucket, key, body, etag=tag) == tag, "competitor readback failed")
     return tag
 
 
@@ -325,6 +352,7 @@ def run_qualification(settings: dict) -> None:
             # remove the competitor and retry the same request from fresh state.
             competitor = put_competitor(remote, bucket, keys["conflict"], bodies["conflict"])
             created[keys["conflict"]] = competitor
+            readback(remote, bucket, keys["conflict"], bodies["conflict"], etag=competitor)
             conflict_root = base / "conflict"
             prepare_local_bucket(settings, conflict_root)
             with local_server(settings, conflict_root, mirror=True) as local:
@@ -341,8 +369,8 @@ def run_qualification(settings: dict) -> None:
                 require(get(local_store, keys["conflict"], bucket=bucket, status=404)[0] is None,
                         "conflicting create was committed locally")
 
-            cleanup_live(remote, bucket, keys["conflict"], competitor, prefix=prefix)
-            created.pop(keys["conflict"], None)
+            # A failed or ambiguous DELETE must not be issued a second time.
+            cleanup_live(remote, bucket, keys["conflict"], created.pop(keys["conflict"]), prefix=prefix)
             verify_empty_prefix(remote, bucket, root + "/conflict")
 
             retry_root = base / "retry"
@@ -359,35 +387,20 @@ def run_qualification(settings: dict) -> None:
                 readback(local, bucket, keys["conflict"], bodies["conflict"], etag=retry_tag)
         finally:
             cleanup_error: Exception | None = None
-            for key in sorted(keys.values()):
+            # A HEAD alone cannot prove we created an occupied key. Only
+            # delete acknowledged writes, then require the whole prefix empty.
+            for key, tag in created.items():
                 try:
-                    if key in created:
-                        cleanup_live(remote, bucket, key, created[key], prefix=prefix)
-                        created.pop(key, None)
-                    else:
-                        try:
-                            head = remote.head_object(Bucket=bucket, Key=key)
-                        except ClientError as error:
-                            if is_missing(error):
-                                continue
-                            raise CleanupError("cleanup preflight HEAD failed: " + safe_client_error(error)) from error
-                        cleanup_live(remote, bucket, key, head.get("ETag", ""), prefix=prefix)
+                    cleanup_live(remote, bucket, key, tag, prefix=prefix)
                 except Exception as error:
-                    cleanup_error = error
-                    break
-            if cleanup_error is None:
-                try:
-                    verify_empty_prefix(remote, bucket, prefix)
-                except Exception as error:
-                    cleanup_error = error
+                    cleanup_error = cleanup_error or error
             if cleanup_error is not None:
-                pending = sys.exc_info()[1]
-                if pending is not None:
-                    raise cleanup_error from pending
                 raise cleanup_error
+            verify_empty_prefix(remote, bucket, prefix)
 
     if receipt is not None:
         payload = {
+            **settings["release"],
             "profile": settings["receipt_profile"], "provider": provider, "status": "verified",
             "scope": SCOPE, "commit": os.environ.get("GITHUB_SHA", ""),
             "run": os.environ.get("GITHUB_RUN_ID", ""), "attempt": os.environ.get("GITHUB_RUN_ATTEMPT", ""),

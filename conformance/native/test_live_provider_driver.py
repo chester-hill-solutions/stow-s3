@@ -1,12 +1,17 @@
 """Fail-closed controls for the bounded live-provider qualification driver."""
 
+import json
 import os
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from botocore.exceptions import ClientError
+
+import live_provider_driver as driver
 from cleanup import CleanupError, cleanup_live, verify_empty_prefix
 from live_provider_driver import (
     LiveProviderError, classify_endpoint, normalize_prefix, normalize_run_id,
@@ -22,6 +27,11 @@ BASE = {
     "STOW_LIVE_BUCKET_PREFIX": "ci/live", "STOW_CONFORMANCE_RUN_ID": "run/1",
     "STOW_REGION": "auto", "STOW_UPSTREAM_ADDRESSING": "virtual-hosted",
 }
+RAILWAY = {"STOW_CONFORMANCE_RELEASE_VERSION": "0.5.0", "STOW_CONFORMANCE_PROFILE": "custom",
+           "STOW_ENDPOINT": "https://t3.storageapi.dev", "STOW_LIVE_BUCKET_PREFIX": "conformance/live"}
+R2 = dict(RAILWAY, STOW_CONFORMANCE_PROVIDER="cloudflare-r2", STOW_LIVE_PROFILE="cloudflare-r2",
+          STOW_CONFORMANCE_PROFILE="cloudflare-r2", STOW_UPSTREAM_ADDRESSING="path",
+          STOW_ENDPOINT="https://" + "abcd0123" * 4 + ".r2.cloudflarestorage.com")
 
 
 class LiveProviderDriverTests(unittest.TestCase):
@@ -66,6 +76,123 @@ class LiveProviderDriverTests(unittest.TestCase):
         self.assertEqual(redact("a live-secret-key b live-access-key", settings), "a <redacted> b <redacted>")
         self.assertEqual(normalize_run_id("run/1ok"), "run-1ok")
         self.assertTrue(normalize_run_id(""))
+
+    def test_general_mode_keeps_aws_and_normalization(self):
+        for version in ({}, {"STOW_CONFORMANCE_RELEASE_VERSION": ""}):
+            settings = self.settings(dict(version, STOW_LIVE_PROFILE=" AWS-S3 ", STOW_CONFORMANCE_PROVIDER="aws-s3",
+                                          STOW_ENDPOINT=" https://s3.amazonaws.com ", STOW_UPSTREAM_ADDRESSING=" VHOST "))
+            self.assertEqual(settings["release"], {})
+            self.assertEqual(settings["receipt_profile"], "aws-s3")
+            self.assertEqual(settings["addressing_style"], "virtual")
+
+    def test_release_requires_literal_version_profiles_and_addressing(self):
+        for name, values in {
+            "STOW_CONFORMANCE_RELEASE_VERSION": (" ", "0.5.0 ", "0.5.0\n", "v0.5.0", "0.5.1"),
+            "STOW_CONFORMANCE_PROVIDER": ("CUSTOM", "custom ", "cloudflare-r2"),
+            "STOW_LIVE_PROFILE": ("Custom", " custom", "aws-s3"),
+            "STOW_CONFORMANCE_PROFILE": ("", "CUSTOM", "custom\t", "cloudflare-r2"),
+            "STOW_UPSTREAM_ADDRESSING": ("", "path", "vhost", "virtualhosted", "virtual-hosted ", "Virtual-Hosted"),
+        }.items():
+            for value in values:
+                with self.subTest(name=name, value=value), self.assertRaises(LiveProviderError):
+                    self.settings({**RAILWAY, name: value})
+        for name in ("STOW_CONFORMANCE_PROVIDER", "STOW_LIVE_PROFILE", "STOW_CONFORMANCE_PROFILE",
+                     "STOW_UPSTREAM_ADDRESSING"):
+            with self.subTest(missing=name), self.assertRaises(LiveProviderError):
+                self.settings(RAILWAY, clear=(name,))
+        with self.assertRaises(LiveProviderError):
+            self.settings(dict(RAILWAY, STOW_CONFORMANCE_PROVIDER="aws-s3", STOW_LIVE_PROFILE="aws-s3",
+                               STOW_CONFORMANCE_PROFILE="aws-s3", STOW_ENDPOINT="https://s3.amazonaws.com"))
+        for value in ("", "virtual-hosted", "vhost", " path", "path\n", "PATH"):
+            with self.subTest(addressing=value), self.assertRaises(LiveProviderError):
+                self.settings(dict(R2, STOW_UPSTREAM_ADDRESSING=value))
+        self.assertEqual(self.settings(R2, clear=("STOW_UPSTREAM_ADDRESSING",))["addressing_style"], "path")
+
+    def test_release_prefix_is_exact_before_normalization(self):
+        for config in (R2, RAILWAY):
+            for prefix in ("conformance/live", "conformance/live/"):
+                settings = self.settings(dict(config, STOW_LIVE_BUCKET_PREFIX=prefix))
+                self.assertEqual(settings["prefix"], "conformance/live")
+            for prefix in ("", "ci/live", "conformance", "conformance/live/child", "conformance/lively",
+                           "conformance/live//", "conformance//live", "/conformance/live", "Conformance/live",
+                           " conformance/live", "conformance/live/ ", "conformance/live\n", "conformance/live/.."):
+                with self.subTest(config=config, prefix=prefix), self.assertRaises(LiveProviderError):
+                    self.settings(dict(config, STOW_LIVE_BUCKET_PREFIX=prefix))
+
+    def test_release_requires_canonical_origin_before_normalization(self):
+        for config, other in ((R2, RAILWAY), (RAILWAY, R2)):
+            origin = config["STOW_ENDPOINT"]
+            bad = [other["STOW_ENDPOINT"], "https://provider.invalid", origin.replace("https:", "http:"),
+                   origin.replace("://", "://user@"), origin.replace("://", "://\t"), " " + origin,
+                   origin.upper(), origin.replace("://", "://sub.")]
+            bad.extend(origin + tail for tail in (":443", "//", "/path", "?", "#", ".invalid", "\n", "\x7f",
+                                                 "\u00a0", " "))
+            if config is R2:
+                bad.append(origin.replace("abcd", "ABCD"))
+                bad.extend("https://" + account + ".r2.cloudflarestorage.com"
+                           for account in ("a" * 31, "a" * 33, "A" * 32, "g" * 32, "０" * 32))
+            for endpoint in bad:
+                with self.subTest(endpoint=endpoint), self.assertRaises(LiveProviderError):
+                    self.settings(dict(config, STOW_ENDPOINT=endpoint))
+
+    def test_occupied_key_is_never_taken_over_by_cleanup(self):
+        with patch.object(driver, "live_client") as client, patch.object(driver, "cleanup_live") as delete, \
+                patch.object(driver, "verify_empty_prefix", side_effect=CleanupError("occupied")):
+            remote = client.return_value.__enter__.return_value
+            remote.head_object.return_value = {"ETag": '"somebody-else"'}
+            with self.assertRaisesRegex(CleanupError, "occupied") as caught:
+                driver.run_qualification(self.settings(RAILWAY))
+            self.assertIn("refuse occupied", str(caught.exception.__context__))
+            delete.assert_not_called()
+            remote.delete_object.assert_not_called()
+
+    def test_verified_receipt_uses_validated_release_fields_only_after_cleanup(self):
+        for config, kind in (({}, None), (RAILWAY, "railway"), (R2, "cloudflare-r2")):
+            for suffix in ("", "/"):
+                with self.subTest(kind=kind, suffix=suffix), ExitStack() as stack:
+                    directory = stack.enter_context(tempfile.TemporaryDirectory())
+                    receipt = Path(directory) / "receipt.json"
+                    origin = (config or BASE)["STOW_ENDPOINT"]
+                    settings = self.settings(dict(config, STOW_ENDPOINT=origin + suffix,
+                                                  STOW_CONFORMANCE_RECEIPT=str(receipt)))
+                    changed = {"STOW_CONFORMANCE_RELEASE_VERSION": "ignored"}
+                    stack.enter_context(patch.dict(os.environ, changed, clear=True))
+                    for name in ("live_client", "prepare_local_bucket", "require_absent", "inspect_outbox",
+                                 "readback", "put_competitor", "store"):
+                        stack.enter_context(patch.object(driver, name))
+                    delete = stack.enter_context(patch.object(driver, "cleanup_live"))
+                    stack.enter_context(patch.object(driver, "get", return_value=(None, {})))
+                    server = stack.enter_context(patch.object(driver, "local_server"))
+                    local = server.return_value.__enter__.return_value
+                    success = {"ResponseMetadata": {"HTTPStatusCode": 200}, "ETag": '"tag"'}
+                    conflict = ClientError({"ResponseMetadata": {"HTTPStatusCode": 412},
+                                            "Error": {"Code": "PreconditionFailed"}}, "PutObject")
+                    local.put_object.side_effect = [success, conflict, success]
+                    verify = stack.enter_context(patch.object(driver, "verify_empty_prefix"))
+                    verify.side_effect = lambda *_: self.assertFalse(receipt.exists())
+                    driver.run_qualification(settings)
+                    self.assertEqual(verify.call_count, 2)
+                    expected = {"profile": settings["profile"], "provider": settings["provider"], "status": "verified",
+                                "scope": driver.SCOPE, "commit": "", "run": "", "attempt": ""}
+                    if kind:
+                        expected.update(release_version="0.5.0", endpoint_class=kind)
+                    self.assertEqual(json.loads(receipt.read_text()), expected)
+                    local.put_object.side_effect = [success, conflict, success]
+                    verify.side_effect = [None, CleanupError("prefix still occupied")]
+                    with self.assertRaises(CleanupError):
+                        driver.run_qualification(settings)
+                    self.assertFalse(receipt.exists())
+                    if kind == "railway" and not suffix:
+                        for outcomes in ([CleanupError("competitor"), None], [None, CleanupError("mirror"), None]):
+                            delete.reset_mock()
+                            delete.side_effect = outcomes
+                            verify.side_effect = None
+                            local.put_object.side_effect = [success, conflict, success]
+                            with self.assertRaises(CleanupError):
+                                driver.run_qualification(settings)
+                            self.assertEqual([c.args[2].split("/")[-1] for c in delete.call_args_list],
+                                             ["conflict", "mirror", "conflict"][:len(outcomes)])
+                            self.assertFalse(receipt.exists())
 
     def test_prefix_and_endpoint_classification_fail_closed(self):
         for prefix in ("", " /ci", "ci\\\\live", "ci/../live", "ci//live", "ci/./live", "ci/\x00live"):

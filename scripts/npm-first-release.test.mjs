@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { after, test } from "node:test";
 import { artifactReceipt, assertRun, executePlan, firstPlan, PUBLICATION_ORDER, runFirstPlan } from "./npm-first-release.mjs";
 import { anonymousInstallArgs, assertInteractive } from "./bootstrap-first-npm.mjs";
-import { PACKAGE_NAMES, readReadiness, readinessProblems } from "./npm-publication.mjs";
+import { PACKAGE_NAMES, readReadiness } from "./npm-publication.mjs";
 import { integrityOf, main as oidcMain, registryResult } from "./publish-if-absent.mjs";
 
 const dir = mkdtempSync(join(tmpdir(), "stow-first-test-"));
@@ -87,6 +87,7 @@ test("only exact-source successful push CI and nonpublishing rehearsal qualify",
 });
 
 test("preflight never publishes; first exception cannot enable OIDC or future live/PyPI gates", async () => {
+  const before = readReadiness();
   const publish = () => { throw Error("must not publish"); };
   await runFirstPlan(await firstPlan(dir, receipt, source, run, () => null), "--check", { publish, authorize: publish, verifyConsumers: publish });
   await assert.rejects(() => runFirstPlan([], "--dry-run", { publish, authorize: publish }), /explicit interactive/);
@@ -94,7 +95,7 @@ test("preflight never publishes; first exception cannot enable OIDC or future li
   assert.equal(await oidcMain(["node", "script", "--check", ...tarballs], { lookup: () => null, publish, log: quiet }), 0);
   await assert.rejects(() => oidcMain(["node", "script", ...tarballs], { publish }), /disabled by release policy/);
   assert.equal(JSON.parse(readFileSync(new URL("./release-policy.json", import.meta.url))).publishPackages, false);
-  assert.ok(readinessProblems(readReadiness()).length >= 15);
+  assert.deepEqual(readReadiness(), before);
   const workflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
   assert.match(workflow, /Require executed provider evidence[\s\S]*check-live-receipts\.mjs/);
   assert.match(workflow, /Publish to PyPI\n\s+if: startsWith\(github.ref, 'refs\/tags\/v'\) && needs.plan.outputs.publish_packages == 'true' && steps.pypi.outputs.status == 'enabled'/);

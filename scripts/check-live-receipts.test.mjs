@@ -1,35 +1,195 @@
 import {execFileSync} from 'node:child_process';
-import {readFileSync} from 'node:fs';
+import {mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {VERIFIED_SCOPE,verifyReceipts} from './check-live-receipts.mjs';
+import {VERIFIED_SCOPE, livePlan, verifyReceipts} from './check-live-receipts.mjs';
 const commit = 'a'.repeat(40);
-const receipts = () => ['aws-s3', 'cloudflare-r2', 'custom'].map(profile => ({
+const receipt = profile => ({
   profile, provider: profile, status: 'verified', scope: VERIFIED_SCOPE, commit, run: '410', attempt: '2',
-}));
-const verify = input => verifyReceipts(input, commit, '410', '2');
-
-test('three actual provider outcomes satisfy the release gate in the same attempt', () => {
-  verify(receipts().reverse());
 });
+const standard = () => ['aws-s3', 'cloudflare-r2', 'custom'].map(receipt);
+const release = () => [
+  {...receipt('cloudflare-r2'), release_version: '0.5.0', endpoint_class: 'cloudflare-r2'},
+  {...receipt('custom'), release_version: '0.5.0', endpoint_class: 'railway'},
+];
+const verify = (input, version) => verifyReceipts(input, commit, '410', '2', version);
 
-test('missing or duplicate profiles, dry runs and stale evidence cannot qualify a release', () => {
-  assert.throws(() => verify(receipts().slice(1)), /three provider receipts/);
-  for (const change of [
-    {status: 'unverified'}, {scope: 'none'}, {provider: 'custom'}, {profile: 'aws-s3'},
-    {commit: 'b'.repeat(40)}, {run: '409'}, {attempt: '1'}, {run: undefined}, {attempt: undefined},
-  ]) {
-    const input = receipts();
-    Object.assign(input[1], change);
-    assert.throws(() => verify(input), /missing verified cloudflare-r2/);
+test('only exact 0.5.0 accepts the two versioned R2 and Railway receipts', () => {
+  verify(release().reverse(), '0.5.0');
+  assert.throws(() => verify(standard(), '0.5.0'));
+  assert.throws(() => verify([...release(), receipt('aws-s3')], '0.5.0'));
+  assert.throws(() => verify(standard().slice(1), '0.5.0'));
+  for (const version of ['0.4.4', '0.5.0-rc.6', '0.5.0+build.1', '0.5.1', '1.0.0-beta.1']) {
+    verify(standard().reverse(), version);
+    assert.throws(() => verify(release(), version));
+    for (const field of ['release_version', 'endpoint_class']) {
+      for (const value of [release()[1][field], null, ...(field === 'release_version' ? [version] : [])]) {
+        const input = standard();
+        input[2][field] = value;
+        assert.throws(() => verify(input, version), `${version}: unexpected ${field}`);
+      }
+    }
   }
 });
 
-test('all receipts agreeing on a different run or missing context still fail', () => {
-  assert.throws(() => verifyReceipts(receipts(), commit, '411', '2'), /missing verified/);
-  for (const context of [[commit], [commit, '410'], [commit, 'local', '2'], [commit, '410', '0'], ['abc', '410', '2']]) {
-    assert.throws(() => verifyReceipts(receipts(), ...context), /full release commit/);
+test('the gate requires an explicit normalized release version', () => {
+  assert.throws(() => verifyReceipts(standard(), commit, '410', '2'));
+  for (const version of [null, 5, ['0.5.0'], '', 'v0.5.0', ' 0.5.0', '0.5.0\n', '0.5', '0.5.0.1',
+    '00.5.0', '0.05.0', '0.5.00', '0.5.0-', '0.5.0-rc..1', '0.5.0-rc.01', '0.5.0-rc_1']) {
+    for (const input of [standard(), release()]) {
+      assert.throws(() => verify(input, version), JSON.stringify(version));
+    }
   }
+});
+
+test('both 0.5.0 receipts bind the exact version and endpoint class to their profile', () => {
+  for (const index of [0, 1]) {
+    for (const field of ['release_version', 'endpoint_class']) {
+      const input = release();
+      delete input[index][field];
+      assert.throws(() => verify(input, '0.5.0'));
+    }
+    for (const change of [
+      {release_version: '0.5.1'}, {release_version: '0.5.0-rc.1'}, {release_version: 'v0.5.0'},
+      {release_version: ['0.5.0']}, {release_version: null}, {endpoint_class: 'custom'},
+      {endpoint_class: release()[1 - index].endpoint_class},
+    ]) {
+      const input = release();
+      Object.assign(input[index], change);
+      assert.throws(() => verify(input, '0.5.0'), `${index}: ${JSON.stringify(change)}`);
+    }
+  }
+});
+
+for (const [version, receipts] of [['0.5.0', release], ['0.5.1', standard]]) {
+  test(`${version}: every profile must be verified for this commit, run and attempt`, () => {
+    for (const [index, row] of receipts().entries()) {
+      assert.throws(() => verify(receipts().filter(r => r.profile !== row.profile), version));
+      const duplicate = receipts();
+      duplicate[index] = duplicate[(index + 1) % duplicate.length];
+      assert.throws(() => verify(duplicate, version));
+      for (const change of [
+        {status: 'unverified'}, {scope: 'none'}, {provider: 'railway'}, {profile: 'unknown'},
+        {dry_run: true}, {mock: true}, {exception: 'custom'}, {scope: `${VERIFIED_SCOPE} `},
+        {commit: 'b'.repeat(40)}, {run: '409'}, {attempt: '1'}, {run: undefined}, {attempt: undefined},
+      ]) {
+        const input = receipts();
+        Object.assign(input[index], change);
+        assert.throws(() => verify(input, version), `${row.profile}: ${JSON.stringify(change)}`);
+      }
+    }
+    assert.throws(() => verifyReceipts(receipts(), commit, '411', '2', version));
+    assert.throws(() => verifyReceipts(receipts(), commit, '410', '3', version));
+    for (const [sha, run, attempt] of [
+      [commit], [commit, '410'],
+      [commit, 'local', '2'], [commit, '410', '0'], ['abc', '410', '2'],
+    ]) {
+      const matching = receipts().map(row => ({...row, commit: sha, run, attempt}));
+      assert.throws(() => verifyReceipts(matching, sha, run, attempt, version));
+    }
+  });
+
+  test(`${version}: CLI requires the exact receipt filenames and workflow context`, t => {
+    const dir = mkdtempSync(join(tmpdir(), 'stow-receipts-'));
+    t.after(() => rmSync(dir, {recursive: true, force: true}));
+    const write = (name, row) => writeFileSync(join(dir, name), JSON.stringify(row));
+    const cli = (args, env = {}) => execFileSync(process.execPath,
+      ['scripts/check-live-receipts.mjs', dir, commit, ...args], {
+        env: {GITHUB_RUN_ID: '410', GITHUB_RUN_ATTEMPT: '2', ...env}, stdio: 'pipe',
+      });
+    for (const row of receipts()) write(`${row.profile}.json`, row);
+    cli([version]);
+    assert.throws(() => cli([]));
+    assert.throws(() => cli([`v${version}`]));
+    assert.throws(() => cli([version], {GITHUB_RUN_ID: '409'}));
+    assert.throws(() => cli([version], {GITHUB_RUN_ATTEMPT: undefined}));
+
+    const [r2, custom] = receipts().slice(-2);
+    write('custom.json', r2);
+    write('cloudflare-r2.json', custom);
+    assert.throws(() => cli([version]), 'swapped filenames');
+    write('custom.json', custom);
+    write('cloudflare-r2.json', r2);
+    write('extra.json', custom);
+    assert.throws(() => cli([version]), 'unexpected receipt');
+    rmSync(join(dir, 'extra.json'));
+    if (version === '0.5.0') {
+      write('aws-s3.json', receipt('aws-s3'));
+      assert.throws(() => cli([version]), 'unexpected AWS receipt');
+      rmSync(join(dir, 'aws-s3.json'));
+    }
+    renameSync(join(dir, 'custom.json'), join(dir, 'railway.json'));
+    assert.throws(() => cli([version]), 'renamed receipt');
+  });
+}
+
+test('the two-environment matrix is confined to the approved branch and stable release tag', () => {
+  const branch = 'refs/heads/post-rc6/zero-go';
+  const pair = ['cloudflare-r2', 'custom'];
+  const tag = 'refs/tags/v0.5.0';
+  const plan = (provider, event, ref, version = '0.5.0', required = 'true') =>
+    livePlan(provider, event, ref, version, required);
+  const selected = 'stable-0.5.0';
+  assert.deepEqual(plan(selected, 'workflow_dispatch', branch), pair);
+  assert.deepEqual(plan(selected, 'push', tag), pair);
+  for (const args of [
+    ['push', branch], ['schedule', branch], ['workflow_dispatch', 'refs/heads/main'],
+    ['workflow_dispatch', tag], ['push', `${tag}-rc.1`], ['workflow_dispatch', branch, '0.5.1'],
+    ['workflow_dispatch', branch, '0.5.0', 'false'], ['workflow_dispatch', branch, '0.5.0', ''],
+  ]) assert.throws(() => plan(selected, ...args));
+  for (const invalid of ['', 'STABLE-0.5.0', 'stable-0.5.0 ', 'stable-0.5.1', 'cloudflare-r2-custom']) {
+    assert.throws(() => plan(invalid, 'workflow_dispatch', branch));
+  }
+  assert.throws(() => plan('auto', 'push', tag));
+  assert.deepEqual(plan('aws-s3', 'workflow_dispatch', branch), ['aws-s3']);
+  assert.deepEqual(plan('auto', 'push', `${tag}-rc.1`, '0.5.0-rc.1'), ['aws-s3', ...pair]);
+  assert.deepEqual(plan('auto', 'schedule', 'refs/heads/main'), ['aws-s3', ...pair]);
+});
+
+test('live dispatch verifies both outputs together; release rehearsal cannot select live writes', () => {
+  const live = readFileSync('.github/workflows/live.yml', 'utf8');
+  const workflow = readFileSync('.github/workflows/release.yml', 'utf8');
+  assert.match(live, /workflow_dispatch:[^]+?options:[^]+?- aws-s3[^]+?- stable-0\.5\.0/);
+  assert.match(live, /REQUIRED: \${{ toJSON\(inputs.require_configured\) }}\s+run: node scripts\/check-live-receipts.mjs --matrix/);
+  assert.match(live, /provider: \${{ fromJSON\(needs.plan.outputs.profiles\) }}/);
+  assert.match(live, /STOW_CONFORMANCE_RELEASE_VERSION: \${{ inputs.provider == 'stable-0.5.0' && '0.5.0' \|\| '' }}/);
+  assert.match(live, /STOW_UPSTREAM_ADDRESSING: .*matrix.provider == 'custom' && 'virtual-hosted' \|\| 'path'/);
+  assert.match(live, /evidence:\s+needs: \[plan, upstream\]\s+if: inputs.provider == 'stable-0.5.0' && !inputs.dry_run/);
+  assert.match(live, /node scripts\/check-live-receipts.mjs dist\/live-receipts "\$GITHUB_SHA" 0\.5\.0/);
+  assert.match(live, /cancel-in-progress: false/);
+  assert.doesNotMatch(live, /contents: write|id-token: write|continue-on-error:/);
+  assert.match(workflow, /live_gate:[^]+?if: needs.plan.outputs.publish_packages == 'true'[^]+?dry_run: \${{ github.event_name != 'push' }}/);
+  assert.match(workflow, /provider: \${{ github.event_name == 'push' && needs.plan.outputs.version == '0.5.0' && 'stable-0.5.0' \|\| 'auto' }}/);
+  assert.match(workflow, /Block publication pending native qualification[^]+?exit 1[^]+?Require executed provider evidence/);
+  assert.match(workflow, /VERSION: \${{ needs.plan.outputs.version }}\s+run: \|\s+test "\$GITHUB_REF" = "refs\/tags\/v\$VERSION"\s+node scripts\/check-live-receipts.mjs dist\/live-receipts "\$GITHUB_SHA" "\$VERSION"/);
+});
+
+test('workflow keeps driver evidence only for an active, successful, matching execution', t => {
+  const live = readFileSync('.github/workflows/live.yml', 'utf8');
+  const writer = live.split("node - <<'JS'\n")[1].split('\n          JS')[0];
+  const cwd = mkdtempSync(join(tmpdir(), 'stow-live-'));
+  t.after(() => rmSync(cwd, {recursive: true, force: true}));
+  const [row] = release();
+  const file = join(cwd, 'receipts', 'cloudflare-r2.json');
+  const run = overrides => {
+    execFileSync(process.execPath, ['-e', writer], {cwd, env: {
+      GITHUB_SHA: commit, GITHUB_RUN_ID: '410', GITHUB_RUN_ATTEMPT: '2',
+      PROFILE: row.profile, PROVIDER: row.provider, ACTIVE: 'true',
+      TEST_OUTCOME: 'success', EXECUTED: VERIFIED_SCOPE, ...overrides,
+    }});
+    return JSON.parse(readFileSync(file, 'utf8'));
+  };
+  mkdirSync(join(cwd, 'receipts'));
+  assert.equal(run({}).status, 'unverified');
+  for (const change of [{ACTIVE: 'false'}, {TEST_OUTCOME: 'failure'}, {EXECUTED: ''},
+    {GITHUB_RUN_ATTEMPT: '1'}, {GITHUB_RUN_ID: '409'}, {GITHUB_SHA: 'b'.repeat(40)}]) {
+    writeFileSync(file, JSON.stringify(row));
+    assert.equal(run(change).status, 'unverified');
+  }
+  writeFileSync(file, JSON.stringify(row));
+  assert.deepEqual(run({}), row);
 });
 
 test('live profiles build the pinned native CLI before synthetic and live checks', () => {
@@ -69,7 +229,7 @@ test('scheduled and default manual profiles stay dry; explicit calls retain thei
   const decision = live.split('      - name: Determine provider access\n')[1].split('      - name: ')[0];
   assert.match(decision, /EVENT_NAME: \${{ github.event_name }}/);
   assert.match(decision, /DRY_INPUT: \${{ toJSON\(inputs.dry_run\) }}/);
-  assert.equal(live.match(/inputs\.dry_run/g).length, 1);
+  assert.equal(live.split('  evidence:')[0].match(/inputs\.dry_run/g).length, 1);
   assert.ok(live.indexOf('Determine provider access') < live.indexOf('Resolve live provider'));
   for (const [event, input, expected] of [
     ['schedule', '', true], ['schedule', 'false', true],

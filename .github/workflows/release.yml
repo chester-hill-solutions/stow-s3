@@ -28,6 +28,7 @@ jobs:
     name: Resolve release distribution
     runs-on: ubuntu-latest
     outputs:
+      version: ${{ steps.plan.outputs.version }}
       publish_packages: ${{ steps.plan.outputs.publish_packages }}
       notes_file: ${{ steps.plan.outputs.notes_file }}
     steps:
@@ -336,9 +337,9 @@ jobs:
     if: needs.plan.outputs.publish_packages == 'true' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
     uses: ./.github/workflows/live.yml
     with:
-      dry_run: ${{ !(startsWith(github.ref, 'refs/tags/v')) }}
-      provider: auto
-      require_configured: ${{ startsWith(github.ref, 'refs/tags/v') }}
+      dry_run: ${{ github.event_name != 'push' }}
+      provider: ${{ github.event_name == 'push' && needs.plan.outputs.version == '0.5.0' && 'stable-0.5.0' || 'auto' }}
+      require_configured: ${{ github.event_name == 'push' }}
     secrets: inherit
 
   release:
@@ -471,8 +472,12 @@ jobs:
       # verified receipt, so this check would fail for a reason that is not a
       # defect. It is exactly the evidence a real release has to supply.
       - name: Require executed provider evidence
-        if: startsWith(github.ref, 'refs/tags/v') && needs.plan.outputs.publish_packages == 'true'
-        run: node scripts/check-live-receipts.mjs dist/live-receipts "$GITHUB_SHA"
+        if: startsWith(github.ref, 'refs/tags/v') && (needs.plan.outputs.publish_packages == 'true' || github.ref == 'refs/tags/v0.5.0')
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          test "$GITHUB_REF" = "refs/tags/v$VERSION"
+          node scripts/check-live-receipts.mjs dist/live-receipts "$GITHUB_SHA" "$VERSION"
       # PyPI, by trusted publishing from this workflow's OIDC identity, so there
       # is no API token to store. Every matrix entry contributes one wheel and
       # the set must cover the four supported platforms, or a user on a missing

@@ -1,29 +1,87 @@
 #!/usr/bin/env node
-import {readFileSync} from 'node:fs';
+import {readFileSync, readdirSync} from 'node:fs';
 import {join} from 'node:path';
+import {pathToFileURL} from 'node:url';
+import {isDeepStrictEqual} from 'node:util';
 
 export const VERIFIED_SCOPE = 'mirror-write-readback-conflict-retry-cleanup';
-const profiles = ['aws-s3', 'cloudflare-r2', 'custom'];
+const all = ['aws-s3', 'cloudflare-r2', 'custom'];
+const stable = '0.5.0';
+const endpoints = {'cloudflare-r2': 'cloudflare-r2', custom: 'railway'};
 
-export function verifyReceipts(receipts, commit, run, attempt) {
+function profilesFor(version) {
+  // Use only normalized versions from the release plan. Never coerce a tag,
+  // prerelease or build identifier to the version covered by the exception.
+  const format = /^(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*)){2}(?:-([a-zA-Z0-9.-]+))?(?:\+([a-zA-Z0-9.-]+))?$/;
+  const match = typeof version === 'string' && format.exec(version);
+  if (!match || match[1]?.split('.').some(id => !id || /^0\d+$/.test(id)) ||
+      match[2]?.split('.').includes('')) {
+    throw new Error('expected an explicit normalized release version');
+  }
+  return version === stable ? Object.keys(endpoints) : all;
+}
+
+// Resolve the matrix before any provider environment or secret is requested.
+export function livePlan(provider, event, ref, packageVersion, required) {
+  if (event === 'push' && ref === `refs/tags/v${stable}` && provider !== `stable-${stable}`) {
+    throw new Error('missing stable provider selection');
+  }
+  if (provider === `stable-${stable}`) {
+    const manual = event === 'workflow_dispatch' && ref === 'refs/heads/post-rc6/zero-go';
+    const tag = event === 'push' && ref === `refs/tags/v${stable}`;
+    if ((!manual && !tag) || packageVersion !== stable || required !== 'true') {
+      throw new Error('stable-0.5.0 requires its approved ref, package version and required configuration');
+    }
+    return profilesFor(stable);
+  }
+  if (provider !== 'auto' && !all.includes(provider)) throw new Error('unknown live provider selection');
+  return provider === 'auto' ? all : [provider];
+}
+
+export function verifyReceipts(receipts, commit, run, attempt, version) {
   const positiveId = value => typeof value === 'string' && /^[1-9]\d*$/.test(value);
   if (typeof commit !== 'string' || !/^[a-f0-9]{40}$/.test(commit) || !positiveId(run) || !positiveId(attempt)) {
     throw new Error('expected the full release commit, workflow run ID and attempt');
   }
-  if (receipts.length !== profiles.length) throw new Error('three provider receipts are required');
+  const profiles = profilesFor(version);
+  if (!Array.isArray(receipts) || receipts.length !== profiles.length) {
+    throw new Error(`${profiles.length === 2 ? 'two' : 'three'} provider receipts are required`);
+  }
   for (const profile of profiles) {
     const receipt = receipts.find(row => row?.profile === profile);
-    if (receipt?.provider !== profile || receipt.status !== 'verified' || receipt.scope !== VERIFIED_SCOPE ||
-        receipt.commit !== commit || receipt.run !== run || receipt.attempt !== attempt) {
+    const expected = {profile, provider: profile, status: 'verified', scope: VERIFIED_SCOPE, commit, run, attempt};
+    if (version === stable) {
+      expected.release_version = version;
+      expected.endpoint_class = endpoints[profile];
+    }
+    if (!isDeepStrictEqual(receipt, expected)) {
       throw new Error(`missing verified ${profile} receipt for this commit and workflow attempt`);
     }
   }
 }
 
-if (process.argv[1]?.endsWith('check-live-receipts.mjs')) {
-  const [directory, commit] = process.argv.slice(2);
-  if (!directory || !commit) throw new Error('usage: check-live-receipts.mjs <directory> <commit>');
-  const receipts = profiles.map(name => JSON.parse(readFileSync(join(directory, `${name}.json`), 'utf8')));
-  verifyReceipts(receipts, commit, process.env.GITHUB_RUN_ID, process.env.GITHUB_RUN_ATTEMPT);
-  console.log('Verified AWS S3, Cloudflare R2, and custom S3 receipts for this commit and workflow attempt');
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const args = process.argv.slice(2);
+  const env = process.env;
+  if (args.length === 1 && args[0] === '--matrix') {
+    const manifest = JSON.parse(readFileSync('packages/stow-s3/package.json', 'utf8'));
+    const profiles = livePlan(env.PROVIDER, env.GITHUB_EVENT_NAME, env.GITHUB_REF, manifest.version, env.REQUIRED);
+    console.log(`profiles=${JSON.stringify(profiles)}`);
+  } else {
+    const [directory, commit, version] = args;
+    if (args.length !== 3 || !directory || !commit) throw new Error('usage: check-live-receipts.mjs <directory> <commit> <version>');
+    const profiles = profilesFor(version);
+    const files = readdirSync(directory, {withFileTypes: true});
+    if (files.length !== profiles.length || profiles.some(profile =>
+      !files.some(file => file.isFile() && file.name === `${profile}.json`))) {
+      throw new Error('unexpected provider receipt files');
+    }
+    const receipts = profiles.map(profile => {
+      const receipt = JSON.parse(readFileSync(join(directory, `${profile}.json`), 'utf8'));
+      if (receipt?.profile !== profile) throw new Error(`wrong receipt file for ${profile}`);
+      return receipt;
+    });
+    verifyReceipts(receipts, commit, env.GITHUB_RUN_ID, env.GITHUB_RUN_ATTEMPT, version);
+    console.log(`Verified ${profiles.join(', ')} for ${version} at ${commit}, run ${env.GITHUB_RUN_ID} attempt ${env.GITHUB_RUN_ATTEMPT}`);
+  }
 }
