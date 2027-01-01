@@ -6,12 +6,12 @@ The [planning index](planning-index.md) records document dispositions, not anoth
 Older plans retain design rationale, anchors and dated receipts; their checklists,
 assignments and “next” instructions no longer schedule work.
 
-**Stable promotion is on hold.** The [offline cache change](#m66-keep-selected-keys-offline)
-passed [rehearsal 53176899884](https://github.com/chester-hill-solutions/stow-s3/actions/runs/53176899884)
-at `790704b4`. [M67](#m67-qualify-r2-and-railway-for-050) records the
-0.5.0 provider decision. Rehearse and qualify the final release revision.
-The latest public prerelease is 0.5.0-rc.7 at `df53ef24` (GitHub downloads only, scoped
-provider exception). npm, PyPI and the main branch remain on hold.
+**Stable promotion is on hold.** The `v0.5.0` tag points to `4fd1bab4`.
+[Run 53190424407](https://github.com/chester-hill-solutions/stow-s3/actions/runs/53190424407)
+stopped before live operations and publication. GitHub Releases and npm
+still serve stable 0.4.4. [M67](#m67-qualify-r2-and-railway-for-050)
+records the failure and the recovery requirements. Website and `main`
+promotion await release verification. PyPI remains excluded.
 Blood stays at 0.0.26. M58 is parked. W21 remains open.
 
 Follow the [post-RC6 actions](#post-rc6-actions) on `post-rc6/zero-go`.
@@ -380,7 +380,7 @@ only backlog; the milestones below decompose those IDs without a second queue.
 | W17 | Run an early Workers shared-core/execution/persistence spike with synthetic data. Select a minimal adapter topology and supported operations; reject unsupported native assumptions before building a deployment promise. | W01; existing WASM/browser mechanisms | S4-4 |
 | W18 | Qualify protected native, Railway and Workers profiles separately. Prove warm denial, outage/freshness, key/policy expiry/rotation, restart/redeploy, persistence and resource bounds. Initial edge profile is read-only; write propagation needs separate qualified behavior. | W04, W07, W16; W17 for Workers; W08/W11 only if advertised | S4-4 |
 | W19 | [M63](#m63-exercise-portable-requests-from-both-clients) verified local TypeScript and Python checkpoint requests on two hosts. [M56](#m56-use-offline-collections-in-pantry) verified receipt recovery and offline shopping in Pantry. **Partial; published-binary direct Luna profile qualified, 2026-11-14.** [Receipt and method](../history/implementation/2026-11-14-interrupted-cross-host.md) prove a model-written progress save, an actual midturn interruption with post-interrupt status, confirmed owner/bridge shutdown, explicit save-receipt recovery, checkpoint export and sender deletion, then fresh-context continuation on a separate native Linux cloud host. Both macOS ARM64 and Linux amd64 use verified public v0.4.1 binaries; no local QEMU substitute. This direct `gpt-6-luna`/medium official-SDK profile does not qualify Aboiteau, other callers, OS isolation or protected tenancy. Earlier OpenCode/Free Router outcomes remain unchanged. | Existing baseline; explicit model/host profile | S3-1–S3-3, S4-1 |
-| W20 | **Stable: v0.4.4. Blood: [RC6 on hold](#m64-rehearse-installation-and-recovery); [0.5.0-rc.7 downloads-only prerelease published under scoped provider exception](#candidate-0500-rc7-successor-qualification); [0.5.0 stable candidate prepared and rehearsed, not tagged/released](#stable-050-candidate-qualification); stable promotion remains on hold.** [M44](#m44-carry-the-http-507-correction-locally) passed on two hosts as a separate local build. [M45](#m45-qualify-blood-0028-separately) deferred 0.0.28. [M46](#m46-measure-mcp-preview-body-opens-independently-of-descriptor-numbers) resolved the preview test failure. [M47](#m47-qualify-tls-client-and-server-migration) verified loopback compatibility only and retained 0.0.26. The [release notes](../releases/v0.4.4.md) document the adapter fixes. The [release record](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4) provides four native archives and checksums. npm serves **0.4.4** with [anonymous verification](npm-publishing.md#published-044) of all five packages. Python is source-only. Automated npm and PyPI publication remain disabled. R2 and Railway custom live-provider evidence is local at `011a9d48`; AWS S3 remains unverified under the [0.5.0 exception](#m67-qualify-r2-and-railway-for-050). Preserve legacy-format diagnostics, reproducible artifacts and scoped provider exceptions. | Applicable feature evidence, W16, required Linux/provider checks | S2-1–S2-5 |
+| W20 | **Stable: v0.4.4. Blood: [RC6 on hold](#m64-rehearse-installation-and-recovery); [0.5.0-rc.7 downloads-only prerelease published under scoped provider exception](#candidate-0500-rc7-successor-qualification); [0.5.0 tagged, provider setup failed before publication](#m67-qualify-r2-and-railway-for-050); stable promotion remains on hold.** [M44](#m44-carry-the-http-507-correction-locally) passed on two hosts as a separate local build. [M45](#m45-qualify-blood-0028-separately) deferred 0.0.28. [M46](#m46-measure-mcp-preview-body-opens-independently-of-descriptor-numbers) resolved the preview test failure. [M47](#m47-qualify-tls-client-and-server-migration) verified loopback compatibility only and retained 0.0.26. The [release notes](../releases/v0.4.4.md) document the adapter fixes. The [release record](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4) provides four native archives and checksums. npm serves **0.4.4** with [anonymous verification](npm-publishing.md#published-044) of all five packages. Python is source-only. npm publication is gated on the approved tag and verified providers. PyPI remains disabled. R2 and Railway custom live-provider evidence is local at `011a9d48`; AWS S3 remains unverified under the [0.5.0 exception](#m67-qualify-r2-and-railway-for-050). Preserve legacy-format diagnostics, reproducible artifacts and scoped provider exceptions. | Applicable feature evidence, W16, required Linux/provider checks | S2-1–S2-5 |
 | W21 | **Application consumer pilot remaining; direct caller acceptance qualified.** The [interrupted direct Luna host](../history/implementation/2026-11-14-interrupted-cross-host.md) closes the bounded alternate caller profile, not Aboiteau application adoption. Aboiteau pins published 0.4.4. The [handoff trial](#aboiteau-handoff-trial) found a consumer validator change needed before the stable Blood upgrade. Preserve failed QEMU runs. cococlips/pg_backup remain source-fit S3 transfer candidates after demonstrated access/ownership. No new Stow runner/client SDK. | W06; supported artifact/profile | S4-1 |
 | W22 | Run independent repeat-use study and decide deepen/narrow/rework. Two teams each complete at least three genuine save/reopen/review events over two weeks and retain use; measure setup/recovery effort, correctness and costs against actual alternatives. Research/outreach requires its own actual evidence/authorization. | Usable supported workflow; W19/W21 evidence | S4-2, S4-3 |
 | W23 | **Released v0.4.0 native profile.** Opt-in live workspace overview, bounded complete direct-child observations, regular-file resources, shared read leases and exclusive registered-removal guard. [Contract](../contracts/workspace-resources-contract.md) and [dated qualification](../reviews/2026-11-11-workspace-resources.md). Maintain platform regressions; host/second-host/protected claims remain separate. | Existing workspace/MCP baseline; W04 for protected claims | Workspace access extension, 2026-11-11 |
@@ -2181,7 +2181,25 @@ restored the two environments.
 a successful final rehearsal, one fresh tag-only R2 and Railway qualification,
 four GitHub archives and five public npm packages. Use the tagged Linux amd64
 archive for both providers and verify the executable digest on both receipts.
-Stop on any failed gate. No PyPI, website, main or Aboiteau changes.
+Stop on any failed gate. The owner subsequently authorized the website
+and reviewed `main` transition. PyPI and Aboiteau remain on hold.
+
+**Tag attempt 1, January 1, 2027.** [Rehearsal 53187327991](https://github.com/chester-hill-solutions/stow-s3/actions/runs/53187327991)
+passed at `4fd1bab4`. The [tag run](https://github.com/chester-hill-solutions/stow-s3/actions/runs/53190424407)
+passed all four builds and packed consumers. All four executables and the
+core npm tarball matched rehearsal. Both provider jobs received the bucket
+variables but lacked the endpoint and access credentials. They failed at
+`Resolve live provider`. Neither ran live conformance. GitHub skipped
+the evidence and publishing jobs. All five exact npm versions returned 404.
+Both test prefixes were empty, the two Railway pilot objects were unchanged,
+and the operator removed temporary credentials and restored both environments.
+
+The release caller omitted the [named secret mappings required by GitHub](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows).
+Forward only the four declared names. Keep values scoped to their provider
+environments. A dry rehearsal cannot verify delivery of real credentials.
+The existing tag still uses the original workflow. Changing the tag or
+starting another live run requires fresh authorization. Keep all publication
+gates, including the first-attempt and same-run executable requirements.
 
 The [five npm grants](npm-publishing.md#future-oidc-requirements) await
 their first successful OIDC publishes. The earliest window closes January 3

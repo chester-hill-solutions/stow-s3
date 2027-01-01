@@ -343,6 +343,13 @@ jobs:
     # Downloads-only releases make no live-provider claim and skip this job.
     if: needs.plan.outputs.publish_packages == 'true' && ((github.ref == 'refs/tags/v0.5.0' && github.event_name == 'push' && github.run_attempt == '1') || github.event_name == 'workflow_dispatch')
     uses: ./.github/workflows/live.yml
+    # The caller must name even environment-only secrets. The provider job
+    # selects the environment; never inherit unrelated repository secrets.
+    secrets:
+      STOW_LIVE_ENDPOINT: ${{ secrets.STOW_LIVE_ENDPOINT }}
+      STOW_LIVE_ACCESS_KEY_ID: ${{ secrets.STOW_LIVE_ACCESS_KEY_ID }}
+      STOW_LIVE_SECRET_ACCESS_KEY: ${{ secrets.STOW_LIVE_SECRET_ACCESS_KEY }}
+      STOW_LIVE_SESSION_TOKEN: ${{ secrets.STOW_LIVE_SESSION_TOKEN }}
     with:
       dry_run: ${{ github.event_name != 'push' }}
       provider: ${{ needs.plan.outputs.version == '0.5.0' && 'stable-0.5.0' || 'auto' }}

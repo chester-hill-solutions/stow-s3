@@ -212,6 +212,22 @@ test('live dispatch verifies both outputs together; release rehearsal cannot sel
   assert.match(workflow, /VERSION: \${{ needs.plan.outputs.version }}\s+run: \|\s+test "\$GITHUB_REF" = "refs\/tags\/v\$VERSION"\s+node scripts\/check-live-receipts.mjs dist\/live-receipts "\$GITHUB_SHA" "\$VERSION"/);
 });
 
+test('the release caller forwards only the four provider secrets to the environment job', () => {
+  const live = readFileSync('.github/workflows/live.yml', 'utf8');
+  const release = readFileSync('.github/workflows/release.yml', 'utf8');
+  const gate = release.split('\n  live_gate:\n')[1].split('\n  release:\n')[0];
+  const names = ['STOW_LIVE_ENDPOINT', 'STOW_LIVE_ACCESS_KEY_ID', 'STOW_LIVE_SECRET_ACCESS_KEY', 'STOW_LIVE_SESSION_TOKEN'];
+  const call = live.split('  workflow_dispatch:')[0];
+  assert.deepEqual([...call.matchAll(/^      (STOW_LIVE_\w+):$/gm)].map(m => m[1]), names);
+  const upstream = live.split('\n  upstream:\n')[1].split('\n  evidence:\n')[0];
+  assert.match(upstream, /^    environment: \${{ matrix\.provider }}$/m);
+  assert.match(gate, /^    uses: \.\/\.github\/workflows\/live\.yml$/m);
+  const forwarded = gate.match(/^    secrets:\n((?:      .+\n)+)/m)?.[1];
+  assert.equal(forwarded, names.map(name => `      ${name}: \${{ secrets.${name} }}\n`).join(''));
+  assert.doesNotMatch(release, /secrets:\s*inherit/);
+  assert.doesNotMatch(release.replace(gate, ''), /secrets\.STOW_LIVE_/);
+});
+
 test('workflow keeps driver evidence only for an active, successful, matching execution', t => {
   const live = readFileSync('.github/workflows/live.yml', 'utf8');
   const writer = live.split("node - <<'JS'\n")[1].split('\n          JS')[0];
