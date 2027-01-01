@@ -79,20 +79,56 @@ test("a mocked publish confirms the exact receipt and a rerun does no write", as
   assert.equal(await main(["node", "script", ...tarballs], options), 0); assert.equal(writes, 5);
 });
 
-test("registry propagation delays repeat only the read after an acknowledged upload", async () => {
-  let reads = 0, writes = 0;
-  const waits = [];
+function propagation(read, upload = () => {}) {
+  let elapsed = 0, writes = 0;
+  const checks = [];
   const options = {
-    authorize: () => {}, log: () => {}, publish: () => { writes++; },
-    lookup: (...args) => ++reads < 4 ? null : receipt(...args),
-    wait: ms => waits.push(ms),
+    authorize: () => {}, log: () => {},
+    now: () => elapsed,
+    wait: ms => { elapsed += ms; },
+    publish: step => { writes++; upload(step); },
+    lookup: (...args) => {
+      if (!writes) return null; // Initial preflight.
+      checks.push(elapsed);
+      return read(elapsed, ...args);
+    },
   };
-  await main(["node", "script", tarballs[0]], options);
-  assert.equal(writes, 1);
-  assert.deepEqual(waits, [1000, 2000]);
-  await assert.rejects(() => main(["node", "script", tarballs[0]], { ...options, lookup: () => null }), /integrity not confirmed/);
-  assert.equal(writes, 2);
-  assert.equal(waits.length, 9);
+  return {
+    run: (...files) => main(["node", "script", ...files], options),
+    checks, writes: () => writes,
+  };
+}
+
+test("158s npm propagation repeats only exact-version reads after one acknowledged upload", async () => {
+  const trial = propagation((ms, ...args) => ms < 158_000 ? null : receipt(...args));
+  assert.equal(await trial.run(tarballs[1]), 0);
+  assert.equal(trial.writes(), 1);
+  assert.deepEqual(trial.checks, [0, 1000, 3000, 7000, 15000, 31000, 61000, 91000, 121000, 151000, 181000]);
+});
+
+test("a persistent 404 exhausts the 15 minute window and stops before the next package", async () => {
+  const trial = propagation(() => null);
+  await assert.rejects(() => trial.run(...tarballs), /integrity not confirmed/);
+  assert.equal(trial.writes(), 1);
+  assert.equal(trial.checks.length, 35);
+  assert.equal(trial.checks.at(-1), 900_000);
+});
+
+test("conflicts, read errors and ambiguous upload failures never retry the write", async () => {
+  for (const [failure, message] of [
+    [() => receipt(null, null, tarballs[1]), /integrity not confirmed/],
+    [() => registryResult({ status: 503 }), /HTTP 503/],
+    [() => { throw Error("ETIMEDOUT"); }, /ETIMEDOUT/],
+  ]) {
+    const trial = propagation(ms => ms === 0 ? null : failure());
+    await assert.rejects(() => trial.run(...tarballs), message);
+    assert.equal(trial.writes(), 1);
+    assert.deepEqual(trial.checks, [0, 1000]);
+  }
+  const trial = propagation(assert.fail, () => { throw Error("upload unconfirmed"); });
+  await assert.rejects(() => trial.run(...tarballs), /upload unconfirmed/);
+  assert.equal(trial.writes(), 1);
+  assert.deepEqual(trial.checks, []);
 });
 
 test("npm writes use a private verified copy and empty auth configuration", async () => {
@@ -100,6 +136,7 @@ test("npm writes use a private verified copy and empty auth configuration", asyn
   let calls = 0;
   publishTarball(step, (command, args, options) => {
     calls++; assert.equal(command, "npm"); assert.equal(args[0], "publish");
+    assert.ok(args.includes("--fetch-retries=0"), "npm must not retry a publication PUT");
     assert.ok(args.includes("--access=public")); assert.ok(args.includes(`--registry=${REGISTRY}`));
     assert.notEqual(args.at(-1), step.tarball); assert.equal(integrityOf(args.at(-1)), step.integrity);
     for (const prefix of ["--userconfig=", "--globalconfig="]) assert.equal(readFileSync(args.find(a => a.startsWith(prefix)).slice(prefix.length), "utf8"), "");

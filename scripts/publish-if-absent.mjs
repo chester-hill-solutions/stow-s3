@@ -69,7 +69,7 @@ export function publishTarball(step, run = execFileSync, env = process.env) {
   return withVerifiedArtifact(step, (artifact, directory) => {
     const userconfig = join(directory, "user.npmrc"), globalconfig = join(directory, "global.npmrc");
     writeFileSync(userconfig, ""); writeFileSync(globalconfig, "");
-    run("npm", ["publish", "--ignore-scripts", "--access=public", `--registry=${REGISTRY}`, `--userconfig=${userconfig}`, `--globalconfig=${globalconfig}`, artifact], {
+    run("npm", ["publish", "--fetch-retries=0", "--ignore-scripts", "--access=public", `--registry=${REGISTRY}`, `--userconfig=${userconfig}`, `--globalconfig=${globalconfig}`, artifact], {
       cwd: directory, env: publishEnvironment(env), stdio: "inherit",
     });
   });
@@ -84,7 +84,7 @@ async function authorizePublication(tarballs) {
   const { checked } = await checkInstallable(PACKAGE_NAMES, fetchUnauthenticated);
   if (shouldBlock(checked)) throw new Error("all five public packages must exist before trusted publication");
 }
-export async function main(argv, { lookup = isPublished, publish = publishTarball, authorize = authorizePublication, log = console.log, wait = delay } = {}) {
+export async function main(argv, { lookup = isPublished, publish = publishTarball, authorize = authorizePublication, log = console.log, wait = delay, now = () => performance.now() } = {}) {
   const args = argv.slice(2), simulate = ["--check", "--dry-run"].includes(args[0]);
   const tarballs = simulate ? args.slice(1) : args;
   if (tarballs.length === 0 || tarballs.some(path => path.startsWith("--"))) return 64;
@@ -96,10 +96,13 @@ export async function main(argv, { lookup = isPublished, publish = publishTarbal
     await publish(step);
     // npm can acknowledge a write before the exact version is publicly readable.
     // Retry only propagation 404s. Never repeat the upload or accept conflicting bytes.
+    const deadline = now() + 15 * 60_000;
     let visible = await lookup(step.name, step.version, step.tarball);
-    for (const ms of [1000, 2000, 4000, 8000, 16000, 30000, 30000]) {
-      if (visible !== null) break;
-      await wait(ms);
+    for (let ms = 1000; visible === null; ms = Math.min(ms * 2, 30_000)) {
+      const remaining = deadline - now();
+      if (remaining <= 0) break;
+      await wait(Math.min(ms, remaining));
+      if (now() > deadline) break;
       visible = await lookup(step.name, step.version, step.tarball);
     }
     if (visible?.integrity !== step.integrity) throw new Error(`published integrity not confirmed for ${step.name}@${step.version}`);

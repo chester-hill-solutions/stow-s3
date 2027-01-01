@@ -1,628 +1,80 @@
 name: Release
-
 on:
-  push:
-    tags:
-      - "v0.5.1"
-  # Rehearse on a branch with an explicit version. Publication requires a tag;
-  # registry publication also requires the distribution plan to opt in.
   workflow_dispatch:
     inputs:
       version:
-        description: "Version to rehearse, e.g. 0.5.1. Must match packages/stow-s3/package.json."
+        description: "Approved release, original run and reviewed recovery revision"
         required: true
         type: string
 
-permissions:
-  contents: read
-
-env:
-  # A partial rerun cannot qualify an earlier attempt's native build.
-  NATIVE_PREFIX: attempt-${{ github.run_attempt }}-stow-
-  # github.ref_name is the tag on a release, so stripping the leading v gives the
-  # version that every artifact has to agree on. A rehearsal runs on a branch,
-  # where the ref name is not a version at all, hence the input above.
-  RELEASE_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+permissions: {}
+concurrency: finish-stow-051-53198846595
 
 jobs:
-  plan:
-    name: Resolve release distribution
+  finish:
+    name: Complete 0.5.1 publication
+    if: >-
+      github.repository == 'chester-hill-solutions/stow-s3' &&
+      github.ref == 'refs/heads/post-rc6/zero-go' && github.actor == 'wra-sol' &&
+      github.run_attempt == '1' && inputs.version == format('0.5.1:53198846595:{0}', github.sha)
     runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.plan.outputs.version }}
-      publish_packages: ${{ steps.plan.outputs.publish_packages }}
-      notes_file: ${{ steps.plan.outputs.notes_file }}
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Limit release to the approved tag or branch rehearsal
-        run: |
-          case "$GITHUB_EVENT_NAME:$GITHUB_REF:$GITHUB_RUN_ATTEMPT" in
-            push:refs/tags/v0.5.1:1|workflow_dispatch:refs/heads/post-rc6/zero-go:*) ;;
-            *) echo "::error::Unapproved release ref, event or attempt"; exit 1 ;;
-          esac
-      - name: Check release versions
-        run: node scripts/check-version.mjs
-      - name: Resolve release plan
-        id: plan
-        run: node scripts/release-plan.mjs >> "$GITHUB_OUTPUT"
-
-  test:
-    name: Verify release
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-      - name: Set up Blood
-        uses: ./.github/actions/setup-blood
-      - name: Set up Node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-          cache: npm
-          cache-dependency-path: packages/stow-s3/package-lock.json
-      - name: Verify generated output
-        run: make check-generated
-      - &parity-python
-        name: Set up Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-      - &parity-uv
-        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
-        with:
-          version: "0.13.4"
-          enable-cache: false
-      - name: Verify tests
-        run: make test-all
-      - name: Verify build and standards
-        run: |
-          make build
-          make standards
-      - name: Pack verified npm package
-        working-directory: packages/stow-s3
-        run: |
-          mkdir -p "$RUNNER_TEMP/npm-package"
-          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/npm-package"
-      - name: Upload verified npm package
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: npm-package
-          path: ${{ runner.temp }}/npm-package/*.tgz
-          if-no-files-found: error
-
-  build:
-    name: Build (${{ matrix.os }}/${{ matrix.arch }})
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: linux
-            arch: amd64
-            runner: ubuntu-24.04
-            platform_tag: manylinux_2_34_x86_64
-          - os: linux
-            arch: arm64
-            runner: ubuntu-24.04-arm
-            platform_tag: manylinux_2_34_aarch64
-          - os: darwin
-            arch: amd64
-            runner: macos-15
-            platform_tag: macosx_15_0_x86_64
-            blood_target: x86_64-apple-darwin
-          - os: darwin
-            arch: arm64
-            runner: macos-15
-            platform_tag: macosx_15_0_arm64
-    steps:
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Blood
-        uses: ./.github/actions/setup-blood
-
-      - name: Build
-        env:
-          BLOOD_TARGET: ${{ matrix.blood_target }}
-          # Avoid requiring x86-64-v3 or Armv8.2 dot-product support on Linux.
-          BLOOD_CPU: ${{ matrix.os == 'linux' && 'generic' || '' }}
-          # DT_RELR would raise the loader requirement from glibc 2.34 to 2.36.
-          BLOOD_NO_RELR: ${{ matrix.os == 'linux' && '1' || '' }}
-        run: |
-          make build
-          cp bin/stow-s3 stow-s3
-
-      - name: Package
-        run: tar -czf stow-${{ matrix.os }}-${{ matrix.arch }}.tar.gz stow-s3 LICENSE README.md
-
-      # The wheel force-includes the binary, so a wheel is only correct for the
-      # one platform it was built against. Building it here, in the matrix entry
-      # that already holds the right binary, is what keeps a published wheel and
-      # its binary from coming from different builds. The wheel is tagged for
-      # that platform rather than left as py3-none-any, because a pure-python tag
-      # would let pip install a Linux binary on macOS and fail at run time.
-
-      - name: Build wheel
-        run: |
-          set -euo pipefail
-          mkdir -p bin
-          install -m 0755 stow-s3 "bin/stow-s3"
-          python -m pip install --quiet --upgrade "hatchling>=1.21" build
-          python scripts/build-python-wheel.py \
-            --target "${{ matrix.os }}-${{ matrix.arch }}" \
-            --out "$RUNNER_TEMP/wheel"
-
-      # The tag and the bundled binary's executable bit are the two things that
-      # make a wheel correct, and neither is checked by the build backend. A
-      # py3-none-any wheel carrying a Linux binary installs on Apple Silicon and
-      # then fails to exec, and a non-executable binary fails with a permission
-      # error naming neither cause. Assert both here rather than discovering
-      # them from a user's bug report.
-      - name: Verify wheel
-        env:
-          WHEEL_PLATFORM_TAG: ${{ matrix.platform_tag }}
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          wheels=("$RUNNER_TEMP"/wheel/*.whl)
-          if [[ "${#wheels[@]}" -ne 1 ]]; then
-            printf 'Expected exactly one wheel, found %d\n' "${#wheels[@]}" >&2
-            exit 1
-          fi
-          wheel="${wheels[0]}"
-          case "$(basename "$wheel")" in
-            *-"$WHEEL_PLATFORM_TAG".whl) ;;
-            *)
-              printf 'Wheel %s is not tagged for %s\n' "$(basename "$wheel")" "$WHEEL_PLATFORM_TAG" >&2
-              exit 1
-              ;;
-          esac
-          python - "$wheel" <<'PY'
-          import stat, sys, zipfile
-          archive = zipfile.ZipFile(sys.argv[1])
-          binaries = [n for n in archive.namelist() if n.endswith("_bin/stow-s3")]
-          if len(binaries) != 1:
-              raise SystemExit(f"expected exactly one bundled binary, found {binaries}")
-          mode = archive.getinfo(binaries[0]).external_attr >> 16
-          # pip only restores the executable bit when the entry is a regular
-          # file AND carries an execute bit, so both halves are required.
-          if not (stat.S_ISREG(mode) and mode & 0o111):
-              raise SystemExit(
-                  f"bundled binary mode is {oct(mode)}; pip will not make it "
-                  "executable, so every session would fail to start"
-              )
-          print(f"wheel carries {binaries[0]} at {oct(mode)}")
-          PY
-
-      - name: Upload wheel
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: wheel-${{ matrix.os }}-${{ matrix.arch }}
-          path: ${{ runner.temp }}/wheel/*.whl
-          if-no-files-found: error
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ${{ env.NATIVE_PREFIX }}${{ matrix.os }}-${{ matrix.arch }}
-          path: stow-${{ matrix.os }}-${{ matrix.arch }}.tar.gz
-          if-no-files-found: error
-
-  consumer:
-    name: Packed consumers (${{ matrix.target }})
-    needs: [build, test]
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: linux-amd64
-            runner: ubuntu-24.04
-          - target: linux-arm64
-            runner: ubuntu-24.04-arm
-          - target: darwin-amd64
-            runner: macos-15-intel
-          - target: darwin-arm64
-            runner: macos-15
+    timeout-minutes: 95
+    permissions:
+      actions: read
+      contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: ${{ env.NATIVE_PREFIX }}${{ matrix.target }}
-          path: dist/native
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: npm-package
-          path: dist/npm
-      - *parity-python
-      - name: Test the downloaded native archive
-        env:
-          STOW_BLOOD_APP: ${{ runner.temp }}/stow-s3
-        run: |
-          tar -xzf "dist/native/stow-${{ matrix.target }}.tar.gz" -C "$RUNNER_TEMP" stow-s3
-          test "$("$STOW_BLOOD_APP" --version)" = "stow-s3 ${RELEASE_VERSION#v}"
-          "$STOW_BLOOD_APP" doctor --json
-          shasum -a 256 "$STOW_BLOOD_APP"
-      - name: Rehearse migration and rollback with published binaries
-        env:
-          TARGET: ${{ matrix.target }}
-          STOW_BLOOD_APP: ${{ runner.temp }}/stow-s3
-          STOW_BLOOD_LEGACY_APP: ${{ runner.temp }}/v0.4.4/stow-s3
-          STOW_BLOOD_RC4_APP: ${{ runner.temp }}/0.5.0-rc.4/stow-s3
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Pin the published checksum files as well as checking each archive.
-          fetch_release() (
-            local tag="$1" sums="$2" file="stow-$TARGET.tar.gz"
-            local base="https://github.com/chester-hill-solutions/stow-s3/releases/download/$tag"
-            mkdir "$RUNNER_TEMP/$tag"
-            cd "$RUNNER_TEMP/$tag"
-            curl --fail --silent --show-error --location --retry 3 "$base/SHA256SUMS.txt" -o SHA256SUMS.txt
-            echo "$sums  SHA256SUMS.txt" | shasum -a 256 -c -
-            curl --fail --silent --show-error --location --retry 3 "$base/$file" -o "$file"
-            grep -F "  $file" SHA256SUMS.txt | shasum -a 256 -c -
-            tar -xzf "$file" stow-s3
-            test -x stow-s3
-          )
-          fetch_release v0.4.4 421d0b2a108205b80260b283b568d851c91275f273c1b135c4ab03b861d5b9f3
-          fetch_release 0.5.0-rc.4 6090e4a9d4cb213152eef5150228fcbaf7dc99c5ad553e08e4bfb3156179386a
-          # Required selectors are verified against native receipts in the archive step.
-          python3 -B conformance/native/receipts.py --selectors <<'SELECTORS'
-          require_tests ./conformance TestSharedCorpus TestWorkspaceContractHoldsInTheCLI TestTheRegistryFlagTableMatchesTheBinary
-          require_tests ./conformance/bloodapp TestBloodServeGlobalConcurrencyLimitAcrossShards TestBloodServeAdmissionWhileReadingBody TestBloodServeRequestSizeBeforeAuth TestBloodServeAdmissionUntilResponseDrain TestBloodServeSharedDownloadBudget TestBloodServeDownloadSelectionUnderPressure
-          require_tests ./conformance/bloodapp --migration \
-            TestBloodMCPWorkspacePortableCheckpointObjectsAndDiff \
-            TestBloodMigrationBodyOwnership \
-            TestBloodMigrationCommand \
-            TestBloodMigrationInterruptedPublication \
-            TestBloodMigrationPartTimestampAndChecksum \
-            TestBloodMigrationRefusesAdditionalStageMembers \
-            TestBloodMigrationRefusesAmbiguousState \
-            TestBloodMigrationRefusesDuplicateObjectKeys \
-            TestBloodMigrationRefusesInvalidFilenames \
-            TestBloodMigrationRefusesLinksAndLiveSources \
-            TestBloodMigrationRejectsMixedMarkers \
-            TestBloodReleasedCompositeETag \
-            TestBloodReleasedDowngradeGuard \
-            TestBloodReleasedStoreMigration \
-            TestBloodReleasedWorkspaceRecovery \
-            TestBloodWorkspaceCheckpointDeltaIntegrity \
-            TestBloodWorkspaceCheckpointPermissionsAcross044 \
-            TestBloodWorkspaceCheckpointPreservesExistingDestination \
-            TestBloodWorkspaceCheckpointReadsRC4 \
-            TestBloodWorkspaceImportPreservesExistingDestination \
-            TestBloodWorkspacePortableCheckpointRoundTrip
-          SELECTORS
-      # Intel macOS is cross-built on Apple Silicon. Install every wheel on
-      # the same architecture that runs the corresponding native npm package.
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: wheel-${{ matrix.target }}
-          path: ${{ runner.temp }}/wheel
-      - name: Run clean wheel consumer on native host
-        run: |
-          python -m venv "$RUNNER_TEMP/wheel-consumer"
-          "$RUNNER_TEMP/wheel-consumer/bin/python" -m pip install --no-index "$RUNNER_TEMP"/wheel/*.whl
-          cp scripts/smoke-python-consumer.py "$RUNNER_TEMP/smoke-python-consumer.py"
-          cd "$RUNNER_TEMP"
-          env -u STOW_BIN -u PYTHONPATH "$RUNNER_TEMP/wheel-consumer/bin/python" smoke-python-consumer.py
-
-      - name: Install packed packages outside the checkout
-        run: |
-          node scripts/pack-platform-package.mjs "dist/native/stow-${{ matrix.target }}.tar.gz" dist/platform
-          mkdir -p "$RUNNER_TEMP/npm-consumer"
-          cp scripts/smoke-npm-consumer.mjs scripts/smoke-mcp-consumer.mjs scripts/assert-consumer-binary.mjs "$RUNNER_TEMP/npm-consumer/"
-          cp dist/platform/*.tgz dist/npm/*.tgz "$RUNNER_TEMP/npm-consumer/"
-          cd "$RUNNER_TEMP/npm-consumer"
-          touch "$RUNNER_TEMP/packed-user-npmrc" "$RUNNER_TEMP/packed-global-npmrc"
-          env -u NODE_AUTH_TOKEN -u NPM_TOKEN -u NPM_CONFIG_USERCONFIG npm install --ignore-scripts --registry=https://registry.npmjs.org --userconfig="$RUNNER_TEMP/packed-user-npmrc" --globalconfig="$RUNNER_TEMP/packed-global-npmrc" ./*.tgz @modelcontextprotocol/sdk@1.32.1
-          env -u STOW_BIN -u NODE_PATH node smoke-npm-consumer.mjs "${RELEASE_VERSION#v}"
-          env -u STOW_BIN -u NODE_PATH node smoke-mcp-consumer.mjs
-
-      # Additive: authenticate both readers and run the complete candidate-bound selector set.
+          package-manager-cache: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: "1.4.4"
-      - *parity-uv
-      - name: Compare native archives and require default SDK empty PUTs
+      - name: Verify single dispatch and original tagged artifacts
         env:
-          TARGET: ${{ matrix.target }}
-        run: scripts/check-native-parity.sh --shipment
-
-  live_gate:
-    name: Live provider gate
-    needs: [plan, build, test, consumer]
-    # Registry publication retains the existing executed-provider requirement.
-    # Downloads-only releases make no live-provider claim and skip this job.
-    if: needs.plan.outputs.publish_packages == 'true' && ((github.ref == 'refs/tags/v0.5.1' && github.event_name == 'push' && github.run_attempt == '1') || github.event_name == 'workflow_dispatch')
-    uses: ./.github/workflows/live.yml
-    # The caller must name even environment-only secrets. The provider job
-    # selects the environment; never inherit unrelated repository secrets.
-    secrets:
-      STOW_LIVE_ENDPOINT: ${{ secrets.STOW_LIVE_ENDPOINT }}
-      STOW_LIVE_ACCESS_KEY_ID: ${{ secrets.STOW_LIVE_ACCESS_KEY_ID }}
-      STOW_LIVE_SECRET_ACCESS_KEY: ${{ secrets.STOW_LIVE_SECRET_ACCESS_KEY }}
-      STOW_LIVE_SESSION_TOKEN: ${{ secrets.STOW_LIVE_SESSION_TOKEN }}
-    with:
-      dry_run: ${{ github.event_name != 'push' }}
-      provider: ${{ needs.plan.outputs.version == '0.5.1' && 'stable-0.5.1' || 'auto' }}
-      release_archive: ${{ needs.plan.outputs.version == '0.5.1' }}
-      require_configured: true
-
-  release:
-    permissions:
-      contents: write
-      id-token: write
-    name: Release${{ github.event_name == 'workflow_dispatch' && ' rehearsal (publishes nothing)' || '' }}
-    needs: [plan, build, test, consumer, live_gate]
-    runs-on: ubuntu-latest
-    # A skipped live-provider job is allowed only by the explicit downloads-only
-    # plan. All build, test and packed-consumer jobs must still succeed.
-    if: always() && ((github.ref == 'refs/tags/v0.5.1' && github.event_name == 'push' && github.run_attempt == '1') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/post-rc6/zero-go')) && needs.plan.result == 'success' && needs.build.result == 'success' && needs.test.result == 'success' && needs.consumer.result == 'success' && (needs.plan.outputs.publish_packages == 'false' || needs.live_gate.result == 'success')
-    steps:
-      # This job runs scripts out of the tree, not just artifacts. Packing the
-      # platform packages calls scripts/pack-platform-package.mjs, and the
-      # install-surface gate calls scripts/check-install-surface.mjs, so without
-      # a checkout the first of those to run dies with MODULE_NOT_FOUND.
-      - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Download native artifacts
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: "${{ env.NATIVE_PREFIX }}*"
-          path: dist
-          merge-multiple: true
-      - name: Download verified npm package
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: npm-package
-          path: dist/npm
-
-      - name: Set up Node
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 24
-          registry-url: https://registry.npmjs.org
-          package-manager-cache: false
-      # This is a reviewed local assertion, not proof from account ownership or 2FA.
-      - name: Require release account setup
-        if: needs.plan.outputs.publish_packages == 'true'
-        run: node scripts/check-npm-publish-readiness.mjs
-
-      - name: Verify npm package artifact
-        shell: bash
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          package_files=(dist/npm/*.tgz)
-          if [[ "${#package_files[@]}" -ne 1 ]]; then
-            printf 'Expected exactly one npm package tarball, found %d\n' "${#package_files[@]}" >&2
-            exit 1
-          fi
-          package_file="${package_files[0]}"
-          package_metadata="$(tar -xOf "$package_file" package/package.json)"
-          node -e '
-            const metadata = JSON.parse(process.argv[1]);
-            const expectedVersion = process.argv[2];
-            if (metadata.name !== "@chester-hill-solutions/stow-s3" || metadata.version !== expectedVersion) {
-              throw new Error(`Unexpected npm package metadata: ${metadata.name}@${metadata.version}`);
-            }
-          ' "$package_metadata" "${RELEASE_VERSION#v}"
-          tar -tzf "$package_file" > "$RUNNER_TEMP/npm-package-files.txt"
-          grep -Fxq package/dist/stow-runtime.wasm "$RUNNER_TEMP/npm-package-files.txt"
-          grep -Fxq package/dist/wasm-runtime.js "$RUNNER_TEMP/npm-package-files.txt"
-
-      # Each platform package carries the native binary for exactly one os/cpu
-      # pair. They are packed from the artifacts this same run built, so a
-      # published binary and the JavaScript that resolves it always come from
-      # one commit.
-      - name: Pack platform packages
-        shell: bash
+          test "$(git rev-parse HEAD^)" = b24e240886640d8388faeba6464821d412d99a75
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git diff --exit-code HEAD^ HEAD -- . ':!.github/workflows/release.yml' ':!scripts/recover-051.*' ':!scripts/publish-if-absent*.mjs'
+          runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/runs?event=workflow_dispatch&head_sha=$GITHUB_SHA")
+          jq -e --arg id "$GITHUB_RUN_ID" '.total_count == 1 and (.workflow_runs[0].id|tostring) == $id' <<<"$runs"
+          python3 -IB scripts/recover-051.py
+      - name: Pack original executables and verify public registry
         run: |
           set -euo pipefail
-          shopt -s nullglob
-          expected_version="${RELEASE_VERSION#v}"
+          node scripts/check-npm-publish-readiness.mjs
+          node scripts/check-publish-visibility.mjs
           for archive in dist/stow-*.tar.gz; do
-            node scripts/pack-platform-package.mjs "$archive" dist/npm-platform
+            node scripts/pack-platform-package.mjs "$archive" dist/platforms
           done
-          mapfile -t platform_tarballs < <(ls dist/npm-platform/*.tgz)
-          if [[ "${#platform_tarballs[@]}" -ne 4 ]]; then
-            printf 'Expected four platform packages, found %d\n' "${#platform_tarballs[@]}" >&2
-            exit 1
-          fi
-          for tarball in "${platform_tarballs[@]}"; do
-            metadata="$(tar -xOf "$tarball" package/package.json)"
-            node -e '
-              const metadata = JSON.parse(process.argv[1]);
-              const expectedVersion = process.argv[2];
-              if (metadata.version !== expectedVersion) {
-                throw new Error(`Platform package version skew: ${metadata.name}@${metadata.version}`);
-              }
-            ' "$metadata" "$expected_version"
-            # The listing is captured rather than piped into grep -q. These
-            # tarballs carry an 11 MB binary, so tar is still skipping it when
-            # grep has already matched the first entry and exited; it takes a
-            # SIGPIPE, and `set -o pipefail` turns that into a failed release.
-            tar -tzf "$tarball" > "$RUNNER_TEMP/platform-tarball-files.txt"
-            grep -Fxq package/bin/stow-s3 "$RUNNER_TEMP/platform-tarball-files.txt"
-          done
-          ls -l dist/npm-platform
-
-      - name: Prepare first npm 0.3.5 bootstrap artifacts (publishes nothing)
-        if: github.event_name == 'workflow_dispatch' && inputs.version == '0.3.5'
-        run: |
-          mkdir -p dist/npm-first
-          cp dist/npm-platform/*.tgz dist/npm/*.tgz dist/npm-first/
-          node scripts/npm-first-release.mjs dist/npm-first/receipt.json dist/npm-first/*.tgz
-      - name: Upload first npm 0.3.5 bootstrap artifacts
-        if: github.event_name == 'workflow_dispatch' && inputs.version == '0.3.5'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: npm-first-0.3.5
-          path: dist/npm-first/*
-          if-no-files-found: error
-
-      - name: Preflight exact npm artifacts
-        if: needs.plan.outputs.publish_packages == 'true'
-        run: node scripts/publish-if-absent.mjs --check ./dist/npm-platform/*.tgz ./dist/npm/*.tgz
-      - name: Download live provider receipts
-        if: needs.plan.outputs.publish_packages == 'true'
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: live-receipt-*
-          path: dist/live-receipts
-          merge-multiple: true
-      # Tag-only: a rehearsal's live gate runs dry, and a dry run cannot produce a
-      # verified receipt, so this check would fail for a reason that is not a
-      # defect. It is exactly the evidence a real release has to supply.
-      - name: Require executed provider evidence
-        if: startsWith(github.ref, 'refs/tags/v') && (needs.plan.outputs.publish_packages == 'true' || github.ref == 'refs/tags/v0.5.1')
-        env:
-          VERSION: ${{ needs.plan.outputs.version }}
-        run: |
-          test "$GITHUB_REF" = "refs/tags/v$VERSION"
-          node scripts/check-live-receipts.mjs dist/live-receipts "$GITHUB_SHA" "$VERSION"
-      # PyPI, by trusted publishing from this workflow's OIDC identity, so there
-      # is no API token to store. Every matrix entry contributes one wheel and
-      # the set must cover the four supported platforms, or a user on a missing
-      # one gets "no matching distribution" instead of an install.
-      - name: Download wheels
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: "wheel-*"
-          path: dist/wheel
-          merge-multiple: true
-
-      - name: Verify wheel set
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          wheels=(dist/wheel/*.whl)
-          if [[ "${#wheels[@]}" -ne 4 ]]; then
-            printf 'Expected four platform wheels, found %d\n' "${#wheels[@]}" >&2
-            exit 1
-          fi
-          for tag in manylinux_2_34_x86_64 manylinux_2_34_aarch64 macosx_15_0_x86_64 macosx_15_0_arm64; do
-            found=0
-            for wheel in "${wheels[@]}"; do
-              [[ "$(basename "$wheel")" == *-"$tag".whl ]] && found=1
-            done
-            if [[ "$found" -ne 1 ]]; then
-              printf 'Expected exactly one wheel tagged %s\n' "$tag" >&2
-              exit 1
-            fi
-          done
-          ls -l dist/wheel
-
-      # Before anything publishes, and before this step rather than after it: the
-      # 0.2.0 release published five packages that a stranger could not install, and
-      # nothing noticed, because every step that touched them carried a token and the
-      # local consumer was installed from a tarball rather than from the registry.
-      #
-      # Visibility belongs to a package and not to a release, so publishing 0.3.0
-      # would not fix it. Placing the check here makes it advice; after the publish it
-      # would only be able to fail a job that has already published, which is the
-      # half-done release this workflow already avoids at the PyPI step.
-      - name: Refuse to publish what nobody can install
-        if: needs.plan.outputs.publish_packages == 'true'
-        run: node scripts/check-publish-visibility.mjs
-
-      # Everything from here to the end of the job publishes. Each step says so.
-      - name: Publish platform packages
-        if: startsWith(github.ref, 'refs/tags/v') && needs.plan.outputs.publish_packages == 'true'
-        run: node scripts/publish-if-absent.mjs ./dist/npm-platform/*.tgz
-      - name: Publish npm package
-        if: startsWith(github.ref, 'refs/tags/v') && needs.plan.outputs.publish_packages == 'true'
-        run: node scripts/publish-if-absent.mjs ./dist/npm/*.tgz
-
-      # PyPI is off until a trusted publisher is configured for this project on
-      # pypi.org. A step that can never succeed is the same "designed but not
-      # wired" failure the live-provider gate used to be, and because the
-      # GitHub Release comes after this step, a hard failure here would publish
-      # to npm and then produce no release at all. The skip is recorded and
-      # printed in the release notes rather than passing silently.
-      - name: Record PyPI publishing status
-        id: pypi
-        env:
-          STOW_PUBLISH_PYPI: ${{ needs.plan.outputs.version != '0.5.1' && vars.STOW_PUBLISH_PYPI || 'false' }}
-          PUBLISH_PACKAGES: ${{ needs.plan.outputs.publish_packages }}
-        run: |
-          set -euo pipefail
-          if [[ "$PUBLISH_PACKAGES" == "true" && "${STOW_PUBLISH_PYPI:-}" == "true" ]]; then
-            echo "status=enabled" >> "$GITHUB_OUTPUT"
-          else
-            echo "status=SKIPPED - registry publication is deferred or no PyPI trusted publisher is configured" >> "$GITHUB_OUTPUT"
-            echo "::notice title=PyPI publishing skipped::This release did not publish to PyPI."
-          fi
-
-      - name: Publish to PyPI
-        if: startsWith(github.ref, 'refs/tags/v') && needs.plan.outputs.publish_packages == 'true' && steps.pypi.outputs.status == 'enabled'
-        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
-        with:
-          packages-dir: dist/wheel
-          # attestations prove the wheel came from this workflow rather than
-          # from somebody with upload access, which is the whole point of using
-          # trusted publishing instead of a long-lived token.
-          attestations: true
-      # Tag-only: this installs the version back from the registries, so it can
-      # only pass once the publish steps above have actually run.
-      - name: Verify exact published npm versions as anonymous consumers
-        if: startsWith(github.ref, 'refs/tags/v') && needs.plan.outputs.publish_packages == 'true'
-        run: |
-          version="${RELEASE_VERSION#v}"
-          mkdir -p "$RUNNER_TEMP/anonymous-npm-consumer"
-          cp scripts/smoke-npm-consumer.mjs scripts/assert-consumer-binary.mjs "$RUNNER_TEMP/anonymous-npm-consumer/"
-          cd "$RUNNER_TEMP/anonymous-npm-consumer"
-          touch "$RUNNER_TEMP/empty-npmrc" "$RUNNER_TEMP/empty-global-npmrc"
-          env -u NODE_AUTH_TOKEN -u NPM_TOKEN -u NPM_CONFIG_USERCONFIG -u STOW_BIN npm install --ignore-scripts --registry=https://registry.npmjs.org --userconfig="$RUNNER_TEMP/empty-npmrc" --globalconfig="$RUNNER_TEMP/empty-global-npmrc" --cache="$RUNNER_TEMP/anonymous-npm-cache" "@chester-hill-solutions/stow-s3@$version"
-          env -u NODE_AUTH_TOKEN -u NPM_TOKEN -u STOW_BIN node smoke-npm-consumer.mjs "$version"
-
-      - name: Verify exact published PyPI version as anonymous consumer
-        if: startsWith(github.ref, 'refs/tags/v') && needs.plan.outputs.publish_packages == 'true' && steps.pypi.outputs.status == 'enabled'
-        run: |
-          version="${RELEASE_VERSION#v}"
-          mkdir -p "$RUNNER_TEMP/anonymous-python-consumer"
-          cp scripts/smoke-python-consumer.py "$RUNNER_TEMP/anonymous-python-consumer/"
-          cd "$RUNNER_TEMP/anonymous-python-consumer"
-          python3 -m venv python-consumer
-          env -u PIP_INDEX_URL -u PIP_EXTRA_INDEX_URL python-consumer/bin/python -m pip install --index-url=https://pypi.org/simple "stow-s3==$version"
-          env -u STOW_BIN -u PYTHONPATH python-consumer/bin/python smoke-python-consumer.py
-
-      - name: Checksums
-        run: |
           cd dist
           sha256sum stow-*.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
-
-      - name: Publish release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
-        with:
-          files: |
-            dist/stow-*.tar.gz
-            dist/SHA256SUMS.txt
-          body_path: ${{ needs.plan.outputs.notes_file }}
-
-      # A green run of this job on a tag means every step above passed. A green run
-      # on workflow_dispatch means the same, minus the publishing, and this line
-      # says so in the log rather than leaving the two to be confused: the steps
-      # that publish, that verify what was published, and that need live-provider
-      # evidence are all conditioned on a tag, and a rehearsal skips them.
-      - name: State what this run did and did not do
-        if: github.event_name == 'workflow_dispatch'
+      - name: Publish only missing platforms and core
         env:
-          PUBLISH_PACKAGES: ${{ needs.plan.outputs.publish_packages }}
+          APPROVAL: ${{ inputs.version }}
+        run: node scripts/recover-051.mjs --publish dist/platforms/*.tgz dist/core.tgz
+      - name: Verify exact published npm versions as anonymous consumers
         run: |
-          {
-            echo "Rehearsal only: no GitHub release, npm or PyPI publication."
-            echo "Tests, standards, generated output, four native builds and wheels, packed consumers and checksums passed."
-            echo "Registry publishing selected: $PUBLISH_PACKAGES. Live-provider gates run only when registry publishing is selected."
-          } >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          clean=$(mktemp -d)
+          cp scripts/{smoke-npm-consumer,assert-consumer-binary}.mjs "$clean/"
+          cd "$clean"
+          echo '{"private":true,"dependencies":{"@chester-hill-solutions/stow-s3":"0.5.1"}}' > package.json
+          env -i HOME="$clean" PATH="$PATH" bun install --ignore-scripts --no-cache --registry=https://registry.npmjs.org
+          env -i HOME="$clean" PATH="$PATH" node smoke-npm-consumer.mjs 0.5.1
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v0.5.1" --jq .object.sha)" = 0c60d6ecf263b30c2663973f66c7d8fdfd522888
+          (cd dist && sha256sum --check SHA256SUMS.txt)
+          gh release create v0.5.1 --verify-tag --title v0.5.1 --notes-file docs/releases/v0.5.1.md dist/stow-*.tar.gz dist/SHA256SUMS.txt
