@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from contextlib import ExitStack
 from pathlib import Path
 
@@ -158,8 +159,17 @@ def copy_source(root, dest):
     copy_inputs(source, dest, generated=(".blood", "target"))
 
 
+def path_key(path):
+    # Default macOS volumes alias case and canonical Unicode spellings even
+    # when neither output exists yet. Preserve the original path for I/O.
+    if sys.platform == "darwin":
+        return Path(unicodedata.normalize("NFD", str(path)).casefold())
+    return path
+
+
 def rewrite_outputs(args, real_cwd, stage_root):
     rewritten, outputs = list(args), []
+    destinations = []
     libraries = ("staticlib", "cdylib")
     library = any(arg in ("--emit=staticlib", "--emit=cdylib") or
                   (i and rewritten[i - 1] == "--emit" and arg in libraries)
@@ -176,9 +186,10 @@ def rewrite_outputs(args, real_cwd, stage_root):
         if not raw or raw.startswith("-"):
             raise SystemExit(f"missing output path for {flag}")
         staged, final = output_path(raw, real_cwd, stage_root, len(outputs))
-        if any(final == other or final in other.parents or other in final.parents
-               for _, other, _ in outputs):
+        key = path_key(final)
+        if any(key.is_relative_to(other) or other.is_relative_to(key) for other in destinations):
             raise SystemExit(f"conflicting output paths: {final}")
+        destinations.append(key)
         rewritten[index] = (flag + equals if equals else "") + str(staged)
         outputs.append((staged, final, flag == "-o" and not library))
         index += 1
@@ -262,10 +273,12 @@ def execute(args, compiler=None, root=REPO, cache=None, environment=None):
         copy_source(root, stage_blood)
         prepare(stage_blood, cache)
         output_args, outputs = rewrite_outputs(args, Path.cwd(), stage_root)
-        source = (Path(root) / "blood").resolve()
+        source = path_key((Path(root) / "blood").resolve())
+        cache_key = path_key(Path(cache).resolve())
         for staged, final, _ in outputs:
-            if (final.is_relative_to(Path(cache).resolve()) or
-                    (final.is_relative_to(source) and not final.is_relative_to(source / "target"))):
+            key = path_key(final)
+            if (key.is_relative_to(cache_key) or
+                    (key.is_relative_to(source) and not key.is_relative_to(source / "target"))):
                 raise SystemExit(f"refusing to replace build inputs: {final}")
             staged.parent.mkdir(parents=True, exist_ok=True)
         version = re.search(r'toolchain: "([^"]+)"', (stage_blood / "workspace.blood").read_text())[1]

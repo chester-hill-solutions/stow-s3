@@ -143,6 +143,9 @@ exit {status}
     def test_outputs_cannot_overwrite_inputs(self):
         with self.assertRaisesRegex(SystemExit, "replace build inputs"):
             http507.execute(["build", "-o", str(self.blood / "app/package.blood")], root=self.root)
+        if sys.platform == "darwin":
+            with self.assertRaisesRegex(SystemExit, "replace build inputs"):
+                http507.execute(["build", "-o", str(self.root / "BLOOD/app/package.blood")], root=self.root)
         self.assertEqual(http507.sha(self.blood / "app/package.blood"), http507.PINS["app"])
 
     def test_source_and_package_links_refused_even_if_bytes_match(self):
@@ -311,6 +314,8 @@ class Http507OutputTests(unittest.TestCase):
                     staged.unlink()
 
     def test_missing_and_conflicting_paths(self):
+        with patch.object(sys, "platform", "darwin"), self.assertRaisesRegex(SystemExit, "conflicting"):
+            self.rewrite("-o", "OUT/Café", "--emit-header", "out/cafe\u0301")
         for flag in ("-o", "--emit-header"):
             for args in ([flag], [flag, ""], [flag + "="], [flag, "--dev"],
                          [flag, "x", "-o", "dir/../x"]):
