@@ -160,16 +160,16 @@ export function commandSurface(binary) {
 // happens to be lying around, which would be the same class of problem as a
 // baseline edited without review.
 export function buildBinary() {
-  const dir = mkdtempSync(join(tmpdir(), "stow-docgate-"));
-  const out = join(dir, BINARY);
   const blood = process.env.BLOOD ?? join(homedir(), ".blood", "bin", "blood");
-  const cleanup = () => rmSync(dir, { recursive: true, force: true });
   if (!existsSync(blood)) {
     const error = new Error(`Failed to spawn ${blood}: ENOENT`);
     error.code = "ENOENT";
     error.path = blood;
     throw error;
   }
+  const dir = mkdtempSync(join(tmpdir(), "stow-docgate-"));
+  const out = join(dir, BINARY);
+  const cleanup = () => rmSync(dir, { recursive: true, force: true });
   try {
     execFileSync("python3", ["-I", join(root, "scripts/http507.py"), "--compiler", blood, "--",
       "build", "stow_blood.main", "--dev", "-o", out], {
