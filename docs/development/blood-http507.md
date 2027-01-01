@@ -26,11 +26,14 @@ The six locked packages must already be available at `BLOOD_PKG_CACHE`
 stop the build with the missing lock cache path. Run `make blood-pkg-fetch`
 explicitly before builds to populate that cache with `blood pkg fetch`;
 builds, tests and `make standards` never make implicit network calls.
-`BLOOD_CPU`, `BLOOD_NO_RELR`, `BLOOD_TARGET` and other
-compiler settings are preserved.
+The default launcher uses the installed 0.0.26 toolchain under
+`$HOME/.blood/toolchains` when available. The helper selects the executable
+before isolating `HOME` and checks its version with automatic switching off.
+For a custom installation set `BLOOD` to the compiler executable.
+`BLOOD_CPU`, `BLOOD_NO_RELR` and `BLOOD_TARGET` pass through.
+The helper clears compiler cache, daemon and provisioning overrides.
 
 ```sh
-export BLOOD="$HOME/.blood/toolchains/v0.0.26/blood"
 make blood-pkg-fetch
 python3 -B scripts/test_http507.py -v
 make build
@@ -44,7 +47,9 @@ manifests and test files from that private workspace so Stow's checks run
 only Stow members. The shared package cache and checkout are not modified.
 The final staged package digest is checked again. Compiler home, cache and
 temporary files are private. Compiler output is copied to the requested
-destination only after a successful build.
+destination only after a successful build. The helper validates every
+output first and rolls back earlier replacements on a later rename error.
+This does not guarantee an atomic multi-file update across a power loss.
 
 After `make build`, verify the ordinary executable with stock boto3 using
 a disposable environment with the existing hash-pinned parity wheels

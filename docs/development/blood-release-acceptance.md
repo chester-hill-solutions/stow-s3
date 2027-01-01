@@ -677,7 +677,7 @@ Report overload honestly. A failed rate target blocks that claim; it does not ju
 
 These instructions cover a successor on `post-rc6/zero-go`. The RC5
 investigation above and the frozen RC6 archives have separate identities.
-The development binary still reports the RC6 version. Record its source
+The stable candidate reports 0.5.0. Record its source
 commit and tree, target, compiler, archive SHA-256 and extracted executable
 SHA-256. A version string alone cannot identify the bytes under test.
 
@@ -754,6 +754,35 @@ SHA-256. A version string alone cannot identify the bytes under test.
    Real-provider writes need separate explicit authorization for each scope. Missing provider evidence leaves the corresponding gate open unless explicitly excepted.
    A downloads-only rehearsal grants no publication authority. Any later GitHub-only RC needs a new, non-`v` prerelease tag and separate approval.
    Stop only task-owned runners after verified export. Remove temporary stores and safely integrated worktrees; release file claims and retain the evidence.
+
+### Stable distribution and branch checks
+
+1. Freeze one reviewed source commit. Confirm the [rehearsal](#candidate-qualification)
+   and the intended tag point to that exact commit. Rebuild and recheck
+   changed build tooling. A later documentation commit has a different SHA
+   even when the program is identical.
+2. Keep the tag publication block and `publishPackages: false` while
+   preparing. A branch rehearsal skips live qualification. Before any
+   authorized publication change, resolve the required provider scope
+   and document any explicit exception. The [release receipt check](../../scripts/check-live-receipts.mjs)
+   requires AWS S3, Cloudflare R2 and custom S3 for the same commit,
+   workflow run and attempt. An earlier local receipt cannot fill a gap.
+   A provider rerun requires fresh disposable-write authorization.
+3. For npm, verify the five [publisher records](../../scripts/npm-publish-readiness.json)
+   against the [trusted publisher settings](npm-publishing.md#future-oidc-requirements)
+   before enabling publication. Run `node scripts/check-npm-publish-readiness.mjs`
+   and `node scripts/check-publish-visibility.mjs`. Confirm each platform
+   tarball before the core package, then test exact anonymous installs.
+   PyPI is separately gated: verify a trusted publisher for `stow-s3`
+   from `chester-hill-solutions/stow-s3`, workflow `release.yml`, with
+   the job's actual environment. Keep `STOW_PUBLISH_PYPI` unset until
+   approved. Verify four wheels and exact anonymous installation.
+4. Keep `main` at `fe9af036` during the freeze. Before the approved
+   transition, check ancestry again, protect the last Go snapshot and
+   stable `v0.4.4`, confirm zero Go inputs and require current reviews
+   and checks on the proposed merge. Verify the resulting default-branch
+   checks before changing public install guidance. Preserve the old
+   executable and stopped backups for rollback.
 
 ### Native launcher readiness (M49)
 

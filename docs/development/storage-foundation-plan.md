@@ -1,12 +1,19 @@
 # Consolidated working-storage plan
 
-**Sole canonical scope, status, ordering and dispatch queue — updated 2026-12-31.**
+**Sole canonical scope, status, ordering and dispatch queue — updated 2027-01-01.**
 W01–W28 and the legacy S0–S4 mappings remain stable.
 The [planning index](planning-index.md) records document dispositions, not another backlog.
 Older plans retain design rationale, anchors and dated receipts; their checklists,
 assignments and “next” instructions no longer schedule work.
 
-**M59–M63 are on the Blood branch. M64 reproduced the shipment blocker. M65 carries the HTTP 507 patch in standard application builds. 0.5.0-rc.7 at `df53ef24` is published as a downloads-only GitHub prerelease under a scoped provider exception; stable 0.5.0 candidate `b02aeb21` is prepared and rehearsed in run 53065587698 but not tagged/released/published, and stable/npm/PyPI/main holds remain. M58 remains parked. Blood remains pinned to 0.0.26. W21 remains open.**
+**Stable promotion is on hold.** The 0.5.0 candidate at `b02aeb21`
+passed [rehearsal](#stable-050-candidate-qualification) and now has
+[local safety results for all four platforms](#pre-release-follow-up-build-and-provider-checks).
+Later build and release checks need a fresh rehearsal. The latest public
+prerelease is 0.5.0-rc.7 at `df53ef24` (GitHub downloads only, scoped
+provider exception). npm, PyPI and the main branch remain on hold.
+Blood stays at 0.0.26. M58 is parked. W21 remains open.
+
 Follow the [post-RC6 actions](#post-rc6-actions) on `post-rc6/zero-go`.
 They set the order for this branch. The earlier RC5 repair assignments and
 Y8 measurements below are historical context. W21 remains the adoption track.
@@ -374,7 +381,7 @@ only backlog; the milestones below decompose those IDs without a second queue.
 | W18 | Qualify protected native, Railway and Workers profiles separately. Prove warm denial, outage/freshness, key/policy expiry/rotation, restart/redeploy, persistence and resource bounds. Initial edge profile is read-only; write propagation needs separate qualified behavior. | W04, W07, W16; W17 for Workers; W08/W11 only if advertised | S4-4 |
 | W19 | [M63](#m63-exercise-portable-requests-from-both-clients) verified local TypeScript and Python checkpoint requests on two hosts. [M56](#m56-use-offline-collections-in-pantry) verified receipt recovery and offline shopping in Pantry. **Partial; published-binary direct Luna profile qualified, 2026-11-14.** [Receipt and method](../history/implementation/2026-11-14-interrupted-cross-host.md) prove a model-written progress save, an actual midturn interruption with post-interrupt status, confirmed owner/bridge shutdown, explicit save-receipt recovery, checkpoint export and sender deletion, then fresh-context continuation on a separate native Linux cloud host. Both macOS ARM64 and Linux amd64 use verified public v0.4.1 binaries; no local QEMU substitute. This direct `gpt-6-luna`/medium official-SDK profile does not qualify Aboiteau, other callers, OS isolation or protected tenancy. Earlier OpenCode/Free Router outcomes remain unchanged. | Existing baseline; explicit model/host profile | S3-1–S3-3, S4-1 |
 | W20 | **Stable: v0.4.4. Blood: [RC6 on hold](#m64-rehearse-installation-and-recovery); [0.5.0-rc.7 downloads-only prerelease published under scoped provider exception](#candidate-0500-rc7-successor-qualification); [0.5.0 stable candidate prepared and rehearsed, not tagged/released](#stable-050-candidate-qualification); stable promotion remains on hold.** [M44](#m44-carry-the-http-507-correction-locally) passed on two hosts as a separate local build. [M45](#m45-qualify-blood-0028-separately) deferred 0.0.28. [M46](#m46-measure-mcp-preview-body-opens-independently-of-descriptor-numbers) resolved the preview test failure. [M47](#m47-qualify-tls-client-and-server-migration) verified loopback compatibility only and retained 0.0.26. The [release notes](../releases/v0.4.4.md) document the adapter fixes. The [release record](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4) provides four native archives and checksums. npm serves **0.4.4** with [anonymous verification](npm-publishing.md#published-044) of all five packages. Python is source-only. Automated npm and PyPI publication remain disabled. R2 and Railway custom live-provider evidence is local at `011a9d48`; AWS S3 remains unverified with a proposed narrow exception pending release-owner decision, and registry trust is separate work. Preserve legacy-format diagnostics, reproducible artifacts and scoped provider exceptions. | Applicable feature evidence, W16, required Linux/provider checks | S2-1–S2-5 |
-| W21 | **Application consumer pilot remaining; direct caller acceptance qualified.** The [interrupted direct Luna host](../history/implementation/2026-11-14-interrupted-cross-host.md) closes the bounded alternate caller profile, not Aboiteau application adoption. Reuse Aboiteau B2 native-amd64 and C2 R2 receipts; its current Dockerfile/source patch and smoke digest do not select the current published native artifact (v0.4.4). Next qualify an explicit public-artifact pin in the actual consumer/controller before claiming its newer-version acceptance. Preserve failed QEMU runs. cococlips/pg_backup remain source-fit S3 transfer candidates after demonstrated access/ownership. No new Stow runner/client SDK. | W06; supported artifact/profile | S4-1 |
+| W21 | **Application consumer pilot remaining; direct caller acceptance qualified.** The [interrupted direct Luna host](../history/implementation/2026-11-14-interrupted-cross-host.md) closes the bounded alternate caller profile, not Aboiteau application adoption. Aboiteau pins published 0.4.4. The [handoff trial](#aboiteau-handoff-trial) found a consumer validator change needed before the stable Blood upgrade. Preserve failed QEMU runs. cococlips/pg_backup remain source-fit S3 transfer candidates after demonstrated access/ownership. No new Stow runner/client SDK. | W06; supported artifact/profile | S4-1 |
 | W22 | Run independent repeat-use study and decide deepen/narrow/rework. Two teams each complete at least three genuine save/reopen/review events over two weeks and retain use; measure setup/recovery effort, correctness and costs against actual alternatives. Research/outreach requires its own actual evidence/authorization. | Usable supported workflow; W19/W21 evidence | S4-2, S4-3 |
 | W23 | **Released v0.4.0 native profile.** Opt-in live workspace overview, bounded complete direct-child observations, regular-file resources, shared read leases and exclusive registered-removal guard. [Contract](../contracts/workspace-resources-contract.md) and [dated qualification](../reviews/2026-11-11-workspace-resources.md). Maintain platform regressions; host/second-host/protected claims remain separate. | Existing workspace/MCP baseline; W04 for protected claims | Workspace access extension, 2026-11-11 |
 | W24 | **Released native host-usability surface; named local read-only pilot passed.** Static folder scope, bounded metadata/pages and optional same-bundle browser; [qualification](../reviews/2026-11-11-workspace-resource-hosts.md) records OpenCode 2.2.7 / Free Router resource review. Native release CI closes its platform/artifact gates, not live App-host or second-physical-host acceptance. No new UI work is scheduled. | W23; W04 for protected profiles; W16/W19/W20 for qualification/release | Workspace access extension, 2026-11-11 |
@@ -2036,7 +2043,7 @@ prerelease status were verified through the public GitHub release endpoint.
 
 #### Post-RC7 native live-provider qualification evidence
 
-At local revision `011a9d48c4abede906d7e25b6cce819eaccd2920` (not pushed, tagged or released), the bounded native provider gate and driver are implemented. `conformance/live-provider.sh test` now requires explicit disposable consent, matching HTTPS provider/profile configuration, bucket/prefix/credentials and the built native executable, then runs `conformance/native/live_provider_driver.py`. The driver exercises a unique disposable prefix through the native run-through server: conditional mirror create, raw and local readback (plus cold native readback when requested), a competing-writer `412 PreconditionFailed` refusal with unchanged remote bytes and no local commit, conditional competitor removal and a retried create, then fail-closed conditional cleanup with HEAD and complete prefix-LIST absence checks. It writes a credential-free receipt only after cleanup verification. The live workflow installs the pinned parity Python environment, passes the profile/receipt path, and accepts a verified receipt only when profile, provider, commit, run, attempt and executed scope all match; [`check-live-receipts.mjs`](../../scripts/check-live-receipts.mjs) requires verified receipts with scope `mirror-write-readback-conflict-retry-cleanup` for all three release profiles. Shell controls now cover 31 cases.
+At revision `011a9d48c4abede906d7e25b6cce819eaccd2920` (local at the time of the exercise), the bounded native provider gate and driver are implemented. `conformance/live-provider.sh test` now requires explicit disposable consent, matching HTTPS provider/profile configuration, bucket/prefix/credentials and the built native executable, then runs `conformance/native/live_provider_driver.py`. The driver exercises a unique disposable prefix through the native run-through server: conditional mirror create, raw and local readback (plus cold native readback when requested), a competing-writer `412 PreconditionFailed` refusal with unchanged remote bytes and no local commit, conditional competitor removal and a retried create, then fail-closed conditional cleanup with HEAD and complete prefix-LIST absence checks. It writes a credential-free receipt only after cleanup verification. The live workflow installs the pinned parity Python environment, passes the profile/receipt path, and accepts a verified receipt only when profile, provider, commit, run, attempt and executed scope all match; [`check-live-receipts.mjs`](../../scripts/check-live-receipts.mjs) requires verified receipts with scope `mirror-write-readback-conflict-retry-cleanup` for all three release profiles. Shell controls now cover 31 cases.
 
 Local macOS qualification ran against the two authorized providers at that revision:
 
@@ -2048,22 +2055,70 @@ Credential-free receipt summary: `@blob:live-provider-evidence-011a9d48` (SHA-25
 
 #### Stable 0.5.0 candidate qualification
 
-Candidate commit \`b02aeb2190747d05dce8f2a295479f3bb2e792f8\` (tree \`173a17b55764b82158052c573b99aa3c1fce9ce1\`) on \`post-rc6/zero-go\` is pushed to origin and prepares stable \`0.5.0\`: Blood, npm and four platform manifests/lock, Python metadata, archive identity and generated Python API reference all report \`0.5.0\`. \`scripts/release-policy.json\` remains \`publishPackages: false\`; \`RELEASE_VERSION=0.5.0 node scripts/release-plan.mjs\` resolves \`publish_packages=false\` and \`notes_file=docs/releases/v0.5.0.md\`. No tag, GitHub release, npm/PyPI publication, main change or website install/stable claim was made; \`v0.4.4\` remains stable and \`0.5.0-rc.7\` remains the downloads-only prerelease.
+Candidate commit `b02aeb2190747d05dce8f2a295479f3bb2e792f8` (tree `173a17b55764b82158052c573b99aa3c1fce9ce1`) on `post-rc6/zero-go` is pushed to origin and prepares stable `0.5.0`: Blood, npm and four platform manifests/lock, Python metadata, archive identity and generated Python API reference all report `0.5.0`. `scripts/release-policy.json` remains `publishPackages: false`; `RELEASE_VERSION=0.5.0 node scripts/release-plan.mjs` resolves `publish_packages=false` and `notes_file=docs/releases/v0.5.0.md`. No tag, GitHub release, npm/PyPI publication, main change or website install/stable claim was made; `v0.4.4` remains stable and `0.5.0-rc.7` remains the downloads-only prerelease.
 
-**Release rehearsal.** [Release run 53065587698](https://github.com/chester-hill-solutions/stow-s3/actions/runs/53065587698) was dispatched with \`version=0.5.0\` on exact head \`b02aeb21\` and completed successfully. The plan resolved \`publish_packages=false\`; the live-provider gate was skipped; Verify release passed generated-output verification, \`make test-all\`, \`make build\`, \`make standards\` and packed the npm artifact. All four native builds and wheels passed. All four packed-consumer jobs passed archive version/doctor checks, migration and rollback against checksum-pinned v0.4.4 and 0.5.0-rc.4 readers, wheel and packed npm/MCP consumers, and \`scripts/check-native-parity.sh --shipment\` (M59 signed batch deletion on four paths and 8/8 typed 507 automatic-Expect empty PUT results across both listeners per target). The Release rehearsal job verified the npm package, four platform packages and four wheels, produced checksums, skipped every tag-only publication/provider/registry step and stated that nothing was published.
+**Release rehearsal.** [Release run 53065587698](https://github.com/chester-hill-solutions/stow-s3/actions/runs/53065587698) was dispatched with `version=0.5.0` on exact head `b02aeb21` and completed successfully. The plan resolved `publish_packages=false`; the live-provider gate was skipped; Verify release passed generated-output verification, `make test-all`, `make build`, `make standards` and packed the npm artifact. All four native builds and wheels passed. All four packed-consumer jobs passed archive version/doctor checks, migration and rollback against checksum-pinned v0.4.4 and 0.5.0-rc.4 readers, wheel and packed npm/MCP consumers, and `scripts/check-native-parity.sh --shipment` (M59 signed batch deletion on four paths and 8/8 typed 507 automatic-Expect empty PUT results across both listeners per target). The Release rehearsal job verified the npm package, four platform packages and four wheels, produced checksums, skipped every tag-only publication/provider/registry step and stated that nothing was published.
 
 | Target | Archive SHA-256 | Executable SHA-256 | Wheel SHA-256 |
 | --- | --- | --- | --- |
-| linux-amd64 | \`66716fa6b58e9733e3e24522d36969b6d9a9d3f15d38319bf8e2448fceca3497\` | \`ee3ed5ec530ee53d72ae8f6c80a60442a2f0e1596f3f918943efe7b98a55d9ba\` | \`68d92b9351cab0a6d035c09d9f248be86cfea7fa121877492d7bb29532afbe89\` |
-| linux-arm64 | \`33c5de12a34dc8fb1adc46473234b610b82c7a49834fbe649c0d4e79cfa3e80a\` | \`f48df8a7867c65f4269562a1274d620b12e5edf411cfaf7a5a2ae869d8bad89d\` | \`53502e74889202b2e9910e6f3e2802fcc9b124b254cfbeb3cbac65440b17e331\` |
-| darwin-amd64 | \`200a7bff3230205e1e91f4fe909d3ae0982132b39ff25ef53be942a8a7a03ba4\` | \`cb3101ee815a6484115cda1b250e9af8d24615654a1e945a814be6a7eb59bfb9\` | \`b253375e31592306e443b5e4a1a2309c92f943f6eb7d6db7e26ae8e2d88ea438\` |
-| darwin-arm64 | \`0be511b46c15be6647a05efbe6a862532844b1bc632e00d79d24c79232c08a96\` | \`d672538de71b94c2507ace39e044f08502f870d11b8f82b3491e4242447f7a75\` | \`e3e720e590ad38bcdc86490065b0d8927ce59f980b3f66c9de71882c21d1abbf\` |
+| linux-amd64 | `66716fa6b58e9733e3e24522d36969b6d9a9d3f15d38319bf8e2448fceca3497` | `ee3ed5ec530ee53d72ae8f6c80a60442a2f0e1596f3f918943efe7b98a55d9ba` | `68d92b9351cab0a6d035c09d9f248be86cfea7fa121877492d7bb29532afbe89` |
+| linux-arm64 | `33c5de12a34dc8fb1adc46473234b610b82c7a49834fbe649c0d4e79cfa3e80a` | `f48df8a7867c65f4269562a1274d620b12e5edf411cfaf7a5a2ae869d8bad89d` | `53502e74889202b2e9910e6f3e2802fcc9b124b254cfbeb3cbac65440b17e331` |
+| darwin-amd64 | `200a7bff3230205e1e91f4fe909d3ae0982132b39ff25ef53be942a8a7a03ba4` | `cb3101ee815a6484115cda1b250e9af8d24615654a1e945a814be6a7eb59bfb9` | `b253375e31592306e443b5e4a1a2309c92f943f6eb7d6db7e26ae8e2d88ea438` |
+| darwin-arm64 | `0be511b46c15be6647a05efbe6a862532844b1bc632e00d79d24c79232c08a96` | `d672538de71b94c2507ace39e044f08502f870d11b8f82b3491e4242447f7a75` | `e3e720e590ad38bcdc86490065b0d8927ce59f980b3f66c9de71882c21d1abbf` |
 
-npm package \`chester-hill-solutions-stow-s3-0.5.0.tgz\` SHA-256 \`d54df4b8f58e3757866a1c6f6ce5518c059f5c30a68a21423f3c6b20a89377e5\`; artifact ZIP and per-wheel ZIP digests, local qualification logs and workflow metadata are preserved in \`@blob:stable-0-5-0-candidate-53065587698\` (SHA-256 \`10862476b257ede978fa932090df5cc24cdb0597674750a21d0d143fd74cedc0\`).
+npm package `chester-hill-solutions-stow-s3-0.5.0.tgz` SHA-256 `d54df4b8f58e3757866a1c6f6ce5518c059f5c30a68a21423f3c6b20a89377e5`; artifact ZIP and per-wheel ZIP digests, local qualification logs and workflow metadata are preserved in `@blob:stable-0-5-0-candidate-53065587698` (SHA-256 `10862476b257ede978fa932090df5cc24cdb0597674750a21d0d143fd74cedc0`).
 
-**Local extracted-archive qualification.** On exact candidate archives, \`scripts/check-native-parity.sh --qualify\` passed the 30 archive selectors and all 15 safety groups including real five-minute reader expiry for darwin-arm64, darwin-amd64 (Rosetta) and Linux amd64 via testbox. Local \`--shipment\` also passed on both macOS targets (M59 batch deletion and 507 plain/workspace probes); hosted consumers covered all four targets. Linux arm64 local safety was not separately run; its hosted archive, shipment and consumer checks passed. Local \`make lint\`, 100 native unit tests, 57 Node tests, 31 provider shell cases and \`make test-restart\` passed.
+**Local extracted-archive qualification.** On exact candidate archives, `scripts/check-native-parity.sh --qualify` passed the 30 archive selectors and all 15 safety groups including real five-minute reader expiry for darwin-arm64, darwin-amd64 (Rosetta) and Linux amd64 via testbox. Local `--shipment` also passed on both macOS targets (M59 batch deletion and 507 plain/workspace probes); hosted consumers covered all four targets. At rehearsal time Linux arm64 local safety was pending; its hosted archive, shipment and consumer checks passed. Local `make lint`, 100 native unit tests, 57 Node tests, 31 provider shell cases and `make test-restart` passed.
 
-**Provider status, proposed exception and publication blockers.** Cloudflare R2 and the Railway custom endpoint are verified locally at revision \`011a9d48\` with the receipts recorded above; AWS S3 remains explicitly unverified because no credentials, live run or verified receipt exist. A proposed **narrow AWS-only exception** is pending release-owner decision; it is not approved here and does not lift the repository gate. The release receipt gate still requires verified receipts for all three profiles unless that exception is documented and implemented; automated tag publication would also need commit-bound receipts at the candidate/tag rather than the earlier \`011a9d48\` local receipts. Current blockers for npm/PyPI automation are: \`publishPackages=false\` in release policy; the tag-only \`Block publication pending native qualification\` step in \`release.yml\` exits before artifacts can publish; all five \`npm-publish-readiness.json\` entries have unconfirmed trusted-publisher and allow-publish assertions; public npmjs serves 0.4.4 for all five packages and no 0.5.0; PyPI returns 404 for \`stow-s3\`, \`STOW_PUBLISH_PYPI\` is unset and no trusted publisher is configured; and GitHub provider environments/repository have no provider secrets or variables configured. No stable tag, release, registry publication, main merge or website release-page/install update is part of this candidate preparation.
+**Provider status, proposed exception and publication blockers.** Cloudflare R2 and the Railway custom endpoint are verified locally at revision `011a9d48` with the receipts recorded above; AWS S3 remains explicitly unverified because no credentials, live run or verified receipt exist. A proposed **narrow AWS-only exception** is pending release-owner decision; it is not approved here and does not lift the repository gate. The release receipt gate still requires verified receipts for all three profiles unless that exception is documented and implemented; automated tag publication would also need commit-bound receipts at the candidate/tag rather than the earlier `011a9d48` local receipts. Current blockers for npm/PyPI automation are: `publishPackages=false` in release policy; the tag-only `Block publication pending native qualification` step in `release.yml` exits before artifacts can publish; all five `npm-publish-readiness.json` entries have unconfirmed trusted-publisher and allow-publish assertions; public npmjs serves 0.4.4 for all five packages and no 0.5.0; PyPI returns 404 for `stow-s3`, `STOW_PUBLISH_PYPI` is unset and no trusted publisher is configured; and GitHub provider environments/repository have no provider secrets or variables configured. No stable tag, release, registry publication, main merge or website release-page/install update is part of this candidate preparation.
+
+#### Pre-release follow-up: build and provider checks
+
+**2027-01-01 · local only.** The Engineering Manager and Luna reviewed
+the build tooling. The Chief checked the integrated changes and the EM
+independently reviewed the receipt gate and W21 adaptation.
+
+- `901ef396` removes a scratch-directory leak when the compiler is missing.
+  `fe8b07ce` resolves the installed toolchain before isolating `HOME`,
+  checks its actual version and validates staged inputs and output publication.
+  `3249d13f` also rejects macOS case and Unicode destination aliases.
+  This fixes the default launcher's false “0.0.26 is not installed” error.
+  macOS passed the default and explicit checks, refused an explicit 0.0.22
+  and passed 18 helper and 18 documentation tests. A clean export of
+  `3249d13f` built with default `make build` on macOS arm64. Its local
+  executable (`8e089819e1c5b6c13b2bbd8c05a7cf8d8bd2d5718a2cd0790e4bd4b55ae9eaa7`)
+  passed four signed deletion paths and both stock 507 probes.
+- Linux x86_64 at `fe8b07ce` passed check, lint, 303 Blood tests, both
+  groups of 18 controls, the release build, both stock probes and shared
+  library/header output. Input hashes stayed unchanged. Five Linux output
+  tests passed on `3249d13f`. See `@blob:stable-tooling-mac`,
+  `@blob:stable-tooling-mac-alias`, `@blob:stable-tooling-linux` and
+  `@blob:stable-tooling-linux-outputs`.
+- `ba47146f` requires the three verified provider receipts to match the
+  release commit, workflow run and attempt. Synthetic checks passed:
+  31 provider shell cases, 225 Linux script tests and the state-machine
+  check. All seven API-reference tests passed separately on macOS.
+  No live qualification was attempted.
+
+**Original candidate, Linux ARM64.** On January 1 the Chief verified
+the ZIP for artifact `18370927475` from run `53065587698`, the archive
+and its executable against the recorded digests. An isolated ARM64 Linux
+guest on Apple Silicon (HVF, LinuxKit 6.4.16, UID 1001, loopback only)
+ran the `b02aeb21` parity checks for executable identity, four signed
+batch-deletion cases, both stock boto3 1.45.8 quota probes and all 15
+safety groups, including real five-minute reader expiry. The digest
+matched again after the checks. The hosted run supplies the 30 archive
+selectors and historical readers for this target. See
+`@blob:stable-linux-arm64-safety`. This completes the missing safety
+coverage for the four original candidate executables.
+
+**Release decision: hold.** The additional commits change the build and
+release checks. Rehearse the final reviewed revision before tagging; the
+above archive results belong to `b02aeb21`. No AWS exception was granted.
+The earlier R2 and Railway results cannot satisfy the new release run.
+Anonymous metadata still shows 0.4.4 on all five npm packages; PyPI
+returned 404. The [distribution and branch checks](blood-release-acceptance.md#stable-distribution-and-branch-checks)
+remain open. M58 is parked.
 
 #### Independent decisions
 
@@ -2085,8 +2140,9 @@ npm package \`chester-hill-solutions-stow-s3-0.5.0.tgz\` SHA-256 \`d54df4b8f58e3
   complete untruncated cleanup, verified bytes, reserve and restart recovery.
   A faster average alone fails. Keep [design review](blood-release-acceptance.md#changes-requiring-a-design-review)
   mandatory for lock changes, group commit, stable reader snapshots or a new log.
-- **Shipment · W20.** After a supported upstream correction, rebuild all four
-  platforms from an identified candidate that includes the M59 fix.
+- **Shipment · W20.** Use the M65 patch until a supported Blood pin passes
+  the same stock checks without it. Rebuild all four platforms from an
+  identified candidate that includes the M59 fix.
   Require the [shipment checks](../../conformance/CONFORMANCE.md#release-qualification)
   on each executable, including signed batch deletion before the
   [default boto3 probe](../../conformance/native/empty_put.py)
@@ -2354,12 +2410,9 @@ new UI. The W06 implementation does not imply consumer or second-host runs.
    native CI and the scripted harness smoke. W25 resource-only saved-view access
    on the receiver remains open: the model read an adopted working tree.
 
-   **Next:** reuse Aboiteau's B2 native-amd64 and C2 R2 receipts, then select and
-   verify the published artifact in its actual controller/image. Intake found a
-   source-plus-patch build and a different hardcoded smoke digest, so those prior
-   receipts cannot certify the current stable native release (v0.4.4) without
-   an explicit new pin. Qualify
-   only missing version/caller scenarios, using synthetic state and caller-owned
+   **Next:** preserve Aboiteau's B2 and C2 receipts and the published
+   0.4.4 pin. Complete the [consumer handoff](#aboiteau-handoff-trial)
+   for the stable Blood release, using synthetic state and caller-owned
    interruption/cleanup. Do not repeat the failed local QEMU attempts as a stand-in
    for native execution. Other callers and protected profiles remain separately
    named gates; this proof does not qualify a production deployment or W22 use.
@@ -2416,6 +2469,43 @@ consumer failure does not reopen that release gate. No consumer source, cloud re
 ran. Stow owns storage; the consumer owns execution, authorization and external
 persistence.
 
+#### Aboiteau handoff trial
+
+On 2027-01-01 the Chief checked Aboiteau's [controller and image](https://github.com/chester-hill-solutions/cf-opencode/tree/feae09ecb0be7274f5911495d436db19db39102d).
+The Dockerfile pins published 0.4.4 npm binaries with fixed SHA-512 digests.
+`PORT-4-STOW-HANDOFF` keeps that pin until stable Blood. The Chief
+verified the ARM64 package and its executable, then compared it with the
+exact `b02aeb21` Linux ARM64 artifact. The isolated trial used the
+consumer's unchanged workspace parser, Blood Wasm module, request signer
+and probe client. Both binaries passed identity, descriptor readiness,
+signed writes, restart, secret rotation, readback, stale `If-Match`
+refusal and four synthetic files owned by 1001:1001.
+
+**Handoff failure.** The consumer's `scripts/stage-native-handoff.py`
+accepted 0.4.4 but rejected the candidate's `ws_` plus 32 hex digits
+at its 16-digit check. The candidate also records two explicit zero
+checkpoint limits outside the old registry allowlist. A proposed local
+consumer patch accepts exactly 16 or 32 hex digits and permits the two
+extra fields only together as integer zeroes. Six consumer tests passed.
+The patch is retained as `@blob:w21-aboiteau-handoff` (SHA-256
+`6f5b061ae18410f3738c01dee9fa98c6bfc64e8b5540652cc1d71860c065577d`).
+
+**Retry.** Two fresh Linux ARM64 guest boots on one physical Mac used
+the adapted sender and receiver with each version separately. After
+SIGKILL of the extraction child between workspace and state, a fresh
+retry of both archives preserved workspace identity, file contents,
+UID:GID 1001:1001 and mode 0644. Signed reads and stale-write refusal
+passed after restore. See `@blob:w21-aboiteau-linux-arm64` and
+`@blob:w21-aboiteau-retry`. The consumer checkout and pins are unchanged.
+
+**W21 remains open.** This synthetic subset omits a full controller
+deployment, Git revision continuity, protected customer recovery and
+a second physical host. Before repinning, the consumer owner must
+integrate the reviewed adapter, qualify the published stable bytes in
+the real image, verify `.git` and `.stow`, committed revision, backup
+and rollback, and record the hosted interrupted-handoff result.
+Keep W22 repeat use separate.
+
 ### Legacy item disposition
 
 | Previous IDs | Reconciled disposition |
@@ -2445,7 +2535,7 @@ persistence.
   cannot silently skip. Preserve pinned SDKs, explicit unsupported operations and formats.
 - At the actual release revision pass native unit and concurrency tests, all applicable local conformance,
   language/WASM/caller tests, raw auth/protocol/run-through/outbox checks, standards and
-  reproducible artifacts. Today's planning change performs only document validation.
+  reproducible artifacts. Keep rehearsal and publication receipts separate.
 - Preflight and verify exact artifacts before publication; handle partial retries by
   identity and distinguish missing packages from lookup errors. Verify actual published
   anonymous consumers afterward before declaring release complete.
@@ -2495,8 +2585,10 @@ own repo; optional public Stow integration does not make Stow its execution owne
    [M62](#m62-preview-and-exclude-checkpoint-inputs) passed locally.
    [M63](#m63-exercise-portable-requests-from-both-clients) passed locally.
    [M64](#m64-rehearse-installation-and-recovery) reproduced the HTTP 507
-   failure on both hosts. Stop here. Keep the release, website, provider
-   and publication holds in place.
+   failure on both hosts. [M65](#m65-carry-the-http-507-patch-in-standard-app-builds)
+   corrected the standard build. See the [latest local checks](#pre-release-follow-up-build-and-provider-checks)
+   and [W21 trial](#aboiteau-handoff-trial). Keep the stable
+   release, website, provider and publication holds in place.
    For subsequent work, attach the failing input or characterization, control,
    result, reviewer and stop decision. Use disposable copies.
    Back out isolated changes on regression; keep the evidence. Restore only a
