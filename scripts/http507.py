@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
@@ -43,9 +44,25 @@ def package_digest(folder):
     return digest.hexdigest()
 
 
-def package_cache():
-    cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
-    return Path(os.environ.get("BLOOD_PKG_CACHE", cache / "blood/v1/pkgs"))
+def package_cache(env=None):
+    env = os.environ if env is None else env
+    cache = Path(env.get("XDG_CACHE_HOME") or Path(env.get("HOME") or Path.home()) / ".cache")
+    return Path(env.get("BLOOD_PKG_CACHE") or cache / "blood/v1/pkgs")
+
+
+def copy_inputs(source, dest, generated=()):
+    """Skip only top-level build products. Never dereference input links."""
+    def ignore(directory, names):
+        skipped = set(generated).intersection(names) if Path(directory) == source else set()
+        for name in names:
+            path = Path(directory) / name
+            if path.is_symlink() or not (path.is_file() or path.is_dir()):
+                raise SystemExit(f"unexpected input link or special file: {path}")
+        return skipped
+
+    if source.is_symlink():
+        raise SystemExit(f"unexpected input link: {source}")
+    shutil.copytree(source, dest, symlinks=True, ignore=ignore)
 
 
 def dependencies(lock):
@@ -80,7 +97,10 @@ def prepare(blood, cache=None, patch=PATCH):
     require(sha(workspace), PINS["workspace"], "workspace")
     require(sha(app), PINS["app"], "app pin")
     require(sha(lock), PINS["lock"], "lock")
-    require(sha(patch), PINS["patch"], "patch")
+    if patch.is_symlink() or not patch.is_file():
+        raise SystemExit(f"expected regular patch: {patch}")
+    patch_bytes = patch.read_bytes()
+    require(hashlib.sha256(patch_bytes).hexdigest(), PINS["patch"], "patch")
     packages = blood / "pkg"
     if packages.exists():
         raise SystemExit(f"staged workspace already has {packages}")
@@ -94,13 +114,14 @@ def prepare(blood, cache=None, patch=PATCH):
                 "(or set BLOOD_PKG_CACHE / XDG_CACHE_HOME; "
                 f"current cache is {cache})"
             )
-        shutil.copytree(source, packages / name)
-    for path in packages.rglob("*"):
-        if path.is_file():
-            path.chmod(path.stat().st_mode | 0o600)
+        copy_inputs(source, packages / name)
     require(package_digest(packages), PREIMAGE, "preimage")
-    subprocess.run(["git", "apply", "--check", str(patch)], cwd=blood, check=True)
-    subprocess.run(["git", "apply", str(patch)], cwd=blood, check=True)
+    for path in packages.rglob("*"):
+        path.chmod(0o700 if path.is_dir() else 0o600)
+    subprocess.run(["git", "apply", "--no-index", "-"], cwd=blood, check=True,
+                   input=patch_bytes, env={"PATH": os.environ.get("PATH", os.defpath),
+                                           "GIT_CEILING_DIRECTORIES": str(blood.resolve().parent),
+                                           "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull})
     require(package_digest(packages), POSTIMAGE, "postimage")
 
     text = workspace.read_text()
@@ -126,8 +147,7 @@ def prepare(blood, cache=None, patch=PATCH):
             path.unlink()
         elif path.is_dir() and not any(path.iterdir()):
             path.rmdir()
-    if FINAL_PACKAGE_DIGEST is not None:
-        require(package_digest(packages), FINAL_PACKAGE_DIGEST, "staged packages")
+    require(package_digest(packages), FINAL_PACKAGE_DIGEST, "staged packages")
     lock.unlink()
 
 
@@ -135,80 +155,135 @@ def copy_source(root, dest):
     source = Path(root) / "blood"
     if not source.is_dir():
         raise SystemExit(f"missing Blood sources: {source}")
-    for path in source.rglob("*"):
-        if path.is_symlink():
-            raise SystemExit(f"unexpected source link: {path}")
-    shutil.copytree(source, dest, ignore=shutil.ignore_patterns(".blood", "target", "pkg"))
+    copy_inputs(source, dest, generated=(".blood", "target"))
 
 
 def rewrite_outputs(args, real_cwd, stage_root):
     rewritten, outputs = list(args), []
+    libraries = ("staticlib", "cdylib")
+    library = any(arg in ("--emit=staticlib", "--emit=cdylib") or
+                  (i and rewritten[i - 1] == "--emit" and arg in libraries)
+                  for i, arg in enumerate(rewritten))
     index = 0
     while index < len(rewritten):
-        arg = rewritten[index]
-        if arg in ("-o", "--emit-header") and index + 1 < len(rewritten):
-            raw = rewritten[index + 1]
-            staged, final = output_path(raw, real_cwd, stage_root, len(outputs))
-            rewritten[index + 1] = str(staged)
-            outputs.append((staged, final))
-            index += 2
+        flag, equals, raw = str(rewritten[index]).partition("=")
+        if flag not in ("-o", "--emit-header"):
+            index += 1
             continue
-        for flag in ("-o=", "--emit-header="):
-            if arg.startswith(flag):
-                raw = arg[len(flag):]
-                staged, final = output_path(raw, real_cwd, stage_root, len(outputs))
-                rewritten[index] = flag + str(staged)
-                outputs.append((staged, final))
-                break
+        if not equals:
+            index += 1
+            raw = str(rewritten[index]) if index < len(rewritten) else ""
+        if not raw or raw.startswith("-"):
+            raise SystemExit(f"missing output path for {flag}")
+        staged, final = output_path(raw, real_cwd, stage_root, len(outputs))
+        if any(final == other or final in other.parents or other in final.parents
+               for _, other, _ in outputs):
+            raise SystemExit(f"conflicting output paths: {final}")
+        rewritten[index] = (flag + equals if equals else "") + str(staged)
+        outputs.append((staged, final, flag == "-o" and not library))
         index += 1
     return rewritten, outputs
 
 
 def output_path(raw, real_cwd, stage_root, index):
     path = Path(raw)
-    if path.is_absolute():
-        final = path
-        staged = Path(stage_root).resolve() / "outputs" / f"{index}-{path.name}"
-        return staged, final
-    final = (Path(real_cwd) / path).resolve()
-    staged = (Path(stage_root).resolve() / "blood" / path).resolve()
-    if Path(stage_root).resolve() not in staged.parents:
-        staged = Path(stage_root).resolve() / "outputs" / f"{index}-{path.name}"
+    if path.name in ("", "..") or str(raw).endswith(("/", "/.")):
+        raise SystemExit(f"invalid output path: {raw}")
+    final = Path(real_cwd) / path
+    # macOS temporary directories commonly start with /var or /tmp.
+    if sys.platform == "darwin" and final.parts[:2] in (("/", "var"), ("/", "tmp")):
+        final = Path("/private").joinpath(*final.parts[1:])
+    if any(parent.is_symlink() for parent in final.parents) or final.is_symlink():
+        raise SystemExit(f"unexpected output link: {final}")
+    final = final.resolve()
+    # Even a relative -o matching a copied source must start out absent.
+    staged = Path(stage_root).resolve() / "outputs" / str(index) / path.name
+    if staged.exists() or staged.is_symlink() or staged.resolve() != staged:
+        raise SystemExit(f"unexpected staged output: {staged}")
     return staged, final
 
 
 def publish_outputs(outputs):
-    for staged, final in outputs:
-        if not staged.is_file() or staged.is_symlink():
-            raise SystemExit(f"compiler did not produce {final}")
-    for staged, final in outputs:
-        final.parent.mkdir(parents=True, exist_ok=True)
-        temporary = final.with_name(f".{final.name}.tmp-{os.getpid()}")
-        try:
+    for staged, final, requires_executable in outputs:
+        if (staged.is_symlink() or staged.resolve() != staged or not staged.is_file()
+                or not staged.stat().st_size or staged.stat().st_nlink != 1):
+            raise SystemExit(f"compiler did not produce a valid output for {final}")
+        if requires_executable and not staged.stat().st_mode & 0o100:
+            raise SystemExit(f"compiler output is not executable: {final}")
+        if (final.is_symlink() or final.resolve() != final
+                or (final.exists() and not final.is_file())):
+            raise SystemExit(f"invalid output destination: {final}")
+
+    # Prepare the entire batch before replacing anything. Keep the previous
+    # inodes available for rollback if a later rename fails.
+    with ExitStack() as stack:
+        pending = []
+        for staged, final, _ in outputs:
+            final.parent.mkdir(parents=True, exist_ok=True)
+            folder = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=final.parent)))
+            temporary = folder / "new"
             shutil.copyfile(staged, temporary)
             temporary.chmod(staged.stat().st_mode & 0o777)
-            os.replace(temporary, final)
-        finally:
-            if temporary.exists():
-                temporary.unlink()
+            previous = folder / "previous" if final.exists() else None
+            if previous:
+                os.link(final, previous, follow_symlinks=False)
+            pending.append((temporary, final, previous))
+        with ExitStack() as rollback:
+            for temporary, final, previous in pending:
+                os.replace(temporary, final)
+                if previous:
+                    rollback.callback(os.replace, previous, final)
+                else:
+                    rollback.callback(final.unlink)
+            rollback.pop_all()
+
+
+def compiler_path(compiler, env, version):
+    # The default launcher may itself be older and use HOME to find the
+    # workspace toolchain. Select it before isolating HOME for both commands.
+    home = Path(env.get("HOME") or Path.home()) / ".blood"
+    default = home / "bin/blood"
+    selected = compiler or env.get("BLOOD") or default
+    path = shutil.which(str(selected), path=env.get("PATH"))
+    pinned = home / "toolchains" / f"v{version}" / "blood"
+    if path and Path(path).absolute() == default and pinned.exists():
+        path = pinned
+    if not path or not os.access(path, os.X_OK):
+        raise SystemExit(f"missing Blood {version} compiler: {path or selected}; set BLOOD to its executable")
+    return Path(path).resolve(strict=True)
 
 
 def execute(args, compiler=None, root=REPO, cache=None, environment=None):
-    compiler = compiler or os.environ.get("BLOOD") or str(Path.home() / ".blood/bin/blood")
+    env = dict(environment if environment is not None else os.environ)
+    cache = package_cache(env) if cache is None else cache
     with tempfile.TemporaryDirectory(prefix="stow-blood-") as folder:
         stage_root = Path(folder).resolve()
         stage_blood = stage_root / "blood"
         copy_source(root, stage_blood)
         prepare(stage_blood, cache)
         output_args, outputs = rewrite_outputs(args, Path.cwd(), stage_root)
-        for staged, _ in outputs:
+        source = (Path(root) / "blood").resolve()
+        for staged, final, _ in outputs:
+            if (final.is_relative_to(Path(cache).resolve()) or
+                    (final.is_relative_to(source) and not final.is_relative_to(source / "target"))):
+                raise SystemExit(f"refusing to replace build inputs: {final}")
             staged.parent.mkdir(parents=True, exist_ok=True)
-        env = dict(environment if environment is not None else os.environ)
+        version = re.search(r'toolchain: "([^"]+)"', (stage_blood / "workspace.blood").read_text())[1]
+        compiler = compiler_path(compiler, env, version)
+        for key in ("BLOOD_DB", "BLOOD_CACHE_DIR", "BLOOD_OBJ_CACHE", "BLOOD_STD_STORE",
+                    "BLOOD_STD_SNAPSHOT", "BLOOD_TOOLCHAIN_ACTIVE", "BLOOD_DAEMON",
+                    "BLOOD_DEV_PROVISION", "BLOOD_DEV_CAPTURE", "BLOOD_DEV_STATS"):
+            env.pop(key, None)
         env.update(HOME=str(stage_root / "home"), TMPDIR=str(stage_root / "tmp"),
                    XDG_CACHE_HOME=str(stage_root / "cache"), BLOOD_PKG_CACHE=str(stage_root / "pkgs"),
-                   BLOOD_OFFLINE="1")
+                   BLOOD_OFFLINE="1", BLOOD_TOOLCHAIN="local", BLOOD_TOOLCHAIN_AUTO="0")
         for folder_name in ("home", "tmp", "cache", "pkgs"):
             (stage_root / folder_name).mkdir()
+        probe = subprocess.run([compiler, "--version"], cwd=stage_root, env=env,
+                               stdout=subprocess.PIPE, text=True, timeout=15)
+        if probe.returncode or not re.fullmatch(r"blood " + re.escape(version) + r"(?: \([^\n]*\))?",
+                                                probe.stdout.strip()):
+            raise SystemExit(f"expected Blood {version} at {compiler}, got {probe.stdout.strip()!r}")
         process = subprocess.run([compiler, *output_args], cwd=stage_blood, env=env)
         if process.returncode:
             raise SystemExit(process.returncode)
