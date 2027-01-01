@@ -112,7 +112,9 @@ fail-closed conditional cleanup with HEAD and complete prefix-LIST absence
 checks. The driver writes a credential-free receipt only after cleanup is
 verified; the workflow accepts it only for the matching profile, provider,
 commit, run, attempt and executed scope, and [the release receipt gate](../scripts/check-live-receipts.mjs)
-still requires verified receipts for all three provider profiles. AWS S3
+requires all three profiles for the release commit, `GITHUB_RUN_ID` and
+`GITHUB_RUN_ATTEMPT`. Rerun all provider jobs together after a failed
+attempt. Earlier receipts cannot qualify a later attempt. AWS S3
 remains unverified until separately run with configured credentials. No dry
 run, loopback check or synthetic test qualifies a live provider.
 

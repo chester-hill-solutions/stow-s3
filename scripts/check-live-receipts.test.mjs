@@ -3,12 +3,33 @@ import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {VERIFIED_SCOPE,verifyReceipts} from './check-live-receipts.mjs';
-const receipts=()=>['aws-s3','cloudflare-r2','custom'].map(profile=>({profile,provider:profile,status:'verified',scope:VERIFIED_SCOPE,commit:'abc'}));
-test('three actual provider outcomes satisfy release gate',()=>verifyReceipts(receipts(),'abc'));
-test('configuration, dry run, duplicate or stale receipts cannot claim verification',()=>{
- for(const alteration of [r=>r.pop(),r=>r[1].status='unverified',r=>r[1].scope='none',r=>r[1].provider='custom',r=>r[1].commit='old',r=>r[1].profile='aws-s3']) {
-  const input=receipts();alteration(input);assert.throws(()=>verifyReceipts(input,'abc'));
- }
+const commit = 'a'.repeat(40);
+const receipts = () => ['aws-s3', 'cloudflare-r2', 'custom'].map(profile => ({
+  profile, provider: profile, status: 'verified', scope: VERIFIED_SCOPE, commit, run: '410', attempt: '2',
+}));
+const verify = input => verifyReceipts(input, commit, '410', '2');
+
+test('three actual provider outcomes satisfy the release gate in the same attempt', () => {
+  verify(receipts().reverse());
+});
+
+test('missing or duplicate profiles, dry runs and stale evidence cannot qualify a release', () => {
+  assert.throws(() => verify(receipts().slice(1)), /three provider receipts/);
+  for (const change of [
+    {status: 'unverified'}, {scope: 'none'}, {provider: 'custom'}, {profile: 'aws-s3'},
+    {commit: 'b'.repeat(40)}, {run: '409'}, {attempt: '1'}, {run: undefined}, {attempt: undefined},
+  ]) {
+    const input = receipts();
+    Object.assign(input[1], change);
+    assert.throws(() => verify(input), /missing verified cloudflare-r2/);
+  }
+});
+
+test('all receipts agreeing on a different run or missing context still fail', () => {
+  assert.throws(() => verifyReceipts(receipts(), commit, '411', '2'), /missing verified/);
+  for (const context of [[commit], [commit, '410'], [commit, 'local', '2'], [commit, '410', '0'], ['abc', '410', '2']]) {
+    assert.throws(() => verifyReceipts(receipts(), ...context), /full release commit/);
+  }
 });
 
 test('live profiles build the pinned native CLI before synthetic and live checks', () => {
