@@ -58,6 +58,21 @@ test("public output contains complete guides and excludes build tools, source fi
     route: page.route, html: await readFile(join(output, page.route, "index.html"), "utf8"),
   })))];
   const byRoute = new Map(documents.map((document) => [document.route, document.html]));
+  const release = "/docs/releases/v0.5.1/";
+  assert.ok(!byRoute.has("/docs/releases/v0.5.0/"));
+  const notes = byRoute.get(release);
+  assert.ok(notes?.includes(`href="${release}" aria-current="page"`));
+  assert.match(notes, /AWS S3 remains unverified/);
+  assert.ok((await readFile(join(output, "sitemap.xml"), "utf8")).includes(`${release}</loc>`));
+  const agentDocs = await Promise.all(["agent.md", "llms.txt"].map(name => readFile(join(output, name), "utf8")));
+  for (const text of [home, ...agentDocs]) {
+    assert.ok(text.includes(release));
+    assert.ok(text.includes("npm install @chester-hill-solutions/stow-s3@0.5.1"));
+    assert.ok(text.includes("AWS S3 remains unverified"));
+    for (const href of ["/docs/filesystem-store/#move-a-044-store-to-blood", "/docs/run-through/#keep-selected-keys-offline"]) {
+      assert.ok(text.includes(href), `Missing ${href}`);
+    }
+  }
   const broken = [];
   for (const document of documents) {
     for (const match of document.html.matchAll(/(?:href|src)="([^"]+)"/g)) {

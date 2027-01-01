@@ -677,7 +677,10 @@ Report overload honestly. A failed rate target blocks that claim; it does not ju
 
 These instructions cover a successor on `post-rc6/zero-go`. The RC5
 investigation above and the frozen RC6 archives have separate identities.
-The stable candidate reports 0.5.1. Record its source
+Stow 0.5.1 shipped from `b24e2408`. See the [publication record](npm-publishing.md#published-051)
+and the [artifact and provider evidence](../history/releases/npm-0.5.1.json).
+The authorization below was specific to that release and has been used.
+For each candidate, record its source
 commit and tree, target, compiler, archive SHA-256 and extracted executable
 SHA-256. A version string alone cannot identify the bytes under test.
 
@@ -764,7 +767,7 @@ SHA-256. A version string alone cannot identify the bytes under test.
    changed build tooling. A later documentation commit has a different SHA
    even when the program is identical.
 2. Preserve `v0.5.0` at `4fd1bab4`. Its provider setup failed before publication.
-   The new approval permits one push attempt for `v0.5.1` after a
+   The owner approved one push attempt for `v0.5.1` after a
    successful `release.yml` rehearsal on `post-rc6/zero-go`. The rehearsal
    exercises the packaged Linux amd64 executable without live access.
    For the tag run, restrict `cloudflare-r2` and `custom` to the exact

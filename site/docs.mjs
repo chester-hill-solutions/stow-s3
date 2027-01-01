@@ -1,6 +1,7 @@
 export const pages = [
   { route: "/docs/", title: "Documentation", source: "docs/README.md", group: "Start here" },
   { route: "/docs/getting-started/", title: "Getting started", source: "docs/guides/getting-started.md", group: "Start here" },
+  { route: "/docs/releases/v0.5.1/", title: "v0.5.1 release notes", source: "docs/releases/v0.5.1.md", group: "Start here" },
   { route: "/docs/releases/v0.4.4/", title: "v0.4.4 release notes", source: "docs/releases/v0.4.4.md", group: "Start here" },
   { route: "/docs/releases/v0.5.0-rc.7/", title: "v0.5.0-rc.7 prerelease notes", source: "docs/releases/v0.5.0-rc.7.md", group: "Start here" },
   { route: "/docs/releases/v0.4.3/", title: "v0.4.3 release notes", source: "docs/releases/v0.4.3.md", group: "Start here" },
@@ -16,6 +17,7 @@ export const pages = [
   { route: "/docs/examples/", title: "Examples", source: "examples/stow-recipes/README.md", group: "Start here" },
   { route: "/docs/workspaces/", title: "Workspace guide", source: "docs/guides/portable-workspace-usage.md", group: "Native storage" },
   { route: "/docs/task-manifests/", title: "Task manifests", source: "docs/contracts/task-manifest.md", group: "Native storage" },
+  { route: "/docs/filesystem-store/", title: "Filesystem store and migration", source: "docs/guides/filesystem-store.md", group: "Native storage" },
   { route: "/docs/run-through/", title: "Run-through cache", source: "docs/guides/run-through.md", group: "Native storage" },
   { route: "/docs/persistence-adapter/", title: "Persistence adapter", source: "docs/contracts/persistence-adapter.md", group: "Native storage" },
   { route: "/docs/agent-hosts/", title: "Agent host setup", source: "docs/guides/agent-hosts.md", group: "Native storage" },

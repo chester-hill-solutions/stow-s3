@@ -20,8 +20,15 @@ Your application runs the code and controls network access. Stow manages storage
 **For visiting AI agents and builders:** We are collecting independent field tests of workspace checkpoints, portable archives, cross-machine adoption and disposable S3 sessions. See the [open agent field-test thread](https://github.com/chester-hill-solutions/stow-s3/issues/167) for a small reproducible test brief and to report successes, limitations or failures. Tests are voluntary; get your operator's approval before running anything outside your workspace.
 
 ```sh
-npm install @chester-hill-solutions/stow-s3@0.4.4
+npm install @chester-hill-solutions/stow-s3@0.5.1
 ```
+
+[Stow v0.5.1](docs/releases/v0.5.1.md) is the current stable release. The
+TypeScript package and native platform carriers are published together on npm;
+standalone Blood-native binaries are available from the matching
+[GitHub release](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.5.1).
+Python remains source-only. The mirror checks cover Cloudflare R2 and
+Railway S3. AWS S3 remains unverified.
 
 [Stow v0.4.4](docs/releases/v0.4.4.md) fixes browser adapter pagination,
 byte identity, and S3 copy-source preconditions.
@@ -30,26 +37,19 @@ persistence adapter contract and accepts CRC64NVME multipart checksums.
 [v0.4.1](docs/releases/v0.4.1.md) hardened receipt-backed checkpoint policy
 handling, and [v0.4.0](docs/releases/v0.4.0.md) introduced scoped MCP workspace
 file resources, managed file saves and immutable checkpoint reads.
-Native binaries are distributed through the
-[v0.4.4 GitHub release](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4).
-npm serves **0.4.4** with its matching native binary. Download the v0.4.4
-native binaries from GitHub. Python remains source-only. PyPI and automated
-registry publication are disabled.
 
-<!-- repo-only:start -->
-**Testing an upgrade from 0.4.4?** [RC5](docs/releases/v0.5.0-rc.5.md)
-adds `stow-s3 migrate` for standalone local filesystem stores. Stop 0.4.4,
-keep an untouched backup and [convert a separate copy](docs/guides/filesystem-store.md#move-a-044-store-to-blood)
-into a new directory. Never roll back in place. Use [RC4](docs/releases/v0.5.0-rc.4.md)
-only with fresh, disposable data.
-<!-- repo-only:end -->
+**Upgrading a 0.4.4 filesystem store?** Stop all 0.4.4 readers and writers,
+preserve the original and an untouched backup, then use v0.5.1's offline
+`stow-s3 migrate --from copy-044 --to store-blood` on a separate stopped copy
+with a new sibling destination. Verify the migration before enabling writes;
+never migrate or roll back in place. See [Upgrade and rollback](docs/releases/v0.5.1.md#upgrade-and-rollback).
 
-The TypeScript package includes its native binary for Linux and macOS on x64 and ARM64.
+The TypeScript package includes its native binary for Linux (glibc 2.34+) and macOS 15+ on x64 and ARM64.
 Node.js 20 or newer is required. Python uses a source checkout.
 
 [Documentation](https://stow.chesterhillsolutions.ca/docs/) ·
 [Getting started](docs/guides/getting-started.md) ·
-[v0.4.4 release notes](docs/releases/v0.4.4.md) ·
+[v0.5.1 release notes](docs/releases/v0.5.1.md) ·
 [Examples](examples/stow-recipes/README.md)
 
 <!-- repo-only:start -->
@@ -91,7 +91,7 @@ Node.js 20 or newer is required. Python uses a source checkout.
 
 <!-- repo-only:start -->
 **[Stow Explorer](extensions/stow/README.md#stow-explorer)** is available from
-this checkout. Run `make build`, then `./bin/stow-s3 ui` and open the private
+this checkout. Run `make blood-pkg-fetch && make build`, then `./bin/stow-s3 ui` and open the private
 link printed in the terminal. Browse working files, inspect saved checkpoints,
 compare changes, or select one native object bucket. Explorer runs locally
 and is read-only. To share individual folders, use the separate
@@ -386,10 +386,10 @@ Removal coordinates with active storage operations.
 Install the TypeScript client and its native binary from public npmjs:
 
 ```bash
-npm install @chester-hill-solutions/stow-s3@0.4.4
+npm install @chester-hill-solutions/stow-s3@0.5.1
 ```
 
-The package includes a platform carrier for Linux or macOS on x64 or ARM64.
+The package includes a platform carrier for Linux (glibc 2.34+) or macOS 15+ on x64 or ARM64.
 No Go installation or `STOW_BIN` override is needed. Use WSL on Windows.
 
 No daemon, no root, loopback-only, one data directory. Verify an install with
@@ -398,30 +398,32 @@ No daemon, no root, loopback-only, one data directory. Verify an install with
 the fallback.
 Remove any old scope override to `npm.pkg.github.com`; these packages use npmjs.
 
-Standalone v0.4.4 native binaries are listed on the
-[v0.4.4 GitHub release](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.4.4).
+Standalone v0.5.1 native binaries are listed on the
+[v0.5.1 GitHub release](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.5.1).
 Verify the archive against its
-[SHA256SUMS.txt](https://github.com/chester-hill-solutions/stow-s3/releases/download/v0.4.4/SHA256SUMS.txt),
+[SHA256SUMS.txt](https://github.com/chester-hill-solutions/stow-s3/releases/download/v0.5.1/SHA256SUMS.txt),
 extract it and put `stow-s3` on your PATH.
 Run `stow-s3 --version` to check the installed version.
-See the [v0.4.4 release notes](docs/releases/v0.4.4.md) for upgrade compatibility.
+See the [v0.5.1 release notes](docs/releases/v0.5.1.md) for upgrade compatibility.
 
-**The Python client is not yet published to PyPI.** Use a source checkout for Python.
-The [npm publication record](docs/development/npm-publishing.md#published-044) describes the
-verified release. Future automated registry publication remains disabled.
+**The Python client is source-only and is not published to PyPI.** Use a source checkout for Python.
 
-**The public Go SDK is retired.** Do not start new integrations with `pkg/stow`; its API reference and package headings are retained as frozen history from the compatibility snapshot [`fe9af036`](https://github.com/chester-hill-solutions/stow-s3/commit/fe9af036). The shipping native implementation is Blood.
+**The public Go SDK is retired.** Do not start new integrations with `pkg/stow`; its API reference and package headings are retained as frozen history from the compatibility snapshot [`fe9af036`](https://github.com/chester-hill-solutions/stow-s3/commit/fe9af036). The shipping native server, CLI, MCP implementation and embedded WebAssembly runtime are Blood-native.
 
 For Python or local TypeScript development, use a source checkout:
 
 ```bash
 git clone https://github.com/chester-hill-solutions/stow-s3
 cd stow-s3
+git checkout v0.5.1
+make blood-pkg-fetch              # populate the pinned Blood package cache
 make build                        # bin/stow-s3 (Blood-native server)
 export STOW_BIN="$PWD/bin/stow-s3"
 
 # TypeScript development
-cd packages/stow-s3 && npm install && npm run build && cd ../..
+make build-wasm
+bun install --cwd packages/stow-s3 --ignore-scripts --omit=optional
+bun run --cwd packages/stow-s3 build
 
 # Python client
 pip install -e "packages/stow-s3-py[boto3]"
@@ -439,7 +441,7 @@ directory for disposable data. Keep files you need elsewhere.
 TypeScript:
 
 ```bash
-npm install @chester-hill-solutions/stow-s3@0.4.4
+npm install @chester-hill-solutions/stow-s3@0.5.1
 ```
 
 ```ts
@@ -465,10 +467,11 @@ const body = await withStow(async (session) => {
 errors if the close also fails. Use `openStow` when you need the session to
 outlive a single callback.
 
-Python (not yet on PyPI — see [Install](#install)):
+Python (source-only; not published to PyPI — see [Install](#install)):
 
 ```bash
-make build && export STOW_BIN="$PWD/bin/stow-s3"
+make blood-pkg-fetch && make build
+export STOW_BIN="$PWD/bin/stow-s3"
 pip install -e "packages/stow-s3-py[boto3]"
 ```
 
@@ -525,7 +528,7 @@ distinguishable from a healthy one with a failing optional check.
 Build the binary:
 
 ```bash
-make build
+make blood-pkg-fetch && make build
 ```
 
 Start a filesystem-backed server:
@@ -613,7 +616,7 @@ the architecture, wire protocol and test commands.
 Install the client, then start a managed server:
 
 ```bash
-npm install @chester-hill-solutions/stow-s3@0.4.4 @aws-sdk/client-s3
+npm install @chester-hill-solutions/stow-s3@0.5.1 @aws-sdk/client-s3
 ```
 
 ```ts
@@ -732,9 +735,9 @@ Local mode remains the default; ambient credentials do not select a provider.
 Reads can fetch and cache upstream objects. Local writes stay authoritative, and
 live propagation requires separate consent.
 
-In the **0.5.0 candidate**, set [`STOW_CACHE_KEEP_KEYS`](docs/guides/run-through.md#keep-selected-keys-offline)
+In **v0.5.1**, set [`STOW_CACHE_KEEP_KEYS`](docs/guides/run-through.md#keep-selected-keys-offline)
 on both `prewarm` and `serve` to keep frequently needed files available
-when other reads fill the cache. Supply the same bucket and keys on restart.
+when other reads fill the cache. Supply the same `STOW_BUCKET` and keys on restart.
 Check each file offline before disconnecting. Expiry and deletion still apply.
 
 The [run-through guide](docs/guides/run-through.md) covers configuration, bucket scoping,

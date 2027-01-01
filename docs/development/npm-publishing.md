@@ -1,23 +1,29 @@
 # npmjs publishing
 
-The five public Stow packages are published at 0.4.4:
-`@chester-hill-solutions/stow-s3` and its `-darwin-arm64`, `-darwin-x64`,
-`-linux-arm64` and `-linux-x64` carriers. Public installation is verified.
-Historical GitHub Packages receipts describe a separate registry.
+## Published 0.5.1
 
-The `v0.5.0` tag remains in Git. Its [provider setup failed](https://github.com/chester-hill-solutions/stow-s3/actions/runs/53190424407)
-before any upload. `scripts/release-policy.json` permits registry publication for 0.5.1 only.
-The 0.4.4 and 0.3.7 updates used separately authorized interactive publications.
-The five GitHub Actions connections are pending their first successful
-publish. Only the first push attempt for `v0.5.1` can publish, after the
-tagged provider checks and the consumer matrix pass. A branch rehearsal
-performs anonymous metadata checks and dry provider checks. It publishes
-nothing. PyPI is excluded even if a repository variable changes.
+[Tag run 53198846595](https://github.com/chester-hill-solutions/stow-s3/actions/runs/53198846595)
+passed both provider checks. npm accepted the macOS ARM64 carrier but
+recorded publication 158 seconds later, after the 91-second check ended.
+[Publication recovery 53204500717](https://github.com/chester-hill-solutions/stow-s3/actions/runs/53204500717)
+verified and skipped that carrier. It used the original artifacts and receipts
+to publish the other four packages and GitHub release. Both runs used
+GitHub Actions trusted publishing. Recovery had no provider access.
+The four platform carriers preceded `@chester-hill-solutions/stow-s3`.
+The [receipt](../history/releases/npm-0.5.1.json) records anonymous registry
+verification, SHA-512 integrities and the two live provider receipts.
+Each installed platform binary matches the GitHub archive for that target.
+The anonymous Linux consumer opened a session and served a persistent workspace.
+The website and source README updates follow publication. The immutable
+tarballs retain their original README text.
 
-After each acknowledged npm upload, check the exact public integrity.
-Retry only a missing version for up to 91 seconds of backoff. Stop on a
-conflict or an unconfirmed upload and reconcile the registry before any
-further action. Never repeat the live run without new consent.
+Registry publication is off again in `scripts/release-policy.json`.
+A future release needs a new version approval and workflow review.
+After each acknowledged upload, retry only a missing version for up to
+15 minutes. Disable npm transport retries on publication. Stop on
+conflicting bytes or an unconfirmed upload
+and reconcile the registry before further action. Never repeat a live run
+without new consent. Python remains source-only.
 
 ## Published 0.4.4
 
@@ -97,20 +103,12 @@ npm refreshes its package-page README only with a new package version; see
 
 ## Future OIDC requirements
 
-On January 1, 2027, the release owner granted direct publishing to the
-workflow below for all five packages. npm showed **Pending validation**
-for each connection, with staging and direct publish allowed and dist-tag
-management off. Anonymous metadata still identified 0.4.4 as latest.
+The five connections were validated by the 0.5.1 release before
+their January 3 deadlines. The [readiness file](../../scripts/npm-publish-readiness.json)
+records those results. For a replacement connection, reset its validation
+flag and record the new grant time before publishing.
 
-First successful OIDC publish deadlines on **January 3, 2027 (UTC)**:
-Linux x64 18:36, Linux ARM64 and macOS x64 18:37, macOS ARM64 and core
-18:39. The [readiness file](../../scripts/npm-publish-readiness.json)
-uses the displayed deadlines minus 48 hours, rounded to the minute.
-Allow time for all four carriers to become available before publishing
-core. If a connection expires, recreate it and verify its new settings.
-Keep all release gates in place even if that means missing the window.
-
-The future workflow uses public npmjs, explicit public access and GitHub-hosted
+The workflow uses public npmjs, explicit public access and GitHub-hosted
 runners. Direct trusted publication needs Node 22.14.0+ and npm 11.5.1+.
 Its identity is owner `chester-hill-solutions`, repository `stow-s3`, workflow
 filename `release.yml`; no environment is configured. Public repository identity
@@ -119,9 +117,8 @@ See [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/) and
 [scoped public packages](https://docs.npmjs.com/creating-and-publishing-scoped-public-packages/).
 
 `npm-publish-readiness.json` is a reviewed local assertion, not an account query.
-The recorded grants cover setup only. A successful OIDC publication
-still needs independent verification for each package.
-Organization ownership and account 2FA alone cannot satisfy them.
+Verify each new OIDC publication against public npm metadata.
+Organization ownership and account 2FA alone cannot establish publisher readiness.
 Future activation requires confirmed public-package,
 trusted-publisher and direct-publish permission records for every package.
 An unvalidated trust must have a recorded creation time and complete its first

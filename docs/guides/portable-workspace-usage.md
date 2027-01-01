@@ -6,8 +6,8 @@ The Go SDK is retired. Go examples and runtime methods below describe the
 [frozen source](../development/post-rc6-zero-go.md#consumer-bridge).
 For current guarded object edits, use [native object MCP](#native-object-mcp). See the [v0.4.1 patch notes](../releases/v0.4.1.md)
 for the checkpoint policy-mode correction.
-The TypeScript client is published as `@chester-hill-solutions/stow-s3@0.4.4` on npmjs.
-The Python client is not yet published to PyPI; use a source checkout for Python.
+The TypeScript client is published as `@chester-hill-solutions/stow-s3@0.5.1` on npmjs.
+Python wheels are not published to PyPI in 0.5.1; use a source checkout for Python.
 Native package targets are macOS and Linux on arm64/x64.
 Windows workspace capture is unsupported by the current rooted-read implementation.
 <!-- repo-only:start -->

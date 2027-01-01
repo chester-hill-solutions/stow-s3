@@ -14,11 +14,11 @@ between examples.
 The TypeScript package is available on public npmjs with its native binary:
 
 ```sh
-npm install @chester-hill-solutions/stow-s3@0.4.4 @aws-sdk/client-s3
+npm install @chester-hill-solutions/stow-s3@0.5.1 @aws-sdk/client-s3
 ```
 
-Linux and macOS on x64 or ARM64 receive the native binary with the npm package.
-The Python client is not yet published to PyPI.
+Linux (glibc 2.34+) and macOS 15+ on x64 or ARM64 receive the native binary with the npm package.
+The Python client is source-only and is not published to PyPI.
 
 ## Run this checkout's examples
 
@@ -28,7 +28,8 @@ Build that source once:
 ```sh
 git clone https://github.com/chester-hill-solutions/stow-s3
 cd stow-s3
-make build
+git checkout v0.5.1
+make blood-pkg-fetch && make build build-wasm
 export STOW_BIN="$PWD/bin/stow-s3"
 ```
 

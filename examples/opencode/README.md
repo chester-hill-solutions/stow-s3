@@ -15,20 +15,21 @@ OpenCode UI sessions are outside this verified admission path.
 
 ## Install and build the pilot
 
-Stow 0.3.5 is published on npm and as native GitHub downloads.
+Stow v0.5.1 is the current stable release on npm and as native GitHub downloads.
 This experimental controller is a repository example, not a packaged CLI.
 Build the exact source revision on each pilot host so the controller and binary match.
 
 Prerequisites: macOS or Linux (arm64/x64), Git, Make, Blood **0.0.26**,
  Node.js **24** with npm, and an OpenCode **2.0.16** executable for
-that host. Python, Docker and global Stow installation are not required for this
-pilot. Install missing toolchains using the host's normal package/version manager.
+that host. The source build requires Python 3. Docker and a global Stow
+installation are optional. Install missing toolchains using the host's normal package/version manager.
 
 For a fresh checkout:
 
 ```sh
 git clone https://github.com/chester-hill-solutions/stow-s3.git
 cd stow-s3
+git checkout v0.5.1
 ```
 
 If the repository already exists, preserve local changes before updating it. On
@@ -38,6 +39,7 @@ the recipient host, check out the same commit the sender records with
 From the repository root:
 
 ```sh
+make blood-pkg-fetch
 make build build-wasm
 npm --prefix packages/stow-s3 ci --ignore-scripts --omit=optional
 npm --prefix packages/stow-s3 run build
@@ -51,7 +53,7 @@ not the recipe for the complete quality suite, which needs optional tooling;
 `make test-all` and `make standards` manage their own dependency installation.
 Record the absolute checkout path. `stowBinary` below must name its
 `bin/stow-s3`, and its version must match `packages/stow-s3/package.json` at the selected revision.
-The current release is 0.3.5. Rebuild on Linux rather than copying a macOS executable.
+The current release is v0.5.1. Rebuild on Linux rather than copying a macOS executable.
 
 ### OpenCode version and credentials
 

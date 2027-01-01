@@ -5,14 +5,13 @@ before opening a store. Both formats use `.stow-owner` and `.stow.lock`.
 
 | Reader | Layout |
 |---|---|
-| Released 0.4.4 and `internal/storage/fs` | `buckets/` directory with `bucket.json` and object records, plus `.multipart/` |
-| Blood, including RC4 | `state.json` with bucket metadata, save receipts and upload descriptors. Version 3 stores raw bytes under `bodies/` and `parts/`. |
+| Released 0.4.4 | `buckets/` directory with `bucket.json` and object records, plus `.multipart/` |
+| Blood, including 0.5.1 | `state.json` with bucket metadata, save receipts and upload descriptors. Version 3 stores raw bytes under `bodies/` and `parts/`. |
 
-The current native application writes the Blood layout. Historical Go
-applications could select either layout depending on build and runtime
-options. Inspect the directory before choosing a migration path.
+The 0.5.1 native application writes the Blood layout. Inspect the directory before choosing a migration path.
 Workspaces have a [separate contract](../workspace-contract.md).
 
+<!-- repo-only:start -->
 For historical Go consumers only: when updating a cgo build, rebuild the Blood static archive and relink the
 Go application together. The adapter checks for retained replies at open.
 An older archive can report ABI version 1 and still lack
@@ -20,23 +19,16 @@ An older archive can report ABI version 1 and still lack
 is unavailable, opening the Blood backend fails before a write. On macOS,
 linker options that hide all exported symbols also prevent this check.
 Keep the original directory intact and fix the linked build before reopening.
-
-> [!WARNING]
-> Use [published RC4](../releases/v0.5.0-rc.4.md) only with fresh, disposable
-> stores. It cannot migrate a 0.4.4 store. Released 0.4.4 can create an empty
-> namespace inside an RC4 directory. A successful startup proves nothing
-> about the presence of your objects.
+<!-- repo-only:end -->
 
 ## Move a 0.4.4 store to Blood
 
-Use [RC5](../releases/v0.5.0-rc.5.md) or a later build that lists `migrate`
-in `stow-s3 --help`. Neither 0.4.4 nor RC4 includes this command. Use a
-local filesystem on Linux or macOS.
+Run `migrate` with [Stow 0.5.1](../releases/v0.5.1.md) on a local filesystem
+on Linux or macOS. Neither 0.4.4 nor RC4 includes this command.
 
 1. Stop every writer and reader, including embedded clients and MCP sessions.
    Record the bucket list, object counts, metadata, ETags, checksums and pending uploads.
-2. Preserve the complete 0.4.4 directory as an offline backup. Keep its matching
-   executable. Verify recovery against a separate copy before proceeding.
+2. Preserve the complete 0.4.4 directory as an untouched offline backup. Keep its matching executable. Do not run migration against this backup; verify recovery using a separate copy.
 3. Make a working copy in a trusted, private directory. Preserve hidden files,
    modes and timestamps. Allow space for another full copy. In this example,
    `store-044` is the stopped source. Neither `copy-044` nor `store-blood` may exist.
@@ -58,7 +50,7 @@ local filesystem on Linux or macOS.
    Check the upload IDs, part numbers, sizes and ETags. Stop and reopen the
    destination and repeat the checks. Enable writers only after verification.
 
-The command takes the existing 0.4.4 lock without creating files in the source.
+The command takes the existing lock on the stopped working copy without creating files in the source.
 It rechecks file and directory identities, sizes, modes and timestamps before
 publication. The lock is advisory. Keep the working copy private and idle.
 It reads version 1 JSON and version 2 `STOWOBJ2` records, including sharded
@@ -114,7 +106,11 @@ separately before resuming service. Stow provides no reverse conversion.
 Current Blood builds write a regular file named `buckets` when creating a store
 or successfully opening an older Blood snapshot. It blocks 0.4.4 from creating
 a `buckets/` directory. Keep this file. Untouched RC4 directories lack it.
+Opening one with 0.4.4 can create an empty namespace, so a successful
+startup alone cannot confirm recovery.
+<!-- repo-only:start -->
 The frozen Go filesystem backend also refuses `state.json` before initialization.
+<!-- repo-only:end -->
 
 ## Copied Blood stores and ownership
 
@@ -136,6 +132,7 @@ Use the offline migration above only for a supported 0.4.4 source copy.
 A Blood directory cannot be converted by that command. Reconcile unknown
 outcomes and retained work before moving to any replacement.
 
+<!-- repo-only:start -->
 ## The 0.4.4 and Go filesystem data directory
 
 The remaining sections describe the historical filesystem backend in the
@@ -203,3 +200,4 @@ Only `fs.NewFilesystemStore` and `fs.NewFilesystemStoreWithNamespace` construct 
 `internal/runtime` discovers the package's optional capabilities by type assertion and is forbidden
 from importing it, so the package's behaviour is part of the runtime's contract without appearing
 in any type the runtime can name.
+<!-- repo-only:end -->

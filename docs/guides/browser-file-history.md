@@ -6,10 +6,8 @@ A stage is a saved version of one file.
 Your application supplies networking and credentials.
 The browser API does not run an HTTP S3 server.
 
-**Version scope:** The limits below apply to the SDK built from this checkout.
-Check your SDK version before relying on them. The published 0.4.4 package
-predates these changes, and the [RC5 native download](../releases/v0.5.0-rc.5.md)
-does not update your JavaScript client.
+**Version scope:** These limits apply to `@chester-hill-solutions/stow-s3@0.5.1`.
+Updating the native binary alone does not update the JavaScript client.
 
 ## Opening and editing
 
@@ -182,6 +180,7 @@ The large project workload and live Railway tests run separately.
 Build the source artifacts and run the local browser suite:
 
 ```sh
+make blood-pkg-fetch
 make build build-wasm
 cd packages/stow-s3
 npm ci --omit=optional

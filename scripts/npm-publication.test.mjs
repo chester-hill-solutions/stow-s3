@@ -28,7 +28,7 @@ test("all five source and packed manifests identify npmjs, public access and the
 });
 
 test("pending npm grants expire independently of release policy", () => {
-  const record = readReadiness();
+  const record = ready();
   const deadlines = PACKAGE_NAMES.map(name => {
     const entry = record.packages[name];
     assert.equal(entry.oidcPublishVerified, false);
@@ -37,6 +37,12 @@ test("pending npm grants expire independently of release policy", () => {
   const first = Math.min(...deadlines);
   assert.doesNotThrow(() => assertReadiness(record, first - 1));
   assert.throws(() => assertReadiness(record, first), /two days/);
+});
+
+test("all five recorded publishers passed their first OIDC publication", () => {
+  const record = readReadiness();
+  for (const name of PACKAGE_NAMES) assert.equal(record.packages[name].oidcPublishVerified, true);
+  assert.doesNotThrow(() => assertReadiness(record, Date.parse("2027-01-04T00:00:00Z")));
 });
 
 test("readiness CLI respects the live validation window", () => {

@@ -118,7 +118,8 @@ unsupported markers/headers, conditional rules, range rules, XML edges,
 versioned batch refusal, checksum errors). The package lock pins the same
 Blood 0.0.26 HTTP graph as Stow's workspace.
 
-Real client/server interop against a built Stow binary (after `make build`):
+Real client/server interop against a built Stow binary (run `make blood-pkg-fetch`
+before `make build`):
 
 ```sh
 packages/blood-s3/interop_stow.sh

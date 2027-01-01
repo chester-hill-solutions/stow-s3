@@ -127,7 +127,7 @@ before continuing. `workspace resume` opens the latest working tree.
 
 ## Version scope
 
-These notes describe the **0.4.4 native build**, available on GitHub and npm.
+These notes target **Stow 0.5.1**, available on GitHub Releases and npm. Python remains source-only; the retired Go SDK is not included.
 The optional `ui` command requires a build with Explorer; check `stow-s3 --help`.
 
 ## Limits to know before promising anything

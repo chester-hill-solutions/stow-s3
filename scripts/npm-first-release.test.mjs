@@ -7,7 +7,7 @@ import { after, test } from "node:test";
 import { artifactReceipt, assertRun, executePlan, firstPlan, PUBLICATION_ORDER, runFirstPlan } from "./npm-first-release.mjs";
 import { anonymousInstallArgs, assertInteractive } from "./bootstrap-first-npm.mjs";
 import { PACKAGE_NAMES, readReadiness } from "./npm-publication.mjs";
-import { integrityOf, main as oidcMain, registryResult } from "./publish-if-absent.mjs";
+import { assertReleaseArtifacts, integrityOf, main as oidcMain, registryResult } from "./publish-if-absent.mjs";
 
 const dir = mkdtempSync(join(tmpdir(), "stow-first-test-"));
 after(() => rmSync(dir, { recursive: true, force: true }));
@@ -86,6 +86,11 @@ test("only exact-source successful push CI and nonpublishing rehearsal qualify",
   for (const change of [{ env: { CI: "true" } }, { env: { GITHUB_ACTIONS: "true" } }, { stdinTTY: false }, { stdoutTTY: false }, { username: "other" }]) assert.throws(() => assertInteractive({ env: {}, stdinTTY: true, stdoutTTY: true, username: "wra-sol", ...change }));
 });
 
+test("enabled publication still refuses artifacts from another release", () => {
+  const policy = { publishPackages: true, version: "0.5.1" };
+  assert.throws(() => assertReleaseArtifacts(policy, policy.version, tarballs), /artifact version differs/);
+});
+
 test("preflight never publishes; first exception cannot enable OIDC or future live/PyPI gates", async () => {
   const before = readReadiness();
   const publish = () => { throw Error("must not publish"); };
@@ -93,7 +98,7 @@ test("preflight never publishes; first exception cannot enable OIDC or future li
   await assert.rejects(() => runFirstPlan([], "--dry-run", { publish, authorize: publish }), /explicit interactive/);
   await assert.rejects(() => runFirstPlan([], "--publish", { publish, authorize: () => { throw Error("not approved"); } }), /not approved/);
   assert.equal(await oidcMain(["node", "script", "--check", ...tarballs], { lookup: () => null, publish, log: quiet }), 0);
-  await assert.rejects(() => oidcMain(["node", "script", ...tarballs], { publish, lookup: assert.fail }), /artifact version differs/);
+  await assert.rejects(() => oidcMain(["node", "script", ...tarballs], { publish, lookup: assert.fail }), /disabled by release policy/);
   assert.deepEqual(readReadiness(), before);
   const workflow = readFileSync(new URL("../.github/workflows/release.yml", import.meta.url), "utf8");
   assert.match(workflow, /Require executed provider evidence[\s\S]*check-live-receipts\.mjs/);

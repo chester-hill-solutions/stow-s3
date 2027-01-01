@@ -9,8 +9,9 @@ serve local HTTP and read an existing cache with `--offline`. It has no
 outbound HTTP client. A configured endpoint in status does not prove that
 the server can reach it.
 
-The ownership checks and outbox behavior below describe this checkout.
-Verify them against your installed build.
+This guide covers the native 0.5.1 executable. Its
+[mirror checks](../releases/v0.5.1.md#provider-qualification-status) cover
+Cloudflare R2 and Railway S3. AWS S3 remains unverified.
 
 The server holds upstream credentials. Applications use local credentials to access Stow.
 Before disconnecting, try an offline GET for each required key and compare the
@@ -209,7 +210,7 @@ the journal, the command can fail before printing the report.
 ### Keep selected keys offline
 
 Suppose an application needs a model manifest and its labels on a trip.
-In the native **0.5.0 candidate**, use `STOW_CACHE_KEEP_KEYS` to protect
+In native **0.5.1**, use `STOW_CACHE_KEEP_KEYS` to protect
 those cached objects from eviction when other reads fill the cache.
 Stop any server using the directories first. Use the same upstream, bucket
 and directories for every step. Keep the endpoint and credentials available
@@ -280,8 +281,8 @@ backup if you need a specific version to survive those events.
 For a verified default loopback listener, set `endpoint` to its URL.
 This local read needs no admin token. With another bind, follow the
 [server guide](../running-and-probing.md#start-a-server) to verify the
-reachable host before probing or sending credentials. Published
-`0.5.0-rc.5` can advertise loopback even when bound to another address.
+reachable host before probing or sending credentials. Published prerelease
+`0.5.0-rc.5` could advertise loopback even when bound to another address.
 
 ```sh
 curl --noproxy '*' -sf "${endpoint:?set the verified loopback URL}/_stow/inspect"
@@ -328,7 +329,7 @@ object still takes precedence. If the local bucket is missing, a signed
 GET can return `404 NoSuchBucket` even for a readable copy. A probe cannot
 verify every byte, upstream freshness or a later read. Before disconnecting,
 check a full offline GET.
-On `0.5.0-rc.5`, `readable` checks only expiry and offline prewarm reports
+In prerelease `0.5.0-rc.5`, `readable` checked only expiry and offline prewarm reported
 index membership. Check `has_expiry` before interpreting `expires_at`; a
 zero timestamp can mean no expiry.
 
@@ -452,7 +453,7 @@ Flags and environment defaults:
 - `--upstream-watch-prefetch` (`STOW_UPSTREAM_WATCH_PREFETCH=true`) asks
   Stow to fetch bodies for new or changed entries. It is off by default.
 
-**On `0.5.0-rc.5`, leave body prefetch off if you rely on offline freshness.**
+**Historical RC5 limitation:** leave body prefetch off on `0.5.0-rc.5` if you rely on offline freshness.
 A delayed prefetch can store an older body after a foreground GET or HEAD
 has confirmed a deletion or a different version. An offline restart can
 then return those old bytes. Verify previously prefetched data against the
@@ -504,7 +505,7 @@ and saved watch rows preserve supplied timestamps, including fractional
 seconds. For a cache-only row after restart, Stow knows only the local
 insertion time and omits the field. GET and HEAD keep their existing
 validator behavior. Invalid nonempty timestamps can still break a client.
-`0.5.0-rc.5` can emit an empty XML element that makes the AWS SDK for Go v2
+Prerelease `0.5.0-rc.5` could emit an empty XML element that made the AWS SDK for Go v2
 reject a `200` response.
 
 - Among completed scans covering a key, the one whose first page Stow

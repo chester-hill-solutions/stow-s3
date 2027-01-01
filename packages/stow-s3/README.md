@@ -2,28 +2,27 @@
 
 TypeScript APIs for native S3 sessions, workspaces and embedded browser storage.
 
-**Version scope:** The queue limits, Worker diagnostics and session cleanup
-below describe the SDK built from this checkout. Earlier SDK builds,
-including the published 0.4.4 package, may behave differently. Installing
-the RC5 native server alone does not change the JavaScript client.
+**Version scope:** This README documents the v0.5.1 stable package and the
+matching native carrier. The package and carrier are versioned together;
+installing a native server separately does not change an already installed SDK.
 
 ## Install
 
-Install the public npm package:
+Install the v0.5.1 public npm package:
 
 ```sh
-npm install @chester-hill-solutions/stow-s3
+npm install @chester-hill-solutions/stow-s3@0.5.1
 ```
 
 The package installs a matching native carrier with MCP workspace resources,
 managed saves, and checkpoint reads.
 
-Node.js 20 or newer is required. Linux and macOS on x64 or ARM64 receive their native carrier automatically.
-Native process APIs need no Go installation or `STOW_BIN` override.
+Node.js 20 or newer is required. Linux (glibc 2.34+) and macOS 15+ on x64 or ARM64 receive their native carrier automatically.
+The native server and embedded WebAssembly runtime use Blood. The npm package needs no compiler or `STOW_BIN` override.
 Embedded and browser APIs use the included WASM assets.
 Remove any old scope override to `npm.pkg.github.com`; this package is published on npmjs.
 
-Standalone binaries and checksums are available on [GitHub Releases](https://github.com/chester-hill-solutions/stow-s3/releases).
+Standalone binaries and checksums are available on [GitHub Releases](https://github.com/chester-hill-solutions/stow-s3/releases/tag/v0.5.1).
 Use WSL on Windows.
 
 For local development, build a source checkout:
@@ -31,9 +30,11 @@ For local development, build a source checkout:
 ```sh
 git clone https://github.com/chester-hill-solutions/stow-s3
 cd stow-s3
+git checkout v0.5.1
+make blood-pkg-fetch
 make build build-wasm
-npm ci --ignore-scripts --omit=optional --prefix packages/stow-s3
-npm run build --prefix packages/stow-s3
+bun install --cwd packages/stow-s3 --ignore-scripts --omit=optional
+bun run --cwd packages/stow-s3 build
 export STOW_BIN="$PWD/bin/stow-s3"
 ```
 
@@ -325,7 +326,7 @@ npm run build
 npm test
 ```
 
-The package test suite includes lifecycle and shared-corpus coverage. Run `make build` before `npm test` when working from the monorepo.
+The package test suite includes lifecycle and shared-corpus coverage. Run `make blood-pkg-fetch` before `make build`, then run `npm test` when working from the monorepo.
 <!-- repo-only:end -->
 ## Large browser projects and persistent workers
 

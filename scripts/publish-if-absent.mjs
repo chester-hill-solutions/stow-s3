@@ -74,11 +74,14 @@ export function publishTarball(step, run = execFileSync, env = process.env) {
     });
   });
 }
+export function assertReleaseArtifacts(policy, version, tarballs) {
+  if (publicationChoice(policy, version) !== true) throw new Error("npm publication is disabled by release policy");
+  if (tarballs.some(tarball => manifestOf(tarball).version !== version)) throw new Error("artifact version differs from release source");
+}
 async function authorizePublication(tarballs) {
   const policy = JSON.parse(readFileSync(new URL("./release-policy.json", import.meta.url), "utf8"));
   const { version } = JSON.parse(readFileSync(new URL("../packages/stow-s3/package.json", import.meta.url), "utf8"));
-  if (publicationChoice(policy, version) !== true) throw new Error("npm publication is disabled by release policy");
-  if (tarballs.some(tarball => manifestOf(tarball).version !== version)) throw new Error("artifact version differs from release source");
+  assertReleaseArtifacts(policy, version, tarballs);
   assertReadiness(readReadiness());
   assertPublisherContext(process.env, process.versions.node, execFileSync("npm", ["--version"], { encoding: "utf8" }).trim(), version);
   const { checked } = await checkInstallable(PACKAGE_NAMES, fetchUnauthenticated);

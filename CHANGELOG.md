@@ -1,24 +1,26 @@
 # Changelog
 
-## 0.5.0 (candidate)
+## 0.5.1 — 2027-01-01
 
-- Prepare the stable Blood-native 0.5.0 release candidate: HTTP 507 mappings
-  for stock boto3 empty PUTs, versioned batch-deletion refusal, stricter S3
-  protocol/listing handling, durable outbox recovery and offline 0.4.4 store
-  migration with workspace checkpoint controls.
-- Add the bounded native live-provider qualification driver and receipt gate.
-  Cloudflare R2 and the Railway custom profile passed local disposable
-  mirror/readback/conflict/retry/cleanup qualification; AWS S3 remains
-  unverified and the release receipt gate still requires all three profiles
-  unless the release owner approves a documented exception.
-- Version the Blood binary, TypeScript package and carriers, Python metadata
-  and API reference together as 0.5.0. No stable release, tag, registry
-  publication or website install claim has been made; stable remains 0.4.4.
+- Ship the Blood-native server, CLI, MCP and embedded WebAssembly runtime.
+  This ends the Go embedding API. The final Go source is at `fe9af036`.
+- Protect selected cached objects from eviction with `STOW_CACHE_KEEP_KEYS`.
+  Configure the same keys on every open. Expiry and deletion still apply.
+- Return HTTP 507 for empty PUTs that exceed quota, refuse unsupported
+  versioned batch deletes before mutation and recover pending mirror writes.
+- Publish four native archives, checksums and five npm packages. The tagged
+  Linux x64 executable passed Cloudflare R2 and Railway S3 qualification.
+  AWS S3 remains unverified. The Python client is available from source.
 
-See the [candidate notes](docs/releases/v0.5.0.md) for compatibility, provider
-status, limits and recovery guidance.
+Before upgrading a 0.4.4 store, stop all readers and writers, preserve a
+backup and migrate a copy. See [upgrade and rollback](docs/releases/v0.5.1.md#upgrade-and-rollback).
 
-## 0.5.0-rc.7 (candidate)
+## 0.5.0 (unreleased)
+
+Tag `v0.5.0` remains at `4fd1bab4`. Provider setup failed before publication.
+The [candidate notes](docs/releases/v0.5.0.md) are historical.
+
+## 0.5.0-rc.7 (GitHub prerelease)
 
 - Carry the pinned HTTP 507 response mappings in standard Blood application
   builds so stock boto3/botocore clients receive typed
@@ -34,7 +36,7 @@ status, limits and recovery guidance.
   reference. No stable, npm or PyPI publication changed.
 
 See the [candidate notes](docs/releases/v0.5.0-rc.7.md) for compatibility,
-qualification limits and recovery guidance. Stable remains `0.4.4`.
+qualification limits and recovery guidance. At the time, stable was `0.4.4`.
 
 ## 0.5.0-rc.6 (unreleased)
 
@@ -48,7 +50,7 @@ qualification limits and recovery guidance. Stable remains `0.4.4`.
   `Expect: 100-continue` from AWS CLI 2.27.1.
 
 See the [upgrade notes](docs/releases/v0.5.0-rc.6.md) for compatibility
-and recovery details. Stable remains `0.4.4`.
+and recovery details. At the time, stable was `0.4.4`.
 
 ## 0.5.0-rc.5 — 2026-12-26
 
