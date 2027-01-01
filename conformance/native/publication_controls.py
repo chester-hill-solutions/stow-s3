@@ -8,6 +8,7 @@ from botocore.auth import SigV4Auth, SigV4QueryAuth
 from botocore.awsrequest import AWSRequest
 from botocore.exceptions import ClientError
 
+from admission import Response, assert_slow_down
 from concurrency import loopback_proxy
 from native_process import server
 from readback import absent, admin, local_pair, pair_server
@@ -33,7 +34,11 @@ def raw(client, query, method="POST", *, body=b"", unsigned=False, presign=False
         conn.request(method, parsed.path + "?" + parsed.query, body=body, headers=dict(req.headers))
         with conn.getresponse() as response:
             if capture:
-                return response.status, response.read()
+                data = response.read()
+                if response.status == 503:
+                    retry = {"retry-after": response.getheader("Retry-After")}
+                    assert_slow_down(Response(response.status, retry, data), "signed request")
+                return response.status, data
             if not lose:
                 response.read()
             return response.status

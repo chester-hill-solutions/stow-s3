@@ -21,9 +21,15 @@ def inquiry(client, revision, operation=None, route=None, *, status=200, key=KEY
     if operation is not None:
         query += f"&id={operation}&destination={route}"
     code, body = raw(client, query, key=key, capture=True)
-    if status is None and code == 503:
-        require(b"<Code>SlowDown</Code>" in body, "unexpected capacity error")
-        return None
+    # The outbox worker can hold the runtime lock even on an offline
+    # listener. raw verifies SlowDown and Retry-After: 1. Sign one fresh
+    # read after that delay; races and explicit refusals observe one reply.
+    if code == 503:
+        if status is None:
+            return None
+        if status == 200:
+            time.sleep(1)
+            code, body = raw(client, query, key=key, capture=True)
     require(code == (status or 200), f"revision inquiry: HTTP {code}")
     return json.loads(body) if code == 200 else body
 
