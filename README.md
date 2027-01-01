@@ -601,7 +601,8 @@ files and Go-compatible file-save barriers are also implemented. MCP object and
 workspace profiles enforce concurrent call admission and busy responses across
 parallel HTTP transport calls. Embedding-only policy source callbacks belonged to the retired Go API and are not part of the shipping Blood interface.
 Run-through caches reconcile their index on startup, enforce TTL/limits against
-persisted entries and hold eviction during bulk prewarm. File-save journal barriers validate full Go
+persisted entries and defer eviction during bulk prewarm unless a keep list is set.
+File-save journal barriers validate full Go
 record seals, integrity and phase proofs, and run-through live writes prepare
 outbox intents write-ahead before the local mutation. See
 [blood/README.md](blood/README.md) for
@@ -730,6 +731,11 @@ Native run-through mode puts a local cache in front of an S3-compatible upstream
 Local mode remains the default; ambient credentials do not select a provider.
 Reads can fetch and cache upstream objects. Local writes stay authoritative, and
 live propagation requires separate consent.
+
+In the **0.5.0 candidate**, set [`STOW_CACHE_KEEP_KEYS`](docs/guides/run-through.md#keep-selected-keys-offline)
+on both `prewarm` and `serve` to keep frequently needed files available
+when other reads fill the cache. Supply the same bucket and keys on restart.
+Check each file offline before disconnecting. Expiry and deletion still apply.
 
 The [run-through guide](docs/guides/run-through.md) covers configuration, bucket scoping,
 prewarming, TTL and cache limits. An optional `--upstream-watch` poller keeps a

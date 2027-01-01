@@ -6,11 +6,11 @@ The [planning index](planning-index.md) records document dispositions, not anoth
 Older plans retain design rationale, anchors and dated receipts; their checklists,
 assignments and “next” instructions no longer schedule work.
 
-**Stable promotion is on hold.** The 0.5.0 candidate at `b02aeb21`
-passed [rehearsal](#stable-050-candidate-qualification) and now has
-[local safety results for all four platforms](#pre-release-follow-up-build-and-provider-checks).
-Later build and release checks need a fresh rehearsal. The latest public
-prerelease is 0.5.0-rc.7 at `df53ef24` (GitHub downloads only, scoped
+**Stable promotion is on hold.** The 0.5.0 branch reopened for
+[one cache change](#m66-keep-selected-keys-offline). The previous
+[rehearsal](https://github.com/chester-hill-solutions/stow-s3/actions/runs/53162059556)
+qualifies `cdd21484` only. Rehearse and qualify the revised artifacts.
+The latest public prerelease is 0.5.0-rc.7 at `df53ef24` (GitHub downloads only, scoped
 provider exception). npm, PyPI and the main branch remain on hold.
 Blood stays at 0.0.26. M58 is parked. W21 remains open.
 
@@ -443,6 +443,7 @@ Performance and release qualification remain separate.
 | M63 | Client coverage · W04/W19 | **Verified locally.** [Exercise portable requests from both clients](#m63-exercise-portable-requests-from-both-clients) including resolution after lost output. |
 | M64 | Release readiness · W16/W20 | **Local rehearsal complete. Shipment blocked.** [Rehearse installation and recovery](#m64-rehearse-installation-and-recovery) with verified historical readers and local builds. |
 | M65 | Release build · W16/W20 | **Verified locally.** [Carry the HTTP 507 patch in standard app builds](#m65-carry-the-http-507-patch-in-standard-app-builds) and retire the opt-in executable. |
+| M66 | Offline cache · W03/W04 | **Verified locally.** [Keep selected keys offline](#m66-keep-selected-keys-offline) across capacity pressure and restart in the 0.5.0 candidate. |
 
 The engineering manager accepts each milestone against the exact commit and
 records the test inputs, expected and actual outcomes, failures and reviewer.
@@ -2120,6 +2121,37 @@ Anonymous metadata still shows 0.4.4 on all five npm packages; PyPI
 returned 404. The [distribution and branch checks](blood-release-acceptance.md#stable-distribution-and-branch-checks)
 remain open. M58 is parked.
 
+#### M66: keep selected keys offline
+
+**Scope for 0.5.0.** Protect exact keys in one bucket from byte and
+object pressure in the existing native run-through cache. Apply the
+[same configuration](../guides/run-through.md#keep-selected-keys-offline)
+on every open. Keep TTL, explicit invalidation, local authority and
+pending-delete rules. Preserve the cache and outbox formats. The
+application still verifies its own working set before disconnecting.
+M51's separate retained copies remain useful for specific generations.
+
+**Baseline.** The [previous release rehearsal](https://github.com/chester-hill-solutions/stow-s3/actions/runs/53162059556)
+passed on `cdd21484`. All nine ZIP digests and all 60 safety groups on
+the four downloaded executables passed. Two macOS archive checks used
+the existing filename waiver. See `@blob:hosted-53162059556-report`.
+On its macOS ARM64 executable, both model files warmed successfully.
+After three other GETs under a three-object, 16-byte budget, neither
+file was readable on offline restart.
+
+**Local acceptance at `9776584d`.** The same trace on macOS ARM64
+returned both objects and their metadata after restart with zero offline
+requests to the upstream. A 10-byte budget refused to open without losing
+either file. Releasing the manifest and reopening with four bytes kept
+only the labels. Linux and macOS each passed 312 Blood tests and the
+patched build. Linux passed check and lint. Both passed signed loopback checks for capacity,
+prewarm, offline restart, release, watch removal and configuration.
+See `@blob:m66-mac-before`, `@blob:m66-mac-after` and `@blob:keep-keys-linux-accept`.
+
+The release owner repeats the hosted
+rehearsal, exact archive checks and safety qualification for the new head.
+Keep all provider, publishing and Aboiteau gates in force.
+
 #### Independent decisions
 
 - **Capacity · W16.** The [RC6 results](https://github.com/chester-hill-solutions/stow-s3/issues/235#issuecomment-8205340552)
@@ -2157,7 +2189,7 @@ remain open. M58 is parked.
   still emits an empty reason phrase. This source check leaves the hold
   and the 0.0.26 pin in place. No 0.0.28 artifacts were qualified.
 - **Later product choices.** Use W21 and W22 to decide whether customers need
-  pinned offline sets, automatic tiering or cheaper workspace forks. Require
+  persistent version pins beyond M66, automatic tiering or cheaper workspace forks. Require
   real usage and explicit bounds before expanding scope. Peer replication,
   automatic conflict merging and general multi-object transactions stay deferred.
 

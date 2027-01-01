@@ -38,7 +38,8 @@ offline starts with an empty view. Online reads can fetch upstream objects
 again. The upstream bucket and outstanding write records are unaffected.
 
 An online read can fetch and cache an object. If revalidation fails, Stow can
-return a cached copy only while it remains unexpired. If its TTL expires
+return an unexpired cached copy for an ordinary key. For a
+[protected key](#keep-selected-keys-offline) it returns the error. If the TTL expires
 while waiting for the failed upstream HEAD, Stow evicts the copy and returns
 the upstream read error. A confirmed upstream deletion evicts the copy.
 An uncached key that cannot be fetched returns an error. If you enable body
@@ -110,7 +111,7 @@ selects the old or new snapshot. A changed upstream HEAD can still remove
 the previous copy before the fetch starts. The validator journal commits
 separately, so verify both stored bytes and validator after an error.
 
-Prewarm can temporarily exceed the byte and object limits during a batch.
+Without a keep list, prewarm can temporarily exceed the byte and object limits during a batch.
 Each fill commits separately. The outermost release validates every victim
 and publishes the entire eviction plan in one snapshot. If validation fails,
 no planned removal commits. An interruption can leave the pre-sweep snapshot
@@ -175,7 +176,9 @@ items. An embedded `#` is literal. A trailing `/` names one key. No prefix
 is expanded. Stow rejects `*`, `?`, `[` and `]`.
 
 Native prewarm processes distinct keys **one at a time**, in first-seen
-order. It defers the general eviction pass until the end. Individual
+order. With a [keep list](#keep-selected-keys-offline), it applies the
+limits to each fill. Without one, it defers the general eviction pass
+until the end. In that default mode, individual
 entries can still expire, change or exceed the byte limit. Allow space for
 existing data, the whole batch, temporary files and the journal. Both bytes
 and object count can exceed their limits during the batch. Interruption
@@ -202,6 +205,75 @@ the journal, the command can fail before printing the report.
 | `not in the cache: the limits did not leave room for it` | The key was absent after online processing, for example after bypass, expiry or eviction. |
 | `held in the local store, so it was never a cache candidate` | The authoritative local object takes precedence. |
 | `error: …` | Resolution or the check of a retained body failed. Preserve the cache and investigate before retrying. |
+
+### Keep selected keys offline
+
+Suppose an application needs a model manifest and its labels on a trip.
+In the native **0.5.0 candidate**, use `STOW_CACHE_KEEP_KEYS` to protect
+those cached objects from eviction when other reads fill the cache.
+Stop any server using the directories first. Use the same upstream, bucket
+and directories for every step. Keep the endpoint and credentials available
+for `serve`, even offline.
+
+```sh
+export STOW_BUCKET=datasets
+export STOW_CACHE_KEEP_KEYS=models/manifest.json,models/labels.txt
+export STOW_CACHE_MAX_OBJECTS=3
+export STOW_CACHE_MAX_BYTES=1048576
+
+stow-s3 prewarm --bucket datasets --keys "$STOW_CACHE_KEEP_KEYS" \
+  --data-dir /srv/agent-data --cache-dir /srv/agent-cache
+```
+
+Here the two files share a 1 MiB budget with at most one other cached
+object. Choosing keys does not fetch them or set aside disk space.
+Verify both files fit before relying on them. With the same environment,
+stop the server if it is running and check again without the upstream:
+
+```sh
+stow-s3 prewarm --offline --bucket datasets --keys "$STOW_CACHE_KEEP_KEYS" \
+  --data-dir /srv/agent-data --cache-dir /srv/agent-cache
+```
+
+Expect `warmed: 2`, `failed: 0`, `skipped: 0` and `cached: true` for each
+key. A successful offline exit can still report skipped keys. For a full
+check, start the offline server and use the application's signed GET to
+compare each file with its trusted bytes or digest:
+
+```sh
+stow-s3 serve --mode run-through --offline \
+  --data-dir /srv/agent-data --cache-dir /srv/agent-cache
+```
+
+**Supply the setting on every open.** The selection lives in the process
+environment. Put it in the service configuration as well as the prewarm
+job. To release one key, remove it from the list and reopen. To release
+all keys, unset `STOW_CACHE_KEEP_KEYS`. Released entries become eligible
+for ordinary eviction, including at startup.
+
+Use 1–64 distinct, case-sensitive keys, each 1–1,024 UTF-8 bytes, with at most 8,192 bytes
+for the whole list including separators. Commas separate keys. Empty
+items, surrounding whitespace, leading `#`, ASCII control characters and
+the pattern characters `* ? [ ]` are invalid. A trailing slash names
+one key. Set `STOW_BUCKET` or `S3_BUCKET`; if both are present, use the
+same value. Pass that bucket to `prewarm`. For `serve`, use run-through
+mode without `--read-only`.
+
+If the protected copies already fill the cache, an online GET can
+still return a different object without caching it. If you lower the
+limits below the space the protected copies need, Stow refuses to open
+the cache. Restore the limits or release some keys and open it again.
+If the full selection would exceed the limits, the first copies that
+fit stay protected. Later keys can fail to warm. Check each result.
+
+**If the network drops during online revalidation**, Stow reports the
+error for a protected key. To read the unexpired copy, reopen with
+`--offline`. A failed upstream request cannot establish freshness.
+TTL still expires entries, local
+edits take precedence and pending deletes still hide keys. Confirmed
+upstream changes and deletions can invalidate a copy, including during
+a completed watch scan with prefetch off. Use a separate
+backup if you need a specific version to survive those events.
 
 ### Inspect cached keys
 
