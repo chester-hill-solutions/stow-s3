@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.5.0 (candidate)
+
+- Prepare the stable Blood-native 0.5.0 release candidate: HTTP 507 mappings
+  for stock boto3 empty PUTs, versioned batch-deletion refusal, stricter S3
+  protocol/listing handling, durable outbox recovery and offline 0.4.4 store
+  migration with workspace checkpoint controls.
+- Add the bounded native live-provider qualification driver and receipt gate.
+  Cloudflare R2 and the Railway custom profile passed local disposable
+  mirror/readback/conflict/retry/cleanup qualification; AWS S3 remains
+  unverified and the release receipt gate still requires all three profiles
+  unless the release owner approves a documented exception.
+- Version the Blood binary, TypeScript package and carriers, Python metadata
+  and API reference together as 0.5.0. No stable release, tag, registry
+  publication or website install claim has been made; stable remains 0.4.4.
+
+See the [candidate notes](docs/releases/v0.5.0.md) for compatibility, provider
+status, limits and recovery guidance.
+
 ## 0.5.0-rc.7 (candidate)
 
 - Carry the pinned HTTP 507 response mappings in standard Blood application
