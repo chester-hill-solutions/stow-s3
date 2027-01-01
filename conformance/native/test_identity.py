@@ -5,10 +5,17 @@ import unittest
 import zipfile
 from pathlib import Path
 
-from identity import EXCEPTION, VERSION, WORKFLOW, checked, compare, compare_log, executable, paths, read, required, zip_member
+from identity import EXCEPTION, PINS, VERSION, WORKFLOW, checked, compare, compare_log, executable, paths, read, required, zip_member
+from historical import PREVIOUS_VERSION, RC4_VERSION, candidate_version
 
 
 class IdentityTests(unittest.TestCase):
+    def test_candidate_version_is_manifest_driven_and_historical_probes_remain(self):
+        self.assertEqual(candidate_version(), "0.5.1")
+        self.assertEqual(VERSION, "0.5.0-rc.6")
+        self.assertEqual((PREVIOUS_VERSION, RC4_VERSION), ("0.4.4", "0.5.0-rc.4"))
+        self.assertIn("0.5.0-rc.4", PINS)
+
     def test_wrong_digest_and_symlink(self):
         import tempfile
         with self.assertRaises(ValueError):

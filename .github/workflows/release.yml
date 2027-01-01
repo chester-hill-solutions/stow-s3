@@ -3,13 +3,13 @@ name: Release
 on:
   push:
     tags:
-      - "v*"
+      - "v0.5.1"
   # Rehearse on a branch with an explicit version. Publication requires a tag;
   # registry publication also requires the distribution plan to opt in.
   workflow_dispatch:
     inputs:
       version:
-        description: "Version to rehearse, e.g. 0.3.0. Must match packages/stow-s3/package.json."
+        description: "Version to rehearse, e.g. 0.5.1. Must match packages/stow-s3/package.json."
         required: true
         type: string
 
@@ -38,7 +38,7 @@ jobs:
       - name: Limit release to the approved tag or branch rehearsal
         run: |
           case "$GITHUB_EVENT_NAME:$GITHUB_REF:$GITHUB_RUN_ATTEMPT" in
-            push:refs/tags/v0.5.0:1|workflow_dispatch:refs/heads/post-rc6/zero-go:*) ;;
+            push:refs/tags/v0.5.1:1|workflow_dispatch:refs/heads/post-rc6/zero-go:*) ;;
             *) echo "::error::Unapproved release ref, event or attempt"; exit 1 ;;
           esac
       - name: Check release versions
@@ -341,7 +341,7 @@ jobs:
     needs: [plan, build, test, consumer]
     # Registry publication retains the existing executed-provider requirement.
     # Downloads-only releases make no live-provider claim and skip this job.
-    if: needs.plan.outputs.publish_packages == 'true' && ((github.ref == 'refs/tags/v0.5.0' && github.event_name == 'push' && github.run_attempt == '1') || github.event_name == 'workflow_dispatch')
+    if: needs.plan.outputs.publish_packages == 'true' && ((github.ref == 'refs/tags/v0.5.1' && github.event_name == 'push' && github.run_attempt == '1') || github.event_name == 'workflow_dispatch')
     uses: ./.github/workflows/live.yml
     # The caller must name even environment-only secrets. The provider job
     # selects the environment; never inherit unrelated repository secrets.
@@ -352,8 +352,8 @@ jobs:
       STOW_LIVE_SESSION_TOKEN: ${{ secrets.STOW_LIVE_SESSION_TOKEN }}
     with:
       dry_run: ${{ github.event_name != 'push' }}
-      provider: ${{ needs.plan.outputs.version == '0.5.0' && 'stable-0.5.0' || 'auto' }}
-      release_archive: ${{ needs.plan.outputs.version == '0.5.0' }}
+      provider: ${{ needs.plan.outputs.version == '0.5.1' && 'stable-0.5.1' || 'auto' }}
+      release_archive: ${{ needs.plan.outputs.version == '0.5.1' }}
       require_configured: true
 
   release:
@@ -365,7 +365,7 @@ jobs:
     runs-on: ubuntu-latest
     # A skipped live-provider job is allowed only by the explicit downloads-only
     # plan. All build, test and packed-consumer jobs must still succeed.
-    if: always() && ((github.ref == 'refs/tags/v0.5.0' && github.event_name == 'push' && github.run_attempt == '1') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/post-rc6/zero-go')) && needs.plan.result == 'success' && needs.build.result == 'success' && needs.test.result == 'success' && needs.consumer.result == 'success' && (needs.plan.outputs.publish_packages == 'false' || needs.live_gate.result == 'success')
+    if: always() && ((github.ref == 'refs/tags/v0.5.1' && github.event_name == 'push' && github.run_attempt == '1') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/post-rc6/zero-go')) && needs.plan.result == 'success' && needs.build.result == 'success' && needs.test.result == 'success' && needs.consumer.result == 'success' && (needs.plan.outputs.publish_packages == 'false' || needs.live_gate.result == 'success')
     steps:
       # This job runs scripts out of the tree, not just artifacts. Packing the
       # platform packages calls scripts/pack-platform-package.mjs, and the
@@ -484,7 +484,7 @@ jobs:
       # verified receipt, so this check would fail for a reason that is not a
       # defect. It is exactly the evidence a real release has to supply.
       - name: Require executed provider evidence
-        if: startsWith(github.ref, 'refs/tags/v') && (needs.plan.outputs.publish_packages == 'true' || github.ref == 'refs/tags/v0.5.0')
+        if: startsWith(github.ref, 'refs/tags/v') && (needs.plan.outputs.publish_packages == 'true' || github.ref == 'refs/tags/v0.5.1')
         env:
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
@@ -552,7 +552,7 @@ jobs:
       - name: Record PyPI publishing status
         id: pypi
         env:
-          STOW_PUBLISH_PYPI: ${{ needs.plan.outputs.version != '0.5.0' && vars.STOW_PUBLISH_PYPI || 'false' }}
+          STOW_PUBLISH_PYPI: ${{ needs.plan.outputs.version != '0.5.1' && vars.STOW_PUBLISH_PYPI || 'false' }}
           PUBLISH_PACKAGES: ${{ needs.plan.outputs.publish_packages }}
         run: |
           set -euo pipefail

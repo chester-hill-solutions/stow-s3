@@ -48,7 +48,7 @@ on:
         type: boolean
         default: true
       provider:
-        description: Select stable-0.5.0 only for approved R2 and Railway qualification with require_configured
+        description: Select a provider for independent checks; release qualification is reserved for the release workflow
         required: true
         type: choice
         default: auto
@@ -57,7 +57,6 @@ on:
           - aws-s3
           - cloudflare-r2
           - custom
-          - stable-0.5.0
       require_configured:
         description: Fail instead of skipping when live configuration is missing
         required: true
@@ -84,6 +83,8 @@ jobs:
       - id: matrix
         env:
           PROVIDER: ${{ github.event_name == 'schedule' && 'auto' || inputs.provider }}
+          RELEASE_ARCHIVE: ${{ toJSON(inputs.release_archive) }}
+          DRY_INPUT: ${{ toJSON(inputs.dry_run) }}
           REQUIRED: ${{ toJSON(inputs.require_configured) }}
         run: node scripts/check-live-receipts.mjs --matrix >> "$GITHUB_OUTPUT"
 
@@ -126,7 +127,7 @@ jobs:
         env:
           STOW_CONFORMANCE_NATIVE_READBACK: ${{ inputs.native_readback || false }}
           STOW_CONFORMANCE_REQUIRE_CONFIGURED: ${{ inputs.require_configured || false }}
-          STOW_CONFORMANCE_REQUESTED_PROVIDER: ${{ inputs.provider == 'stable-0.5.0' && matrix.provider || inputs.provider || 'auto' }}
+          STOW_CONFORMANCE_REQUESTED_PROVIDER: ${{ inputs.provider == 'stable-0.5.1' && matrix.provider || inputs.provider || 'auto' }}
           STOW_LIVE_PROFILE: ${{ matrix.provider }}
           STOW_ENDPOINT: ${{ env.STOW_CONFORMANCE_DRY_RUN == 'false' && secrets.STOW_LIVE_ENDPOINT || '' }}
           STOW_ACCESS_KEY_ID: ${{ env.STOW_CONFORMANCE_DRY_RUN == 'false' && secrets.STOW_LIVE_ACCESS_KEY_ID || '' }}
@@ -178,9 +179,9 @@ jobs:
           STOW_CONFORMANCE_DISPOSABLE: ${{ env.STOW_CONFORMANCE_DRY_RUN == 'false' && '1' || '0' }}
           STOW_CONFORMANCE_PROVIDER: ${{ steps.provider.outputs.provider }}
           STOW_CONFORMANCE_PROFILE: ${{ matrix.provider }}
-          STOW_CONFORMANCE_RELEASE_VERSION: ${{ inputs.provider == 'stable-0.5.0' && '0.5.0' || '' }}
-          STOW_REGION: ${{ inputs.provider == 'stable-0.5.0' && 'auto' || 'us-east-1' }}
-          STOW_UPSTREAM_ADDRESSING: ${{ inputs.provider == 'stable-0.5.0' && matrix.provider == 'custom' && 'virtual-hosted' || 'path' }}
+          STOW_CONFORMANCE_RELEASE_VERSION: ${{ inputs.provider == 'stable-0.5.1' && '0.5.1' || '' }}
+          STOW_REGION: ${{ inputs.provider == 'stable-0.5.1' && 'auto' || 'us-east-1' }}
+          STOW_UPSTREAM_ADDRESSING: ${{ inputs.provider == 'stable-0.5.1' && matrix.provider == 'custom' && 'virtual-hosted' || 'path' }}
           STOW_CONFORMANCE_RECEIPT: receipts/${{ matrix.provider }}.json
           STOW_CONFORMANCE_RUN_ID: ${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.provider }}
           STOW_LIVE_PROFILE: ${{ matrix.provider }}
@@ -257,7 +258,7 @@ jobs:
 
   evidence:
     needs: [plan, upstream]
-    if: inputs.provider == 'stable-0.5.0' && !inputs.dry_run
+    if: inputs.provider == 'stable-0.5.1' && !inputs.dry_run
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -272,4 +273,4 @@ jobs:
           path: dist/live-receipts
           merge-multiple: true
       - name: Require both verified receipts for this attempt
-        run: node scripts/check-live-receipts.mjs dist/live-receipts "$GITHUB_SHA" 0.5.0
+        run: node scripts/check-live-receipts.mjs dist/live-receipts "$GITHUB_SHA" 0.5.1

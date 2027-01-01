@@ -677,7 +677,7 @@ Report overload honestly. A failed rate target blocks that claim; it does not ju
 
 These instructions cover a successor on `post-rc6/zero-go`. The RC5
 investigation above and the frozen RC6 archives have separate identities.
-The stable candidate reports 0.5.0. Record its source
+The stable candidate reports 0.5.1. Record its source
 commit and tree, target, compiler, archive SHA-256 and extracted executable
 SHA-256. A version string alone cannot identify the bytes under test.
 
@@ -713,11 +713,13 @@ SHA-256. A version string alone cannot identify the bytes under test.
    The 1 GiB IndexedDB project with 100 edits qualifies JavaScript storage only. Test WASM and external hosts independently.
    A repeated range read can come from cache after collection. In a separate persistence check, close the browser, reopen the same profile with the cache disabled,
    and compare retained documents and shared asset bytes with the originals. Include a deliberately unreferenced chunk to confirm that collection ran.
-3. **Rehearsal.** Verify `publishPackages: false` in [release policy](../../scripts/release-policy.json).
+3. **Rehearsal.** Confirm the [release policy](../../scripts/release-policy.json)
+   limits publication to the approved version. A branch rehearsal cannot publish.
    Check the local plan with `RELEASE_VERSION` set to the package version and
    `node scripts/release-plan.mjs`. Only after separate authorization, run the
    [release workflow](../../.github/workflows/release.yml) on a branch with the explicit matching version.
-   Confirm the resolved plan skips package publication and the live-provider job. Record those exclusions.
+   Confirm both provider jobs use the packaged executable in dry mode.
+   Check that the live evidence job and every publication step were skipped.
    Verify checksums, versions, clean consumers and the exact archives for Linux and macOS on x64 and ARM64.
    Test real packaged entry points outside the checkout. Keep `v0.4.4`, RC4, RC5, npm, PyPI and the live website unchanged.
    On each host use the [archive gate](../../conformance/CONFORMANCE.md#release-qualification)
@@ -761,22 +763,24 @@ SHA-256. A version string alone cannot identify the bytes under test.
    and the intended tag point to that exact commit. Rebuild and recheck
    changed build tooling. A later documentation commit has a different SHA
    even when the program is identical.
-2. The 0.5.0 approval permits one push attempt for `v0.5.0` after a
+2. Preserve `v0.5.0` at `4fd1bab4`. Its provider setup failed before publication.
+   The new approval permits one push attempt for `v0.5.1` after a
    successful `release.yml` rehearsal on `post-rc6/zero-go`. The rehearsal
    exercises the packaged Linux amd64 executable without live access.
    For the tag run, restrict `cloudflare-r2` and `custom` to the exact
    **tag** before installing temporary settings. Remove them and restore
    both environments after the run. No other tag or rerun is approved.
    The [receipt check](../../scripts/check-live-receipts.mjs) requires AWS S3,
-   Cloudflare R2 and custom S3, with one approved exception: stable `0.5.0`
+   Cloudflare R2 and custom S3. For this release, stable `0.5.1`
    omits AWS S3, which remains unverified. It requires exactly two verified
-   receipts, R2 and Railway, with `release_version=0.5.0`, full commit SHA,
+   receipts, R2 and Railway, with `release_version=0.5.1`, full commit SHA,
    run ID, attempt, `binary_sha256` of the packaged Linux amd64 executable
    and `mirror-write-readback-conflict-retry-cleanup` scope.
    Earlier local results and receipts from another attempt cannot qualify.
 
-   For the authorized branch qualification, use [Live conformance](../../.github/workflows/live.yml)
-   on `post-rc6/zero-go`. Restrict both environments to the approved branch.
+   The release caller must pass the four named secrets to [Live conformance](../../.github/workflows/live.yml).
+   Its provider jobs select the tag-restricted environments. Keep the
+   values out of repository and organization settings.
    Set environment secrets `STOW_LIVE_ENDPOINT`, `STOW_LIVE_ACCESS_KEY_ID`,
    `STOW_LIVE_SECRET_ACCESS_KEY` and, if required, `STOW_LIVE_SESSION_TOKEN`.
    Set variables `STOW_LIVE_BUCKET` to the approved bucket and
@@ -792,16 +796,15 @@ SHA-256. A version string alone cannot identify the bytes under test.
    identifies this host. Confirm the bucket and credentials in Railway;
    the hostname alone cannot establish project ownership.
 
-   Dispatch `live.yml` once with `provider=stable-0.5.0`, `require_configured=true`,
-   `native_readback=false` and `dry_run=false` only with disposable-write
-   consent for both providers. The default dry run contacts neither provider.
+   Only the release workflow may start this live qualification. Do not
+   dispatch a separate live run. A dry rehearsal contacts neither provider.
    Require both jobs and the `evidence` job to pass. Keep the two
    `live-receipt-*` artifacts and confirm the run's head SHA. The driver
    verifies conditional cleanup and prefix absence before recording success.
    On failure, inspect any unresolved keys before considering a rerun.
    Remove temporary credentials and restore environment restrictions even
-   on failure. A rerun needs fresh consent. This workflow cannot publish;
-   a future tag gate requires its own same-run evidence.
+   on failure. A rerun needs fresh consent. Require the release job to
+   verify both receipts against its Linux amd64 executable before publication.
 3. For npm, verify the five [publisher records](../../scripts/npm-publish-readiness.json)
    against the [trusted publisher settings](npm-publishing.md#future-oidc-requirements)
    before enabling publication. Run `node scripts/check-npm-publish-readiness.mjs`

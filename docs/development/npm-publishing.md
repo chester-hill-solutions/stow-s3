@@ -5,10 +5,11 @@ The five public Stow packages are published at 0.4.4:
 `-linux-arm64` and `-linux-x64` carriers. Public installation is verified.
 Historical GitHub Packages receipts describe a separate registry.
 
-`scripts/release-policy.json` permits registry publication for 0.5.0 only.
+The `v0.5.0` tag remains in Git. Its [provider setup failed](https://github.com/chester-hill-solutions/stow-s3/actions/runs/53190424407)
+before any upload. `scripts/release-policy.json` permits registry publication for 0.5.1 only.
 The 0.4.4 and 0.3.7 updates used separately authorized interactive publications.
 The five GitHub Actions connections are pending their first successful
-publish. Only the first push attempt for `v0.5.0` can publish, after the
+publish. Only the first push attempt for `v0.5.1` can publish, after the
 tagged provider checks and the consumer matrix pass. A branch rehearsal
 performs anonymous metadata checks and dry provider checks. It publishes
 nothing. PyPI is excluded even if a repository variable changes.

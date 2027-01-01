@@ -7,7 +7,7 @@ import {isDeepStrictEqual} from 'node:util';
 
 export const VERIFIED_SCOPE = 'mirror-write-readback-conflict-retry-cleanup';
 const all = ['aws-s3', 'cloudflare-r2', 'custom'];
-const stable = '0.5.0';
+const stable = '0.5.1';
 const endpoints = {'cloudflare-r2': 'cloudflare-r2', custom: 'railway'};
 
 function profilesFor(version) {
@@ -23,15 +23,17 @@ function profilesFor(version) {
 }
 
 // Resolve the matrix before any provider environment or secret is requested.
-export function livePlan(provider, event, ref, packageVersion, required) {
+export function livePlan(provider, event, ref, packageVersion, required, context) {
   if (event === 'push' && ref === `refs/tags/v${stable}` && provider !== `stable-${stable}`) {
     throw new Error('missing stable provider selection');
   }
   if (provider === `stable-${stable}`) {
-    const manual = event === 'workflow_dispatch' && ref === 'refs/heads/post-rc6/zero-go';
-    const tag = event === 'push' && ref === `refs/tags/v${stable}`;
-    if ((!manual && !tag) || packageVersion !== stable || required !== 'true') {
-      throw new Error('stable-0.5.0 requires its approved ref, package version and required configuration');
+    const rehearsal = event === 'workflow_dispatch' && ref === 'refs/heads/post-rc6/zero-go' &&
+      context.DRY_INPUT === 'true';
+    const tag = event === 'push' && ref === `refs/tags/v${stable}` &&
+      context.GITHUB_RUN_ATTEMPT === '1' && context.DRY_INPUT === 'false';
+    if ((!rehearsal && !tag) || context.RELEASE_ARCHIVE !== 'true' || packageVersion !== stable || required !== 'true') {
+      throw new Error(`stable-${stable} requires a dry branch rehearsal or the first tag attempt with its release archive`);
     }
     return profilesFor(stable);
   }
@@ -45,6 +47,7 @@ export function verifyReceipts(receipts, commit, run, attempt, version, binarySh
     throw new Error('expected the full release commit, workflow run ID and attempt');
   }
   const profiles = profilesFor(version);
+  if (version === stable && attempt !== '1') throw new Error('expected first release attempt');
   if (version === stable && (typeof binarySha256 !== 'string' || !/^[a-f0-9]{64}$/.test(binarySha256))) {
     throw new Error('expected the Linux amd64 executable SHA-256');
   }
@@ -70,7 +73,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const env = process.env;
   if (args.length === 1 && args[0] === '--matrix') {
     const manifest = JSON.parse(readFileSync('packages/stow-s3/package.json', 'utf8'));
-    const profiles = livePlan(env.PROVIDER, env.GITHUB_EVENT_NAME, env.GITHUB_REF, manifest.version, env.REQUIRED);
+    const profiles = livePlan(env.PROVIDER, env.GITHUB_EVENT_NAME, env.GITHUB_REF, manifest.version, env.REQUIRED, env);
     console.log(`profiles=${JSON.stringify(profiles)}`);
   } else {
     const [directory, commit, version] = args;
@@ -88,14 +91,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     });
     let binarySha256;
     if (version === stable) {
-      // Manual qualification establishes agreement only. Both tag checks
-      // independently read the executable from the downloaded release archive.
-      if (env.GITHUB_EVENT_NAME === 'workflow_dispatch' && env.GITHUB_REF === 'refs/heads/post-rc6/zero-go') {
-        binarySha256 = receipts[0].binary_sha256;
-      } else {
-        binarySha256 = execFileSync('python3', ['-ESB', 'conformance/native/live_artifact.py',
-          join(directory, '..', 'stow-linux-amd64.tar.gz')], {encoding: 'utf8'}).trim();
+      if (env.GITHUB_EVENT_NAME !== 'push' || env.GITHUB_REF !== `refs/tags/v${stable}` ||
+          env.GITHUB_RUN_ATTEMPT !== '1' || env.GITHUB_SHA !== commit) {
+        throw new Error(`expected v${stable} tag push at the release commit on attempt 1`);
       }
+      binarySha256 = execFileSync('python3', ['-ESB', 'conformance/native/live_artifact.py',
+        join(directory, '..', 'stow-linux-amd64.tar.gz')], {encoding: 'utf8'}).trim();
     }
     verifyReceipts(receipts, commit, env.GITHUB_RUN_ID, env.GITHUB_RUN_ATTEMPT, version, binarySha256);
     if (binarySha256) console.log(`Linux amd64 executable SHA-256: ${binarySha256}`);

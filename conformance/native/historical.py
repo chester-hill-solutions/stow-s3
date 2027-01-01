@@ -16,6 +16,14 @@ from mcp_checkpoint import check_mcp
 from portable import delta_integrity, permissions, round_trip
 from stores import composite, released_store, downgrade
 
+PREVIOUS_VERSION = "0.4.4"
+RC4_VERSION = "0.5.0-rc.4"
+
+
+def candidate_version():
+    manifest = Path(__file__).resolve().parents[2] / "packages/stow-s3/package.json"
+    return json.loads(manifest.read_text())["version"]
+
 
 def check_files(root):
     if ((root / "seed.txt").read_bytes() != b"seed"
@@ -114,7 +122,8 @@ def main():
     args = parser.parse_args()
     candidate, previous, rc4 = [p.resolve(strict=True) for p in (args.candidate, args.previous, args.rc4)]
     with tempfile.TemporaryDirectory() as directory:
-        for binary, version in [(previous, "0.4.4"), (rc4, "0.5.0-rc.4")]:
+        for binary, version in [(candidate, candidate_version()),
+                                (previous, PREVIOUS_VERSION), (rc4, RC4_VERSION)]:
             if run(binary, "--version", home=Path(directory)) != f"stow-s3 {version}\n":
                 raise AssertionError(f"expected {version} reader")
     for name, (check, inputs) in cases(candidate, previous, rc4).items():

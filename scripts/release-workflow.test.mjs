@@ -150,14 +150,17 @@ test("the native consumer tests the downloaded server without a local Blood buil
 });
 
 test("only the approved push can publish, once, with PyPI held", () => {
+  assert.deepEqual([...workflow.matchAll(/^      - "(v[^"]+)"$/gm)].map(match => match[1]), ["v0.5.1"]);
+  const policy = JSON.parse(readFileSync(new URL("./release-policy.json", import.meta.url)));
+  if (policy.publishPackages) assert.equal(policy.version, "0.5.1");
   const block = step("Limit release to the approved tag or branch rehearsal");
-  assert.match(block, /case "\$GITHUB_EVENT_NAME:\$GITHUB_REF:\$GITHUB_RUN_ATTEMPT" in\s+push:refs\/tags\/v0\.5\.0:1\|workflow_dispatch:refs\/heads\/post-rc6\/zero-go:\*\) ;;\s+\*\) .*exit 1/);
+  assert.match(block, /case "\$GITHUB_EVENT_NAME:\$GITHUB_REF:\$GITHUB_RUN_ATTEMPT" in\s+push:refs\/tags\/v0\.5\.1:1\|workflow_dispatch:refs\/heads\/post-rc6\/zero-go:\*\) ;;\s+\*\) .*exit 1/);
   assert.ok(workflow.indexOf(block) < workflow.indexOf("Resolve release plan"));
   for (const job of ["live_gate", "release"]) {
     const gate = workflow.split(`\n  ${job}:\n`)[1].split("\n    if: ")[1].split("\n")[0];
-    assert.match(gate, /github.ref == 'refs\/tags\/v0.5.0' && github.event_name == 'push' && github.run_attempt == '1'/);
+    assert.match(gate, /github.ref == 'refs\/tags\/v0.5.1' && github.event_name == 'push' && github.run_attempt == '1'/);
   }
-  assert.match(step("Record PyPI publishing status"), /version != '0.5.0' && vars.STOW_PUBLISH_PYPI \|\| 'false'/);
+  assert.match(step("Record PyPI publishing status"), /version != '0.5.1' && vars.STOW_PUBLISH_PYPI \|\| 'false'/);
   assert.ok(workflow.indexOf("Require executed provider evidence") < workflow.indexOf("Publish platform packages"));
 });
 

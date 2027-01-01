@@ -28,7 +28,7 @@ BASE = {
     "STOW_LIVE_BUCKET_PREFIX": "ci/live", "STOW_CONFORMANCE_RUN_ID": "run/1",
     "STOW_REGION": "auto", "STOW_UPSTREAM_ADDRESSING": "virtual-hosted",
 }
-RAILWAY = {"STOW_CONFORMANCE_RELEASE_VERSION": "0.5.0", "STOW_CONFORMANCE_PROFILE": "custom",
+RAILWAY = {"STOW_CONFORMANCE_RELEASE_VERSION": "0.5.1", "STOW_CONFORMANCE_PROFILE": "custom",
            "STOW_ENDPOINT": "https://t3.storageapi.dev", "STOW_LIVE_BUCKET_PREFIX": "conformance/live"}
 R2 = dict(RAILWAY, STOW_CONFORMANCE_PROVIDER="cloudflare-r2", STOW_LIVE_PROFILE="cloudflare-r2",
           STOW_CONFORMANCE_PROFILE="cloudflare-r2", STOW_UPSTREAM_ADDRESSING="path",
@@ -43,7 +43,7 @@ class LiveProviderDriverTests(unittest.TestCase):
             binary.chmod(0o700)
             env = dict(BASE, STOW_BLOOD_APP=str(binary))
             env.update(extra or {})
-            if env.get("STOW_CONFORMANCE_RELEASE_VERSION") == "0.5.0":
+            if env.get("STOW_CONFORMANCE_RELEASE_VERSION") == "0.5.1":
                 env.setdefault("STOW_CONFORMANCE_BINARY_SHA256", hashlib.sha256(b"#!/bin/sh\n").hexdigest())
             for name in clear:
                 env.pop(name, None)
@@ -90,7 +90,7 @@ class LiveProviderDriverTests(unittest.TestCase):
 
     def test_release_requires_literal_version_profiles_and_addressing(self):
         for name, values in {
-            "STOW_CONFORMANCE_RELEASE_VERSION": (" ", "0.5.0 ", "0.5.0\n", "v0.5.0", "0.5.1"),
+            "STOW_CONFORMANCE_RELEASE_VERSION": (" ", "0.5.1 ", "0.5.1\n", "v0.5.1", "0.5.0", "0.5.2"),
             "STOW_CONFORMANCE_PROVIDER": ("CUSTOM", "custom ", "cloudflare-r2"),
             "STOW_LIVE_PROFILE": ("Custom", " custom", "aws-s3"),
             "STOW_CONFORMANCE_PROFILE": ("", "CUSTOM", "custom\t", "cloudflare-r2"),
@@ -110,6 +110,25 @@ class LiveProviderDriverTests(unittest.TestCase):
             with self.subTest(addressing=value), self.assertRaises(LiveProviderError):
                 self.settings(dict(R2, STOW_UPSTREAM_ADDRESSING=value))
         self.assertEqual(self.settings(R2, clear=("STOW_UPSTREAM_ADDRESSING",))["addressing_style"], "path")
+
+    def test_stable_051_is_the_only_live_exception_and_only_for_r2_or_railway(self):
+        # Historical 0.5.0 evidence remains governed by the receipt checker;
+        # it must not open a new live-provider run in this driver.
+        for version, config, message in (
+            ("0.5.0", RAILWAY, "unsupported STOW_CONFORMANCE_RELEASE_VERSION"),
+            ("0.5.1", dict(RAILWAY, STOW_CONFORMANCE_PROVIDER="aws-s3", STOW_LIVE_PROFILE="aws-s3",
+                            STOW_CONFORMANCE_PROFILE="aws-s3", STOW_ENDPOINT="https://s3.amazonaws.com"),
+             "provider or endpoint is not approved"),
+        ):
+            with self.subTest(version=version), self.assertRaisesRegex(LiveProviderError, message):
+                self.settings(dict(config, STOW_CONFORMANCE_RELEASE_VERSION=version))
+
+        self.assertEqual(self.settings(R2)["release"], {
+            "release_version": "0.5.1", "endpoint_class": "cloudflare-r2",
+        })
+        self.assertEqual(self.settings(RAILWAY)["release"], {
+            "release_version": "0.5.1", "endpoint_class": "railway",
+        })
 
     def test_release_binary_identity_is_required_and_verified(self):
         for value in (None, "", "A" * 64, "0" * 63, "g" * 64):
@@ -222,7 +241,7 @@ class LiveProviderDriverTests(unittest.TestCase):
                     expected = {"profile": settings["profile"], "provider": settings["provider"], "status": "verified",
                                 "scope": driver.SCOPE, "commit": "", "run": "", "attempt": ""}
                     if kind:
-                        expected.update(release_version="0.5.0", endpoint_class=kind,
+                        expected.update(release_version="0.5.1", endpoint_class=kind,
                                         binary_sha256=settings["binary_sha256"])
                     self.assertEqual(json.loads(receipt.read_text()), expected)
                     if kind:

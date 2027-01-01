@@ -112,9 +112,11 @@ fail-closed conditional cleanup with HEAD and complete prefix-LIST absence
 checks. The driver writes a credential-free receipt only after cleanup is
 verified; the workflow accepts it only for the matching profile, provider,
 commit, run, attempt and executed scope. The [release gate](../scripts/check-live-receipts.mjs)
-requires all three profiles except for [stable 0.5.0](../docs/development/blood-release-acceptance.md#stable-distribution-and-branch-checks).
-That version requires exactly two receipts: Cloudflare R2 and Railway
-S3. AWS S3 remains unverified. After a failed attempt, check for
+requires AWS S3, Cloudflare R2 and custom S3 by default. Only the first
+`v0.5.1` tag push qualifies with two receipts: Cloudflare R2 and Railway S3,
+both bound to that attempt's packaged Linux amd64 executable. AWS S3 remains
+unverified. For historical 0.5.0 evidence, use the checker preserved at
+`4fd1bab4`; those receipts cannot qualify 0.5.1. After a failed attempt, check for
 unresolved objects and obtain fresh consent before rerunning all required
 profiles together. Earlier receipts cannot qualify a later attempt. No
 dry run, loopback check or synthetic test qualifies a live provider.

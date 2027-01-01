@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/release.yml"
 COMMIT = "fe9af03627fe56d262c64b3631e30fc400f6355b"
 RUN = 52574945254
-VERSION = "0.5.0"
+VERSION = "0.5.0-rc.6"
 TARGETS = {
     "darwin-amd64": "macosx_15_0_x86_64", "darwin-arm64": "macosx_15_0_arm64",
     "linux-amd64": "manylinux_2_34_x86_64", "linux-arm64": "manylinux_2_34_aarch64",

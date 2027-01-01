@@ -90,7 +90,9 @@ def normalize_run_id(raw: str) -> str:
 def release_fields(version: str, provider: str, endpoint: str, addressing: str, prefix: str) -> dict:
     if not version:
         return {}
-    if version != "0.5.0":
+    # 0.5.0 receipts remain a historical release-gate concern. The live driver
+    # must never authorize a fresh run for that version.
+    if version != "0.5.1":
         raise LiveProviderError("unsupported STOW_CONFORMANCE_RELEASE_VERSION")
     if prefix not in ("conformance/live", "conformance/live/"):
         raise LiveProviderError("release STOW_LIVE_BUCKET_PREFIX must be conformance/live")
@@ -170,7 +172,7 @@ def parse_settings() -> dict:
     if not binary.is_file() or not os.access(binary, os.X_OK):
         raise LiveProviderError("STOW_BLOOD_APP must be an executable file")
     binary_sha256 = ""
-    if version == "0.5.0":
+    if version == "0.5.1":
         if binary.is_symlink():
             raise LiveProviderError("STOW_BLOOD_APP must be a non-symlink executable file")
         binary_sha256 = os.environ.get("STOW_CONFORMANCE_BINARY_SHA256", "")
