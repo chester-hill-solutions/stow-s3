@@ -264,12 +264,16 @@
   }
   $('#request').textContent = JSON.parse(record('session.json')).request;
   $('#draft .sheet-copy').textContent = record('draft.txt');
-  const budget = record('budget.csv').trim().split('\n').slice(1).map(row => Number(row.split(',')[4]));
+  const budgetRows = record('budget.csv').trim().split(/\r?\n/).map(row => row.split(','));
+  const balanceColumn = budgetRows[0].indexOf('balance_cents');
+  if (balanceColumn < 0) throw new Error('budget.csv is missing balance_cents');
+  const budget = budgetRows.slice(1).map(row => Number(row[balanceColumn]));
+  if (!budget.length || !budget.every(Number.isFinite)) throw new Error('budget.csv has invalid balance_cents');
   const spent = budget[0] - budget.at(-1);
   $('#allocated').textContent = money(budget[0]);
   $('#used').textContent = money(spent);
   $('#remaining').textContent = `${money(budget.at(-1))} left`;
-  $('.meter i').style.width = `${100*spent/budget[0]}%`;
+  $('.meter i').style.width = `${budget[0] > 0 ? Math.max(0, Math.min(100, 100*spent/budget[0])) : 0}%`;
   $('.files').onclick = e => {
     const button = e.target.closest('button');
     if (!button) return;
