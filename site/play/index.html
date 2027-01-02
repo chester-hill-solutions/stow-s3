@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f7f5ee">
+  <meta name="description" content="Interrupt an agent mid-task, move its saved Stow checkpoint to another device, finish the work, and run the in-browser Stow storage test.">
+  <title>Interactive demo · Stow</title>
+  <link rel="canonical" href="https://stow.chesterhillsolutions.ca/play/">
+  <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+  <link rel="alternate" type="text/markdown" href="/agent.md" title="Agent instructions">
+  <link rel="alternate" type="text/plain" href="/llms.txt" title="llms.txt">
+  <link rel="stylesheet" href="/assets/play.css">
+</head>
+<body>
+  <a class="skip" href="#title">Skip to content</a>
+  <header class="container masthead">
+    <a class="brand" href="/" aria-label="Stow home"><img src="/assets/wordmark.svg" width="143" height="40" alt="Stow"></a>
+    <nav aria-label="Primary">
+      <a href="/">Overview</a>
+      <a href="/play/" aria-current="page">Interactive</a>
+      <a href="/docs/api/">APIs</a>
+      <a href="/docs/">Documentation</a>
+      <a class="nav-source" href="https://github.com/chester-hill-solutions/stow-s3">GitHub <span aria-hidden="true">↗</span></a>
+    </nav>
+  </header>
+  <main>
+    <section class="container hero" aria-labelledby="title">
+      <div class="intro">
+        <p class="kicker">Stow · Agent state you own</p>
+        <h1 id="title" tabindex="-1">Your agent stops.<br>Your work stays.</h1>
+        <p class="lead" id="story">You asked your AI to move lunch with Sam to Friday at noon. Stop it halfway through the email.</p>
+        <div class="actions" id="begin">
+          <button class="btn btn-primary" id="try" type="button">Stop the agent <span aria-hidden="true">↯</span></button>
+          <a class="quiet-link" href="#inside">See what Stow saved ↓</a>
+        </div>
+        <p class="hint">Interactive demo · No email will be sent.</p>
+      </div>
+
+      <div class="lab" id="demo" data-scene="mac" aria-label="Try recovering an unfinished email" role="region">
+        <div class="stage">
+          <svg class="scenery" viewBox="0 0 600 480" aria-hidden="true">
+            <path class="burst" d="M570 235L508 270L549 321L475 333L489 393L415 382L400 442L337 409L294 459L251 409L188 442L173 382L99 393L113 333L39 321L80 270L18 235L80 200L39 149L113 137L99 77L173 88L188 28L251 61L294 11L337 61L400 28L415 88L489 77L475 137L549 149L508 200Z"/>
+            <path class="swoop" d="M58 320C-69 216 456 12 546 117S164 496 65 361"/>
+            <path class="spark" d="M52 54q3 38 35 40-32 4-35 41-3-37-35-41 32-2 35-40zm493 137q3 26 25 28-22 2-25 29-3-27-24-29 21-2 24-28z"/>
+            <path class="rays" d="m140 58-10-23m26 20 4-27m-35 41-20-16"/>
+          </svg>
+          <div class="source-device" role="img" aria-label="Draft to Sam: Hi Sam, Can we move lunch to…">
+            <img class="prop" src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2MDAgNDgwIiBmaWxsPSJub25lIiBzdHJva2U9IiMxNDJhMjQiIHN0cm9rZS13aWR0aD0iNCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIj4KICA8ZGVmcz4KICAgIDxsaW5lYXJHcmFkaWVudCBpZD0iYm9keSIgeDI9Ii4yMiIgeTI9IjEiPgogICAgICA8c3RvcCBzdG9wLWNvbG9yPSIjZmZmYmU3Ii8+PHN0b3Agb2Zmc2V0PSIuOCIgc3RvcC1jb2xvcj0iI2VkZDlhZiIvPjxzdG9wIG9mZnNldD0iMSIgc3RvcC1jb2xvcj0iI2Q5YzM5MiIvPgogICAgPC9saW5lYXJHcmFkaWVudD4KICAgIDxsaW5lYXJHcmFkaWVudCBpZD0id2FsbCIgeDI9IjEiIHkyPSIuNSI+CiAgICAgIDxzdG9wIHN0b3AtY29sb3I9IiNkMGI3ODYiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiNhOTkyNmQiLz4KICAgIDwvbGluZWFyR3JhZGllbnQ+CiAgICA8cmFkaWFsR3JhZGllbnQgaWQ9ImdsYXNzIj4KICAgICAgPHN0b3Agc3RvcC1jb2xvcj0iIzFiNDQzOSIvPjxzdG9wIG9mZnNldD0iLjg1IiBzdG9wLWNvbG9yPSIjMTEzMDI4Ii8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjMGIyMjFkIi8+CiAgICA8L3JhZGlhbEdyYWRpZW50PgogICAgPHBhdHRlcm4gaWQ9InNjYW4iIHdpZHRoPSI1IiBoZWlnaHQ9IjUiIHBhdHRlcm5Vbml0cz0idXNlclNwYWNlT25Vc2UiPjxwYXRoIGQ9Ik0wIC42aDUiIHN0cm9rZT0iIzg5ZGVhNCIgc3Ryb2tlLW9wYWNpdHk9Ii4xIiBzdHJva2Utd2lkdGg9IjEuMiIvPjwvcGF0dGVybj4KICAgIDxwYXR0ZXJuIGlkPSJrZXlzIiB3aWR0aD0iMjMiIGhlaWdodD0iMTYiIHBhdHRlcm5Vbml0cz0idXNlclNwYWNlT25Vc2UiPgogICAgICA8cmVjdCB4PSIxIiB5PSIxIiB3aWR0aD0iMjEiIGhlaWdodD0iMTUiIHJ4PSIzIiBmaWxsPSIjYjA5OTcxIiBzdHJva2Utd2lkdGg9IjIiLz4KICAgICAgPHJlY3QgeD0iMiIgeT0iLjUiIHdpZHRoPSIxOSIgaGVpZ2h0PSIxMS41IiByeD0iMi41IiBmaWxsPSIjZmZmOWRmIiBzdHJva2Utd2lkdGg9IjEuNSIvPgogICAgPC9wYXR0ZXJuPgogICAgPHBhdHRlcm4gaWQ9InZlbnRzIiB3aWR0aD0iMTgiIGhlaWdodD0iOSIgcGF0dGVyblVuaXRzPSJ1c2VyU3BhY2VPblVzZSI+PHBhdGggZD0iTTAgNWgxOCIgc3Ryb2tlLXdpZHRoPSI0LjYiLz48L3BhdHRlcm4+CiAgPC9kZWZzPgogIDxwYXRoIGQ9Ik0yODUgMzM2YzExNyAzIDIwOSA2IDIyMyAxN3MtNiAyMS05MiAzMmM4NyAzMiA0NyA0OC0xNSA1Mi0xMDkgOC0yMzEgOC0zMzQgMi02My00LTI3LTMzIDEwMi01N1oiIGZpbGw9IiMxNDJhMjQiIG9wYWNpdHk9Ii4xNiIgc3Ryb2tlPSJub25lIi8+CiAgPCEtLSBrZXlib2FyZCBjYWJsZSAtLT4KICA8cGF0aCBkPSJNMTU4IDMxOUMzNSAzMTUgMjAgMzY4IDU1IDM3MmMzNyA0IDE0LTQ1LTExLTE3czkgNTUgNDggNDEiIHN0cm9rZS13aWR0aD0iMTAiLz4KICA8cGF0aCBkPSJNMTU4IDMxN0MzNSAzMTMgMjAgMzY2IDU1IDM3MGMzNyA0IDE0LTQ1LTExLTE3czkgNTUgNDggNDEiIHN0cm9rZT0iIzhhOTI3OSIgc3Ryb2tlLXdpZHRoPSIyIi8+CiAgPCEtLSBmZWV0LCBjYXNlLCByZWFyIHZlbnRzIC0tPgogIDxwYXRoIGQ9Ik0xMjEgMzI2djIxbDggN2gyNzRsNTItMTZ2LTM2IiBmaWxsPSIjODY3ZDYyIi8+CiAgPHBhdGggZD0iTTE0OSA0N2wzNS0yMHE4LTUgMjAtNWgyMzJxMTMgMCAyMiAxNWwyNiA0MHE3IDExIDcgMjV2MTkwcTAgMTYtMTQgMjRsLTU4IDI2LTgwLTMxWiIgZmlsbD0idXJsKCN3YWxsKSIvPgogIDxwYXRoIGQ9Ik0xMzIgNDhsNDgtMjNxOC00IDIwLTRoMjMwcTEzIDAgMTkgOWwxMCAxMy00NyAyOFoiIGZpbGw9IiNmNGU5YzciLz4KICA8cGF0aCBkPSJNNDQ3IDYxbDExIDMydjE5MmwtOCAzOSIgb3BhY2l0eT0iLjciIHN0cm9rZS13aWR0aD0iMiIvPgogIDxwYXRoIGQ9Ik00NjUgMTE1bDE3IDJ2MTA0bC0xNyA1WiIgZmlsbD0idXJsKCN2ZW50cykiIHN0cm9rZT0ibm9uZSIvPgogIDxwYXRoIGQ9Ik00NzEgMjU2djI2IiBzdHJva2Utd2lkdGg9IjkiLz48cGF0aCBkPSJNNDcyIDI1NnYxOCIgc3Ryb2tlPSIjNzQ2ZTU2IiBzdHJva2Utd2lkdGg9IjMiLz4KICA8cmVjdCB4PSI5NiIgeT0iNDMiIHdpZHRoPSIzNDUiIGhlaWdodD0iMzAxIiByeD0iMjYiIGZpbGw9InVybCgjYm9keSkiLz4KICA8cGF0aCBkPSJNMTAzIDE5OFY3MXEwLTIxIDIzLTIxaDI4NnExNCAwIDE5IDEyIiBzdHJva2U9IiNmZmZlZjUiIHN0cm9rZS13aWR0aD0iNiIvPgogIDxwYXRoIGQ9Ik0xMDQgMzI0cTUgMTMgMjEgMTNoMjg2cTIyIDAgMjItMjBWNzYiIHN0cm9rZT0iI2I1OWU3MSIgc3Ryb2tlLXdpZHRoPSI3Ii8+CiAgPCEtLSBnbGFzcyAtLT4KICA8cmVjdCB4PSIxMTYiIHk9IjYyIiB3aWR0aD0iMzA1IiBoZWlnaHQ9IjIxOCIgcng9IjI3IiBmaWxsPSIjYmRhODgwIiBzdHJva2Utd2lkdGg9IjMiLz4KICA8cGF0aCBkPSJNMTI0IDI2NGwxMy0xNWgyNjJsMTUgMTZxLTYgMTItMjMgMTJIMTQ1cS0xNCAwLTIxLTEzWiIgZmlsbD0iI2ZmZmJlMyIgc3Ryb2tlPSJub25lIi8+CiAgPHBhdGggaWQ9InR1YmUiIGQ9Ik0xNTUgNzZxMTEzLTcgMjI3IDAgMjAgMSAyMiAyMCA4IDc1IDAgMTQ4LTIgMTktMjEgMjAtMTE1IDctMjI4IDAtMjAtMS0yMi0yMS04LTc0IDAtMTQ3IDItMTkgMjItMjBaIiBmaWxsPSJ1cmwoI2dsYXNzKSIgc3Ryb2tlLXdpZHRoPSI2Ii8+CiAgPHVzZSBocmVmPSIjdHViZSIgZmlsbD0idXJsKCNzY2FuKSIgc3Ryb2tlPSIjMDkyMTFhIi8+CiAgPHBhdGggZD0iTTE0MSAxMzlsMi0zM3ExLTE4IDE3LTIwbDU5LTIiIHN0cm9rZT0iI2RmZmNlNSIgc3Ryb2tlLXdpZHRoPSI0IiBvcGFjaXR5PSIuMjkiLz4KICA8cGF0aCBkPSJNMzk1IDIxNmwtMiAyMXEtMSAxNC0xNiAxNWwtMzQgMiIgc3Ryb2tlPSIjNzViZDk4IiBzdHJva2Utd2lkdGg9IjMiIG9wYWNpdHk9Ii4yMiIvPgogIDwhLS0gZmFjZXBsYXRlIC0tPgogIDxnIGZpbGw9IiMxNDJhMjQiIHN0cm9rZT0ibm9uZSI+CiAgICA8dGV4dCB4PSIxMjIiIHk9IjMxOSIgZm9udC1mYW1pbHk9IkhlbHZldGljYSBOZXVlLEFyaWFsLHNhbnMtc2VyaWYiIGZvbnQtc2l6ZT0iMzEiIGxldHRlci1zcGFjaW5nPSItMS43IiBmb250LXdlaWdodD0iOTAwIj5zdG93PC90ZXh0PgogICAgPHJlY3QgeD0iMjY5IiB5PSIyOTkiIHdpZHRoPSIxNDAiIGhlaWdodD0iMTIiIHJ4PSI1Ii8+CiAgPC9nPgogIDxwYXRoIGQ9Ik0yNzEgMzEzaDEzNCIgc3Ryb2tlPSIjZmZmYWUyIiBzdHJva2Utd2lkdGg9IjIiLz4KICA8Y2lyY2xlIGN4PSIyMTMiIGN5PSIzMTAiIHI9IjUuNSIgZmlsbD0iI2JiZmQ1NiIgc3Ryb2tlLXdpZHRoPSIyLjUiLz4KICA8cGF0aCBkPSJNMjMwIDI5OXYxOW02LTE5djE5bTYtMTl2MTltNi0xOXYxOSIgc3Ryb2tlLXdpZHRoPSIyLjYiLz4KICA8cmVjdCB4PSIzODUiIHk9IjMxOCIgd2lkdGg9IjIxIiBoZWlnaHQ9IjkiIHJ4PSIyIiBmaWxsPSIjZjU3NTNjIiBzdHJva2Utd2lkdGg9IjIuNSIvPgogIDwhLS0gYmV2ZWxlZCBkZXRhY2hlZCBrZXlib2FyZCAtLT4KICA8cGF0aCBkPSJNMTEwIDM1OGgyODRsMzQgNTN2MTNxMCA5LTExIDlINzVxLTExIDAtMTEtOXYtMTJaIiBmaWxsPSIjYjI5YjcyIi8+CiAgPHBhdGggZD0iTTExMSAzNTdoMjc5cTggMCAxMiA3bDI1IDQ0cTQgMTAtNyAxMEg3MXEtMTIgMC01LTEwbDMzLTQ0cTUtNyAxMi03WiIgZmlsbD0iI2Y2ZThjOSIvPgogIDxnIHN0cm9rZS13aWR0aD0iMi41Ij4KICAgIDxwYXRoIGQ9Ik0xMTAgMzY1aDI3NmwyMCA0NEg4M1oiIGZpbGw9IiMxNjJjMjUiLz4KICAgIDxwYXRoIGQ9Ik0xMTIgMzY1aDI3NWwxNCAzMEg5M1oiIGZpbGw9InVybCgja2V5cykiIHN0cm9rZT0ibm9uZSIvPgogICAgPHBhdGggZD0iTTEwOSAzNjZoMjV2MTJoLTMzWiIgZmlsbD0iI2ZmNzMzZiIvPgogICAgPHBhdGggZD0iTTM2NCAzNjZoMjFsMTEgMjZoLTI3di0xMmgtNVoiIGZpbGw9IiNhMmFlOTMiLz4KICAgIDxwYXRoIGQ9Ik05NCAzOTRoMzBsLTUgMTNIODZabTMzIDBoMjhsLTQgMTNoLTI4Wm0yMDEgMGgyN2w0IDEzaC0yOVptMzEgMGgzOGw2IDEzaC00MFoiIGZpbGw9IiM5N2E0OGUiLz4KICAgIDxwYXRoIGQ9Ik0xNTggMzk0aDE2NmwyIDEzSDE1NVoiIGZpbGw9IiNmZmY5ZTUiLz4KICA8L2c+Cjwvc3ZnPgo=" alt="" width="600" height="480" fetchpriority="high">
+            <div class="terminal">
+              <span>✉ &nbsp; Draft to Sam</span>
+              <span>Hi Sam,</span>
+              <span>Can we move</span>
+              <span>lunch to<i></i></span>
+            </div>
+            <div class="dead">×&nbsp; ×<br><small>^C</small></div>
+          </div>
+          <button class="interrupt" type="button" aria-label="Press here to interrupt the demo with Ctrl+C" aria-keyshortcuts="Control+c">
+            <img class="caps" src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIGZvbnQtZmFtaWx5PSJIZWx2ZXRpY2EgTmV1ZSxBcmlhbCxzYW5zLXNlcmlmIiBmb250LXdlaWdodD0iODAwIiB0ZXh0LWFuY2hvcj0ibWlkZGxlIiBsZXR0ZXItc3BhY2luZz0iLS4wNGVtIiB2aWV3Qm94PSIwIDAgMjQ4IDExNyIgc3Ryb2tlPSIjMTQyYTI0IiBzdHJva2Utd2lkdGg9IjQiIHN0cm9rZS1saW5lam9pbj0icm91bmQiIGFyaWEtaGlkZGVuPSJ0cnVlIj4KICA8ZyBjbGFzcz0iY3RybCI+CiAgICA8cGF0aCBkPSJNNSA3OSAxNCAyMnExLTEyIDE1LTEyaDg2cTE0IDAgMTYgMTNsMTEgNTZ2MTZxMCAxMy0xMyAxM0gxOFE1IDEwOCA1IDk1WiIgZmlsbD0iI2NmNDIxZiIvPgogICAgPHJlY3QgeD0iMTQiIHk9IjgiIHdpZHRoPSIxMTYiIGhlaWdodD0iNzQiIHJ4PSIxNCIgZmlsbD0iI2ZmNzg0MSIvPgogICAgPHBhdGggZD0iTTIxIDQ2VjI2cTAtMTEgMTEtMTFoNzQiIHN0cm9rZT0iI2ZmYjk4NSIgZmlsbD0ibm9uZSIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIi8+CiAgICA8dGV4dCB4PSI3MiIgeT0iNjEiIHN0cm9rZT0ibm9uZSIgZmlsbD0iIzE0MmEyNCIgZm9udC1zaXplPSI0NSI+Q3RybDwvdGV4dD4KICA8L2c+CiAgPGcgY2xhc3M9ImMiPgogICAgPHBhdGggZD0iTTE0OSA3OWw4LTU3cTEtMTIgMTUtMTJoNDdxMTIgMCAxMyAxM2wxMSA1NnYxNnEwIDEzLTEzIDEzaC02OHEtMTMgMC0xMy0xM1oiIGZpbGw9IiNjZjQyMWYiLz4KICAgIDxyZWN0IHg9IjE1NyIgeT0iOCIgd2lkdGg9Ijc2IiBoZWlnaHQ9Ijc0IiByeD0iMTQiIGZpbGw9IiNmZjc4NDEiLz4KICAgIDxwYXRoIGQ9Ik0xNjQgNDZWMjZxMC0xMSAxMS0xMWgzOSIgc3Ryb2tlPSIjZmZiOTg1IiBmaWxsPSJub25lIiBzdHJva2UtbGluZWNhcD0icm91bmQiLz4KICAgIDx0ZXh0IHg9IjE5NSIgeT0iNjEiIHN0cm9rZT0ibm9uZSIgZmlsbD0iIzE0MmEyNCIgZm9udC1zaXplPSI0NSI+QzwvdGV4dD4KICA8L2c+Cjwvc3ZnPgo=" width="248" height="117" alt="" draggable="false">
+            <svg class="arrow" viewBox="0 0 95 61" aria-hidden="true"><path d="M6 53Q67 61 78 5m-24 14L78 5l10 23"/></svg>
+            <span>Press here</span>
+          </button>
+          <img class="ejected" src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyMDAgMjAwIiBzdHJva2U9IiMxMDJhMjAiIHN0cm9rZS13aWR0aD0iNCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIgZmlsbD0ibm9uZSI+CiAgPHBhdGggZD0iTTggMTJoMTY0bDIwIDE5djE1NnEwIDgtOCA4SDE2cS04IDAtOC04WiIgZmlsbD0iIzU3ODA0MyIvPgogIDxwYXRoIGQ9Ik04IDE0cTAtOCA4LThoMTU2bDIwIDE5djE1NnEwIDgtOCA4SDE2cS04IDAtOC04WiIgZmlsbD0iI2I5Zjc0NyIvPgogIDxwYXRoIGQ9Ik0xNSAxNjBWMTVoMTUwIiBzdHJva2U9IiNlY2ZmYWQiLz4KICA8cGF0aCBkPSJNNDYgN2gxMDd2NTlxMCA1LTYgNUg1MnEtNiAwLTYtNVoiIGZpbGw9IiMyOTUyNDQiLz4KICA8cGF0aCBkPSJNNjQgN2g4NnY1Nkg2NFoiIGZpbGw9IiNjN2NmYmQiIHN0cm9rZS13aWR0aD0iMyIvPgogIDxwYXRoIGQ9Ik03MCAxMGgyOEw3OSA1OUg2OFptMzYgMGgxMEw5NyA1OUg4N1oiIGZpbGw9IiNlOWVlZGYiIHN0cm9rZT0ibm9uZSIvPgogIDxwYXRoIGQ9Ik0xMjAgMTZoMjB2MzhoLTIwWiIgZmlsbD0iIzEzMmIyMyIvPgogIDxyZWN0IHg9IjMyIiB5PSI4NCIgd2lkdGg9IjEzNiIgaGVpZ2h0PSIxMDUiIHJ4PSI0IiBmaWxsPSIjZmZmN2RjIi8+CiAgPHBhdGggZD0iTTM0IDE2MGgxMzJ2MjdIMzRaIiBmaWxsPSIjMTQzYTJlIiBzdHJva2U9Im5vbmUiLz4KICA8ZyBmaWxsPSIjMTEyYjI0IiBzdHJva2U9Im5vbmUiIHRleHQtYW5jaG9yPSJtaWRkbGUiPgogICAgPHRleHQgeD0iMTAwIiB5PSIxMjMiIGZvbnQtZmFtaWx5PSJIZWx2ZXRpY2EgTmV1ZSxBcmlhbCxzYW5zLXNlcmlmIiBmb250LXNpemU9IjQxIiBmb250LXdlaWdodD0iOTAwIiBsZXR0ZXItc3BhY2luZz0iLTIiPnN0b3c8L3RleHQ+CiAgICA8dGV4dCB4PSIxMDAiIHk9IjE0OCIgZm9udC1mYW1pbHk9Im1vbm9zcGFjZSIgZm9udC13ZWlnaHQ9ImJvbGQiIGZvbnQtc2l6ZT0iMTciPkRSQUZUPC90ZXh0PgogICAgPHRleHQgeD0iMTAwIiB5PSIxNzciIGZvbnQtZmFtaWx5PSJtb25vc3BhY2UiIGZvbnQtc2l6ZT0iMTEiIGZpbGw9IiNmZmZlZjgiPnRvOiBTYW08L3RleHQ+CiAgPC9nPgogIDxwYXRoIGQ9Ik0xNyAxNjZoN3YxMGgtN1ptMTU5IDBoN3YxMGgtN1oiIGZpbGw9IiMxMzNhMmQiIHN0cm9rZS13aWR0aD0iMiIvPgo8L3N2Zz4K" alt="" hidden>
+          <div class="handoff" hidden>
+            <button class="disk" type="button" aria-label="Saved email. Drag it onto a device or press to choose one.">
+              <img class="prop" src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyMDAgMjAwIiBzdHJva2U9IiMxMDJhMjAiIHN0cm9rZS13aWR0aD0iNCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIgZmlsbD0ibm9uZSI+CiAgPHBhdGggZD0iTTggMTJoMTY0bDIwIDE5djE1NnEwIDgtOCA4SDE2cS04IDAtOC04WiIgZmlsbD0iIzU3ODA0MyIvPgogIDxwYXRoIGQ9Ik04IDE0cTAtOCA4LThoMTU2bDIwIDE5djE1NnEwIDgtOCA4SDE2cS04IDAtOC04WiIgZmlsbD0iI2I5Zjc0NyIvPgogIDxwYXRoIGQ9Ik0xNSAxNjBWMTVoMTUwIiBzdHJva2U9IiNlY2ZmYWQiLz4KICA8cGF0aCBkPSJNNDYgN2gxMDd2NTlxMCA1LTYgNUg1MnEtNiAwLTYtNVoiIGZpbGw9IiMyOTUyNDQiLz4KICA8cGF0aCBkPSJNNjQgN2g4NnY1Nkg2NFoiIGZpbGw9IiNjN2NmYmQiIHN0cm9rZS13aWR0aD0iMyIvPgogIDxwYXRoIGQ9Ik03MCAxMGgyOEw3OSA1OUg2OFptMzYgMGgxMEw5NyA1OUg4N1oiIGZpbGw9IiNlOWVlZGYiIHN0cm9rZT0ibm9uZSIvPgogIDxwYXRoIGQ9Ik0xMjAgMTZoMjB2MzhoLTIwWiIgZmlsbD0iIzEzMmIyMyIvPgogIDxyZWN0IHg9IjMyIiB5PSI4NCIgd2lkdGg9IjEzNiIgaGVpZ2h0PSIxMDUiIHJ4PSI0IiBmaWxsPSIjZmZmN2RjIi8+CiAgPHBhdGggZD0iTTM0IDE2MGgxMzJ2MjdIMzRaIiBmaWxsPSIjMTQzYTJlIiBzdHJva2U9Im5vbmUiLz4KICA8ZyBmaWxsPSIjMTEyYjI0IiBzdHJva2U9Im5vbmUiIHRleHQtYW5jaG9yPSJtaWRkbGUiPgogICAgPHRleHQgeD0iMTAwIiB5PSIxMjMiIGZvbnQtZmFtaWx5PSJIZWx2ZXRpY2EgTmV1ZSxBcmlhbCxzYW5zLXNlcmlmIiBmb250LXNpemU9IjQxIiBmb250LXdlaWdodD0iOTAwIiBsZXR0ZXItc3BhY2luZz0iLTIiPnN0b3c8L3RleHQ+CiAgICA8dGV4dCB4PSIxMDAiIHk9IjE0OCIgZm9udC1mYW1pbHk9Im1vbm9zcGFjZSIgZm9udC13ZWlnaHQ9ImJvbGQiIGZvbnQtc2l6ZT0iMTciPkRSQUZUPC90ZXh0PgogICAgPHRleHQgeD0iMTAwIiB5PSIxNzciIGZvbnQtZmFtaWx5PSJtb25vc3BhY2UiIGZvbnQtc2l6ZT0iMTEiIGZpbGw9IiNmZmZlZjgiPnRvOiBTYW08L3RleHQ+CiAgPC9nPgogIDxwYXRoIGQ9Ik0xNyAxNjZoN3YxMGgtN1ptMTU5IDBoN3YxMGgtN1oiIGZpbGw9IiMxMzNhMmQiIHN0cm9rZS13aWR0aD0iMiIvPgo8L3N2Zz4K" alt="" width="200" height="200" draggable="false">
+            </button>
+            <svg class="routes" viewBox="0 0 600 480" aria-hidden="true"><path d="M200 97Q148 91 133 164m-9-22 9 22 16-17m253-50q76-4 82 78m-15-17 15 17 12-21"/></svg>
+            <button class="target" type="button" data-to="phone">
+              <img class="prop" src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA0MDAgNDAwIiBmaWxsPSJub25lIiBzdHJva2U9IiMxMjI4MjAiIHN0cm9rZS13aWR0aD0iNSIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+CiAgPGVsbGlwc2UgY3g9IjIwMCIgY3k9IjM4OCIgcng9IjExMyIgcnk9IjEwIiBmaWxsPSIjMTAyYTIyIiBvcGFjaXR5PSIuMjIiIHN0cm9rZT0ibm9uZSIvPgogIDxwYXRoIGQ9Ik0xMDIgODZ2MzJtMCAxMHYzMm0xOTYtNTZ2NTQiIHN0cm9rZS13aWR0aD0iMTAiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIvPgogIDxyZWN0IHg9IjEwNSIgeT0iMTUiIHdpZHRoPSIxOTAiIGhlaWdodD0iMzcwIiByeD0iMzIiIGZpbGw9IiMyMzcyNWUiLz4KICA8cmVjdCB4PSIxMDUiIHk9IjEwIiB3aWR0aD0iMTkwIiBoZWlnaHQ9IjM3MCIgcng9IjMyIiBmaWxsPSIjNmJkY2I4Ii8+CiAgPHJlY3QgeD0iMTE0IiB5PSIyMCIgd2lkdGg9IjE3MiIgaGVpZ2h0PSIzNTAiIHJ4PSIyMyIgZmlsbD0iI2ZmZmJlYSIvPgogIDxyZWN0IHg9IjE3MSIgeT0iMzEiIHdpZHRoPSI1OCIgaGVpZ2h0PSIxMiIgcng9IjYiIGZpbGw9IiMxMDIzMjMiIHN0cm9rZT0ibm9uZSIvPgogIDxjaXJjbGUgY3g9IjIxNyIgY3k9IjM3IiByPSIyLjgiIGZpbGw9IiM2NTdiN2EiIHN0cm9rZT0ibm9uZSIvPgogIDxwYXRoIGQ9Ik0xNjUgMzU3aDcwIiBzdHJva2UtbGluZWNhcD0icm91bmQiLz4KICA8cGF0aCBkPSJNMTM4IDU0di0zbTYgM3YtN202IDdWNDQiIHN0cm9rZS13aWR0aD0iMyIvPgogIDxwYXRoIGQ9Ik0yNDcgNDdoMTZ2N2gtMTZaIiBmaWxsPSIjNmJkY2I4IiBzdHJva2Utd2lkdGg9IjIiLz4KPC9zdmc+Cg==" alt="" width="400" height="400" draggable="false">
+              <span class="receive-icon" aria-hidden="true">↓</span><span class="tag">Open on phone</span>
+            </button>
+            <button class="target" type="button" data-to="linux">
+              <img class="prop" src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA0MDAgNDAwIiBmaWxsPSJub25lIiBzdHJva2U9IiMxNTI4MjAiIHN0cm9rZS13aWR0aD0iNSIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+CiAgPGRlZnM+CiAgICA8bGluZWFyR3JhZGllbnQgaWQ9Im1ldGFsIiB4Mj0iLjI1IiB5Mj0iMSI+PHN0b3Agc3RvcC1jb2xvcj0iI2RhY2FmZiIvPjxzdG9wIG9mZnNldD0iLjgiIHN0b3AtY29sb3I9IiNhYjkyZjkiLz48c3RvcCBvZmZzZXQ9IjEiIHN0b3AtY29sb3I9IiM4YTcwZDYiLz48L2xpbmVhckdyYWRpZW50PgogICAgPHBhdHRlcm4gaWQ9ImtleXMiIHdpZHRoPSIxOSIgaGVpZ2h0PSIxMSIgcGF0dGVyblVuaXRzPSJ1c2VyU3BhY2VPblVzZSI+PHJlY3QgeD0iLjUiIHk9Ii41IiB3aWR0aD0iMTYiIGhlaWdodD0iOSIgcng9IjEuNiIgZmlsbD0iIzI2MzY0MyIgc3Ryb2tlLXdpZHRoPSIxIi8+PC9wYXR0ZXJuPgogIDwvZGVmcz4KICA8ZWxsaXBzZSBjeD0iMjAwIiBjeT0iMzQyIiByeD0iMTk1IiByeT0iMTQiIGZpbGw9IiMxMDJhMjIiIG9wYWNpdHk9Ii4yMiIgc3Ryb2tlPSJub25lIi8+CiAgPHJlY3QgeD0iMzQiIHk9IjUyIiB3aWR0aD0iMzMyIiBoZWlnaHQ9IjIxOCIgcng9IjE3IiBmaWxsPSIjNjM1MGFlIi8+CiAgPHJlY3QgeD0iMzQiIHk9IjQ3IiB3aWR0aD0iMzMyIiBoZWlnaHQ9IjIxOCIgcng9IjE3IiBmaWxsPSJ1cmwoI21ldGFsKSIvPgogIDxwYXRoIGQ9Ik00MSAxODVWNjlxMC0xNSAxNC0xNWgyODkiIHN0cm9rZT0iI2Y3ZWZmZiIgc3Ryb2tlLXdpZHRoPSI0Ii8+CiAgPHJlY3QgeD0iNDgiIHk9IjY3IiB3aWR0aD0iMzA0IiBoZWlnaHQ9IjE3OSIgcng9IjgiIGZpbGw9IiMxMDIzMjgiLz4KICA8Y2lyY2xlIGN4PSIyMDAiIGN5PSI1NyIgcj0iMy41IiBmaWxsPSIjMTcyYzIzIiBzdHJva2U9Im5vbmUiLz4KICA8cGF0aCBkPSJNNTMgMjU5aDYxbTE3MiAwaDYxIiBzdHJva2Utd2lkdGg9IjkiLz4KICA8cGF0aCBkPSJNMzcgMjY0aDMyNmwyOSA1OXY5cTAgMTEtMTQgMTFIMjJxLTE0IDAtMTQtMTF2LTlaIiBmaWxsPSIjNzg2M2I4Ii8+CiAgPHBhdGggZD0iTTM4IDI2NGgzMjRsMzAgNTlIOFoiIGZpbGw9InVybCgjbWV0YWwpIi8+CiAgPHBhdGggZD0iTTU2IDI2OWgyODhsMTIgMzJINDRaIiBmaWxsPSJ1cmwoI2tleXMpIiBzdHJva2U9Im5vbmUiLz4KICA8cGF0aCBkPSJNMTU3IDMwNWg4Nmw1IDE0aC05NloiIHN0cm9rZS13aWR0aD0iMiIvPgogIDxwYXRoIGQ9Ik0xNjAgMzI0aDgwbC05IDdoLTYyWiIgZmlsbD0iIzI5Mjc0MCIgc3Ryb2tlLXdpZHRoPSIyIi8+CiAgPHBhdGggZD0iTTM0IDMzMWg5IiBzdHJva2U9IiNjMmZmNDUiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIvPgo8L3N2Zz4K" alt="" width="400" height="400" draggable="false">
+              <span class="receive-icon" aria-hidden="true">&gt;_</span><span class="tag">Open on laptop</span>
+            </button>
+          </div>
+          <div class="receiver" hidden>
+            <div class="device">
+              <img class="prop" width="400" height="400" src="data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA0MDAgNDAwIiBmaWxsPSJub25lIiBzdHJva2U9IiMxMjI4MjAiIHN0cm9rZS13aWR0aD0iNSIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCI+CiAgPGVsbGlwc2UgY3g9IjIwMCIgY3k9IjM4OCIgcng9IjExMyIgcnk9IjEwIiBmaWxsPSIjMTAyYTIyIiBvcGFjaXR5PSIuMjIiIHN0cm9rZT0ibm9uZSIvPgogIDxwYXRoIGQ9Ik0xMDIgODZ2MzJtMCAxMHYzMm0xOTYtNTZ2NTQiIHN0cm9rZS13aWR0aD0iMTAiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIvPgogIDxyZWN0IHg9IjEwNSIgeT0iMTUiIHdpZHRoPSIxOTAiIGhlaWdodD0iMzcwIiByeD0iMzIiIGZpbGw9IiMyMzcyNWUiLz4KICA8cmVjdCB4PSIxMDUiIHk9IjEwIiB3aWR0aD0iMTkwIiBoZWlnaHQ9IjM3MCIgcng9IjMyIiBmaWxsPSIjNmJkY2I4Ii8+CiAgPHJlY3QgeD0iMTE0IiB5PSIyMCIgd2lkdGg9IjE3MiIgaGVpZ2h0PSIzNTAiIHJ4PSIyMyIgZmlsbD0iI2ZmZmJlYSIvPgogIDxyZWN0IHg9IjE3MSIgeT0iMzEiIHdpZHRoPSI1OCIgaGVpZ2h0PSIxMiIgcng9IjYiIGZpbGw9IiMxMDIzMjMiIHN0cm9rZT0ibm9uZSIvPgogIDxjaXJjbGUgY3g9IjIxNyIgY3k9IjM3IiByPSIyLjgiIGZpbGw9IiM2NTdiN2EiIHN0cm9rZT0ibm9uZSIvPgogIDxwYXRoIGQ9Ik0xNjUgMzU3aDcwIiBzdHJva2UtbGluZWNhcD0icm91bmQiLz4KICA8cGF0aCBkPSJNMTM4IDU0di0zbTYgM3YtN202IDdWNDQiIHN0cm9rZS13aWR0aD0iMyIvPgogIDxwYXRoIGQ9Ik0yNDcgNDdoMTZ2N2gtMTZaIiBmaWxsPSIjNmJkY2I4IiBzdHJva2Utd2lkdGg9IjIiLz4KPC9zdmc+Cg==" alt="">
+              <div class="device-screen">
+                <strong id="envelope"></strong>
+                <div class="copy"><span id="body"></span><mark id="ending"></mark><i></i></div>
+              </div>
+            </div>
+            <div class="task">
+              <p class="label">Your saved request</p>
+              <p id="instruction"></p>
+              <button id="finish" type="button">Finish draft →</button>
+              <a id="keep" download="lunch-with-sam.txt" hidden>Save draft ↓</a>
+            </div>
+          </div>
+        </div>
+        <div class="console-bar">
+          <p id="cue" role="status" aria-atomic="true">Stow saved the draft</p>
+          <button id="replay" type="button" hidden>↺ Start over</button>
+        </div>
+      </div>
+    </section>
+
+    <noscript><style>#try,.interrupt,.files,#cycle,.rack,.hint{display:none}</style><p class="container">The interactive demo needs JavaScript. Open the downloaded archive with a text editor after extracting it.</p></noscript>
+    <section id="inside" aria-labelledby="inside-title">
+      <div class="container unpack">
+        <div>
+          <p class="kicker">Inside the saved copy</p>
+          <h2 id="inside-title">More than a draft.</h2>
+          <p>Stow keeps the unfinished email together with the request, the rules and the cost your app recorded. You can open those files without the original app.</p>
+          <div class="files" role="group" aria-label="Preview a saved record">
+            <button type="button" aria-pressed="true" data-page="draft">Draft <code>draft.txt</code></button>
+            <button type="button" aria-pressed="false" data-page="session">Request <code>session.json</code></button>
+            <button type="button" aria-pressed="false" data-page="permissions">Permissions <code>permissions.json</code></button>
+            <button type="button" aria-pressed="false" data-page="budget">Cost <code>budget.csv</code></button>
+          </div>
+          <a class="text-link" href="data:application/gzip;base64,H4sIAAAAAAAAA+1YzW7jNhDW2U8h6Kxk+SdSctFD0UXRe9pLF4ExJIeJNrakSnQSN/C7l6KTrteJt1gkdbFYfYAtajgccsT5OCOtoKkdDv7849A2yX8DEiAJiVfy/MopY0/tnZwSwUWSkuQEWA8e+oSQ5PvEQ+bafgV+cYv9ULdNNmd59hQU2fwh6/p6Bf1modfmBoMksz04P2R5FiWhNf/wJLvMs1Z/RBOFD9nzITe4CbcrqJfv9NpeoT83w22Qd7BZtmBDn6uXOLx7rjHUf2E2r6rQugZWyFGVM1dIU1FgnBNhHSrkmqAtaekMYUpprKgyEhxWvORWFYajqqTWIISAYNW0jcfGL/ymC9Yzj/f+XbeEuvkhNdfQD+h/XHt3Vmbb/F/cibJzf++PebOvsHOGlXvOWCKkFo4xLCuiiDLWaQeUKqaBCiYZcME5d8EdV6IhqAohHZHUEYKo5Zs602G/qocxHIZ4Lhzz6QW9R9eo2vONIZKCGq2UMohQFs6V2jDiCk4dp1xQobmSrnBK0xKAlFZUrih4CQa4om/q24BxwV/060Bn5xMtiz2ftCQStKLUWO10RbUwIuwQxXFXHAVQlUFrNauUYIQYKSQVlhUcpFDWfd1+BV7dtf1N3VwtbN0HfrX9kz/Bzj5z69ET0y2gMNISY4QrCVVc80o7WYHLdpaGDgwuovLdsLAlq4wqtNTOKRc0jZbS6EpXUoKiZlxrj+Bx1GeEyTPKzjj9jbA5KeeUnyvKCyb/CHrjQ9yRvwN/vVvjUSavWhta4fG8JalDAOzPfYR3L039agoeTv1lery0hFcz5XAJxyP5pelfHdTby+02mfAN4dOpt8fS09Z/hAp+UP9RJeRU/50CeBtSUG7WfY+N2eQh8TRXuDBBOOQaltCYpzu8h1W3xBksl60BH06V/PeL9zklJP58v8ZZPGyj+IzlVbkTJhO+Cf7/kymTE/OfcHHIf0nVxP9T4Nc6vYBVPvsZmvQO01V7i+ly3Zjr1LfJhO+J/4fl6sn4zzk94D9nbPr+c5rvP7M0zR5TezZPx4SdR5FzaPyibRb1qmt7H/qyHk3b27RtlpssKlk0dYyX0PthlgYEcxEZmLFCGEddQDhSYm6JgwI+DRz7x3riLos92/yoEWxsivGF90UjFpvNo43wfznbTlXHV/N//10xSZLkZPxn6pD/jPMp//+v/O/xzzUOkfY/DTdjjZDWbqwQDDSfVwnpL31tYZOCT5s2hE/6fuR6PCXOs0dbpu5qbKK1YGknbfBu4esVjsLPTez6w7749RDJHQ3WTdr17VUfojSb+D1hwoQJr8XfmVCA4QAeAAA=" download>Download all four files <span class="filetype">TAR.GZ</span> ↓</a>
+        </div>
+        <div class="stack" aria-live="polite">
+          <article class="paper" id="draft">
+            <div class="paper-top">draft.txt <span>Unsent</span></div>
+            <h3>To: Sam</h3>
+            <p class="sheet-copy">Hi Sam,<br>Can we move lunch to</p>
+            <a href="data:text/plain;charset=utf-8;base64,SGkgU2FtLApDYW4gd2UgbW92ZSBsdW5jaCB0bw==" download>Save draft ↓</a>
+          </article>
+          <article class="paper" id="session" hidden>
+            <div class="paper-top">session.json <span>Request</span></div>
+            <h3>What you asked for</h3>
+            <p class="sheet-copy" id="request"></p>
+            <a href="data:application/json;charset=utf-8;base64,ewogICJleGFtcGxlIjogdHJ1ZSwKICAicmVxdWVzdCI6ICJBc2sgU2FtIGlmIHdlIGNhbiBtb3ZlIGx1bmNoIHRvIEZyaWRheSBhdCBub29uLiBEcmFmdCBvbmx5LiIsCiAgInJlY2lwaWVudCI6ICJTYW0iLAogICJuZXdfdGltZSI6ICJGcmlkYXkgYXQgbm9vbiIsCiAgInN0YXR1cyI6ICJkcmFmdCBpbiBwcm9ncmVzcyIKfQo=" download>Save JSON ↓</a>
+          </article>
+          <article class="paper" id="permissions" hidden>
+            <div class="paper-top">permissions.json <span>History</span></div>
+            <h3>Draft only.</h3>
+            <dl class="decisions"></dl>
+            <p>These are recorded decisions. Opening the file grants no new access.</p>
+            <a href="data:application/json;charset=utf-8;base64,ewogICJleGFtcGxlIjogdHJ1ZSwKICAiZWZmZWN0X29uX2ltcG9ydCI6ICJyZWNvcmQgb25seSIsCiAgImRlY2lzaW9ucyI6IFsKICAgIHsKICAgICAgImFjdGlvbiI6ICJTYXZlIGRyYWZ0IiwKICAgICAgImRlY2lzaW9uIjogImFsbG93IgogICAgfSwKICAgIHsKICAgICAgImFjdGlvbiI6ICJTZW5kIGVtYWlsIiwKICAgICAgImRlY2lzaW9uIjogImRlbnkiCiAgICB9CiAgXQp9Cg==" download>Save JSON ↓</a>
+          </article>
+          <article class="paper" id="budget" hidden>
+            <div class="paper-top">budget.csv <span>Example</span></div>
+            <h3 id="remaining"></h3>
+            <div class="meter" aria-hidden="true"><i></i></div>
+            <dl><div><dt>Allocated</dt><dd id="allocated"></dd></div><div><dt>Used</dt><dd id="used"></dd></div></dl>
+            <p>Simulated spend in US dollars. No charges were made.</p>
+            <a href="data:text/csv;base64,ZXZlbnQsY3VycmVuY3ksY2hhbmdlX2NlbnRzLGJhbGFuY2VfY2VudHMsZXhhbXBsZQphbGxvY2F0aW9uLFVTRCwxMDAsMTAwLHRydWUKZHJhZnQsVVNELC0yLDk4LHRydWUK" download>Save CSV ↓</a>
+          </article>
+        </div>
+      </div>
+    </section>
+
+
+    <section id="storage" class="storage-test" aria-labelledby="storage-title">
+      <div class="container">
+        <p class="kicker">Runs in your browser</p>
+        <h2 id="storage-title">Stow saves and reopens the same five files.</h2>
+        <p>The sample archive’s five files are written to IndexedDB with Stow’s WebAssembly runtime. The runtime closes, then a new one reads every byte, content type and metadata value back. Nothing leaves this browser; the temporary database is removed afterwards.</p>
+        <div class="test-panel">
+          <button class="btn btn-primary" id="cycle" type="button">Run storage test</button>
+          <p id="local-result" role="status" aria-live="polite">Not run yet. The test needs browser storage and WebAssembly.</p>
+          <p class="counter" id="counter" aria-hidden="true">0 / 5</p>
+          <div class="slots" role="list" aria-label="Files verified after reopening"></div>
+        </div>
+      </div>
+    </section>
+
+
+  </main>
+  <footer class="container play-footer"><span>Stow · <a href="https://chesterhillsolutions.ca/">Chester Hill Solutions</a> · Apache 2.0</span><span><a href="/">Overview</a> · <a href="/docs/">Documentation</a> · <a href="https://github.com/chester-hill-solutions/stow-s3">GitHub</a></span></footer><script src="/assets/play.js" defer></script></body></html>

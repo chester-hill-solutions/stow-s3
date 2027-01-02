@@ -54,6 +54,13 @@ test("public output contains complete guides and excludes build tools, source fi
     assert.ok(home.includes(`id="${anchor}"`), `Keep the existing #${anchor} entry point`);
   }
   assert.doesNotMatch(home, /href="https:\/\/github\.com\/chester-hill-solutions\/stow-s3(?:#|\/(?:blob|tree)\/main\/(?:docs|examples\/browser-editor))/);
+  const play = await readFile(join(output, "play", "index.html"), "utf8");
+  assert.match(play, /Your agent stops\./);
+  assert.match(await readFile(join(output, "assets", "play.js"), "utf8"), /\/assets\/stow-browser\.js/);
+  assert.match(home, /href="\/play\/"/);
+  for (const asset of ["play.css", "play.js", "stow-browser.js"]) {
+    await access(join(output, "assets", asset));
+  }
   const documents = [{ route: "/", html: home }, ...await Promise.all(manifest.map(async (page) => ({
     route: page.route, html: await readFile(join(output, page.route, "index.html"), "utf8"),
   })))];
