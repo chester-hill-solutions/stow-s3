@@ -56,7 +56,9 @@ test("public output contains complete guides and excludes build tools, source fi
   assert.doesNotMatch(home, /href="https:\/\/github\.com\/chester-hill-solutions\/stow-s3(?:#|\/(?:blob|tree)\/main\/(?:docs|examples\/browser-editor))/);
   const play = await readFile(join(output, "play", "index.html"), "utf8");
   assert.match(play, /Your agent stops\./);
-  assert.match(await readFile(join(output, "assets", "play.js"), "utf8"), /\/assets\/stow-browser\.js/);
+  const playScript = await readFile(join(output, "assets", "play.js"), "utf8");
+  assert.match(playScript, /\/assets\/stow-browser\.js/);
+  assert.match(playScript, /indexOf\('balance_cents'\)/);
   assert.match(home, /href="\/play\/"/);
   for (const asset of ["play.css", "play.js", "stow-browser.js"]) {
     await access(join(output, "assets", asset));
