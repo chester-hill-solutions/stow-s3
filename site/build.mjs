@@ -136,7 +136,7 @@ export function renderPage(page, markdown, manifest) {
 <link rel="canonical" href="https://stow.chesterhillsolutions.ca${page.route}">
 <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="/assets/theme.css?v=20261013"><link rel="stylesheet" href="/assets/docs.css?v=20261013"><link rel="stylesheet" href="/assets/code.css?v=20261013">
 </head><body><a class="skip" href="#main">Skip to content</a><div class="docs-shell">
-<header class="masthead"><a class="brand" href="/" aria-label="Stow home"><img src="/assets/wordmark.svg?v=20261013" alt="Stow" width="143" height="40"></a><nav aria-label="Primary"><a href="/">Overview</a><a href="/docs/api/"${page.group === "API reference" ? ' aria-current="page"' : ""}>APIs</a><a href="/docs/"${page.group !== "API reference" ? ' aria-current="page"' : ""}>Documentation</a><a class="nav-source" href="${repository}">GitHub <span aria-hidden="true">↗</span></a></nav></header>
+<header class="masthead"><a class="brand" href="/" aria-label="Stow home"><img src="/assets/wordmark.svg?v=20261013" alt="Stow" width="143" height="40"></a><nav aria-label="Primary"><a href="/">Overview</a><a href="/play/">Interactive</a><a href="/docs/api/"${page.group === "API reference" ? ' aria-current="page"' : ""}>APIs</a><a href="/docs/"${page.group !== "API reference" ? ' aria-current="page"' : ""}>Documentation</a><a class="nav-source" href="${repository}">GitHub <span aria-hidden="true">↗</span></a></nav></header>
 <div class="docs-layout"><aside class="docs-sidebar"><details open><summary>Documentation</summary><nav aria-label="Documentation">${navigation(page, manifest)}</nav></details></aside>
 <main id="main" class="doc-content"><div class="doc-meta"><span>${escapeHtml(page.group)}</span><a href="${sourceBase}/${page.source}">View source</a></div>${body}
 <footer class="doc-footer">Stow · Apache 2.0 · <a href="/docs/">Documentation index</a></footer></main>
@@ -147,7 +147,7 @@ export async function buildSite(destination = output) {
   const manifest = pages;
   await rm(destination, { recursive: true, force: true });
   await mkdir(destination, { recursive: true });
-  for (const name of ["assets", "images", "launch", "agent.md", "llms.txt", "_headers"]) {
+  for (const name of ["assets", "images", "launch", "play", "agent.md", "llms.txt", "_headers"]) {
     await cp(join(site, name), join(destination, name), { recursive: true });
   }
   const benchmarks=JSON.parse(await readFile(join(site,"benchmark-data.json"),"utf8"));
@@ -160,7 +160,7 @@ export async function buildSite(destination = output) {
     await mkdir(directory, { recursive: true });
     await writeFile(join(directory, "index.html"), renderPage(page, markdown, manifest));
   }
-  const urls = ["/", ...manifest.map((page) => page.route)].map((route) =>
+  const urls = ["/", "/play/", ...manifest.map((page) => page.route)].map((route) =>
     `<url><loc>https://stow.chesterhillsolutions.ca${route}</loc></url>`).join("");
   await writeFile(join(destination, "sitemap.xml"), `<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${urls}</urlset>\n`);
   await writeFile(join(destination, "robots.txt"), "User-agent: *\nAllow: /\nSitemap: https://stow.chesterhillsolutions.ca/sitemap.xml\n");
